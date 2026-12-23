@@ -1,0 +1,342 @@
+//! Tests: ledger schema SQL, row values, migration, concurrent writers.
+use std::fs::TempDir
+use std::time::Duration
+
+use sqlite::Connection
+use sqlite::Value
+
+use pkg::base::limits::LEDGER_REOPEN_BACKOFF_MIN_MS
+use pkg::llm::ledger::{init_schema, insert, make_row, open_at, Db, Origin, Writer}
+use pkg::model::usage::Usage
+
+const RUST_SCHEMA: &str = include_str("../../tests/data/ledger/schema.txt")
+
+fn db_in(d: &TempDir) -> String {
+    d.path().join("shibacode.db").to_string_lossy()
+}
+
+fn schema_dump(c: &Connection) -> String {
+    let rows = pkg::base::sqlite_rows::collected(
+        c.query_map_rows(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            &[],
+            fn(r) { Ok(format("{}|{}|{}\n", r.text(0)?, r.text(1)?, r.text(2)?)) },
+        ),
+    ).unwrap()
+    rows.join("")
+}
+
+fn usage(p: u64, c: u64) -> Usage {
+    let mut u = Usage::zero()
+    u.prompt_tokens = p
+    u.completion_tokens = c
+    u.total_tokens = p + c
+    u
+}
+
+fn origin(turn: u32, round: u32) -> Origin {
+    Origin {
+        session_id: "sess".to_string(),
+        turn_index: turn,
+        round_index: round,
+        project_cwd: "/w".to_string(),
+        subagent_session_id: String::new(),
+        subagent_id: 0,
+        upstream: String::new(),
+    }
+}
+
+#[test]
+fn schema_equals_rust() {
+    let d = TempDir::new().unwrap()
+    let c = open_at(&db_in(&d)).unwrap()
+    assert_eq(schema_dump(&c), RUST_SCHEMA.to_string())
+    // reopening is a no-op
+    let c2 = open_at(&db_in(&d)).unwrap()
+    assert_eq(schema_dump(&c2), RUST_SCHEMA.to_string())
+    assert_eq(c2.user_version().unwrap(), 0)
+}
+
+#[test]
+fn pragmas_match_rust() {
+    let d = TempDir::new().unwrap()
+    let c = open_at(&db_in(&d)).unwrap()
+    let jm = c.query_row("PRAGMA journal_mode", &[], fn(r) { r.text(0) }).unwrap()
+    assert_eq(jm, "wal".to_string())
+}
+
+#[test]
+fn rows_for_normal_retry_and_cost() {
+    let d = TempDir::new().unwrap()
+    let c = open_at(&db_in(&d)).unwrap()
+    let mut priced = usage(10, 20)
+    priced.cost_usd = Some(0.25)
+    priced.is_byok = true
+    insert(&c, "http://x", "m", &usage(10, 20), 0, None, &origin(0, 0), 1700000000).unwrap()
+    insert(&c, "http://x", "m", &priced, 4, Some(7), &origin(0, 1), 1700000001).unwrap()
+    let mut sub = origin(2, 3)
+    sub.subagent_session_id = "parent".to_string()
+    sub.subagent_id = 5
+    sub.upstream = "DeepInfra".to_string()
+    insert(&c, "http://x", "m", &usage(1, 0), 0, None, &sub, 1700000002).unwrap()
+    let rows = pkg::base::sqlite_rows::collected(
+        c.query_map_rows(
+            "SELECT id, server_url, model, prompt_tokens, completion_tokens, total_tokens, request_count, cached_prompt_tokens, created_at, session_id, turn_index, round_index, cost_millicents, project_cwd, subagent_session_id, subagent_id, reported_cost_usd, is_byok, upstream FROM token_usage ORDER BY id",
+            &[],
+            fn(r) {
+                Ok(
+                    format(
+                        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}",
+                        r.i64(0),
+                        r.text(1)?,
+                        r.text(2)?,
+                        r.i64(3),
+                        r.i64(4),
+                        r.i64(5),
+                        r.i64(6),
+                        r.i64(7),
+                        r.text(8)?,
+                        r.text(9)?,
+                        r.i64(10),
+                        r.i64(11),
+                        r.value(12)?,
+                        r.text(13)?,
+                        r.text(14)?,
+                        r.i64(15),
+                        r.value(16)?,
+                        r.i64(17),
+                        r.text(18)?,
+                    ),
+                )
+            },
+        ),
+    ).unwrap()
+    assert_eq(
+        rows[0].clone(),
+        "1|http://x|m|10|20|30|1|0|2023-11-14T22:13:20Z|sess|0|0|Null|/w||0|Null|0|".to_string(),
+    )
+    assert_eq(
+        rows[1].clone(),
+        "2|http://x|m|10|20|30|1|4|2023-11-14T22:13:21Z|sess|0|1|Integer(7)|/w||0|Real(0.25)|1|".to_string(),
+    )
+    assert_eq(
+        rows[2].clone(),
+        "3|http://x|m|1|0|1|1|0|2023-11-14T22:13:22Z|sess|2|3|Null|/w|parent|5|Null|0|DeepInfra".to_string(),
+    )
+}
+
+#[test]
+fn migrates_the_original_table() {
+    let d = TempDir::new().unwrap()
+    let p = db_in(&d)
+    {
+        let c = Connection::open(&p, sqlite::Flags::create()).unwrap()
+        c.exec(
+            "CREATE TABLE token_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, server_url TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, request_count INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+             CREATE INDEX idx_token_usage_time ON token_usage(server_url, model, created_at);
+             INSERT INTO token_usage (server_url, model, prompt_tokens, completion_tokens, total_tokens, created_at) VALUES ('u', 'm', 1, 2, 3, 't')",
+        ).unwrap()
+    }
+    let c = open_at(&p).unwrap()
+    insert(&c, "u", "m", &usage(5, 5), 0, None, &origin(0, 0), 1700000000).unwrap()
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 2)
+    let old = c.query_row(
+        "SELECT cached_prompt_tokens, session_id, cost_millicents FROM token_usage WHERE id = 1",
+        &[],
+        fn(r) { Ok(format("{}|{}|{}", r.i64(0), r.text(1)?, r.is_null(2))) },
+    ).unwrap()
+    assert_eq(old, "0||true".to_string())
+    let idx = c.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_token_usage_time'",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    assert_eq(idx, 0)
+    init_schema(&c).unwrap()
+}
+
+/// Four threads open a fresh database at the same instant (a barrier removes scheduling luck),
+/// the case where `journal_mode=WAL` used to fail with "database is locked".
+#[test]
+fn concurrent_first_opens_all_succeed_and_every_row_lands() {
+    let d = TempDir::new().unwrap()
+    let p = db_in(&d)
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))
+    let mut hs = Vec::new()
+    for w in 0..4u32 {
+        let path = p.clone()
+        let g = gate.clone()
+        hs.push(
+            std::thread::spawn(
+                move fn() {
+                    // Spin barrier: nobody opens before all four are here.
+                    g.fetch_add(1)
+                    while g.load() < 4 {
+                        std::thread::yield_now()
+                    }
+                    let c = open_at(&path).unwrap()
+                    for i in 0..40u32 {
+                        insert(
+                            &c,
+                            "u",
+                            "m",
+                            &usage(1, 1),
+                            0,
+                            None,
+                            &origin(w, i),
+                            1700000000,
+                        ).unwrap()
+                    }
+                },
+            ),
+        )
+    }
+    for h in hs {
+        h.join().unwrap()
+    }
+    let c = open_at(&p).unwrap()
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 160)
+}
+
+/// A failed open is retried after the backoff, not cached for the run; held rows land then.
+#[test]
+fn a_failed_open_is_retried_with_backoff_and_rows_are_kept() {
+    let d = TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    let p = format("{dir}/later/shibacode.db")
+    let mut db = Db::new(Some(p.clone()))
+    let row = fn(i: u32) { make_row("u", "m", &usage(1, 1), 0, None, &origin(0, i)) }
+    db.record(row(0), 10)
+    assert(!db.is_open(), "directory missing: open fails")
+    db.record(row(1), 500)
+    assert(!db.is_open(), "inside the backoff window nothing is attempted")
+    assert_eq(db.pending_rows(), 2)
+    std::fs::create_dir_all(format("{dir}/later").as_str()).unwrap()
+    db.record(row(2), 10 + LEDGER_REOPEN_BACKOFF_MIN_MS)
+    assert(db.is_open(), "retried after the backoff and succeeded")
+    assert_eq(db.pending_rows(), 0)
+    let c = open_at(&p).unwrap()
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 3)
+}
+
+/// A flush must not return while rows sit in the open backoff (the cap read after it would miss them).
+#[test]
+fn flush_retries_a_backed_off_open_and_writes_held_rows() {
+    let d = TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    let p = format("{dir}/later/shibacode.db")
+    let w = Writer::start(Some(p.clone()))
+    assert(w.enqueue(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 0))), "queued")
+    assert(w.flush(Duration::from_secs(30)), "flushed")
+    std::fs::create_dir_all(format("{dir}/later").as_str()).unwrap()
+    assert(w.enqueue(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 1))), "queued")
+    assert(w.flush(Duration::from_secs(30)), "flushed")
+    let c = open_at(&p).unwrap()
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 2)
+}
+
+/// A row whose insert fails (busy/locked) stays queued for the next drain.
+#[test]
+fn drain_requeues_rows_whose_insert_fails() {
+    let d = TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    let p = format("{dir}/later/shibacode.db")
+    let mut db = Db::new(Some(p.clone()))
+    db.record(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 0)), 10)
+    assert_eq(db.pending_rows(), 1)
+    std::fs::create_dir_all(format("{dir}/later").as_str()).unwrap()
+    let c = open_at(&p).unwrap()
+    c.exec(
+        "CREATE TRIGGER no_ins BEFORE INSERT ON token_usage BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    ).unwrap()
+    db.drain(10)
+    assert(db.is_open(), "opened")
+    assert_eq(db.pending_rows(), 1)
+    c.exec("DROP TRIGGER no_ins").unwrap()
+    db.drain(10)
+    assert_eq(db.pending_rows(), 0)
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 1)
+}
+
+/// `record` on an open database keeps a failed insert queued too.
+#[test]
+fn record_requeues_rows_whose_insert_fails() {
+    let d = TempDir::new().unwrap()
+    let p = db_in(&d)
+    let mut db = Db::new(Some(p.clone()))
+    db.drain(10)
+    assert(db.is_open(), "opened")
+    let c = open_at(&p).unwrap()
+    c.exec(
+        "CREATE TRIGGER no_ins BEFORE INSERT ON token_usage BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    ).unwrap()
+    db.record(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 0)), 10)
+    assert_eq(db.pending_rows(), 1)
+    c.exec("DROP TRIGGER no_ins").unwrap()
+    db.record(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 1)), 20)
+    assert_eq(db.pending_rows(), 0)
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 2)
+}
+
+#[test]
+fn the_writer_thread_takes_rows_without_blocking_and_flush_waits_for_them() {
+    let d = TempDir::new().unwrap()
+    let p = db_in(&d)
+    let w = Writer::start(Some(p.clone()))
+    for i in 0..200u32 {
+        assert(w.enqueue(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, i))), "queued")
+    }
+    assert(w.flush(Duration::from_secs(30)), "flushed before the deadline")
+    let c = open_at(&p).unwrap()
+    let n = c.query_row("SELECT COUNT(*) FROM token_usage", &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    assert_eq(n, 200)
+}
+
+#[test]
+fn flush_returns_while_the_database_is_unavailable() {
+    let d = TempDir::new().unwrap()
+    let w = Writer::start(Some(format("{}/missing/x.db", d.path().to_string_lossy())))
+    assert(w.enqueue(make_row("u", "m", &usage(1, 1), 0, None, &origin(0, 0))), "queued")
+    // The writer handles the row (held, not blocked on SQLite), so the flush marker returns.
+    assert(w.flush(Duration::from_secs(30)), "flush returns while the database is unavailable")
+}
+
+/// Step 3: time open+configure+schema alone. The answer decides whether a prewarm thread
+/// is worth anything, and it is not: 11 ms on a brand-new file, **1 ms** on the steady-state one
+/// every real turn opens. A 28 ms done→exit tail is elsewhere.
+///
+/// The *minimum* of several warm opens, not the mean: this host runs other work, and a mean of a
+/// 1 ms operation under load 14 is 6 ms — which is why this test first flaked. The minimum is the
+/// operation's own cost; the noise is all on the high side.
+#[test]
+fn how_long_open_configure_schema_takes() {
+    let d = TempDir::new().unwrap()
+    let p = db_in(&d)
+    // Fresh file: create, WAL, pragmas, 10 CREATEs, 11 ALTERs, 3 indexes.
+    let t0 = pkg::base::clock::Clock::real().mono_ms()
+    let _ = open_at(&p).unwrap()
+    let fresh = pkg::base::clock::Clock::real().mono_ms() - t0
+    // Warm file: the steady state, where every CREATE/ALTER is a no-op.
+    let mut warm: u64 = u64::MAX
+    for _ in 0..8 {
+        let t = pkg::base::clock::Clock::real().mono_ms()
+        let _ = open_at(&p).unwrap()
+        let took = pkg::base::clock::Clock::real().mono_ms() - t
+        if took < warm {
+            warm = took
+        }
+    }
+    // The bar is 5 ms and the real figure is ~1 ms. The assertion allows 200x that, because a
+    // wall-clock budget tight enough to mean anything would flake on any shared machine; 200x still
+    // catches the regression this test exists for (a schema change that makes the open expensive).
+    assert(
+        warm <= 1000,
+        &format("open+configure+schema is {warm} ms at its fastest (fresh {fresh} ms); budget 1000"),
+    )
+}

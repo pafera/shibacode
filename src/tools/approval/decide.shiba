@@ -1,0 +1,491 @@
+//! The pure approval decision (outcome and deny reason before a prompt,
+//! and what each of the 12 answers does after one). No threads, no I/O but what `Facts` lends.
+use pkg::base::sensitive_paths
+use pkg::model::command::ApprovalDecision
+use pkg::tools::approval::rules::RuleSet
+
+/// The bash rule view: the binary of each stage, and whether the command is one simple command.
+pub struct RuleView {
+    pub stage_binaries: Vec<String>
+    pub is_simple: bool
+}
+
+/// How `bash_auto_approvable` sees a command, before the subdirectory leg.
+pub enum AutoClass {
+    /// No egress, no sensitive read, nothing outside the project.
+    Yes
+    /// Risky, egress, unreadable, or outside with no nameable path.
+    No
+    /// Only touches these paths outside the project (approvable if all are in approved subdirectories).
+    Outside(Vec<String>)
+}
+
+/// Everything a decision reads that is not a rule: caches, the tokenizer, session writes.
+pub trait Facts {
+    fn session_has(&self, tool: &str, key: &str) -> bool
+    fn directory_granted(&self) -> bool
+    /// `path` lies under an approved subdirectory (component-wise).
+    fn subdir_covers(&self, path: &str) -> bool
+    /// `key` is in the persisted `approved_files` (read lazily: only when nothing else answered).
+    fn persisted_file(&self, key: &str) -> bool
+    fn rule_view(&self, command: &str) -> RuleView
+    fn auto_class(&self, command: &str) -> AutoClass
+}
+
+/// Session-level switches; `agent` bypasses every prompt, `auto` only the in-project ones.
+pub struct Mode {
+    pub agent: bool
+    pub auto: bool
+}
+
+/// Why a call was settled without a prompt (the precedence level that fired).
+#[derive(Clone, PartialEq)]
+pub enum Why {
+    BashDeny
+    FileDeny
+    FileAllow
+    BashAllow
+    Agent
+    AutoApprove
+    Session
+    Directory
+    Subdirectory
+    PersistedFile
+}
+
+/// What the request modal is offered (the `ToolApprovalRequested` flags).
+#[derive(Clone, PartialEq)]
+pub struct Flags {
+    pub binary_candidate: Option<String>
+    pub glob_candidate: Option<String>
+    pub cacheable: bool
+    pub directory_cacheable: bool
+    pub file_cacheable: bool
+    pub parent_dir_cacheable: bool
+}
+
+pub enum Verdict {
+    Approved(Why)
+    Denied(Why)
+    Prompt(Flags)
+}
+
+/// A scope key names a filesystem path only if absolute (not `net:` / `mcp:`).
+pub fn is_file_scope(k: &str) -> bool {
+    k.starts_with("/") || pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(k))
+}
+
+fn command_of(args: &str) -> Option<String> {
+    let v = std::json::parse(args).ok()?
+    v.get_str("command").map(fn(s) { s.to_string() })
+}
+
+/// The shell text a call runs: `bash`'s command, `terminal`'s `open` command or `send` input (what
+/// the bash deny rules are matched against). `None` for any other call.
+pub fn shell_text(tool: &str, args: &str) -> Option<String> {
+    if tool == "bash" {
+        return command_of(args)
+    }
+    if tool != "terminal" {
+        return None
+    }
+    let v = std::json::parse(args).ok()?
+    match v.get_str("action") {
+        Some("open") => v.get_str("command").map(fn(s) { s.to_string() })
+        Some("send") => v.get_str("input").map(fn(s) { s.to_string() })
+        _ => None
+    }
+}
+
+/// Agent mode's refusal of `tool` on `path` under shibacode's own settings/data: any write, and a
+/// read of `config.toml`. The same text for the gated and the headless deny seams.
+pub fn agent_settings_denial(tool: &str, path: &str) -> Option<String> {
+    // Writes: any file under the config or data dirs. Reads: only `config.toml` (and the
+    // credential stores); the rest of the data dir (logs, history) stays readable.
+    let reads = tool.starts_with("read") || tool == "grep" || tool == "glob" ||
+        tool == "list_dir" ||
+        tool == "ls"
+    let is_config_toml = pkg::base::path_access::slashed(path).rsplit('/').next() == Some(
+        "config.toml",
+    )
+    if reads && !is_config_toml {
+        return None
+    }
+    let reason = sensitive_paths::protected_settings_reason(path)?
+    Some(
+        format(
+            "{reason}; agent mode approves every prompt, so a write could widen its own permissions (trusted_dirs, grants, policy). Edit it yourself, outside the session.",
+        ),
+    )
+}
+
+/// Sensitive paths (`.git/`, `.env`) need per-path grants; blanket grants never answer them, nor a
+/// scope-less or non-file call. `bash` and `exit_plan_mode` have their own rules.
+pub fn blanket_barred(tool: &str, scope: Option<&str>) -> bool {
+    if tool == "bash" || tool == "exit_plan_mode" {
+        return false
+    }
+    match scope {
+        None => true
+        Some(k) => !is_file_scope(k) || sensitive_paths::sensitive_reason(k).is_some()
+    }
+}
+
+/// The rule half of a verdict, before any mode or cache (shared by `decide`).
+fn rule_verdict(
+    tool: &str,
+    scope: Option<&str>,
+    rules: &RuleSet,
+    simple: &Option<String>,
+) -> Option<Verdict> {
+    if let Some(k) = scope {
+        if is_file_scope(k) {
+            if rules.file_deny.matches(k) {
+                return Some(Verdict::Denied(Why::FileDeny))
+            }
+            if rules.file_allow.matches(k) {
+                return Some(Verdict::Approved(Why::FileAllow))
+            }
+        }
+    }
+    if tool == "bash" {
+        if let Some(bin) = simple {
+            if rules.bash_allow.matches(bin) {
+                return Some(Verdict::Approved(Why::BashAllow))
+            }
+        }
+    }
+    None
+}
+
+/// The outcome up to the prompt: deny rules > allow rules > agent mode > auto-approve >
+/// session cache > directory grant > subdirectory grant > persisted file > prompt.
+pub fn decide(
+    tool: &str,
+    args: &str,
+    scope: Option<&str>,
+    rules: &RuleSet,
+    mode: &Mode,
+    cwd: Option<&str>,
+    f: &dyn Facts,
+) -> Verdict {
+    let mut simple: Option<String> = None
+    if tool == "bash" {
+        if let Some(cmd) = command_of(args) {
+            let view = f.rule_view(&cmd)
+            for b in &view.stage_binaries {
+                if rules.bash_deny.matches(b) {
+                    return Verdict::Denied(Why::BashDeny)
+                }
+            }
+            if view.is_simple {
+                simple = view.stage_binaries.first().map(fn(s) { s.clone() })
+            }
+        }
+    }
+    if let Some(v) = rule_verdict(tool, scope, rules, &simple) {
+        return v
+    }
+    if mode.agent && tool != "exit_plan_mode" {
+        return Verdict::Approved(Why::Agent)
+    }
+    let barred = blanket_barred(tool, scope)
+    if mode.auto && !barred && tool != "exit_plan_mode" {
+        if tool == "bash" {
+            if auto_bash(args, f) {
+                return Verdict::Approved(Why::AutoApprove)
+            }
+        } else if let Some(k) = scope {
+            let in_cwd = match cwd {
+                Some(c) => pkg::base::dir_grant::within_root(k, c)
+                None => false
+            }
+            if in_cwd || f.subdir_covers(k) {
+                return Verdict::Approved(Why::AutoApprove)
+            }
+        }
+    }
+    if let Some(k) = scope {
+        if f.session_has(tool, k) {
+            return Verdict::Approved(Why::Session)
+        }
+    }
+    // A root cwd is never a directory grant (whatever an older build stored).
+    let root_cwd = match cwd {
+        Some(c) => !pkg::base::dir_grant::is_grantable_dir(c)
+        None => false
+    }
+    if tool != "bash" && tool != "exit_plan_mode" && !barred && !root_cwd && f.directory_granted() {
+        return Verdict::Approved(Why::Directory)
+    }
+    if let Some(k) = scope {
+        if !barred && is_file_scope(k) && f.subdir_covers(k) {
+            return Verdict::Approved(Why::Subdirectory)
+        }
+        if is_file_scope(k) && cwd.is_some() && f.persisted_file(k) {
+            return Verdict::Approved(Why::PersistedFile)
+        }
+    }
+    let has_cwd = cwd.is_some()
+    let file_scope = match scope {
+        Some(k) => is_file_scope(k)
+        None => false
+    }
+    Verdict::Prompt(
+        Flags {
+            binary_candidate: simple,
+            glob_candidate: match scope {
+                Some(k) => if is_file_scope(k) && has_cwd {
+                    Some(k.to_string())
+                } else {
+                    None
+                }
+                None => None
+            },
+            cacheable: scope.is_some(),
+            directory_cacheable: has_cwd && !root_cwd && tool != "bash" &&
+                tool != "exit_plan_mode" &&
+                !barred,
+            file_cacheable: scope.is_some() && has_cwd && file_scope,
+            parent_dir_cacheable: has_cwd && file_scope && scope.unwrap_or("").contains("/") &&
+                grantable_parent(scope.unwrap_or("")).is_some(),
+        },
+    )
+}
+
+/// `bash_auto_approvable`: confined commands, or ones whose outside paths are all approved.
+fn auto_bash(args: &str, f: &dyn Facts) -> bool {
+    let Some(cmd) = command_of(args) else {
+        return false
+    }
+    match f.auto_class(&cmd) {
+        AutoClass::Yes => true
+        AutoClass::No => false
+        AutoClass::Outside(paths) => {
+            if paths.is_empty() {
+                return false
+            }
+            for p in &paths {
+                if !f.subdir_covers(p) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// The deny reason for the rule halves (the credential-store half needs the path
+/// canonicalised first: `deny_reason_for`).
+pub fn deny_reason(
+    tool: &str,
+    args: &str,
+    path: Option<&str>,
+    agent: bool,
+    rules: &RuleSet,
+    f: &dyn Facts,
+) -> Option<String> {
+    // `terminal` runs shell text too: its `open` command and each `send` input meet the same rules.
+    if let Some(cmd) = shell_text(tool, args) {
+        let view = f.rule_view(&cmd)
+        for b in &view.stage_binaries {
+            if let Some(rule) = rules.bash_deny.matching_rule(b) {
+                return Some(format("`{b}` is blocked by the deny rule `{rule}`"))
+            }
+        }
+    }
+    if let Some(p) = path {
+        if agent {
+            if let Some(reason) = sensitive_paths::credential_store_reason(p) {
+                return Some(
+                    format(
+                        "{reason}; agent mode approves every prompt, so credential stores are denied outright rather than auto-approved. Run without --agent to read it after a confirmation.",
+                    ),
+                )
+            }
+        }
+        if agent {
+            if let Some(r) = agent_settings_denial(tool, p) {
+                return Some(r)
+            }
+        }
+        if let Some(rule) = rules.file_deny.matching_rule(p) {
+            return Some(format("`{p}` is blocked by the deny rule `{rule}`"))
+        }
+    }
+    None
+}
+
+/// What an approval answer settles for the call.
+pub enum Answer {
+    Approved
+    Denied
+    /// Run the user's amended value in the tool's editable field (denied if it cannot be applied).
+    Edited(String)
+    /// Per-file hunk masks (denied unless they fit the previewed change).
+    Hunks(Vec<Vec<bool>>)
+}
+
+/// A persistent grant or rule to write to the project settings.
+#[derive(Clone, PartialEq)]
+pub enum Persist {
+    Directory
+    File(String)
+    Subdir(String)
+    BashAllow(String)
+    BashDeny(String)
+    FileAllow(String)
+    FileDeny(String)
+}
+
+/// Cache and settings effects of an answer.
+pub struct Effects {
+    /// `(tool, key)` pairs for the session cache.
+    pub session: Vec<(String, String)>
+    /// Set the in-memory directory flag.
+    pub directory: bool
+    /// Add to the in-memory approved subdirectories.
+    pub subdir: Option<String>
+    /// A System notice for the transcript.
+    pub notice: Option<String>
+    pub persist: Vec<Persist>
+}
+
+impl Effects {
+    fn none() -> Effects {
+        Effects {
+            session: Vec::new(),
+            directory: false,
+            subdir: None,
+            notice: None,
+            persist: Vec::new(),
+        }
+    }
+}
+
+/// Parent of `key` when it can be granted as a directory (never the root).
+pub fn grantable_parent(key: &str) -> Option<String> {
+    let p = std::path::Path::new(key).parent()?.to_string_lossy()
+    if pkg::base::dir_grant::is_grantable_dir(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// The outcome after the human answered: the answer and its effects.
+/// `binary` is the prompt's `binary_candidate`.
+pub fn apply(
+    d: &ApprovalDecision,
+    tool: &str,
+    scope: Option<&str>,
+    binary: &Option<String>,
+    cwd: Option<&str>,
+) -> (Answer, Effects) {
+    let has_cwd = cwd.is_some()
+    let mut e = Effects::none()
+    let file_key = match scope {
+        Some(k) => if is_file_scope(k) {
+            Some(k.to_string())
+        } else {
+            None
+        }
+        None => None
+    }
+    let remember = fn(e: &mut Effects) {
+        if let Some(k) = scope {
+            e.session.push((tool.to_string(), k.to_string()))
+        }
+    }
+    let a = match d {
+        ApprovalDecision::AllowOnce => Answer::Approved
+        ApprovalDecision::ApproveEdited(v) => Answer::Edited(v.clone())
+        ApprovalDecision::ApproveHunks(m) => Answer::Hunks(m.clone())
+        ApprovalDecision::AllowAlways => {
+            remember(&mut e)
+            Answer::Approved
+        }
+        ApprovalDecision::ApproveAlwaysDirectory => {
+            match cwd {
+                Some(c) if pkg::base::dir_grant::is_grantable_dir(c) => {
+                    e.directory = true
+                    e.persist.push(Persist::Directory)
+                }
+                _ => {
+                    // Never offered at a root/absent cwd; a stale answer approves this file only.
+                    e.notice = Some(
+                        "the project directory is the filesystem root \u{2014} not granted; approved this file for the session only".to_string(),
+                    )
+                    if let Some(k) = &file_key {
+                        e.session.push((tool.to_string(), k.clone()))
+                    }
+                }
+            }
+            Answer::Approved
+        }
+        ApprovalDecision::ApproveAlwaysFile => {
+            if has_cwd {
+                if let Some(k) = &file_key {
+                    e.persist.push(Persist::File(k.clone()))
+                    e.session.push((tool.to_string(), k.clone()))
+                }
+            }
+            Answer::Approved
+        }
+        ApprovalDecision::ApproveAlwaysParentDirectory => {
+            if has_cwd {
+                if let Some(k) = &file_key {
+                    if let Some(ps) = grantable_parent(k) {
+                        e.persist.push(Persist::Subdir(ps.clone()))
+                        e.subdir = Some(ps.clone())
+                        e.session.push((tool.to_string(), ps))
+                    } else {
+                        e.notice = Some(
+                            format(
+                                "parent directory of {k} is the filesystem root \u{2014} not granted; approved this file for the session only",
+                            ),
+                        )
+                        e.session.push((tool.to_string(), k.clone()))
+                    }
+                }
+            }
+            Answer::Approved
+        }
+        ApprovalDecision::Deny => Answer::Denied
+        ApprovalDecision::ApproveAlwaysBinary => {
+            if has_cwd {
+                if let Some(b) = binary {
+                    e.persist.push(Persist::BashAllow(b.clone()))
+                }
+            }
+            remember(&mut e)
+            Answer::Approved
+        }
+        ApprovalDecision::DenyAlwaysBinary => {
+            if has_cwd {
+                if let Some(b) = binary {
+                    e.persist.push(Persist::BashDeny(b.clone()))
+                }
+            }
+            Answer::Denied
+        }
+        ApprovalDecision::ApproveAlwaysGlob => {
+            if has_cwd {
+                if let Some(k) = &file_key {
+                    e.persist.push(Persist::FileAllow(k.clone()))
+                    e.session.push((tool.to_string(), k.clone()))
+                }
+            }
+            Answer::Approved
+        }
+        ApprovalDecision::DenyAlwaysGlob => {
+            if has_cwd {
+                if let Some(k) = &file_key {
+                    e.persist.push(Persist::FileDeny(k.clone()))
+                }
+            }
+            Answer::Denied
+        }
+    }
+    (a, e)
+}

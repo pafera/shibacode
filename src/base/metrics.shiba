@@ -1,0 +1,634 @@
+//! Base: session metrics collector: tool/LLM/LSP latencies, retries, compaction,
+//! per-turn breakdown, prompt-cache and quality counters. Interior-mutable; share one `Arc<Metrics>` per process.
+use std::sync::{Arc, LazyLock, Mutex}
+
+use pkg::base::clock::Clock
+
+/// One turn's breakdown.
+#[derive(Clone)]
+pub struct TurnBreakdown {
+    pub llm_ms: u64
+    pub tool_ms: u64
+    pub subagent_ms: u64
+    pub approval_ms: u64
+    pub elapsed_ms: u64
+    /// The BILLED pair, so the reported hit rate and spend come from one set of numbers.
+    pub prompt_tokens: u64
+    pub cached_tokens: u64
+    pub provider_cache_collapse_tokens: u64
+    pub provider_cache_collapses: u32
+    pub round_trips: u32
+    pub retry_ms: u64
+}
+
+impl TurnBreakdown {
+    pub fn zero() -> TurnBreakdown {
+        TurnBreakdown {
+            llm_ms: 0,
+            tool_ms: 0,
+            subagent_ms: 0,
+            approval_ms: 0,
+            elapsed_ms: 0,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            provider_cache_collapse_tokens: 0,
+            provider_cache_collapses: 0,
+            round_trips: 0,
+            retry_ms: 0,
+        }
+    }
+}
+
+/// Name -> count maps are insertion-ordered vectors (a handful of keys).
+pub type Counts = Vec<(String, u64)>
+
+/// The quality counters; a turn logs `end - start`.
+#[derive(Clone)]
+pub struct QualitySnapshot {
+    pub tool_recoveries: u64
+    pub recovery_by_pattern: Counts
+    pub loop_warnings: u64
+    pub edit_misses: u64
+    pub edit_miss_by_class: Counts
+    pub tool_errors: u64
+    pub errors_by_tool: Counts
+    pub calls_by_tool: Counts
+    pub dropped_args: u64
+}
+
+/// Per-key `end - start`, keys that moved only.
+pub fn delta_map(end: &[(String, u64)], start: &[(String, u64)]) -> Counts {
+    let mut out: Counts = Vec::new()
+    for e in end {
+        let s = get(start, &e.0)
+        let d = e.1.saturating_sub(s)
+        if d > 0 {
+            out.push((e.0.clone(), d))
+        }
+    }
+    out
+}
+
+fn get(v: &[(String, u64)], k: &str) -> u64 {
+    match v.iter().find(fn(e) { e.0 == k }) {
+        Some(e) => e.1
+        None => 0
+    }
+}
+
+fn bump(v: &mut Counts, k: &str, n: u64) {
+    if let Some(e) = v.iter_mut().find(fn(e) { e.0 == k }) {
+        e.1 = e.1.saturating_add(n)
+        return
+    }
+    v.push((k.to_string(), n))
+}
+
+fn push_ring(buf: &mut Vec<u64>, v: u64) {
+    if buf.len() >= pkg::base::limits::METRICS_RING_BUF_CAP {
+        buf.remove(0)
+    }
+    buf.push(v)
+}
+
+/// Nearest-rank percentile on the sorted samples (`round`, half away from zero).
+fn percentile(vals: &[u64], p: u64) -> Option<u64> {
+    if vals.is_empty() {
+        return None
+    }
+    let mut v = vals.to_vec()
+    v.sort()
+    let idx = (p as f64 / 100.0 * (v.len() as f64 - 1.0)).round() as usize
+    let last = v.len() - 1
+    Some(
+        v[if idx < last {
+            idx
+        } else {
+            last
+        }],
+    )
+}
+
+/// Read-only copy of every counter.
+#[derive(Clone)]
+pub struct MetricsSnapshot {
+    pub tool_call_counts: Counts
+    pub errors_by_tool: Counts
+    pub tool_ms_by_tool: Counts
+    pub tool_call_latency_p50: Option<u64>
+    pub tool_call_latency_p95: Option<u64>
+    pub tool_call_latency_p99: Option<u64>
+    pub llm_round_trip_latency_p50: Option<u64>
+    pub llm_round_trip_latency_p95: Option<u64>
+    pub llm_round_trip_latency_p99: Option<u64>
+    pub llm_retries: u64
+    pub llm_circuit_breaker_trips: u64
+    pub compactions_run: u64
+    pub compaction_tokens_saved: u64
+    pub stale_result_bytes_reclaimed: u64
+    pub subagents_spawned: u64
+    pub turn_llm_wait_ms: u64
+    pub turn_retry_wait_ms: u64
+    pub turn_tool_exec_ms: u64
+    pub turn_subagent_wait_ms: u64
+    pub turn_approval_wait_ms: u64
+    pub turn_elapsed_ms: u64
+    pub turn_count: u64
+    pub lsp_request_count: u64
+    pub lsp_request_latency_p50: Option<u64>
+    pub lsp_request_latency_p95: Option<u64>
+    pub lsp_request_latency_p99: Option<u64>
+    pub lsp_error_count: u64
+    pub uptime_secs: u64
+    pub tool_recoveries: u64
+    pub loop_warnings: u64
+    pub edit_misses: u64
+    pub tool_errors: u64
+    pub dropped_args: u64
+    pub billed_prompt_tokens: u64
+    pub cached_prompt_tokens: u64
+    pub prefix_breaks: u64
+    pub provider_cache_collapses: u64
+    pub provider_cache_collapse_tokens: u64
+    pub round_trips: u64
+}
+
+/// Provider cache collapse summary.
+#[derive(Clone, PartialEq)]
+pub struct CollapseReport {
+    pub episodes: u64
+    pub tokens: u64
+    pub round_trips: u64
+    pub miss_tokens: u64
+}
+
+impl CollapseReport {
+    pub fn miss_share_pct(&self) -> Option<f64> {
+        if self.miss_tokens > 0 {
+            Some(self.tokens as f64 / self.miss_tokens as f64 * 100.0)
+        } else {
+            None
+        }
+    }
+    pub fn line(&self) -> String {
+        let rate = if self.round_trips > 0 {
+            format(" across {} round trips", self.round_trips)
+        } else {
+            String::new()
+        }
+        let share = match self.miss_share_pct() {
+            Some(p) => format(" — {p:.0}% of this session's cache-miss tokens")
+            None => String::new()
+        }
+        let s = if self.episodes == 1 {
+            ""
+        } else {
+            "s"
+        }
+        format(
+            "Provider cache collapses: {} episode{s}{rate}, {} prompt tokens re-billed{share}. The prefix was cached moments earlier and the request was a clean append, so nothing local caused these or can prevent them.",
+            self.episodes,
+            self.tokens,
+        )
+    }
+}
+
+fn fmt_opt(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string()
+        None => "-"
+    }
+}
+
+fn lat3(a: Option<u64>, b: Option<u64>, c: Option<u64>) -> String {
+    format("{} / {} / {} ms", fmt_opt(a), fmt_opt(b), fmt_opt(c))
+}
+
+impl MetricsSnapshot {
+    /// Share of billed prompt tokens served from cache, percent.
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        if self.billed_prompt_tokens > 0 {
+            Some(self.cached_prompt_tokens as f64 / self.billed_prompt_tokens as f64 * 100.0)
+        } else {
+            None
+        }
+    }
+    pub fn collapse_report(&self) -> Option<CollapseReport> {
+        if self.provider_cache_collapses > 0 {
+            Some(
+                CollapseReport {
+                    episodes: self.provider_cache_collapses,
+                    tokens: self.provider_cache_collapse_tokens,
+                    round_trips: self.round_trips,
+                    miss_tokens: self.billed_prompt_tokens.saturating_sub(
+                        self.cached_prompt_tokens,
+                    ),
+                },
+            )
+        } else {
+            None
+        }
+    }
+    /// (LLM wait + tool time) / wall clock: above 1 the two overlapped.
+    pub fn overlap_ratio(&self) -> Option<f64> {
+        if self.turn_elapsed_ms > 0 {
+            Some(
+                self.turn_llm_wait_ms.saturating_add(self.turn_tool_exec_ms) as f64 /
+                    self.turn_elapsed_ms as f64,
+            )
+        } else {
+            None
+        }
+    }
+    /// The `/metrics` text.
+    pub fn render(&self) -> String {
+        let mut o = String::new()
+        o.push_str("--- session metrics ---\n")
+        o.push_str(&format("uptime:                  {}s\n", self.uptime_secs))
+        o.push_str(&format("subagents spawned:       {}\n\n", self.subagents_spawned))
+        o.push_str("--- LLM round trips ---\n")
+        o.push_str(&format("total retries:           {}\n", self.llm_retries))
+        o.push_str(&format("circuit breaker trips:   {}\n", self.llm_circuit_breaker_trips))
+        o.push_str(
+            &format(
+                "latency p50/p95/p99:    {}\n\n",
+                lat3(
+                    self.llm_round_trip_latency_p50,
+                    self.llm_round_trip_latency_p95,
+                    self.llm_round_trip_latency_p99,
+                ),
+            ),
+        )
+        o.push_str("--- tool calls ---\n")
+        // Count ascending (stable), listed from the largest.
+        let mut tools: Vec<(String, u64)> = self.tool_call_counts.clone()
+        tools.sort_by(fn(a, b) { a.1.cmp(&b.1) })
+        tools.reverse()
+        for t in &tools {
+            let errs = get(self.errors_by_tool.as_slice(), &t.0)
+            let ms = get(self.tool_ms_by_tool.as_slice(), &t.0)
+            let time = if ms >= 1000 {
+                format("{:>7.1}s", ms as f64 / 1000.0)
+            } else {
+                format("{ms:>6}ms")
+            }
+            if errs == 0 {
+                o.push_str(&format("  {:<20} {:>6}  {time}\n", t.0, t.1))
+            } else {
+                let pct = errs as f64 / t.1 as f64 * 100.0
+                o.push_str(&format("  {:<20} {:>6}  {time}   {errs} err ({pct:.0}%)\n", t.0, t.1))
+            }
+        }
+        let mut orphan: Counts = self.errors_by_tool.iter().filter(
+            fn(e) { !self.tool_call_counts.iter().any(fn(c) { c.0 == e.0 }) },
+        ).cloned().collect()
+        orphan.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+        for e in &orphan {
+            o.push_str(&format("  {:<20} {:>6}  {:>8}   {} err (100%)\n", e.0, 0, "-", e.1))
+        }
+        o.push_str(
+            &format(
+                "latency p50/p95/p99:    {}\n\n",
+                lat3(
+                    self.tool_call_latency_p50,
+                    self.tool_call_latency_p95,
+                    self.tool_call_latency_p99,
+                ),
+            ),
+        )
+        o.push_str("--- compaction ---\n")
+        o.push_str(&format("compactions run:         {}\n", self.compactions_run))
+        o.push_str(&format("tokens saved:            {}\n", self.compaction_tokens_saved))
+        o.push_str(&format("stale bytes reclaimed:  {}\n\n", self.stale_result_bytes_reclaimed))
+        o.push_str("--- per-turn breakdown (cumulative) ---\n")
+        o.push_str(&format("turns completed:         {}\n", self.turn_count))
+        o.push_str(&format("LLM wait:                {} ms\n", self.turn_llm_wait_ms))
+        o.push_str(
+            &format(
+                "retry wait:              {} ms  (abandoned attempts; not in LLM wait)\n",
+                self.turn_retry_wait_ms,
+            ),
+        )
+        o.push_str(&format("tool execution:          {} ms\n", self.turn_tool_exec_ms))
+        o.push_str(&format("subagent wait:           {} ms\n", self.turn_subagent_wait_ms))
+        o.push_str(&format("approval wait:           {} ms\n", self.turn_approval_wait_ms))
+        o.push_str(&format("wall clock:              {} ms\n", self.turn_elapsed_ms))
+        match self.overlap_ratio() {
+            Some(r) => {
+                let note = if r < 1.15 {
+                    "serialized — tool time is on the critical path"
+                } else {
+                    "overlapped"
+                }
+                o.push_str(&format("overlap ratio:           {r:.2}x  ({note})\n\n"))
+            }
+            None => o.push_str("overlap ratio:           -\n\n")
+        }
+        o.push_str("--- prompt cache ---\n")
+        o.push_str(&format("prompt tokens:           {}\n", self.billed_prompt_tokens))
+        o.push_str(&format("served from cache:       {}\n", self.cached_prompt_tokens))
+        match self.cache_hit_pct() {
+            Some(p) => o.push_str(&format("hit rate:                {p:.1}%\n"))
+            None => o.push_str("hit rate:                -\n")
+        }
+        o.push_str(&format("prefix breaks:           {}\n", self.prefix_breaks))
+        o.push_str(
+            &format(
+                "provider collapses:      {} ({} tokens re-billed)\n\n",
+                self.provider_cache_collapses,
+                self.provider_cache_collapse_tokens,
+            ),
+        )
+        o.push_str("--- LSP ---\n")
+        o.push_str(&format("requests:                 {}\n", self.lsp_request_count))
+        o.push_str(&format("errors:                   {}\n", self.lsp_error_count))
+        o.push_str(
+            &format(
+                "latency p50/p95/p99:    {}\n\n",
+                lat3(
+                    self.lsp_request_latency_p50,
+                    self.lsp_request_latency_p95,
+                    self.lsp_request_latency_p99,
+                ),
+            ),
+        )
+        o.push_str("--- agent quality ---\n")
+        o.push_str(&format("tool-call recoveries:    {}\n", self.tool_recoveries))
+        o.push_str(&format("loop warnings fired:     {}\n", self.loop_warnings))
+        o.push_str(&format("edit_file misses:        {}\n", self.edit_misses))
+        o.push_str(&format("tool errors:             {}\n", self.tool_errors))
+        o.push_str(&format("dropped unknown args:    {}\n", self.dropped_args))
+        o
+    }
+}
+
+struct Inner {
+    tool_call_counts: Counts
+    tool_ms_by_tool: Counts
+    errors_by_tool: Counts
+    recovery_by_pattern: Counts
+    edit_miss_by_class: Counts
+    tool_lat: Vec<u64>
+    llm_lat: Vec<u64>
+    lsp_lat: Vec<u64>
+    llm_retries: u64
+    circuit_breaker_trips: u64
+    compactions_run: u64
+    compaction_tokens_saved: u64
+    stale_bytes: u64
+    subagents_spawned: u64
+    llm_ms: u64
+    retry_ms: u64
+    collapses: u64
+    collapse_tokens: u64
+    round_trips: u64
+    tool_ms: u64
+    subagent_ms: u64
+    approval_ms: u64
+    elapsed_ms: u64
+    turn_count: u64
+    billed_prompt: u64
+    cached_prompt: u64
+    prefix_breaks: u64
+    lsp_requests: u64
+    lsp_errors: u64
+    tool_recoveries: u64
+    loop_warnings: u64
+    edit_misses: u64
+    tool_errors: u64
+    dropped_args: u64
+}
+
+pub struct Metrics {
+    inner: Mutex<Inner>
+    started_ms: u64
+}
+
+impl Metrics {
+    pub fn new(clock: &Clock) -> Metrics {
+        Metrics {
+            inner: Mutex::new(
+                Inner {
+                    tool_call_counts: Vec::new(),
+                    tool_ms_by_tool: Vec::new(),
+                    errors_by_tool: Vec::new(),
+                    recovery_by_pattern: Vec::new(),
+                    edit_miss_by_class: Vec::new(),
+                    tool_lat: Vec::new(),
+                    llm_lat: Vec::new(),
+                    lsp_lat: Vec::new(),
+                    llm_retries: 0,
+                    circuit_breaker_trips: 0,
+                    compactions_run: 0,
+                    compaction_tokens_saved: 0,
+                    stale_bytes: 0,
+                    subagents_spawned: 0,
+                    llm_ms: 0,
+                    retry_ms: 0,
+                    collapses: 0,
+                    collapse_tokens: 0,
+                    round_trips: 0,
+                    tool_ms: 0,
+                    subagent_ms: 0,
+                    approval_ms: 0,
+                    elapsed_ms: 0,
+                    turn_count: 0,
+                    billed_prompt: 0,
+                    cached_prompt: 0,
+                    prefix_breaks: 0,
+                    lsp_requests: 0,
+                    lsp_errors: 0,
+                    tool_recoveries: 0,
+                    loop_warnings: 0,
+                    edit_misses: 0,
+                    tool_errors: 0,
+                    dropped_args: 0,
+                },
+            ),
+            started_ms: clock.mono_ms(),
+        }
+    }
+    pub fn record_tool_call(&self, name: &str, latency_ms: u64) {
+        self.inner.with_mut(
+            fn(m) {
+                bump(&mut m.tool_call_counts, name, 1)
+                bump(&mut m.tool_ms_by_tool, name, latency_ms)
+                push_ring(&mut m.tool_lat, latency_ms)
+            },
+        )
+    }
+    pub fn record_llm_round_trip(&self, latency_ms: u64, retried: bool) {
+        self.inner.with_mut(
+            fn(m) {
+                push_ring(&mut m.llm_lat, latency_ms)
+                if retried {
+                    m.llm_retries = m.llm_retries.saturating_add(1)
+                }
+            },
+        )
+    }
+    pub fn record_retry(&self) {
+        self.inner.with_mut(fn(m) { m.llm_retries = m.llm_retries.saturating_add(1) })
+    }
+    pub fn llm_retries(&self) -> u64 {
+        self.inner.with(fn(m) { m.llm_retries })
+    }
+    pub fn record_circuit_breaker_trip(&self) {
+        self.inner.with_mut(fn(m) { m.circuit_breaker_trips += 1 })
+    }
+    pub fn record_compaction(&self, tokens_saved: u64) {
+        self.inner.with_mut(
+            fn(m) {
+                m.compactions_run += 1
+                m.compaction_tokens_saved = m.compaction_tokens_saved.saturating_add(tokens_saved)
+            },
+        )
+    }
+    pub fn record_stale_result_bytes(&self, bytes: u64) {
+        self.inner.with_mut(fn(m) { m.stale_bytes = m.stale_bytes.saturating_add(bytes) })
+    }
+    pub fn record_lsp_request(&self, latency_ms: u64) {
+        self.inner.with_mut(
+            fn(m) {
+                m.lsp_requests += 1
+                push_ring(&mut m.lsp_lat, latency_ms)
+            },
+        )
+    }
+    pub fn record_lsp_error(&self) {
+        self.inner.with_mut(fn(m) { m.lsp_errors += 1 })
+    }
+    pub fn record_subagent_spawned(&self) {
+        self.inner.with_mut(fn(m) { m.subagents_spawned += 1 })
+    }
+    /// Fold one finished turn in.
+    pub fn record_turn_breakdown(&self, t: &TurnBreakdown) {
+        self.inner.with_mut(
+            fn(m) {
+                m.llm_ms = m.llm_ms.saturating_add(t.llm_ms)
+                m.retry_ms = m.retry_ms.saturating_add(t.retry_ms)
+                m.collapses = m.collapses.saturating_add(u64::from(t.provider_cache_collapses))
+                m.collapse_tokens = m.collapse_tokens.saturating_add(
+                    t.provider_cache_collapse_tokens,
+                )
+                m.round_trips = m.round_trips.saturating_add(u64::from(t.round_trips))
+                m.tool_ms = m.tool_ms.saturating_add(t.tool_ms)
+                m.subagent_ms = m.subagent_ms.saturating_add(t.subagent_ms)
+                m.approval_ms = m.approval_ms.saturating_add(t.approval_ms)
+                m.elapsed_ms = m.elapsed_ms.saturating_add(t.elapsed_ms)
+                m.billed_prompt = m.billed_prompt.saturating_add(t.prompt_tokens)
+                m.cached_prompt = m.cached_prompt.saturating_add(t.cached_tokens)
+                m.turn_count += 1
+            },
+        )
+    }
+    pub fn record_prefix_break(&self) {
+        self.inner.with_mut(fn(m) { m.prefix_breaks += 1 })
+    }
+    pub fn record_tool_recovery(&self, pattern: &str) {
+        self.inner.with_mut(
+            fn(m) {
+                m.tool_recoveries += 1
+                bump(&mut m.recovery_by_pattern, pattern, 1)
+            },
+        )
+    }
+    pub fn record_loop_warning(&self) {
+        self.inner.with_mut(fn(m) { m.loop_warnings += 1 })
+    }
+    pub fn record_edit_miss(&self, class: &str) {
+        self.inner.with_mut(
+            fn(m) {
+                m.edit_misses += 1
+                bump(&mut m.edit_miss_by_class, class, 1)
+            },
+        )
+    }
+    pub fn record_tool_error(&self, name: &str) {
+        self.inner.with_mut(
+            fn(m) {
+                m.tool_errors += 1
+                bump(&mut m.errors_by_tool, name, 1)
+            },
+        )
+    }
+    pub fn record_dropped_args(&self, n: u64) {
+        self.inner.with_mut(fn(m) { m.dropped_args = m.dropped_args.saturating_add(n) })
+    }
+    pub fn quality_snapshot(&self) -> QualitySnapshot {
+        self.inner.with(
+            fn(m) {
+                QualitySnapshot {
+                    tool_recoveries: m.tool_recoveries,
+                    recovery_by_pattern: m.recovery_by_pattern.clone(),
+                    loop_warnings: m.loop_warnings,
+                    edit_misses: m.edit_misses,
+                    edit_miss_by_class: m.edit_miss_by_class.clone(),
+                    tool_errors: m.tool_errors,
+                    errors_by_tool: m.errors_by_tool.clone(),
+                    calls_by_tool: m.tool_call_counts.clone(),
+                    dropped_args: m.dropped_args,
+                }
+            },
+        )
+    }
+    pub fn snapshot(&self, clock: &Clock) -> MetricsSnapshot {
+        let up = clock.mono_ms().saturating_sub(self.started_ms) / 1000
+        self.inner.with(
+            fn(m) {
+                MetricsSnapshot {
+                    tool_call_counts: m.tool_call_counts.clone(),
+                    errors_by_tool: m.errors_by_tool.clone(),
+                    tool_ms_by_tool: m.tool_ms_by_tool.clone(),
+                    tool_call_latency_p50: percentile(m.tool_lat.as_slice(), 50),
+                    tool_call_latency_p95: percentile(m.tool_lat.as_slice(), 95),
+                    tool_call_latency_p99: percentile(m.tool_lat.as_slice(), 99),
+                    llm_round_trip_latency_p50: percentile(m.llm_lat.as_slice(), 50),
+                    llm_round_trip_latency_p95: percentile(m.llm_lat.as_slice(), 95),
+                    llm_round_trip_latency_p99: percentile(m.llm_lat.as_slice(), 99),
+                    llm_retries: m.llm_retries,
+                    llm_circuit_breaker_trips: m.circuit_breaker_trips,
+                    compactions_run: m.compactions_run,
+                    compaction_tokens_saved: m.compaction_tokens_saved,
+                    stale_result_bytes_reclaimed: m.stale_bytes,
+                    subagents_spawned: m.subagents_spawned,
+                    turn_llm_wait_ms: m.llm_ms,
+                    turn_retry_wait_ms: m.retry_ms,
+                    turn_tool_exec_ms: m.tool_ms,
+                    turn_subagent_wait_ms: m.subagent_ms,
+                    turn_approval_wait_ms: m.approval_ms,
+                    turn_elapsed_ms: m.elapsed_ms,
+                    turn_count: m.turn_count,
+                    lsp_request_count: m.lsp_requests,
+                    lsp_request_latency_p50: percentile(m.lsp_lat.as_slice(), 50),
+                    lsp_request_latency_p95: percentile(m.lsp_lat.as_slice(), 95),
+                    lsp_request_latency_p99: percentile(m.lsp_lat.as_slice(), 99),
+                    lsp_error_count: m.lsp_errors,
+                    uptime_secs: up,
+                    tool_recoveries: m.tool_recoveries,
+                    loop_warnings: m.loop_warnings,
+                    edit_misses: m.edit_misses,
+                    tool_errors: m.tool_errors,
+                    dropped_args: m.dropped_args,
+                    billed_prompt_tokens: m.billed_prompt,
+                    cached_prompt_tokens: m.cached_prompt,
+                    prefix_breaks: m.prefix_breaks,
+                    provider_cache_collapses: m.collapses,
+                    provider_cache_collapse_tokens: m.collapse_tokens,
+                    round_trips: m.round_trips,
+                }
+            },
+        )
+    }
+}
+
+static GLOBAL: LazyLock<Arc<Metrics>> = LazyLock::new(new_global)
+
+fn new_global() -> Arc<Metrics> {
+    Arc::new(Metrics::new(&Clock::real()))
+}
+
+/// The process-wide collector: its counters are process totals by design.
+pub fn global() -> Arc<Metrics> {
+    GLOBAL.force().clone()
+}

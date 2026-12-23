@@ -1,0 +1,468 @@
+//! Agent: the `run_goal` driver — the autonomous goal loop as a tool.
+//!
+//! Each stage of the goal is one nested worker turn in the goal's own worktree; between stages the
+//! driver consults the aggregate budget and the spend cap, then asks the session's stage machine what
+//! to do next. Nothing lands on the caller's branch: the loop commits on its own branch, and
+//! `merge_goal` (separately approved) is what integrates it.
+//!
+//! Three terminal outcomes, and they differ in what they keep:
+//! * `Completed` — the loop reached `Done` and any `acceptance` command passed.
+//! * `Incomplete` — a budget/cap stop, a failed acceptance check, or an acceptance-gate strikeout.
+//!   The worktree and its resume sidecar are kept, so `resume_branch` can continue it.
+//! * `error` — nothing durable was committed, so the worktree and branches are torn down.
+use std::time::Duration
+
+use pkg::agent::run::{emit, RunCtx}
+use pkg::agent::subagent_spawn
+use pkg::agent::subagent_spawn::{SubagentHost}
+use pkg::base::limits::{RUN_GOAL_MAX_WAIT_RETRIES, RUN_GOAL_TELEMETRY_GOAL_CHARS}
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::session::goal_run_log::{append_goal_run_line, GoalRunRecord}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::ToolError
+use pkg::tools::subagent::run_goal as rg
+
+/// How a run ended.
+pub enum Terminal {
+    Completed(String)
+    Incomplete(String)
+}
+
+/// Unregisters the live goal on drop, so a CANCELLED call — whose future is dropped mid-poll, and
+/// which never reaches a terminal path — cannot leave a phantom `LIVE` entry behind.
+pub struct LiveGoalGuard { branch: String }
+
+impl LiveGoalGuard {
+    /// The driver's own construction; `new` exists so a test can drive the drop path directly.
+    pub fn new(branch: &str) -> LiveGoalGuard {
+        LiveGoalGuard { branch: branch.to_string() }
+    }
+}
+
+impl Drop for LiveGoalGuard {
+    fn drop(&mut self) {
+        pkg::goal::registry::unregister(&self.branch)
+    }
+}
+
+/// Run one `run_goal` call. `host` supplies the parent turn context and the deadline parts the stage
+/// workers need.
+pub fn run(host: &SubagentHost, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+    // Defense in depth: `run_goal` is not in a worker's registry, but refuse explicitly if one
+    // somehow reaches here, to keep goal nesting bounded at one level.
+    if ctx.in_subagent {
+        return Err(ToolError::Other("run_goal cannot be nested inside a subagent"))
+    }
+    // Refuse when the CALLER is itself a goal loop. Measured cost of allowing it: one real run's
+    // outer `/goal` called `run_goal`, and the nested loop burned 13.3M of the session's 14.5M prompt
+    // tokens and 34 of the turn's 41 minutes, then the outer agent reimplemented the work by hand.
+    // Nesting adds no capability — the caller is already in the same loop with the same tools.
+    if let Some(branch) = ctx.active_goal_branch.as_deref() {
+        return Err(
+            ToolError::Other(
+                format(
+                    "run_goal refused: you are ALREADY running inside the autonomous goal loop for branch `{branch}`, in that goal's own worktree. Starting a nested goal loop adds no capability — it re-plans, re-verifies, and re-reviews the same work with the same tools, at a cost measured in millions of tokens and tens of minutes, and its result still has to be merged back into the branch you are already on. Implement this task DIRECTLY here instead: edit the files yourself (or delegate one focused piece with spawn_subagent), then let the loop's own review and acceptance stages check it.",
+                ),
+            ),
+        )
+    }
+    let Some(tx) = &ctx.events else {
+        return Err(ToolError::Other("run_goal requires an event sink"))
+    }
+    let parent_tx = tx.clone()
+    // One permit for the whole run — a goal is one heavy logical task, bounded against the dedicated
+    // goal pool (`parallel_goals`), which is separate from the spawn_subagent pool so a goal never
+    // starves it. The pool lives on the parent turn's `RunCtx`, not on the tool context.
+    let goals = host.parent.with(fn(c) { c.goals.clone() })
+    let _permit = pkg::exec::build::acquire_bounded(
+        &goals,
+        rg::total_budget() + Duration::from_secs(60),
+    )
+    let a = rg::parse_args(args)?
+    let max_iter = match a.max_iter {
+        Some(n) => n
+        None => pkg::goal::plan::default_max_iter(&ctx.cwd)
+    }
+    let acceptance = a.acceptance.clone()
+    let (mut session, mut action) = match a.resume_branch.clone() {
+        Some(resume_branch) => resume(&resume_branch, ctx)?
+        None => {
+            let goal = a.goal.clone().ok_or_else(
+                fn() {
+                    ToolError::Other(
+                        "run_goal: provide a `goal` brief, or a `resume_branch` to continue an incomplete goal.",
+                    )
+                },
+            )?
+            pkg::goal::state::GoalSession::start_autonomous(goal, max_iter, &ctx.cwd).map_err(
+                fn(e) { ToolError::Other(e) },
+            )?
+        }
+    }
+    // Isolation is mandatory: without a worktree the goal would edit the caller's working tree
+    // directly. `start_autonomous` logs the underlying git error and leaves `worktree_path` None.
+    let worktree = session.worktree_path.clone().ok_or_else(
+        fn() {
+            ToolError::Other(
+                format(
+                    "run_goal requires a git repository it can create a worktree from; `git worktree add` failed for {} (is it a git repo?)",
+                    ctx.cwd,
+                ),
+            )
+        },
+    )?
+    // Publish this goal to the process-wide live registry so a supervisor (`merge_goal` "list", the
+    // GUI list) sees it while it runs. Registered only after the worktree is confirmed; unregistered
+    // on every terminal path below, and by the guard on cancellation.
+    pkg::goal::registry::register(
+        session.to_live_goal(pkg::goal::registry::GoalDriver::RunGoal, None),
+    )
+    let guard = LiveGoalGuard { branch: session.goal_branch.clone() }
+    let overall = std::time::Instant::now()
+    let mut wait_retries = 0u32
+    let mut acc_prompt: u64 = 0
+    let mut acc_completion: u64 = 0
+    let mut acc_findings: u64 = 0
+    let mut review_iters: u32 = 0
+    let mut stage_timed_out: Option<String> = None
+    let result: Result<Terminal, ToolError> = loop {
+        let prompt = match action {
+            pkg::goal::state::GoalAction::Inject(p) => p
+            pkg::goal::state::GoalAction::Finish(summary) => {
+                // An acceptance-gate strikeout finishes the loop without committing; report it as
+                // incomplete, not completed. Same for a run abandoned in planning for want of any
+                // acceptance criteria — nothing was implemented at all.
+                if summary.contains(pkg::goal::state::ACCEPTANCE_FAILED_MARKER) ||
+                    summary.contains(pkg::goal::gates::ACCEPTANCE_MISSING_MARKER) {
+                    break Ok(Terminal::Incomplete(summary))
+                }
+                break Ok(Terminal::Completed(summary))
+            }
+            pkg::goal::state::GoalAction::Wait => {
+                // No human to answer during autonomous planning. Re-issue the plan prompt once; if
+                // still no plan, give up. This only ever happens in Clarifying (before any work is
+                // committed), so tearing down on abort loses nothing.
+                wait_retries = wait_retries.saturating_add(1)
+                if wait_retries > RUN_GOAL_MAX_WAIT_RETRIES {
+                    let plural = if RUN_GOAL_MAX_WAIT_RETRIES == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
+                    break Err(
+                        ToolError::Other(
+                            format(
+                                "run_goal worker produced no {} after {RUN_GOAL_MAX_WAIT_RETRIES} retr{plural}; aborting",
+                                session.plan_path,
+                            ),
+                        ),
+                    )
+                }
+                pkg::goal::prompts::autonomous_plan_prompt(&session.text, &session.plan_path)
+            }
+        }
+        if overall.elapsed() >= rg::total_budget() {
+            // Incomplete, not failed: keep the worktree so the committed work survives.
+            break Ok(
+                Terminal::Incomplete(
+                    format(
+                        "exceeded its {}s total budget without finishing",
+                        rg::total_budget().as_secs(),
+                    ),
+                ),
+            )
+        }
+        // Consult the configured spend cap before every stage injection. `run_goal` is
+        // one turn from the top-level agent's perspective, so the interactive loop's start-of-turn
+        // check never runs again for the whole aggregate budget — a cap set "before you walk away"
+        // would otherwise not bound a `run_goal` call at all. A stage boundary is safe to stop at: no
+        // worker is running and no tool calls are outstanding, so there is no dangling-tool_calls 400.
+        let (warning, stop) = pkg::agent::outer_loop::budget_check(&ctx.settings)
+        if let Some(message) = stop {
+            break Ok(
+                Terminal::Incomplete(
+                    format(
+                        "hit a spend cap before its {} stage could start: {message}",
+                        session.stage.label(),
+                    ),
+                ),
+            )
+        }
+        if let Some(message) = warning {
+            let _ = parent_tx.send(Event::System(message))
+        }
+        let stage_ran = session.stage.clone()
+        let banner = format(
+            "◆ run_goal · {} · branch `{}` · {}s elapsed",
+            stage_ran.label(),
+            session.goal_branch,
+            overall.elapsed().as_secs(),
+        )
+        let (summary, budget_stopped) = match run_stage(
+            host,
+            &worktree,
+            prompt,
+            &banner,
+            ctx,
+            &parent_tx,
+        ) {
+            Ok(pair) => pair
+            Err(e) => break Err(e)
+        }
+        acc_prompt = acc_prompt.saturating_add(summary.prompt_tokens)
+        acc_completion = acc_completion.saturating_add(summary.completion_tokens)
+        acc_findings = acc_findings.saturating_add(u64::saturating_from(summary.findings_count))
+        if let pkg::goal::stage::GoalStage::Reviewing { iter: _ } = stage_ran {
+            review_iters = review_iters.saturating_add(1)
+        }
+        if budget_stopped && stage_timed_out.is_none() {
+            stage_timed_out = Some(stage_ran.label().to_string())
+        }
+        // The review loop gates on findings surfaced this turn. A review worker that ran out of time
+        // never emitted a findings block, so its 0 count must NOT read as "clean" — force at least
+        // one more review pass (bounded by `review_max_iter`) rather than committing an unreviewed
+        // diff.
+        let findings = u32::try_from(summary.findings_count).unwrap_or(u32::MAX)
+        session.review_findings = match stage_ran {
+            pkg::goal::stage::GoalStage::Reviewing { iter: _ } => {
+                if budget_stopped {
+                    findings.max(1)
+                } else {
+                    findings
+                }
+            }
+            _ => findings
+        }
+        let outcome = pkg::goal::state::TurnOutcome {
+            plan_hash_now: pkg::goal::plan::plan_hash(&worktree, &session.plan_path),
+            plan_path_report: pkg::goal::plan::plan_path_report(&worktree, &session.plan_path),
+        }
+        action = session.advance(outcome, &ctx.cancel)
+        // Reflect the new stage in the live registry for supervisors.
+        pkg::goal::registry::update_stage(&session.goal_branch, session.stage.clone())
+    }
+    // Read the plan's Assumptions section back for the caller so it can catch a misread brief (there
+    // is no clarify stage in autonomous mode). Read before any teardown, while the worktree exists.
+    let assumptions = rg::read_plan_assumptions(&worktree, &session.plan_path)
+    let branch = session.goal_branch.clone()
+    // Resolve the terminal outcome — where "preserve committed work on a late error", the acceptance
+    // done-gate, and persist-for-resume all converge. `label` feeds telemetry, `resolved` is what the
+    // caller sees, and `preserve` decides sidecar-vs-teardown.
+    let mut label: &str = "error"
+    let mut resolved: Result<String, ToolError> = Ok(String::new())
+    let mut preserve = false
+    match result {
+        Ok(Terminal::Completed(summary)) => {
+            // #3: the DRIVER runs the acceptance command itself in the worktree — an observed result,
+            // not the worker's prose that tests passed. A failure blocks "done" and keeps the branch
+            // resumable.
+            let failed = match acceptance.as_deref() {
+                Some(cmd) => {
+                    match rg::run_acceptance(&worktree, cmd, &ctx.cancel) {
+                        Ok(()) => None
+                        Err(detail) => Some((cmd.to_string(), detail))
+                    }
+                }
+                None => None
+            }
+            match failed {
+                Some((cmd, detail)) => {
+                    label = "acceptance_failed"
+                    resolved = Ok(
+                        format(
+                            "run_goal implemented the goal on branch `{branch}`, but the acceptance check FAILED — the branch is NOT verified and must not be merged as-is. Fix it and re-run with `resume_branch: \"{branch}\"`, or inspect it with `merge_goal` mode \"diff\".\n\nAcceptance command: `{cmd}`\n{detail}{assumptions}",
+                        ),
+                    )
+                    preserve = true
+                }
+                None => {
+                    label = "completed"
+                    let integration = rg::integration_note(&ctx.cwd, &branch)
+                    resolved = match acceptance.as_deref() {
+                        Some(cmd) => {
+                            Ok(
+                                format(
+                                    "run_goal finished — {summary}\n\nThe acceptance check (`{cmd}`) passed.{integration}{assumptions}",
+                                ),
+                            )
+                        }
+                        None => {
+                            Ok(format("run_goal finished — {summary}{integration}{assumptions}"))
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Terminal::Incomplete(reason)) => {
+            label = "incomplete"
+            resolved = Ok(
+                format(
+                    "run_goal did not finish — it {reason}. Any completed work is committed on branch `{branch}` (not merged). Continue it by calling run_goal again with `resume_branch: \"{branch}\"`, preview it with `merge_goal` mode \"diff\", or, to discard it, run `git worktree remove --force <its worktree>` then `git branch -D {branch}`.{assumptions}",
+                ),
+            )
+            preserve = true
+        }
+        Err(e) => {
+            // #1: never destroy committed work. Read off git, not a flag set by this call's own
+            // stages — a resumed run starts with commits it did not make, and a task branch can hold
+            // them before any checkpoint. Uncommitted edits are still discarded by design.
+            let loss = session.teardown_loss()
+            if !loss.is_lossless() {
+                label = "incomplete"
+                resolved = Ok(
+                    format(
+                        "run_goal hit an error after it had already committed work: {}. That work is preserved on branch `{branch}` (not merged). Continue it by calling run_goal again with `resume_branch: \"{branch}\"`, preview it with `merge_goal` mode \"diff\", or, to discard it, run `git worktree remove --force <its worktree>` then `git branch -D {branch}`.{assumptions}",
+                        e.message(),
+                    ),
+                )
+                preserve = true
+            } else {
+                label = "error"
+                resolved = Err(e)
+            }
+        }
+    }
+    // One telemetry line per finished run, using the resolved outcome (so a failed acceptance check
+    // reads as such, not "completed").
+    let goal_text = pkg::base::text::head(&session.text, RUN_GOAL_TELEMETRY_GOAL_CHARS)
+    append_goal_run_line(
+        &GoalRunRecord {
+            goal: goal_text.to_string(),
+            outcome: label.to_string(),
+            findings_total: acc_findings,
+            review_iters,
+            prompt_tokens: acc_prompt,
+            completion_tokens: acc_completion,
+            wall_ms: u64::saturating_from(overall.elapsed().as_millis()),
+            stage_timed_out,
+        },
+    )
+    // Persist-for-resume vs teardown. A preserved run writes its state sidecar so a later
+    // `resume_branch` can pick it up; a clean completion drops any stale sidecar; a hard pre-commit
+    // error also removes the worktree and its branches, matching the interactive loop's abort.
+    if preserve {
+        pkg::goal::persist::save_goal_run_state(&session, &ctx.cwd)
+    } else {
+        pkg::goal::persist::remove_goal_run_state(&ctx.cwd, &branch)
+        if resolved.is_err() {
+            session.remove_worktree()
+        }
+    }
+    // The goal is no longer live (completed, incomplete, or errored) — drop it from the registry.
+    // Idempotent; the guard covers every remaining path including cancellation.
+    drop(guard)
+    resolved
+}
+
+/// Load, validate and sync an incomplete goal by branch.
+fn resume(resume_branch: &str, ctx: &ToolCtx) -> Result<
+    (pkg::goal::state::GoalSession, pkg::goal::state::GoalAction),
+    ToolError,
+> {
+    if let Some(why) = rg::unusable_branch_name(resume_branch) {
+        return Err(
+            ToolError::Other(
+                format(
+                    "run_goal: `{resume_branch}` is not a usable goal branch name ({why}). Pass the `goal-…` branch name a previous run reported.",
+                ),
+            ),
+        )
+    }
+    let mut loaded = pkg::goal::persist::load_goal_run_state(&ctx.cwd, resume_branch).ok_or_else(
+        fn() {
+            ToolError::Other(
+                format(
+                    "run_goal: no resumable goal found for branch `{resume_branch}` — it may have completed, been cleaned up, or never existed. Start a fresh goal instead (omit resume_branch), or list existing goal branches with `merge_goal` mode \"list\".",
+                ),
+            )
+        },
+    )?
+    // `main_repo_path` is not serialized, so it is empty after a reload — repopulate it or any later
+    // worktree/branch teardown would run with an empty cwd.
+    loaded.main_repo_path = ctx.cwd.clone()
+    // The worktree must still exist on disk to resume into it.
+    let Some(w) = &loaded.worktree_path else {
+        return Err(
+            ToolError::Other(
+                format(
+                    "run_goal: the worktree for branch `{resume_branch}` is gone, so the goal cannot be resumed. Its committed work (if any) is still on the branch — inspect it with `merge_goal` mode \"diff\".",
+                ),
+            ),
+        )
+    }
+    let wt = if std::fs::exists(w.as_str()) {
+        w.clone()
+    } else {
+        return Err(
+            ToolError::Other(
+                format(
+                    "run_goal: the worktree for branch `{resume_branch}` is gone, so the goal cannot be resumed. Its committed work (if any) is still on the branch — inspect it with `merge_goal` mode \"diff\".",
+                ),
+            ),
+        )
+    }
+    // Staleness guard: the origin checkout may have advanced past the goal's base while the goal sat
+    // parked. Implementing on the stale base makes the eventual merge back resurrect superseded file
+    // states, so auto-sync the worktree first; a conflicted sync refuses the resume rather than
+    // building on a base that can no longer merge cleanly.
+    let stale_note = pkg::goal::stale::sync_if_stale_onto(
+        &ctx.cwd,
+        &wt,
+        resume_branch,
+        loaded.origin_branch.as_deref(),
+        pkg::goal::stale::StaleCaller::RUN_GOAL,
+    ).map_err(fn(msg) { ToolError::Other(msg) })?
+    let mut action = loaded.resume()
+    // Ride the sync note along on the resume injection so the worker knows its base moved underneath
+    // the saved plan.
+    if let Some(note) = stale_note {
+        if let pkg::goal::state::GoalAction::Inject(p) = &mut action {
+            p.push_str("\n\n")
+            p.push_str(&note)
+        }
+    }
+    Ok((loaded, action))
+}
+
+/// One stage-turn: spawn a worker in the worktree, forward its progress, return its summary and
+/// whether it stopped on its wall-clock budget.
+fn run_stage(
+    host: &SubagentHost,
+    worktree: &str,
+    prompt: String,
+    banner: &str,
+    ctx: &ToolCtx,
+    parent_tx: &pkg::std::sync::Sender<Event>,
+) -> Result<(pkg::agent::subagent::SubagentSummary, bool), ToolError> {
+    let pr = host.prepare_worker(worktree, prompt, rg::stage_budget(), ctx)?
+    let id = pr.id
+    let model = pr.spec.ctx.settings.model.clone()
+    let parent = host.parent.with(fn(c) { c.clone() })
+    emit(&parent, Event::SubagentStarted { subagent_id: id, model, background: false })
+    // Stage banner: streamed as the worker's first "token" so it renders above the stage's output in
+    // the subagent panel. This is also the breadcrumb that survives an Esc-cancel — the
+    // drop-cancelled call never returns its final message, but the branch named here has already been
+    // streamed to the user.
+    let _ = parent_tx.send(
+        Event::SubagentProgress {
+            subagent_id: id,
+            event: SubagentEvent::Token(format("{banner}\n")),
+        },
+    )
+    let deadline_fn: &dyn Fn(Duration) -> pkg::std::sync::CancelToken = &**host.parts.deadline
+    let deadline = deadline_fn(pr.hard)
+    let parent_events = parent.events.clone()
+    let o = subagent_spawn::run_prepared(pr, parent_events, &host.parts.bg, deadline, &ctx.cancel)
+    let summary = o.summary.clone()
+    match o.result {
+        Ok(msg) => {
+            // `run_prepared` returns this exact prefix (and no findings block) when it stops on its
+            // wall-clock budget rather than finishing cleanly.
+            let body = subagent_spawn::strip_cwd_envelope(worktree, &msg)
+            Ok((summary, body.starts_with("[Subagent stopped:")))
+        }
+        Err(ToolError::Cancelled) => Err(ToolError::Cancelled)
+        Err(e) => Err(e)
+    }
+}

@@ -1,0 +1,743 @@
+//! Live run trackers: subagents, plans, diffs, errors, status and tool streams.
+//!
+//! Everything here is a plain data structure the event handlers mutate and the
+//! renderers read. The one piece of arithmetic worth care is `window_rate_at`:
+//! it measures throughput over the time actually spent streaming, so a tool
+//! call inside the window does not read as slow generation.
+use std::cell::Cell
+use std::collections::BTreeMap
+use std::collections::Map
+use std::collections::VecDeque
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::sync::Mutex
+use std::time::Duration
+use std::time::Instant
+use std::vec::Vec
+
+use pkg::base::limits::TUI_MAX_STREAM_GAP_SECS
+use pkg::base::limits::TUI_OUTPUT_RATE_WINDOW_SECS
+use pkg::base::log::ErrorLog
+use pkg::base::log::warn
+use pkg::front::tui::state::fmt_now
+use pkg::front::tui::state::input_mode::MAX_BANNER_ERRORS
+use pkg::front::tui::state::input_mode::ServerStatus
+use pkg::model::event::PlanUpdate
+use pkg::model::event::TaskStatus
+use pkg::session::undo::StoredDiff
+
+/// Trailing window over which the live "OUT/S" and "RSN/S" rates are measured.
+const OUTPUT_RATE_WINDOW: Duration = Duration::from_secs(TUI_OUTPUT_RATE_WINDOW_SECS)
+
+/// Longest gap between two streamed chunks still counted as generation time.
+/// A longer one is a tool call or a stalled connection, not slow decoding, so
+/// it is excluded from the denominator.
+const MAX_STREAM_GAP: Duration = Duration::from_secs(TUI_MAX_STREAM_GAP_SECS)
+
+/// The agent's `PlanTask`, local to this module.
+#[derive(Clone)]
+pub struct PlanTask {
+    pub id: String
+    pub description: String
+}
+
+/// `a.min(b)` for a `Duration`, which std does not expose as a method here.
+fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// ---- subagents -----------------------------------------------------------
+/// Subagent live state. Drives the inline panel above the input box.
+#[derive(Clone)]
+pub struct SubagentTaskState {
+    pub prompt_snippet: String
+    pub started_at: Instant
+    pub current_action: String
+    pub tool_call_count: u64
+    /// Cumulative prompt tokens.
+    pub cumulative_prompt_tokens: u64
+    /// Cumulative completion tokens.
+    pub cumulative_completion_tokens: u64
+    pub status: SubagentStatus
+    pub model: String
+    /// First streamed output; gates the OUT/S rate display.
+    pub first_output_time: Option<Instant>
+    /// Timestamped output-token estimates in the trailing window.
+    pub output_samples: VecDeque<(Instant, u64)>
+    /// Run-cumulative reasoning-token estimate; gates the RSN/S display.
+    pub reasoning_tokens: u64
+    /// First reasoning chunk of the run.
+    pub first_reasoning_time: Option<Instant>
+    /// Reasoning twin of `output_samples`.
+    pub reasoning_samples: VecDeque<(Instant, u64)>
+}
+
+impl SubagentTaskState {
+    /// Record an output chunk: stamp first-output, evict old samples.
+    pub fn record_output_tokens(&mut self, tokens: u64) {
+        let now = Instant::now()
+        if self.first_output_time.is_none() {
+            self.first_output_time = Some(now)
+        }
+        push_rate_sample(&mut self.output_samples, tokens)
+    }
+    /// Record a streamed *reasoning* chunk. Kept in its own window so a long
+    /// think does not read as content throughput.
+    pub fn record_reasoning_tokens(&mut self, tokens: u64) {
+        let now = Instant::now()
+        if self.first_reasoning_time.is_none() {
+            self.first_reasoning_time = Some(now)
+        }
+        self.reasoning_tokens += tokens
+        push_rate_sample(&mut self.reasoning_samples, tokens)
+    }
+    /// Output tokens per second in the trailing window, excluding gaps.
+    pub fn output_tokens_per_sec(&self) -> u64 {
+        window_rate(&self.output_samples)
+    }
+    /// Reasoning tokens per second over the same window.
+    pub fn reasoning_tokens_per_sec(&self) -> u64 {
+        window_rate(&self.reasoning_samples)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum SubagentStatus {
+    Running
+    Done {
+        pub elapsed_ms: u64
+        pub prompt_tokens: u64
+        pub completion_tokens: u64
+        pub tool_call_count: u64
+    }
+}
+
+impl SubagentStatus {
+    /// Average output throughput for a finished run; `None` while running or
+    /// with no output.
+    pub fn avg_output_tokens_per_sec(&self) -> Option<u64> {
+        match self {
+            SubagentStatus::Done { elapsed_ms, completion_tokens, .. } => {
+                if *completion_tokens > 0 && *elapsed_ms > 0 {
+                    Some(completion_tokens.saturating_mul(1000) / *elapsed_ms)
+                } else {
+                    None
+                }
+            }
+            SubagentStatus::Running => None
+        }
+    }
+}
+
+/// Tracks running subagents: their buffers, state rows, and the pending spawn
+/// prompts from the parent's `spawn_subagent` tool calls.
+#[derive(Clone)]
+pub struct SubagentTracker {
+    pub subagent_buffers: Map<u64, String>
+    pub subagents: BTreeMap<u64, SubagentTaskState>
+    pub pending_spawn_prompts: VecDeque<String>
+}
+
+impl SubagentTracker {
+    pub fn new() -> SubagentTracker {
+        SubagentTracker {
+            subagent_buffers: Map::new(),
+            subagents: BTreeMap::new(),
+            pending_spawn_prompts: VecDeque::new(),
+        }
+    }
+    /// Record a spawn prompt. FIFO order matches the assigned ids.
+    pub fn enqueue_spawn_prompt(&mut self, prompt: String) {
+        self.pending_spawn_prompts.push_back(prompt)
+    }
+    /// Ensure a row exists for `id`, popping the next queued prompt. Idempotent.
+    pub fn ensure_subagent_row(&mut self, id: u64) {
+        if self.subagents.contains_key(&id) {
+            return
+        }
+        let prompt_snippet = self.pending_spawn_prompts.pop_front().unwrap_or_default()
+        let _ = self.subagents.insert(
+            id,
+            SubagentTaskState {
+                prompt_snippet,
+                started_at: Instant::now(),
+                current_action: "starting…",
+                tool_call_count: 0,
+                cumulative_prompt_tokens: 0,
+                cumulative_completion_tokens: 0,
+                status: SubagentStatus::Running,
+                model: String::new(),
+                first_output_time: None,
+                output_samples: VecDeque::new(),
+                reasoning_tokens: 0,
+                first_reasoning_time: None,
+                reasoning_samples: VecDeque::new(),
+            },
+        )
+    }
+    /// Record an output chunk, creating the row if missing.
+    pub fn record_subagent_output(&mut self, id: u64, tokens: u64) {
+        self.ensure_subagent_row(id)
+        if let Some(state) = self.subagents.get_mut(&id) {
+            state.record_output_tokens(tokens)
+        }
+    }
+    /// Record a reasoning chunk against `id`'s own rate window.
+    pub fn record_subagent_reasoning(&mut self, id: u64, tokens: u64) {
+        self.ensure_subagent_row(id)
+        if let Some(state) = self.subagents.get_mut(&id) {
+            state.record_reasoning_tokens(tokens)
+        }
+    }
+    /// Update the action, creating the row if missing.
+    pub fn set_subagent_action(&mut self, id: u64, action: String) {
+        self.ensure_subagent_row(id)
+        if let Some(state) = self.subagents.get_mut(&id) {
+            state.current_action = action
+        }
+    }
+    /// Increment the tool-call counter.
+    pub fn bump_subagent_tool_count(&mut self, id: u64) {
+        self.ensure_subagent_row(id)
+        if let Some(state) = self.subagents.get_mut(&id) {
+            state.tool_call_count = state.tool_call_count.saturating_add(1)
+        }
+    }
+    /// Mark finished and stamp stats. The row persists until
+    /// [`forget_subagent`](Self::forget_subagent).
+    pub fn finish_subagent(
+        &mut self,
+        id: u64,
+        elapsed_ms: u64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        tool_call_count: u64,
+    ) {
+        self.ensure_subagent_row(id)
+        if let Some(state) = self.subagents.get_mut(&id) {
+            state.status = SubagentStatus::Done {
+                elapsed_ms,
+                prompt_tokens,
+                completion_tokens,
+                tool_call_count,
+            }
+            state.current_action = "done"
+        }
+    }
+    /// Remove the row. Called from the `spawn_subagent` tool-result handler.
+    pub fn forget_subagent(&mut self, id: u64) {
+        let _ = self.subagents.remove(&id)
+    }
+    /// Append `text` to the buffer for `id`, creating the entry on first use.
+    pub fn buffer_subagent_token(&mut self, id: u64, text: &str) {
+        let _ = self.subagent_buffers.entry(id).or_insert(String::new()).push_str(text)
+    }
+    /// Remove and return the buffer; `None` if absent or empty.
+    pub fn take_subagent_buffer(&mut self, id: u64) -> Option<String> {
+        let s = self.subagent_buffers.remove(&id)?
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    /// Remove the buffer. Idempotent.
+    pub fn drop_subagent_buffer(&mut self, id: u64) {
+        let _ = self.subagent_buffers.remove(&id)
+    }
+}
+
+// ---- plans ---------------------------------------------------------------
+/// Plan state.
+#[derive(Clone)]
+pub struct PlanState {
+    pub tasks: Vec<PlanTaskEntry>
+    pub created_at: Instant
+}
+
+/// One task entry in a plan.
+#[derive(Clone)]
+pub struct PlanTaskEntry {
+    pub task: PlanTask
+    pub status: TaskStatus
+    pub note: Option<String>
+}
+
+/// Flattened row for the live panel.
+#[derive(Clone)]
+pub struct PlanPanelRow {
+    pub plan_id: String
+    pub task_id: String
+    pub description: String
+    pub status: TaskStatus
+}
+
+/// Tracks plan state: plans by id, the flattened panel rows, and the working
+/// directory for writing `LAST_TASKS.md`.
+#[derive(Clone)]
+pub struct PlanTracker {
+    pub plans: Map<String, PlanState>
+    pub plan_panel: Vec<PlanPanelRow>
+    pub cwd: String
+}
+
+impl PlanTracker {
+    pub fn new(cwd: String) -> PlanTracker {
+        PlanTracker {
+            plans: Map::new(),
+            plan_panel: Vec::new(),
+            cwd,
+        }
+    }
+    /// Apply a `PlanUpdate` to the in-memory plan state and refresh the
+    /// flattened panel rows.
+    pub fn apply_plan_update(&mut self, update: &PlanUpdate) {
+        let entry = self.plans.entry(update.plan_id.clone()).or_insert(
+            PlanState {
+                tasks: Vec::new(),
+                created_at: Instant::now(),
+            },
+        )
+        // New task, arriving Pending from create_plan.
+        if update.status == TaskStatus::Pending && !has_task(&entry.tasks, &update.task_id) {
+            let description = match &update.description {
+                Some(description) => description.clone()
+                None => String::new()
+            }
+            entry.tasks.push(
+                PlanTaskEntry {
+                    task: PlanTask {
+                        id: update.task_id.clone(),
+                        description,
+                    },
+                    status: TaskStatus::Pending,
+                    note: None,
+                },
+            )
+        } else {
+            if let Some(task) = find_task_mut(&mut entry.tasks, &update.task_id) {
+                task.status = update.status
+                task.note = update.note.clone()
+                // Backfill the description if the Pending row predated it.
+                if task.task.description.is_empty() {
+                    if let Some(description) = &update.description {
+                        task.task.description = description.clone()
+                    }
+                }
+            }
+        }
+        self.rebuild_plan_panel()
+        self.save_last_tasks_md()
+    }
+    /// Rebuild `plan_panel` from `plans`.
+    pub fn rebuild_plan_panel(&mut self) {
+        self.plan_panel = Vec::new()
+        for (plan_id, state) in self.plans.iter() {
+            for task_entry in &state.tasks {
+                self.plan_panel.push(
+                    PlanPanelRow {
+                        plan_id: plan_id.clone(),
+                        task_id: task_entry.task.id.clone(),
+                        description: task_entry.task.description.clone(),
+                        status: task_entry.status,
+                    },
+                )
+            }
+        }
+    }
+    /// Any non-Done, non-Failed tasks across all plans.
+    pub fn has_active_plans(&self) -> bool {
+        for row in &self.plan_panel {
+            if row.status != TaskStatus::Done && row.status != TaskStatus::Failed {
+                return true
+            }
+        }
+        false
+    }
+    /// Serialize plan state to `LAST_TASKS.md`. Best effort: failures are
+    /// logged, not returned.
+    pub fn save_last_tasks_md(&self) {
+        let path = format("{}/LAST_TASKS.md", self.cwd)
+        let content = self.render_last_tasks_md()
+        let _ = std::thread::spawn(
+            move fn() {
+                match std::fs::write(path.as_str(), content.as_str()) {
+                    Ok(_) => if let Err(error) = std::fs::set_permissions(
+                        path.as_str(),
+                        std::fs::Permissions::from_mode(384),
+                    ) {
+                        warn("tui::state", &format("failed to set permissions on {path}: {error}"))
+                    }
+                    Err(error) => {
+                        warn("tui::state", &format("failed to write {path}: {error}"))
+                    }
+                }
+            },
+        )
+    }
+    /// Build `LAST_TASKS.md`. Pure data transformation.
+    pub fn render_last_tasks_md(&self) -> String {
+        let mut lines: Vec<String> = Vec::new()
+        lines.push("# Task Plans")
+        lines.push(String::new())
+        lines.push(format("_Last updated: {}_", fmt_now()))
+        lines.push(String::new())
+        if self.plans.is_empty() {
+            lines.push("_No active plans._")
+        } else {
+            // Sort by creation time for stable output.
+            let mut plans: Vec<(&String, &PlanState)> = Vec::new()
+            for (plan_id, state) in self.plans.iter() {
+                plans.push((plan_id, state))
+            }
+            let mut at = 1
+            while at < plans.len() {
+                let mut here = at
+                while here > 0 && plans[here].1.created_at < plans[here - 1].1.created_at {
+                    plans.swap(here, here - 1)
+                    here -= 1
+                }
+                at += 1
+            }
+            for (plan_id, state) in plans {
+                lines.push(format("## {plan_id}"))
+                lines.push(String::new())
+                for task in &state.tasks {
+                    let icon = match task.status {
+                        TaskStatus::Pending => "[ ]"
+                        TaskStatus::InProgress => "[→]"
+                        TaskStatus::Done => "[✔]"
+                        TaskStatus::Failed => "[✗]"
+                        TaskStatus::Blocked => "[·]"
+                    }
+                    let desc = if task.task.description.is_empty() {
+                        task.task.id.clone()
+                    } else {
+                        task.task.description.clone()
+                    }
+                    let note = match &task.note {
+                        Some(note) => format(" — *{note}*")
+                        None => String::new()
+                    }
+                    lines.push(format("- `{icon}` {desc}{note}"))
+                }
+                lines.push(String::new())
+            }
+        }
+        let mut out = String::new()
+        let mut first = true
+        for line in lines {
+            if !first {
+                out.push('\n')
+            }
+            out.push_str(&line)
+            first = false
+        }
+        out
+    }
+}
+
+/// Whether `tasks` already holds `id`.
+fn has_task(tasks: &Vec<PlanTaskEntry>, id: &str) -> bool {
+    for task in tasks {
+        if task.task.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The entry for `id`, if present.
+fn find_task_mut<'a>(tasks: &'a mut Vec<PlanTaskEntry>, id: &str) -> Option<&'a mut PlanTaskEntry> {
+    for index in 0..tasks.len() {
+        if tasks[index].task.id == id {
+            return Some(&mut tasks[index])
+        }
+    }
+    None
+}
+
+// ---- diffs ---------------------------------------------------------------
+/// File diffs produced by tools.
+#[derive(Clone)]
+pub struct DiffTracker {
+    pub diffs: BTreeMap<u64, StoredDiff>
+    pub next_diff_id: u64
+    pub last_diff_id: Option<u64>
+    /// Turn-start snapshot of `next_diff_id`, advanced on the turn-terminal event.
+    pub turn_start_id: u64
+    /// `[start, end)` of the most recent turn that changed files, for `/undo`.
+    pub undoable: Option<(u64, u64)>
+    /// `[start, end)` that `/redo` can re-apply. Set by `/undo`.
+    pub redoable: Option<(u64, u64)>
+}
+
+impl DiffTracker {
+    pub fn new() -> DiffTracker {
+        DiffTracker {
+            diffs: BTreeMap::new(),
+            next_diff_id: 0,
+            last_diff_id: None,
+            turn_start_id: 0,
+            undoable: None,
+            redoable: None,
+        }
+    }
+    /// Mark the turn end. File changes become the undoable range; a turn with
+    /// no changes preserves the previous one.
+    pub fn seal_turn(&mut self) {
+        if self.next_diff_id > self.turn_start_id {
+            self.undoable = Some((self.turn_start_id, self.next_diff_id))
+        }
+        self.turn_start_id = self.next_diff_id
+    }
+}
+
+// ---- errors --------------------------------------------------------------
+/// Tracks the recent errors shown in the banner and the per-session error log.
+#[derive(Clone)]
+pub struct ErrorTracker {
+    pub errors: Vec<String>
+    /// Shared with `slash::Ctx::error_log`, so a slash command's diagnostics
+    /// and the TUI's land in the same file.
+    pub error_log: Option<Arc<Mutex<ErrorLog>>>
+}
+
+impl ErrorTracker {
+    pub fn new() -> ErrorTracker {
+        ErrorTracker {
+            errors: Vec::new(),
+            error_log: None,
+        }
+    }
+    /// Append an error to the banner, dropping the oldest past
+    /// `MAX_BANNER_ERRORS`. The full text still lives in scrollback via the
+    /// caller's `flush_entry`; this is only the live banner copy.
+    pub fn push_error(&mut self, msg: String) {
+        if self.errors.len() >= MAX_BANNER_ERRORS {
+            let _ = self.errors.remove(0)
+        }
+        self.errors.push(msg)
+    }
+    pub fn clear_errors(&mut self) {
+        self.errors.clear()
+    }
+    /// Write a diagnostic line to the per-session error log. Timestamped and
+    /// secret-redacted by `ErrorLog::record`. No-op when no log is configured.
+    pub fn record_diagnostic(&mut self, msg: &str) {
+        if let Some(log) = &self.error_log {
+            let mut guard = log.lock()
+            guard.record(msg)
+        }
+    }
+}
+
+// ---- status --------------------------------------------------------------
+/// Tracks the server connection status and thinking-session metrics.
+#[derive(Clone)]
+pub struct StatusState {
+    pub status: ServerStatus
+    pub thinking_start: Option<Instant>
+    pub first_output_time: Option<Instant>
+    pub thinking_tokens: u64
+    pub last_thinking_duration: Option<Duration>
+    /// Timestamped per-chunk output-token estimates within the trailing
+    /// window, pruned on insert.
+    pub output_samples: VecDeque<(Instant, u64)>
+    /// Turn-cumulative reasoning-token estimate (the `Thinking` stream only).
+    /// Counted inside `thinking_tokens` too, so the context bar is unaffected.
+    pub reasoning_tokens: u64
+    /// First reasoning chunk of the turn; gates the RSN/S pill.
+    pub first_reasoning_time: Option<Instant>
+    /// Reasoning twin of `output_samples`.
+    pub reasoning_samples: VecDeque<(Instant, u64)>
+}
+
+impl StatusState {
+    pub fn new() -> StatusState {
+        StatusState {
+            status: ServerStatus::Idle,
+            thinking_start: None,
+            first_output_time: None,
+            thinking_tokens: 0,
+            last_thinking_duration: None,
+            output_samples: VecDeque::new(),
+            reasoning_tokens: 0,
+            first_reasoning_time: None,
+            reasoning_samples: VecDeque::new(),
+        }
+    }
+    pub fn set_status(&mut self, status: ServerStatus) {
+        self.status = status
+        match status {
+            ServerStatus::Thinking => {
+                self.thinking_start = Some(Instant::now())
+                self.first_output_time = None
+                self.thinking_tokens = 0
+                self.last_thinking_duration = None
+                self.output_samples.clear()
+                self.reset_reasoning_rate()
+            }
+            ServerStatus::Idle => {
+                self.last_thinking_duration = match self.thinking_start {
+                    Some(start) => Some(start.elapsed())
+                    None => None
+                }
+                self.thinking_start = None
+                self.thinking_tokens = 0
+                self.output_samples.clear()
+                self.reset_reasoning_rate()
+            }
+        }
+    }
+    /// Record a streamed output chunk: bump the turn-cumulative estimate and
+    /// append a timestamped sample for the trailing-window rate.
+    pub fn record_output_tokens(&mut self, tokens: u64) {
+        self.thinking_tokens += tokens
+        push_rate_sample(&mut self.output_samples, tokens)
+    }
+    /// Record a streamed *reasoning* chunk. Reasoning is billed as completion
+    /// output, so it still bumps `thinking_tokens` for the context bar, but its
+    /// samples live in a separate window so the two rates read independently.
+    pub fn record_reasoning_tokens(&mut self, tokens: u64) {
+        self.thinking_tokens += tokens
+        self.reasoning_tokens += tokens
+        if self.first_reasoning_time.is_none() {
+            self.first_reasoning_time = Some(Instant::now())
+        }
+        push_rate_sample(&mut self.reasoning_samples, tokens)
+    }
+    /// Clear the per-turn reasoning rate state.
+    pub fn reset_reasoning_rate(&mut self) {
+        self.reasoning_tokens = 0
+        self.first_reasoning_time = None
+        self.reasoning_samples.clear()
+    }
+    /// Output tokens per second over the trailing window, excluding
+    /// non-streaming gaps; falls to 0 on a stall instead of a stale average.
+    pub fn output_tokens_per_sec(&self) -> u64 {
+        window_rate(&self.output_samples)
+    }
+    /// Reasoning tokens per second over the same window.
+    pub fn reasoning_tokens_per_sec(&self) -> u64 {
+        window_rate(&self.reasoning_samples)
+    }
+}
+
+/// Append a timestamped sample, evicting those older than the window.
+fn push_rate_sample(samples: &mut VecDeque<(Instant, u64)>, tokens: u64) {
+    let now = Instant::now()
+    samples.push_back((now, tokens))
+    loop {
+        let expired = match samples.front() {
+            Some((at, _)) => now.duration_since(*at) > OUTPUT_RATE_WINDOW
+            None => false
+        }
+        if !expired {
+            break
+        }
+        let _ = samples.pop_front()
+    }
+}
+
+/// Tokens per second across the window, measured against the time actually
+/// spent streaming.
+fn window_rate(samples: &VecDeque<(Instant, u64)>) -> u64 {
+    window_rate_at(samples, Instant::now())
+}
+
+/// [`window_rate`] with an injected clock, so the gap arithmetic is testable.
+pub fn window_rate_at(samples: &VecDeque<(Instant, u64)>, now: Instant) -> u64 {
+    let mut tokens = 0u64
+    let mut active = Duration::ZERO
+    let mut prev: Option<Instant> = None
+    for (at, count) in samples.iter() {
+        if now.duration_since(*at) > OUTPUT_RATE_WINDOW {
+            continue
+        }
+        tokens += *count
+        if let Some(earlier) = prev {
+            active += min_duration(at.duration_since(earlier), MAX_STREAM_GAP)
+        }
+        prev = Some(*at)
+    }
+    let Some(last) = prev else {
+        return 0
+    }
+    active += now.duration_since(last)
+    // Floor the denominator so the very first chunk of a turn reads as a
+    // plausible rate instead of dividing a handful of tokens by about zero.
+    let mut secs = active.as_secs_f64()
+    if secs < 0.2 {
+        secs = 0.2
+    }
+    let rate = (tokens as f64 / secs).round()
+    if rate < 0.0 {
+        return 0
+    }
+    rate as u64
+}
+
+// ---- tool stream ---------------------------------------------------------
+/// One line of streamed tool output retained for the live tail panel and the
+/// full-screen modal. `is_stderr` drives tinting.
+#[derive(Clone)]
+pub struct ToolStreamLine {
+    pub text: String
+    pub is_stderr: bool
+}
+
+/// Live state for the single in-flight (or most recently finished) long-running
+/// tool whose output is being streamed. A single slot: `begin_tool_stream`
+/// replaces any previous one.
+#[derive(Clone)]
+pub struct ToolStreamState {
+    /// Tool-call id, used to pair the terminating `ToolResult`.
+    pub id: String
+    /// Tool name (`test`, `bash`, `check`), shown in the header.
+    pub name: String
+    /// Command summary shown in the header.
+    pub header: String
+    pub started_at: Instant
+    /// Set when the run's `ToolResult` lands; `None` while running.
+    pub finished_at: Option<Instant>
+    /// Bounded ring of recent lines (oldest dropped past the cap).
+    pub lines: VecDeque<ToolStreamLine>
+    /// True once any line has been dropped to honour the cap.
+    pub dropped: bool
+    /// Modal scroll position, ignored while `follow`.
+    pub scroll: usize
+    /// Tail-follow: when true the modal pins to the bottom as lines arrive.
+    pub follow: bool
+    /// Visual-row count from the last modal paint; the renderer writes and the
+    /// key handler reads to clamp `scroll`. A `Cell` because the renderer only
+    /// has `&App` — the alternative is threading `&mut App` through every draw
+    /// call for one integer.
+    pub last_wrapped_rows: Cell<usize>
+}
+
+/// Live state for a tool call's `arguments` JSON while it is still streaming
+/// in, before the fully parsed `ToolCall` fires. A single slot, like
+/// `ToolStreamState`: a genuinely new call simply replaces this.
+#[derive(Clone)]
+pub struct ToolCallPreviewState {
+    pub id: String
+    pub name: String
+    /// Accumulated fragments, control characters already stripped.
+    pub arguments: String
+}
+
+impl ToolCallPreviewState {
+    pub fn new() -> ToolCallPreviewState {
+        ToolCallPreviewState {
+            id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        }
+    }
+}

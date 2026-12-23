@@ -1,0 +1,448 @@
+//! `--gui` and `--gui-browser` — bring the host up and wait for it to end.
+//!
+//! The host runs in-process, in either Native mode (a `shibacode-webview`
+//! helper window) or Browser mode (the system browser on a loopback
+//! port, `--gui-browser`), so there is one binary and one dispatch.
+//!
+//! The three startup steps, in order: merge the login shell's `PATH` into ours,
+//! open the diagnostics log, start the hang watchdog and stash the previous
+//! run's report. The quit path mirrors the TUI's `finish` (`front/tui/boot.shiba`):
+//! both hosts drained, then the saver and the ledger flushed.
+use std::path::Path
+use std::path::PathBuf
+use std::signal::Signal
+use std::time::Duration
+
+use pkg::base::hang_watchdog::HangWatchdog
+use pkg::base::limits::HEADLESS_FLUSH_LIMIT_MS
+use pkg::front::cli::CliArgs
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::drops
+use pkg::front::gui::server
+use pkg::front::gui::static_files
+
+/// Which window the launch opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// `--gui`: the native helper window.
+    Native
+    /// `--gui-browser`: the system browser on the loopback URL.
+    Browser
+}
+
+/// The mode `a` asks for, or `None` when neither GUI flag was given.
+///
+/// `--gui` wins when both are given: the browser is
+/// the fallback the launch already takes when the helper is unavailable.
+pub fn mode_of(a: &CliArgs) -> Option<Mode> {
+    if a.gui {
+        return Some(Mode::Native)
+    }
+    if a.gui_browser {
+        return Some(Mode::Browser)
+    }
+    None
+}
+
+// ------------------------------------------------------- ensure_subprocess_path
+/// The `PATH` a GUI process must run its children with.
+///
+/// A GUI started from Finder or the Dock inherits launchd's minimal `PATH`, so
+/// `bash`, `ripgrep` and LSP servers are not findable. The login shell's `PATH`
+/// comes first, then what this process inherited, then the well-known fallback
+/// directories — each entry once, empty entries dropped.
+pub fn merge_path(login: Option<&str>, inherited: Option<&str>, home: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new()
+    for source in [login, inherited].iter() {
+        let Some(text) = source else {
+            continue
+        }
+        for dir in text.split(':') {
+            push_once(&mut entries, dir)
+        }
+    }
+    if let Some(h) = home {
+        push_once(&mut entries, &format("{h}/.cargo/bin"))
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter() {
+        push_once(&mut entries, dir)
+    }
+    entries.join(":")
+}
+
+fn push_once(entries: &mut Vec<String>, dir: &str) {
+    if dir.is_empty() || entries.contains(&dir.to_string()) {
+        return
+    }
+    entries.push(dir.to_string())
+}
+
+/// The login shell's `PATH`, or `None` when the probe said nothing.
+///
+/// `-lic` sources `.zprofile`/`.zshrc`, so rc files print whatever they like on
+/// the way; the sentinel is what isolates the value from that noise.
+pub fn login_shell_path(shell: &str) -> Option<String> {
+    // New session: `-i` would otherwise seize the caller's TTY foreground.
+    let out = std::process::Command::new(shell).args(
+        &["-lic", "printf '__SHIBA_PATH__%s\\n' \"$PATH\""],
+    ).setsid(true).output().ok()?
+    let stdout = String::from_utf8_lossy(out.stdout.as_slice())
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("__SHIBA_PATH__") {
+            return Some(rest.to_string())
+        }
+    }
+    None
+}
+
+/// Merge the login shell's `PATH` into this process's, before
+/// anything else. Returns the merged value so a test can assert it.
+pub fn ensure_subprocess_path() -> String {
+    // Windows: a process inherits the user's whole PATH from Explorer or the
+    // console, and there is no login shell to ask. PATH also uses `;` and its
+    // entries contain `:`, so the Unix merge below would break it.
+    if cfg(target_os = "windows") {
+        return std::env::var("PATH").unwrap_or_default()
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(fn(_) { "/bin/bash".to_string() })
+    let login = login_shell_path(&shell)
+    let inherited = std::env::var("PATH").ok()
+    let home = std::env::var("HOME").ok()
+    let merged = merge_path(login.as_deref(), inherited.as_deref(), home.as_deref())
+    std::env::set_var("PATH", merged.as_str())
+    merged
+}
+
+// ---------------------------------------------------------- init_diagnostics
+/// The process-scoped diagnostics log, `diag-gui-<pid>.log`
+/// in the sessions directory.
+///
+/// Process-scoped, not per-session: `base::log` installs one global
+/// sink, so binding it to a session id would misattribute later sessions to
+/// whichever opened first. `session::listing` skips `diag-*` files.
+///
+/// Returns the path the log went to, or `None` when there is no sessions dir.
+pub fn init_diagnostics() -> Option<String> {
+    let Ok(dir) = pkg::base::paths::sessions_dir(None) else {
+        return None
+    }
+    let path = dir.join(format("diag-gui-{}.log", std::process::id())).to_string_lossy()
+    pkg::base::log::init_file(&path)
+    Some(path)
+}
+
+// ----------------------------------------------------------- the hang watchdog
+/// Start watching this process and keep
+/// the handle alive for its whole life, and stash the previous run's report in
+/// `ctx.hang_report` for `take_hang_report`.
+///
+/// `None` only when the platform data dir is unresolvable — there is nowhere to
+/// write a marker, so there is nothing to watch for.
+pub fn prepare(data_dir: &str, ctx: &GuiCtx) -> Option<HangWatchdog> {
+    let (watchdog, previous) = pkg::base::hang_watchdog::HangWatchdog::start(
+        pkg::base::hang_watchdog::global().clone(),
+        data_dir,
+    )
+    if let Some(marker) = previous {
+        ctx.hang_report.with_mut(fn(r) { *r = Some(marker.summary()) })
+    }
+    Some(watchdog)
+}
+
+// ------------------------------------------------------------------ the dist
+/// Where the built front end is: the search order `static_files::locate`
+/// already implements. Named here so the launch and its test speak of the
+/// launch, not of the static-file reader.
+///
+/// The path is canonicalised because the shared install directory is built as
+/// `<exe>/../share/...`: a caller that hands the raw path on would print a `..`
+/// in a log line and compare unequal to the same directory named directly.
+pub fn locate_dist(exe_dir: &str) -> Option<String> {
+    let found = static_files::locate(Path::new(exe_dir))?
+    match std::fs::canonicalize(&found) {
+        Ok(real) => Some(pkg::base::path_access::slashed(&real.to_string_lossy()))
+        Err(_) => Some(pkg::base::path_access::slashed(&found.to_string_lossy()))
+    }
+}
+
+/// The text shown when the built front end is missing.
+pub fn missing_dist_text() -> &'static str {
+    static_files::missing_text()
+}
+
+// --------------------------------------------------------------- opening it
+/// `SHIBACODE_GUI_NO_OPEN`: the tests print the URL and open nothing, so a suite does not launch a
+/// browser per case.
+pub const NO_OPEN_ENV: &str = "SHIBACODE_GUI_NO_OPEN"
+
+/// Whether the launch should hand the URL to the browser.
+pub fn should_open() -> bool {
+    match std::env::var(NO_OPEN_ENV) {
+        Ok(v) => v.is_empty()
+        Err(_) => true
+    }
+}
+
+/// The opener argv: `open` on macOS, the URL protocol handler on Windows,
+/// `xdg-open` elsewhere (`mcp::oauth::open_browser` uses it too). Windows
+/// avoids `cmd /c start`: cmd would split the URL at its `&`s. The opener is
+/// the absolute `%SystemRoot%\System32\rundll32.exe`, never a bare name
+/// resolved through PATH (the URL may come from an OAuth flow, not just the
+/// loopback host).
+pub fn open_argv(url: &str) -> Vec<String> {
+    if cfg(target_os = "windows") {
+        let root = std::env::var("SystemRoot").unwrap_or_default()
+        let system_root = if root.is_empty() {
+            "C:\\Windows".to_string()
+        } else {
+            root
+        }
+        return vec![
+            format("{system_root}\\System32\\rundll32.exe"),
+            "url.dll,FileProtocolHandler".to_string(),
+            url.to_string(),
+        ]
+    }
+    let program = if cfg(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
+    vec![program.to_string(), url.to_string()]
+}
+
+/// Hand `url` to the platform's opener, best-effort: a browser that will not
+/// start is not a reason to stop serving the page the user can open by hand.
+pub fn open_url(url: &str) {
+    let argv = open_argv(url)
+    let Some(program) = argv.first() else {
+        return
+    }
+    let mut cmd = std::process::Command::new(program)
+    for a in argv.iter().skip(1) {
+        cmd.arg(a)
+    }
+    pkg::exec::env::scrub_env(&mut cmd)
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+}
+
+// ------------------------------------------------------- the native window
+/// The helper binary beside `shibacode`, else the
+/// development build's path.
+///
+/// When neither path has it the
+/// launch falls back to the browser instead of refusing to start.
+pub fn native_helper(exe_dir: &str) -> Option<String> {
+    pkg::front::gui::helper::find(exe_dir)
+}
+
+/// Why the native window is unavailable, for the fallback line.
+pub fn native_reason(exe_dir: &str) -> String {
+    match native_helper(exe_dir) {
+        Some(path) => native_failed_reason(&path, None)
+        None => format("no {} beside {exe_dir}/shibacode", pkg::front::gui::helper::HELPER_NAME)
+    }
+}
+
+/// Why a helper that was started anyway failed: its own last stderr line, which is the only
+/// account of a window that never opened (`App::new`/`Window::new` failures, argument errors),
+/// else the generic "could not be started".
+pub fn native_failed_reason(helper: &str, last_stderr: Option<&str>) -> String {
+    match last_stderr {
+        Some(line) => format("{helper}: {line}")
+        None => format("{helper} could not be started")
+    }
+}
+
+/// Whether a helper that exited before `ready` failed, as opposed to the user closing its window:
+/// it wrote a stderr line, or it exited non-zero.
+pub fn helper_launch_failed(last_stderr: Option<&str>, exited_ok: bool) -> bool {
+    last_stderr.is_some() || !exited_ok
+}
+
+/// The line a fallback prints on stderr.
+pub fn native_fallback_line(reason: &str) -> String {
+    format("shibacode: native window unavailable ({reason}); opening the system browser")
+}
+
+/// The helper's argv: the origin a navigation may return to, and where
+/// the window's frame is saved. `--title`/`--width`/`--height` are the helper's
+/// own defaults (`tauri.conf.json`'s `app.windows[0]`), so the launch omits them
+/// and the window opens at its default size.
+pub fn native_argv(helper: &str, allow_origin: &str, state: &str) -> Vec<String> {
+    pkg::front::gui::helper::argv(helper, allow_origin, state)
+}
+
+// ----------------------------------------------------------------- the flush
+/// The quit flush: drain both hosts, then the saver and the ledger, bounded by
+/// `CLOSE_FLUSH_TIMEOUT_SECS` per host and `HEADLESS_FLUSH_LIMIT_MS` for the two
+/// flushes, as in the TUI's `finish`.
+///
+/// Both hosts' `close_all` drain their own maps, so a second call is a cheap
+/// no-op; that is what makes every quit path able to call this.
+pub fn quit_flush(ctx: &GuiCtx) {
+    ctx.ptys.close_all()
+    ctx.agents.close_all()
+    let limit = Duration::from_millis(HEADLESS_FLUSH_LIMIT_MS)
+    let _ = pkg::agent::saver::flush(limit)
+    let _ = pkg::llm::ledger::flush(limit)
+}
+
+// -------------------------------------------------------------------- run
+/// `launch.run(a, mode)`: bring the host up, print `GUI at <url>`, and block
+/// until a signal or the helper window ends, then flush and exit 0.
+pub fn run(a: &CliArgs, mode: Mode) -> i32 {
+    let _ = a
+    let merged = ensure_subprocess_path()
+    let _ = merged
+    let _ = init_diagnostics()
+    // A browser drop's copies are transients: yesterday's are litter.
+    let _ = drops::sweep_old_uploads()
+    let ctx = std::sync::Arc::new(GuiCtx::new())
+    let watchdog = match pkg::base::paths::data_dir() {
+        Some(dir) => prepare(&dir.to_string_lossy(), ctx.as_ref())
+        None => None
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p
+        Err(e) => {
+            std::io::write(
+                2,
+                &format("shibacode: the executable path is unknown: {}\n", e.message()),
+            )
+            return 1
+        }
+    }
+    let exe_dir = match exe.parent() {
+        Some(p) => p.to_string_lossy()
+        None => String::new()
+    }
+    let Some(dist) = locate_dist(&exe_dir) else {
+        std::io::write(2, &format("{}\n", missing_dist_text()))
+        return 1
+    }
+    let host = match server::start(ctx.clone(), PathBuf::from(&dist)) {
+        Ok(s) => s
+        Err(e) => {
+            std::io::write(2, &format("{e}\n"))
+            return 1
+        }
+    }
+    let url = host.url()
+    // Before the line that tells a client we are up: the test (and any supervisor) reads `GUI at`
+    // and signals at once, and a signal that lands before the handler is installed takes the default
+    // disposition — the process dies on SIGTERM with `code() == None` instead of flushing and
+    // exiting 0. Measured: `the_release_binary_serves_the_page_and_exits_zero_on_sigterm` failed
+    // 1 run in ~6 under load and passed 6/6 alone, which is exactly this window.
+    let signals = catch_exit_signals()
+    std::io::write(1, &format("GUI at {url}\n"))
+    let mut browser = mode == Mode::Browser
+    // The helper's lifetime: the window ends the host when it closes, so the
+    // link is what `wait_for_exit` polls and `ctx.helper` is what `host:ready`
+    // reports.
+    let mut helper_child: Option<std::process::Child> = None
+    let mut helper_path: Option<String> = None
+    if mode == Mode::Native {
+        match native_helper(&exe_dir) {
+            Some(path) => {
+                match pkg::front::gui::helper::start(ctx.as_ref(), &path, &url, &host.origin()) {
+                    Ok((link, child)) => {
+                        // The window hosts the panes itself, so the panes are child views of
+                        // its own window and a pane call is one pipe round trip.
+                        ctx.browsers.attach(
+                            std::sync::Arc::new(
+                                pkg::front::gui::browser::backend::HelperBackend::new(link.clone()),
+                            ),
+                        )
+                        pkg::front::gui::helper::attach(ctx.as_ref(), link)
+                        helper_child = Some(child)
+                        helper_path = Some(path)
+                    }
+                    Err(reason) => {
+                        std::io::write(2, &format("{}\n", native_fallback_line(&reason)))
+                        browser = true
+                    }
+                }
+            }
+            None => {
+                let reason = native_reason(&exe_dir)
+                std::io::write(2, &format("{}\n", native_fallback_line(&reason)))
+                browser = true
+            }
+        }
+    }
+    // Browser mode, and a native launch that fell back, have no
+    // window of ours to embed a pane in — so the panes get windows of their own. Attached after the
+    // native branch, so a successful native launch keeps the embedded backend above.
+    if browser {
+        // `SHIBACODE_WEBVIEW_HIDDEN=1` keeps a pane's window ordered out: a test run drives real
+        // webviews, and one flashing over the desktop would be a visible side effect of a test run.
+        let hidden = std::env::var("SHIBACODE_WEBVIEW_HIDDEN").map(fn(v) { v == "1" }).unwrap_or(
+            false,
+        )
+        ctx.browsers.attach(
+            std::sync::Arc::new(
+                pkg::front::gui::browser::backend::DetachedHelperBackend::new(
+                    pkg::front::gui::helper::find(&exe_dir),
+                    hidden,
+                ),
+            ),
+        )
+    }
+    if browser && should_open() {
+        open_url(&url)
+    }
+    // A helper that exits before printing `ready` is a window that never opened: say why with its
+    // last stderr line, rather than leaving the user with nothing.
+    let exited = wait_for_exit(&mut helper_child, signals)
+    let last = pkg::front::gui::helper::last_stderr()
+    if let Some(success) = exited {
+        if !pkg::front::gui::helper::saw_ready() && helper_launch_failed(last.as_deref(), success) {
+            let helper = helper_path.unwrap_or_default()
+            let reason = native_failed_reason(&helper, last.as_deref())
+            std::io::write(2, &format("{}\n", native_fallback_line(&reason)))
+        }
+    }
+    host.stop()
+    quit_flush(ctx.as_ref())
+    drop(watchdog)
+    0
+}
+
+/// The three signals a GUI run ends on.
+///
+/// Caught in `run` *before* `GUI at` is printed, so the handler is in place by the time anyone
+/// knows the process is up. A `None` here means the platform refused the handler; the run then ends
+/// at once rather than blocking on signals nothing will deliver.
+fn catch_exit_signals() -> Option<std::signal::Signals> {
+    match std::signal::catch(&[Signal::Interrupt, Signal::Terminate, Signal::Hangup]) {
+        Ok(s) => Some(s)
+        Err(_) => None
+    }
+}
+
+/// Block until a terminating signal arrives or the helper window exits.
+///
+/// There is no window loop, so the three signals the TUI's reaper catches end it, and a
+/// native helper that closes its window ends it too. `Some(success)` when the helper exited, which
+/// is what tells the launch the window is gone before it ever reported `ready`; `None` on a signal.
+fn wait_for_exit(
+    helper: &mut Option<std::process::Child>,
+    signals: Option<std::signal::Signals>,
+) -> Option<bool> {
+    let Some(signals) = signals else {
+        return None
+    }
+    loop {
+        if let Some(child) = helper.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status.success())
+                Ok(None) => {}
+                Err(_) => return Some(false)
+            }
+        }
+        if signals.wait_timeout(Duration::from_millis(200)).is_some() {
+            return None
+        }
+    }
+}

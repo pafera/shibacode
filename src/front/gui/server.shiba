@@ -1,0 +1,305 @@
+//! The loopback server the front end talks to.
+//!
+//! The IPC channel is one HTTP server on
+//! `127.0.0.1:<ephemeral>` plus a WebSocket at `/ipc`. The static files need no
+//! token -- the launch token rides in the URL *fragment*, which a browser never
+//! sends to a server -- so the gate stands on the two endpoints that can act:
+//! `/ipc` and `/upload`. There it is three checks:
+//!
+//! - the launch token, in `?token=` or `X-Shiba-Token`, compared in constant time;
+//! - `Host`, which must be this loopback address, so a DNS-rebinding page cannot
+//!   point its own name at 127.0.0.1 and be believed;
+//! - `Origin`, which when present must be `http://` on that same address, so a
+//!   page on another site cannot open the socket at all.
+//!
+//! A refusal is a `403` with no body and no CORS header, ever: a probe learns
+//! that it failed, not why.
+use std::path::PathBuf
+use std::sync::Arc
+use std::sync::CancelToken
+
+use http::server::Admit
+use http::server::Handler
+use http::server::Limits
+use http::server::Request
+use http::server::Response
+use http::server::Server
+use http::ws
+
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::limits::{GUI_SERVER_CONNECTIONS, GUI_TOKEN_BYTES, GUI_UPLOAD_MAX_BYTES, GUI_WORKERS}
+use pkg::front::gui::static_files
+use pkg::front::gui::ws_conn
+
+/// The page's content security policy, with the socket's
+/// own origin added to `connect-src`: the page talks to the server it came from
+/// over `ws://`, and only that port. `form-action` has no `default-src` fallback: without it a
+/// `<form>` in a model-written diagram can post to any host.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; img-src 'self' data:; font-src 'self'; frame-src 'self'; media-src 'self'; form-action 'none'"
+
+/// [`CSP`] with `ws://127.0.0.1:<port>` in `connect-src`.
+///
+/// Built per server rather than once: the port is only known after `bind`, and a
+/// page allowed to connect to any local port is a page allowed to talk to
+/// another process's server.
+pub fn csp_for(port: u16) -> String {
+    CSP.replace("connect-src 'self'", &format("connect-src 'self' ws://127.0.0.1:{port}"))
+}
+
+/// A running host: the token its page must present, the port it bound, and the
+/// handle that stops it.
+pub struct GuiServer {
+    pub token: String
+    port: u16
+    cancel: CancelToken
+}
+
+impl GuiServer {
+    /// The URL the window opens: the token rides in the fragment, and the shim
+    /// strips it from the address bar as soon as it has read it.
+    pub fn url(&self) -> String {
+        format("http://{}/#token={}", self.addr(), self.token)
+    }
+    /// The bound port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    /// `http://127.0.0.1:<port>`: the origin a navigation may return to, which
+    /// is what the helper's `--allow-origin` gets.
+    pub fn origin(&self) -> String {
+        format("http://{}", self.addr())
+    }
+    /// `127.0.0.1:<port>`: what a `Host` header must say, and the socket's host.
+    pub fn addr(&self) -> String {
+        format("127.0.0.1:{}", self.port)
+    }
+    /// Stop accepting and end the connections.
+    pub fn stop(&self) {
+        self.cancel.cancel()
+    }
+}
+
+/// The token the launch hands the page: `GUI_TOKEN_BYTES` of CSPRNG, lowercase
+/// hex.
+pub fn make_token() -> String {
+    let mut bytes = [0u8; GUI_TOKEN_BYTES]
+    std::random::fill(&mut bytes)
+    let mut out = String::with_capacity(GUI_TOKEN_BYTES * 2)
+    for b in bytes.iter() {
+        out.push_str(&format("{:02x}", *b))
+    }
+    out
+}
+
+/// Whether `host` names this loopback server: `127.0.0.1:<port>` or
+/// `localhost:<port>`. A bare name without the port is not this server.
+pub fn host_matches(host: &str, port: u16) -> bool {
+    let want = format(":{port}")
+    let Some(name) = host.strip_suffix(want.as_str()) else {
+        return false
+    }
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// Whether `origin` is this server's own origin.
+///
+/// The scheme is part of an origin, so `https://127.0.0.1:<port>` is a
+/// *different* origin from the plain-HTTP one the page was served over.
+pub fn origin_matches(origin: &str, port: u16) -> bool {
+    let want = format(":{port}")
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false
+    }
+    let Some(name) = rest.strip_suffix(want.as_str()) else {
+        return false
+    }
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// The token a request presented: `?token=` on the target, else the
+/// `X-Shiba-Token` header (a `fetch` that cannot put it in a URL).
+pub fn presented_token(request: &Request) -> Option<String> {
+    let query = match request.path.find('?') {
+        Some(at) => &request.path[at + 1..]
+        None => ""
+    }
+    if let Some(token) = ws_conn::token_of(query) {
+        return Some(token)
+    }
+    request.header("x-shiba-token").map(fn(v) { v.to_string() })
+}
+
+/// Compare without leaking where the first difference is.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let left = a.as_bytes()
+    let right = b.as_bytes()
+    if left.len() != right.len() {
+        return false
+    }
+    let mut diff: u8 = 0
+    for (at, &item) in left.iter().enumerate() {
+        diff |= item ^ right[at]
+    }
+    diff == 0
+}
+
+/// The `/ipc` and `/upload` gate: token, `Host`, `Origin`.
+pub fn allowed(request: &Request, token: &str, port: u16) -> bool {
+    let Some(host) = request.header("host") else {
+        return false
+    }
+    if !host_matches(host, port) {
+        return false
+    }
+    if let Some(origin) = request.header("origin") {
+        if !origin_matches(origin, port) {
+            return false
+        }
+    }
+    match presented_token(request) {
+        Some(presented) => constant_time_eq(&presented, token)
+        None => false
+    }
+}
+
+/// The path part of a request target.
+fn path_of(target: &str) -> &str {
+    match target.find('?') {
+        Some(at) => &target[..at]
+        None => target
+    }
+}
+
+/// Add the two headers every answer carries.
+fn finished(response: Response, port: u16) -> Response {
+    response.header("Content-Security-Policy", &csp_for(port)).header(
+        "X-Content-Type-Options",
+        "nosniff",
+    )
+}
+
+/// The refusal a head earns before its body is read, so only a token holder can make us buffer one.
+pub fn refuse_head(request: &Request, token: &str, port: u16) -> Option<Response> {
+    let path = path_of(&request.path)
+    if path == "/upload" || path == "/ipc" {
+        if allowed(request, token, port) {
+            return None
+        }
+        return Some(finished(Response::new(403), port))
+    }
+    let sized = request.header("content-length").is_some_and(fn(v) { v != "0" })
+    if sized || request.header("transfer-encoding").is_some() {
+        return Some(finished(Response::new(413), port))
+    }
+    None
+}
+
+/// Answer one HTTP request.
+fn handle(
+    request: &Request,
+    ctx: &Arc<GuiCtx>,
+    dist: &PathBuf,
+    token: &str,
+    port: u16,
+) -> Response {
+    let path = path_of(&request.path)
+    if path == "/upload" {
+        if request.method != "POST" {
+            return finished(Response::new(405), port)
+        }
+        if !allowed(request, token, port) {
+            return finished(Response::new(403), port)
+        }
+        if request.body.len() > GUI_UPLOAD_MAX_BYTES {
+            return finished(Response::new(413), port)
+        }
+        return finished(pkg::front::gui::drops::upload(ctx.as_ref(), request), port)
+    }
+    if path == "/ipc" {
+        if request.method != "GET" {
+            return finished(Response::new(405), port)
+        }
+        if !allowed(request, token, port) {
+            return finished(Response::new(403), port)
+        }
+        if !ws::is_upgrade(request) {
+            return finished(Response::new(400), port)
+        }
+        let mine = ctx.clone()
+        return ws::accept(
+            request,
+            Box::new(move fn(socket: ws::WebSocket) { ws_conn::serve(mine, socket) }),
+        )
+    }
+    // Everything else is the built front end. No token here: the fragment never
+    // reaches a server, so requiring one would make the page unloadable.
+    if request.method != "GET" && request.method != "HEAD" {
+        return finished(Response::new(405), port)
+    }
+    match static_files::read(dist, path) {
+        Some(asset) => {
+            let mut response = Response::new(200)
+            response.headers.add("Content-Type", asset.content_type)
+            // A single-page build: the index must never be stale, and a hashed
+            // asset name never changes contents, so it may be cached for ever.
+            if path == "/" || path == "/index.html" {
+                response.headers.add("Cache-Control", "no-cache")
+            } else if path.starts_with("/assets/") {
+                response.headers.add("Cache-Control", "max-age=31536000, immutable")
+            }
+            response.body = asset.bytes
+            finished(response, port)
+        }
+        None => finished(static_files::not_found(), port)
+    }
+}
+
+/// Bind and serve. Returns once the socket is bound, with the port to open.
+pub fn start(ctx: Arc<GuiCtx>, dist: PathBuf) -> Result<GuiServer, String> {
+    let token = make_token()
+    let mut limits = Limits::default()
+    // An upgraded socket holds its worker for the connection's whole life, so
+    // the pool is sized for the sockets a handful of windows open.
+    limits.workers = GUI_WORKERS
+    limits.max_connections = GUI_SERVER_CONNECTIONS
+    limits.body_bytes = GUI_UPLOAD_MAX_BYTES
+    let server = match Server::bind("127.0.0.1:0") {
+        Ok(s) => s.limits(limits)
+        Err(e) => return Err(format("GUI host: failed to bind 127.0.0.1:0: {e}"))
+    }
+    let port = match server.local_addr() {
+        Ok(a) => a.port()
+        Err(e) => return Err(format("GUI host: the bound address is unknown: {e}"))
+    }
+    let mine = ctx.clone()
+    let token_for_handler = token.clone()
+    let dist_for_handler = dist.clone()
+    let handler: Handler = Arc::new(
+        move fn(request: &Request) -> Response {
+            handle(request, &mine, &dist_for_handler, &token_for_handler, port)
+        },
+    )
+    let token_for_admit = token.clone()
+    let admit: Admit = Arc::new(
+        move fn(request: &Request) -> Option<Response> {
+            refuse_head(request, &token_for_admit, port)
+        },
+    )
+    let server = server.admit(admit)
+    let cancel = CancelToken::new()
+    let serving = cancel.clone()
+    std::thread::spawn(
+        move fn() {
+            let _ = server.serve(handler, &serving)
+        },
+    )
+    Ok(GuiServer { token, port, cancel })
+}
+
+/// The query of a target, for the tests.
+pub fn query(target: &str) -> String {
+    match target.find('?') {
+        Some(at) => target[at + 1..].to_string()
+        None => String::new()
+    }
+}

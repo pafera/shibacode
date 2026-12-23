@@ -1,0 +1,709 @@
+//! The `check` tool: typecheck, TypeScript companion, acceptance
+//! rehearsal. `gates`/`baseline`/`verified` are the stubs, so a project with no `## Gates`,
+//! outside a `/goal` run, on an unseen tree, runs only the typecheck.
+use std::json::Value
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, CancelToken}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{BUILD_PERMIT_WAIT_MAX_SECS, CHECK_DEFAULT_TIMEOUT_SECS, CHECK_MAX_TIMEOUT_SECS, TIMEOUT_HEADROOM_SECS}
+use pkg::base::path_access as pa
+use pkg::config::settings::BashApproval
+use pkg::exec::build::{CARGO_LOCK_WAIT_MARKER, build_permit, cargo_lock_wait_note}
+use pkg::exec::sandbox::notes::target_dir_note
+use pkg::goal::acceptance
+use pkg::lang::{Backend, Diagnostic, NON_RUST_MESSAGE, Severity}
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::check::baseline::split_baseline
+use pkg::tools::check::companion::{CompanionReport, companion_would_run, join_notes, run_ts_companion}
+use pkg::tools::check::confine::{build_check_command, confine_build, emit_progress, run_build}
+use pkg::tools::check::gates
+use pkg::tools::check::gates::{GateReport, run_declared_gates}
+use pkg::tools::check::render::{CHECK_MAX_OUTPUT_LINES, clean_verdict, clears_done_gate, dedupe_diagnostics, render_diagnostics}
+use pkg::tools::check::verified
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::devcontainer
+use pkg::tools::fs::guard::{Approval, outside_path_reason}
+use pkg::tools::gate::check_gate::CheckGate
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::subagent::jobs::{BuildCredit, CreditHandle, collect_instructions, spawn_detached_credit}
+
+/// The arguments after parsing.
+pub struct CheckArgs {
+    pub path: Option<String>
+    pub timeout_seconds: Option<u64>
+    pub acceptance_plan: Option<String>
+    pub run_in_background: bool
+}
+
+/// The parsed `Args`: every field optional, `run_in_background`
+/// defaulted (a null there is a type error).
+fn args_ty() -> pkg::tools::argty::Ty {
+    use pkg::tools::argty::{Req, Ty, field}
+    Ty::Obj(
+        "Args",
+        vec![
+            field("path", Ty::Str, Req::OptDefault),
+            field("timeout_seconds", Ty::U64, Req::OptDefault),
+            field("acceptance_plan", Ty::Str, Req::OptDefault),
+            field("run_in_background", Ty::Bool, Req::Default),
+        ],
+    )
+}
+
+/// `invalid args for check: {e}` on a serde mismatch.
+pub fn parse_args(args: &Args) -> Result<CheckArgs, ToolError> {
+    if let Err(m) = pkg::tools::argty::check(&args.value, &args_ty()) {
+        return Err(ToolError::Other(format("invalid args for check: {m}")))
+    }
+    Ok(
+        CheckArgs {
+            path: args.str("path").map(fn(s) -> String { s.to_string() }),
+            timeout_seconds: args.u64("timeout_seconds"),
+            acceptance_plan: args.str("acceptance_plan").map(fn(s) -> String { s.to_string() }),
+            run_in_background: args.bool("run_in_background").unwrap_or(false),
+        },
+    )
+}
+
+/// The unsandboxed note on a result's text, or on an error's message, when `added`. Variants that carry
+/// no text (cancelled, gated) pass through.
+pub fn note_result(r: Result<String, ToolError>, added: bool) -> Result<String, ToolError> {
+    match r {
+        Ok(t) => Ok(pkg::lang::command::with_unsandboxed_note(t, added))
+        Err(ToolError::Other(m)) => Err(
+            ToolError::Other(pkg::lang::command::with_unsandboxed_note(m, added)),
+        )
+        Err(e) => Err(e)
+    }
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let a = parse_args(args)?
+    let unsandboxed = AtomicBool::new(false)
+    let text = note_result(run(&a, ctx, &unsandboxed), unsandboxed.load())?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// The model's `timeout_seconds` clamped to the max, else the configured value.
+pub fn effective_timeout_s(timeout_seconds: Option<u64>, configured: u64) -> u64 {
+    match timeout_seconds {
+        Some(s) => s.min(CHECK_MAX_TIMEOUT_SECS)
+        None => configured
+    }
+}
+
+/// `path` joined onto `cwd` (an absolute one stays), or `cwd`.
+pub fn resolve_target(cwd: &str, path: Option<&str>) -> String {
+    match path {
+        Some(p) => pa::resolve(cwd, p)
+        None => cwd.to_string()
+    }
+}
+
+/// Dispatcher deadline = tool timeout + headroom (the build-permit queue wait;
+/// two script budgets and two permit waits with `acceptance_plan`). `[timeouts] check` is not
+/// reachable from a `fn(&Args)`, so the built-in default stands in.
+pub fn dispatch_timeout(a: &Args) -> Option<Duration> {
+    let secs = effective_timeout_s(a.u64("timeout_seconds"), CHECK_DEFAULT_TIMEOUT_SECS)
+    let headroom = if a.str("acceptance_plan").is_some() {
+        acceptance::ACCEPTANCE_SCRIPT_BUDGET_SECS.saturating_add(
+            BUILD_PERMIT_WAIT_MAX_SECS,
+        ).saturating_mul(2)
+    } else {
+        BUILD_PERMIT_WAIT_MAX_SECS
+    }
+    Some(Duration::from_secs(secs.saturating_add(TIMEOUT_HEADROOM_SECS).saturating_add(headroom)))
+}
+
+/// The live approval mode: the session approver's, else the settings'.
+fn always_mode(ctx: &ToolCtx) -> bool {
+    let m = match &ctx.approver {
+        Some(a) => a.bash_approval_mode()
+        None => ctx.settings.bash_approval_mode.clone()
+    }
+    m == BashApproval::Always
+}
+
+/// `Some` = prompt. `acceptance_plan` runs an arbitrary shell script: contain the
+/// plan path to the project and gate the run like bash's Always mode.
+pub fn approval(args: &Value, ctx: &ToolCtx) -> Result<Option<Approval>, ToolError> {
+    approval_in(args, ctx, always_mode(ctx))
+}
+
+/// [`approval`] with the security mode explicit (`always`: Always mode).
+pub fn approval_in(args: &Value, ctx: &ToolCtx, always: bool) -> Result<
+    Option<Approval>,
+    ToolError,
+> {
+    if let Some(plan) = args.get_str("acceptance_plan") {
+        if let Some(reason) = outside_path_reason(&ctx.cwd, plan) {
+            return Ok(Some(Approval { reason, scope_key: None }))
+        }
+        // `read_roots` admit reads, not execution.
+        let canon = pa::canonicalize_for_access(&pa::resolve(&ctx.cwd, plan)).unwrap_or(
+            String::new(),
+        )
+        if pa::read_roots_contains(&canon) {
+            return Ok(
+                Some(
+                    Approval {
+                        reason: format(
+                            "acceptance_plan {canon} is under a read-only root; running its script needs approval",
+                        ),
+                        scope_key: None,
+                    },
+                ),
+            )
+        }
+        if always {
+            return Ok(
+                Some(
+                    Approval {
+                        reason: "acceptance_plan runs the plan's script and the current security mode approves every command".to_string(),
+                        scope_key: None,
+                    },
+                ),
+            )
+        }
+        return Ok(gates::acceptance_approval(&ctx.cwd, plan))
+    }
+    let target = resolve_target(&ctx.cwd, args.get_str("path"))
+    // A run with no command string would otherwise execute a runner config (`build.rs`,
+    // `.cargo/config.toml`) this session wrote, unprompted. Takes precedence over the gates prompt.
+    if let Some(a) = pkg::tools::fs::runner_config::runner_config_approval(&target, ctx) {
+        return Ok(Some(a))
+    }
+    let declared = gates::declared_gates_sync(&target)
+    if declared.is_empty() {
+        return Ok(None)
+    }
+    Ok(gates::declared_gates_approval(&target, &declared))
+}
+
+// ---- acceptance rehearsal -------------------------------------------------------------------------
+/// Rehearse the plan's `## Acceptance` script, base and criteria halves as
+/// separate probes. Verdict is rehearsal-only; the gate re-reads and re-hashes at the run.
+pub fn run_acceptance_rehearsal(cwd: &str, plan_rel: &str, cancel: &CancelToken) -> Result<
+    String,
+    ToolError,
+> {
+    let plan = pa::resolve(cwd, plan_rel)
+    let plan_text = match std::fs::read_to_string(plan.as_str()) {
+        Ok(t) => t
+        Err(e) => {
+            return Err(
+                ToolError::Other(
+                    format("acceptance rehearsal: could not read plan {plan}: {}", pa::io_text(&e)),
+                ),
+            )
+        }
+    }
+    let Some(script) = acceptance::extract_acceptance_script(&plan_text) else {
+        return Ok(
+            format(
+                "acceptance rehearsal for {plan_rel}: no mechanical gate at all — the plan has no `## Acceptance` section carrying a shell script, so this goal's acceptance is not machine-checked.\n{}",
+                rehearsal_disclaimer(plan_rel),
+            ),
+        )
+    }
+    let mut lines: Vec<String> = vec![format("acceptance rehearsal for {plan_rel}:")]
+    match acceptance::base_tree_commands(&script) {
+        Some(base) => lines.push(rehearse_half(cwd, "base", &base, cancel))
+        None => lines.push("base: (none — no command is marked `# base`)".to_string())
+    }
+    match acceptance::criteria_commands(&script) {
+        Some(criteria) => lines.push(rehearse_half(cwd, "criteria", &criteria, cancel))
+        None => lines.push("criteria: (none — every command is marked `# base`)".to_string())
+    }
+    lines.push(rehearsal_disclaimer(plan_rel))
+    Ok(lines.join("\n"))
+}
+
+/// One half rendered as PASS/FAIL.
+fn rehearse_half(cwd: &str, label: &str, script: &str, cancel: &CancelToken) -> String {
+    match acceptance::run_acceptance_script(cwd, script, cancel) {
+        Ok(_) => format("{label}: PASS")
+        Err(detail) => format("{label}: FAIL\n{detail}")
+    }
+}
+
+/// Appended to every successful rehearsal.
+fn rehearsal_disclaimer(plan_rel: &str) -> String {
+    format(
+        "Note: rehearsal only — the real gate re-reads {plan_rel} and re-hashes the `## Acceptance` script when the run reaches it, so an edit made after implementation begins fails there even if this rehearsal passes.",
+    )
+}
+
+// ---- notes ----------------------------------------------------------------------------------------
+/// The one-line label of a build in this run's own goal
+/// worktree.
+pub fn worktree_build_note(target: &str) -> Option<String> {
+    pa::worktree_origin_root(target)?
+    Some(
+        format(
+            "[note: built in this run's own goal worktree ({target}), which is already your cwd — keep using repo-relative paths and your edits land in this build]",
+        ),
+    )
+}
+
+/// Once a turn: no signals (subagent, tests) means every build gets it.
+fn tree_note(target: &str, ctx: &ToolCtx) -> String {
+    let Some(n) = worktree_build_note(target) else {
+        return String::new()
+    }
+    let first = match &ctx.signals {
+        Some(s) => s.take_worktree_build_notice()
+        None => true
+    }
+    if first {
+        format("{n}\n")
+    } else {
+        String::new()
+    }
+}
+
+/// Cargo's own words for "I could not load the project", as opposed to "the code
+/// does not compile". Deliberately narrow: each needle means the manifest graph itself is wrong.
+pub fn looks_like_a_load_failure(stderr: &str) -> bool {
+    [
+        "failed to load manifest for workspace member",
+        "failed to parse manifest",
+        "could not find `Cargo.toml`",
+    ].iter().any(fn(s: &&str) { stderr.contains(*s) })
+}
+
+/// A pre-compilation failure: the tail of stderr plus the exit status (the only
+/// place the model learns the check never ran), and the sandbox's target-dir note when that is why.
+pub fn driver_failure_note(
+    stderr: &[u8],
+    exit_code: Option<i32>,
+    elapsed: &str,
+    cwd: &str,
+) -> String {
+    let stderr = String::from_utf8_lossy(stderr)
+    let lines: Vec<&str> = stderr.lines().filter(fn(l) { !l.trim().is_empty() }).collect()
+    let shown = lines[lines.len().saturating_sub(CHECK_MAX_OUTPUT_LINES)..].join("\n")
+    let code = match exit_code {
+        Some(c) => format("with status {c}")
+        None => "on a signal".to_string()
+    }
+    let target_dir = match target_dir_note(&std::path::PathBuf::from(cwd)) {
+        Some(why) => format("\n[note: {why}]")
+        None => String::new()
+    }
+    // A manifest load failure is a detection problem; no edit to the model's own
+    // code can clear it, and "fix what it reports" made the model conclude the TOOL was broken.
+    if looks_like_a_load_failure(&stderr) {
+        return format(
+            "the typecheck did NOT run {elapsed} — the build tool could not load the project at {cwd} at all, so this is NOT a green build AND not a defect in your code. The project root it detected is not the one you mean. Run the same command through `bash` from the directory that owns the code (e.g. `cargo check --workspace`), or pass `path` naming the project explicitly:{target_dir}\n{shown}",
+        )
+    }
+    format(
+        "the typecheck did NOT run {elapsed} — the build tool exited {code} before it compiled anything, so there are no diagnostics and this is NOT a green build. Fix what it reports below, then check again:\n{shown}{target_dir}",
+    )
+}
+
+/// A non-green round counts toward the lesson latch unless it is a clean build whose
+/// declared gate was merely SKIPPED (unverified, not failed).
+pub fn is_failed_round(clean: bool, gates: &GateReport) -> bool {
+    !(clean && gates.pending)
+}
+
+/// `check.red` only for real errors; a clean build whose gate was SKIPPED is
+/// `check.gate_pending`.
+pub fn red_event(errors_clean: bool, gates: &GateReport) -> &'static str {
+    if errors_clean && gates.pending {
+        "check.gate_pending"
+    } else {
+        "check.red"
+    }
+}
+
+// ---- the call -------------------------------------------------------------------------------------
+/// The done-gate credit of a detached run: a zero exit credits like a foreground green.
+pub struct GateCredit { pub gate: Arc<CheckGate> }
+
+impl BuildCredit for GateCredit {
+    fn credit(&self, writes_at_start: u64, code: Option<i32>) {
+        if code == Some(0) {
+            let _ = self.gate.record_clean_build_if_unraced(writes_at_start)
+        }
+    }
+}
+
+/// The verified-tree ledger's answer.
+pub fn cached_message(exact: bool, secs: f64) -> String {
+    format(
+        "no errors (cached: {} already typechecked clean in {secs:.1}s this session; not re-run. Call `check` again to force a real run.)",
+        if exact {
+            "this exact tree"
+        } else {
+            "a tree differing only in files the Rust build does not read"
+        },
+    )
+}
+
+pub fn timeout_message(tree_note: &str, timeout_s: u64, lock_note: &str) -> String {
+    format(
+        "{tree_note}check timed out after {timeout_s}s and was killed — cold builds can exceed the default; retry with `timeout_seconds: 300`. If a raised timeout still expires, a build script or proc-macro is likely hanging.{lock_note}",
+    )
+}
+
+/// The pre-existing diagnostics beneath a red verdict.
+pub fn inherited_note(inherited: &[Diagnostic]) -> String {
+    if inherited.is_empty() {
+        return String::new()
+    }
+    format(
+        "\n\n{} further pre-existing diagnostic(s) were already present when this run started and are NOT yours to fix — leave them alone unless the goal names them:\n{}",
+        inherited.len(),
+        render_diagnostics(inherited, CHECK_MAX_OUTPUT_LINES),
+    )
+}
+
+/// The Rust build skipped because nothing it reads changed.
+pub fn skipped_message(changed: &Vec<String>) -> String {
+    let shown: Vec<String> = changed.iter().take(5).map(fn(c) -> String { c.clone() }).collect()
+    format(
+        "cargo check skipped: the {} file(s) changed since HEAD ({}) are not read by the Rust build, so it is unchanged from HEAD. Call `check` again to force a real run.",
+        changed.len(),
+        shown.join(", "),
+    )
+}
+
+pub fn background_message(id: u64, label: &str, withheld: bool) -> String {
+    let gate_note = if withheld {
+        " This run does not clear the done-gate: a changed TypeScript sub-project needs the companion typecheck, which only a foreground `check` runs."
+    } else {
+        ""
+    }
+    format("started background job [{id}]: {label}\n{}{gate_note}", collect_instructions(id))
+}
+
+fn gate_event(ctx: &ToolCtx, key: &str) {
+    if let Some(s) = &ctx.signals {
+        s.add_gate_event(key)
+    }
+}
+
+/// Detached; the agent keeps reading while the build runs. Primary typecheck
+/// only: no companion, no declared gates.
+fn run_background(
+    a: &CheckArgs,
+    ctx: &ToolCtx,
+    target: &str,
+    backend: &Backend,
+    unsandboxed: &AtomicBool,
+) -> Result<String, ToolError> {
+    // A zero exit credits the done-gate as a foreground green would, unless the foreground run would
+    // also have typechecked a TS sub-project this one skips.
+    let credit: Option<(CreditHandle, u64)> = match &ctx.check_gate {
+        Some(g) => if companion_would_run(target, backend) {
+            None
+        } else {
+            let at = g.writes_total()
+            let handle: CreditHandle = Arc::new(Box::new(GateCredit { gate: g.clone() }))
+            Some((handle, at))
+        }
+        None => None
+    }
+    let withheld = ctx.check_gate.is_some() && credit.is_none()
+    let label = format(
+        "check{}",
+        match &a.path {
+            Some(p) => format(" {p}")
+            None => String::new()
+        },
+    )
+    let Some(t) = &ctx.jobs else {
+        return Err(ToolError::Other("background jobs are not available in this build".to_string()))
+    }
+    let table = t.clone()
+    let lc = build_check_command(backend)
+    if pkg::lang::command::has_unsandboxed_flag(&lc) {
+        unsandboxed.store(true)
+    }
+    let cmd = confine_build(&lc, ctx)
+    let id = spawn_detached_credit(&table, cmd, &label, &lc.cwd, credit).map_err(ToolError::Other)?
+    Ok(background_message(id, &label, withheld))
+}
+
+fn overflow(ctx: &ToolCtx, full: String) {
+    if let Some(tx) = &ctx.events {
+        let _ = tx.try_send(
+            Event::ToolOutputOverflow { name: "check".to_string(), full_output: full },
+        )
+    }
+}
+
+fn run(a: &CheckArgs, ctx: &ToolCtx, unsandboxed: &AtomicBool) -> Result<String, ToolError> {
+    let started = Instant::now()
+    let cwd = ctx.cwd.as_str()
+    if let Some(plan) = &a.acceptance_plan {
+        if let Some(refusal) = gates::acceptance_refusal(cwd, plan, ctx) {
+            return Ok(refusal)
+        }
+        return run_acceptance_rehearsal(cwd, plan, &ctx.cancel)
+    }
+    let target = resolve_target(cwd, a.path.as_deref())
+    let _ = devcontainer::ensure_ready(&target)
+    let Some(backend) = pkg::lang::detect(&target) else {
+        return Ok(NON_RUST_MESSAGE.to_string())
+    }
+    if a.run_in_background {
+        return run_background(a, ctx, &target, &backend, unsandboxed)
+    }
+    // An identical tree already judged clean this process.
+    let tree_key = verified::key(&target)
+    let cached = match &tree_key {
+        Some(k) => {
+            let ts_checked = backend.name() == "typescript" ||
+                companion_would_run(&target, &backend)
+            verified::take_cached_or_near(&target, k, ts_checked)
+        }
+        None => None
+    }
+    if let Some((secs, exact)) = cached {
+        if let Some(g) = &ctx.check_gate {
+            g.record_clean_build()
+        }
+        gate_event(ctx, "check.tree_verified_cached")
+        return Ok(cached_message(exact, secs))
+    }
+    let timeout_s = effective_timeout_s(a.timeout_seconds, ctx.settings.check_timeout.as_secs())
+    if backend.name() == "rust" {
+        if let Some(k) = &tree_key {
+            if let Some(changed) = verified::take_inert_delta_vs_head(
+                &target,
+                k,
+                Some(&*ctx.files_changed),
+            ) {
+                return Ok(skipped_inert(ctx, &target, &backend, timeout_s, started, &changed))
+            }
+        }
+    }
+    let saw_lock_wait = AtomicBool::new(false)
+    let on_line = fn(is_stderr: bool, line: &str) {
+        if is_stderr && line.contains(CARGO_LOCK_WAIT_MARKER) {
+            saw_lock_wait.store(true)
+        }
+        emit_progress(ctx, is_stderr, line)
+    }
+    let sink: Option<&dyn Fn(bool, &str)> = Some(&on_line)
+    let tree_note = tree_note(&target, ctx)
+    let mut lc = build_check_command(&backend)
+    if pkg::lang::command::has_unsandboxed_flag(&lc) {
+        unsandboxed.store(true)
+    }
+    // Same compile; adds per-file spelling/idiom notes for the nudge below.
+    let is_shiba = backend.name() == "shiba"
+    if is_shiba {
+        for f in STYLE_FLAGS {
+            lc.args.push(f.to_string())
+        }
+    }
+    // The primary typecheck's own wall clock: `started` also spans the companion and the gates.
+    let primary_started = Instant::now()
+    let out = {
+        // Permit acquired before the clock starts; only Rust needs the shared target-dir lock.
+        let _permit = if backend.name() == "rust" {
+            build_permit()
+        } else {
+            None
+        }
+        run_build(
+            confine_build(&lc, ctx),
+            &lc.cwd,
+            Duration::from_secs(timeout_s),
+            ctx,
+            sink,
+        ).map_err(ToolError::Other)?
+    }
+    if out.cancelled {
+        return Err(ToolError::Cancelled)
+    }
+    if out.timed_out {
+        ctx.note_self_timeout()
+        let lock_note = if saw_lock_wait.load() {
+            cargo_lock_wait_note(true)
+        } else {
+            ""
+        }
+        return Ok(timeout_message(&tree_note, timeout_s, lock_note))
+    }
+    let elapsed = format("({:.1}s)", primary_started.elapsed().as_secs_f64())
+    let lock_note = if saw_lock_wait.load() {
+        cargo_lock_wait_note(false)
+    } else {
+        ""
+    }
+    let diags = dedupe_diagnostics(backend.parse_check_output(&out.stdout, &out.stderr))
+    let style = if is_shiba {
+        let mut f = pkg::lang::shiba::style_note_files(&out.stdout)
+        f.extend(pkg::lang::shiba::style_note_files(&out.stderr))
+        let written = ctx.files_changed.with(fn(v) { v.clone() })
+        let nudge = style_nudge(&f, &written)
+        // The gate's `fmt --check`, ahead of it, on the changed files only.
+        match (nudge, pkg::tools::check::fmt_check::finding(&lc.program, &lc.cwd, &ctx.cancel)) {
+            (Some(a), Some(b)) => Some(format("{a}\n{b}"))
+            (a, b) => a.or(b)
+        }
+    } else {
+        None
+    }
+    // A driver failure (unresolved path dependency, unparseable manifest) happens before compiling:
+    // cargo writes nothing to stdout, so trust the exit code over the parse (never green).
+    let success = out.exit_code == Some(0)
+    if !success && !diags.iter().any(fn(d) { d.severity == Severity::Error }) {
+        if let Some(g) = &ctx.check_gate {
+            g.record_failed_verification("check: the build tool failed before compiling")
+        }
+        if let Some(s) = &ctx.signals {
+            s.add_gate_event("check.driver_failure")
+            s.record_verification(
+                "check",
+                Some("the build tool failed before compiling".to_string()),
+            )
+        }
+        return Ok(
+            format(
+                "{tree_note}{lock_note}{}",
+                driver_failure_note(out.stderr.as_slice(), out.exit_code, &elapsed, &target),
+            ),
+        )
+    }
+    // Companion typecheck for nested TS sub-projects: a broken `gui/src/**.tsx` is invisible to the
+    // primary backend, so it runs when this change touched .ts/.tsx files under one.
+    let ts = run_ts_companion(&target, &backend, timeout_s, started, ctx)
+    let gates = run_declared_gates(&target, timeout_s, started, ctx)
+    // Baseline splits inherited breakage (pre-existing errors) off the diagnostics.
+    let baseline = match &ctx.check_gate {
+        Some(g) => g.baseline_counts()
+        None => None
+    }
+    let (diags, inherited) = split_baseline(diags, baseline.as_ref())
+    let clean = clears_done_gate(diags.as_slice(), ts.has_attributable_errors)
+    if let Some(s) = &ctx.signals {
+        let green = clean && !gates.failed
+        s.record_verification(
+            "check",
+            if green {
+                None
+            } else {
+                Some(format("{} error(s)", diags.len()))
+            },
+        )
+    }
+    if clean && !gates.failed {
+        if let Some(g) = &ctx.check_gate {
+            g.record_clean_build()
+        }
+    } else if let Some(g) = &ctx.check_gate {
+        // Red rounds per turn: a compile-fix loop shows as a high count.
+        gate_event(ctx, red_event(clean, &gates))
+        if is_failed_round(clean, &gates) {
+            g.record_failed_verification(
+                if gates.failed {
+                    "check: project-declared gate failed".to_string()
+                } else {
+                    format("check: {} error(s) from your changes", diags.len())
+                }.as_str(),
+            )
+        }
+    }
+    if diags.is_empty() && inherited.is_empty() && success && !ts.has_attributable_errors &&
+        !gates.failed {
+        if let Some(k) = tree_key {
+            verified::record_green(k, primary_started.elapsed().as_secs_f64())
+        }
+    }
+    if diags.is_empty() {
+        let verdict = clean_verdict(&tree_note, lock_note, &elapsed, inherited.as_slice())
+        return Ok(with_style(join_notes(&join_notes(&verdict, &ts.note), &gates.note), &style))
+    }
+    let full = render_diagnostics(diags.as_slice(), usize::MAX)
+    let truncated = render_diagnostics(diags.as_slice(), CHECK_MAX_OUTPUT_LINES)
+    if full.len() != truncated.len() {
+        overflow(ctx, full)
+    }
+    let head = format(
+        "{tree_note}{lock_note}{elapsed}\n{truncated}{}",
+        inherited_note(inherited.as_slice()),
+    )
+    Ok(with_style(join_notes(&join_notes(&head, &ts.note), &gates.note), &style))
+}
+
+/// `--all-warnings`: else notes of files unchanged since the last check collapse to a count line,
+/// and the nudge misses them.
+// --canonical --all-warnings, so notes of unchanged files list in full.
+pub const STYLE_FLAGS: [&str; 2] = ["--canonical", "--all-warnings"]
+
+fn with_style(text: String, style: &Option<String>) -> String {
+    match style {
+        Some(n) => format("{text}\n{n}")
+        None => text
+    }
+}
+
+fn canon_path(p: &str) -> String {
+    pa::canonicalize_for_access(p).unwrap_or_else(fn(_) { p.to_string() })
+}
+
+/// One line when `--canonical` notes sit in files this session wrote: the count and the exact fix.
+// One line counting Rust spellings/idioms in files this session wrote.
+pub fn style_nudge(note_files: &[String], written: &[String]) -> Option<String> {
+    let mine: Vec<String> = written.iter().map(fn(w) { canon_path(w) }).collect()
+    let mut hit: Vec<String> = Vec::new()
+    let mut n = 0
+    for f in note_files {
+        let c = canon_path(f)
+        if mine.contains(&c) {
+            n += 1
+            if !hit.contains(f) {
+                hit.push(f.clone())
+            }
+        }
+    }
+    if n == 0 {
+        return None
+    }
+    Some(
+        format(
+            "{n} Rust spelling(s)/idiom(s) in files you edited; run `shibac fix {}` before the gate",
+            hit.join(" "),
+        ),
+    )
+}
+
+/// The Rust build reads none of the files changed since HEAD, so it is skipped;
+/// the companion and the gates still run.
+fn skipped_inert(
+    ctx: &ToolCtx,
+    target: &str,
+    backend: &Backend,
+    timeout_s: u64,
+    started: Instant,
+    changed: &Vec<String>,
+) -> String {
+    let ts: CompanionReport = run_ts_companion(target, backend, timeout_s, started, ctx)
+    let gates = run_declared_gates(target, timeout_s, started, ctx)
+    gate_event(ctx, "check.rust_skipped_inert")
+    if let Some(g) = &ctx.check_gate {
+        let clean = clears_done_gate(&[], ts.has_attributable_errors)
+        if clean && !gates.failed {
+            g.record_clean_build()
+        } else if is_failed_round(clean, &gates) {
+            g.record_failed_verification(
+                if gates.failed {
+                    "check: project-declared gate failed"
+                } else {
+                    "check: TypeScript errors from your changes"
+                },
+            )
+        }
+    }
+    let head = skipped_message(changed)
+    join_notes(&join_notes(&head, &ts.note), &gates.note)
+}

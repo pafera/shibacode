@@ -1,0 +1,247 @@
+//! Tests: `delegate_edit` end to end.
+//!
+//! The scripted `StartFn` receives the round's real `Outbound`, so `o.tools` and `o.system` ARE the
+//! request body, with no `PATH` or env mutation and no listener to leak.
+use std::collections::Map
+use std::json::Value
+use std::sync::{Arc, CancelToken, Mutex, Receiver, Sender}
+use std::time::Duration
+
+use pkg::agent::background::Background
+use pkg::agent::run::RunCtx
+use pkg::agent::subagent::StartFn
+use pkg::agent::subagent_spawn
+use pkg::agent::subagent_spawn::{HostParts}
+use pkg::base::clock::Clock
+use pkg::config::settings::Settings
+use pkg::llm::stream::{StreamEvent, StreamItem}
+use pkg::model::event::Event
+use pkg::model::message::FinishReason
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::subagent::delegate_edit::EDITOR_TOOLS
+
+/// One round's recorded request.
+#[derive(Clone)]
+pub struct Seen {
+    pub tools: String
+    pub system: String
+    pub messages: usize
+}
+
+/// A scripted editor: each call consumes one scripted round; a round is either a text note or a tool
+/// call. Every request is recorded so the test can read the real body.
+fn scripted_editor(
+    rounds: Vec<(&'static str, &'static str)>,
+    note: &'static str,
+    seen: Arc<Mutex<Vec<Seen>>>,
+) -> StartFn {
+    let script = Arc::new(Mutex::new(rounds))
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(_c: &RunCtx, o: &mut pkg::llm::outbound::Outbound, _cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            pkg::llm::net::LlmError,
+        > {
+            let tools = match &o.tools {
+                Some(t) => t.to_string()
+                None => String::new()
+            }
+            let system = match &o.system {
+                Some(s) => s.clone()
+                None => String::new()
+            }
+            seen.with_mut(fn(v) { v.push(Seen { tools, system, messages: o.messages.len() }) })
+            let next: Option<(&'static str, &'static str)> = script.with_mut(
+                fn(s) {
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.remove(0))
+                    }
+                },
+            )
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            match next {
+                Some((name, args)) => {
+                    let _ = tx.send(
+                        StreamItem::Event(
+                            StreamEvent::ToolDelta {
+                                index: 0,
+                                id: Some("call_1"),
+                                name: Some(name.to_string()),
+                                args: args.to_string(),
+                            },
+                        ),
+                    )
+                    let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::ToolCalls)))
+                }
+                None => {
+                    let _ = tx.send(StreamItem::Event(StreamEvent::Text(note.to_string())))
+                    let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)))
+                }
+            }
+            let _ = tx.send(StreamItem::End(Ok(())))
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+fn manual_deadline() -> subagent_spawn::DeadlineFn {
+    let b: Box<dyn Fn(Duration) -> CancelToken + Send + Sync> = Box::new(
+        fn(_d: Duration) -> CancelToken { CancelToken::new() },
+    )
+    Arc::new(b)
+}
+
+/// A parent context whose settings have architect mode on and an editor model set.
+///
+/// Built through the real loader with a global `config.toml` text, not `with_value`: both keys are
+/// `Scope::Global`, so a session override is refused by design and would have to be swallowed.
+fn parent_with_editor(cwd: &str, events: Sender<Event>) -> RunCtx {
+    let global = "architect_mode = true\neditor_model = \"cheap-editor\"\n"
+    let s = Settings::from_texts(cwd, Some(global), None, Map::new(), Map::new())
+    assert_eq(
+        s.get_str("editor_model"),
+        Some(String::from("cheap-editor")),
+        "the fixture's global config must load",
+    )
+    let mut c = pkg::agent::run::test_ctx(s, events)
+    c.cwd = cwd.to_string()
+    c
+}
+
+fn call_args(instructions: &str, files: &[&str]) -> Args {
+    let mut o = std::json::Object::new()
+    o.insert("instructions", Value::text(instructions))
+    let mut fs: Vec<Value> = Vec::new()
+    for f in files {
+        fs.push(Value::text(*f))
+    }
+    o.insert("files", Value::array(fs))
+    Args::new(Value::object(o))
+}
+
+/// The editor applies the edit and the architect gets a diff — and every request the
+/// editor makes advertises only [`EDITOR_TOOLS`].
+#[test]
+fn the_editor_applies_the_edit_and_returns_a_diff() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+    std::fs::write(format("{cwd}/f.txt"), "hello world\n").unwrap()
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()))
+    let start = scripted_editor(
+        vec![
+            ("read_text_file", "{\"path\":\"f.txt\"}"),
+            (
+                "edit_file",
+                "{\"path\":\"f.txt\",\"old_string\":\"hello\",\"new_string\":\"goodbye\"}",
+            ),
+        ],
+        "applied the rename",
+        seen.clone(),
+    )
+    let (tx, rx) = std::sync::channel::<Event>()
+    let parent = parent_with_editor(&cwd, tx)
+    let bg = Background::shared(Clock::real(), 1)
+    let parts = HostParts {
+        bg: bg.clone(),
+        start,
+        spend: None,
+        deadline: manual_deadline(),
+        recent_pairs: Some(Arc::new(Vec::new())),
+    }
+    let host = subagent_spawn::host_for(&parent, parts)
+    let ctx = ToolCtx::for_test(&cwd)
+    let out = match host.delegate_edit(
+        &call_args("rename hello to goodbye in f.txt", &["f.txt"]),
+        &ctx,
+    ) {
+        Ok(o) => o
+        Err(e) => panic(&format("delegate_edit failed: {}", e.message()))
+    }
+    // Drain what the parent saw, so a failure below names the editor's own tool result instead of
+    // only its absence.
+    let mut trace: Vec<String> = Vec::new()
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SubagentProgress { event, .. } = ev {
+            if let pkg::model::event::SubagentEvent::ToolResult { name, ok, output, .. } = event {
+                trace.push(format("{name} ok={ok}: {output}"))
+            }
+        }
+    }
+    let trail = trace.join("\n")
+    // The edit landed, and the architect can see exactly what changed.
+    assert_eq(
+        std::fs::read_to_string(format("{cwd}/f.txt")).unwrap(),
+        "goodbye world\n",
+        format("the editor's edit must be applied; tool results:\n{trail}").as_str(),
+    )
+    assert(out.contains("editor (cheap-editor) note:\napplied the rename"), out.as_str())
+    assert(out.contains("- f.txt (+1 -1)"), out.as_str())
+    assert(out.contains("-hello world"), out.as_str())
+    assert(out.contains("+goodbye world"), out.as_str())
+    // The editor's own instructions and the files it was given ride in the first request.
+    let bodies: Vec<Seen> = seen.with(fn(v) { v.clone() })
+    assert(bodies.len() >= 2, "the script needed at least two rounds")
+    assert(bodies[0].messages >= 1, "the brief is the user message")
+    // The load-bearing request-body assertion: everything the editor is offered is one of its own
+    // tools, and it never sees a shell, a network tool, or a nested spawn — in ANY round.
+    for b in &bodies {
+        assert(!b.tools.is_empty(), "each round advertises the editor's tools")
+        let mut names: Vec<String> = Vec::new()
+        for t in pkg::tools::registry::all() {
+            if b.tools.contains(format("\"name\":\"{}\"", t.name).as_str()) {
+                names.push(t.name.to_string())
+            }
+        }
+        assert(!names.is_empty(), "at least one tool must be advertised")
+        for n in &names {
+            assert(
+                EDITOR_TOOLS.contains(&n.as_str()),
+                format("{n} is not one of the editor's tools: {names:?}").as_str(),
+            )
+        }
+        for bad in ["\"bash\"", "\"web_fetch\"", "\"spawn_subagent\"", "\"delegate_edit\""] {
+            assert(
+                !b.tools.contains(bad),
+                format("{bad} must never reach the editor: {}", b.tools).as_str(),
+            )
+        }
+    }
+    // The editor's system prompt is the editor prompt, not the parent's.
+    assert(
+        bodies[0].system.contains("You are the editor in an architect/editor pair"),
+        bodies[0].system.as_str(),
+    )
+}
+
+/// A session with no editor pair refuses rather than running the architect's model
+/// as the editor.
+#[test]
+fn a_session_without_an_editor_pair_refuses() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()))
+    let start = scripted_editor(Vec::<(&'static str, &'static str)>::new(), "unused", seen.clone())
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let mut parent = pkg::agent::run::test_ctx(Settings::defaults(&cwd), tx)
+    parent.cwd = cwd.clone()
+    let parts = HostParts {
+        bg: Background::shared(Clock::real(), 1),
+        start,
+        spend: None,
+        deadline: manual_deadline(),
+        recent_pairs: Some(Arc::new(Vec::new())),
+    }
+    let host = subagent_spawn::host_for(&parent, parts)
+    let ctx = ToolCtx::for_test(&cwd)
+    let Err(e) = host.delegate_edit(&call_args("do it", &[]), &ctx) else {
+        panic("no editor pair must refuse")
+    }
+    assert(e.message().contains("architect mode is off"), e.message().as_str())
+    assert(seen.lock().is_empty(), "no request may be sent")
+}

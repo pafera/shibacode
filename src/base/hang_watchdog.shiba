@@ -1,0 +1,317 @@
+//! Base: detect a wedged main loop and leave evidence the next run can report.
+//!
+//! A process that hung cannot write a useful report about its own hang, and a force-quit leaves
+//! nothing behind. So the watching is done from a plain OS thread that shares nothing with the
+//! loop it observes — a deadlocked executor, a `block_on` inside a guard, a blocking syscall on
+//! the reactor thread, none of them stop this thread from sampling a counter and writing a small
+//! marker file, consumed and reported on the next launch.
+//!
+//! `self_recovered` is the load-bearing field: a real deadlock and a long-but-survivable stall
+//! look identical at detection time (no beats for 45 s), and only diverge later, when beats
+//! either resume or don't. The marker is written on detection and **rewritten** if beats come
+//! back. A missing `self_recovered` reads as `false` — the conservative reading, since the detect
+//! leg writes it before the resolve leg can rewrite it.
+//!
+//! This watchdog only ever *reports* — it never kills, restarts or unwinds the process, since
+//! that would turn a recoverable stall into a destroyed session.
+//!
+//! A main loop that is legitimately not ticking (the external-editor escape hatch blocks for
+//! minutes) would otherwise read as a hang; `Heartbeat::pause` suspends sampling across those
+//! windows and restores it on drop, including on error paths.
+use std::json::{Deserialize, Serialize, Value}
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize}
+use std::sync::mpsc::RecvTimeoutError
+use std::sync::{Arc, LazyLock, Receiver, Sender}
+use std::thread
+use std::time::{Duration, Instant, SystemTime}
+
+/// How long the main loop may go without a beat before it is called a hang.
+///
+/// The TUI ticks at 10 Hz and the GUI event loop is busier still, so a healthy process beats
+/// ~450 times inside this window. It is set far above any plausible legitimate stall (a large
+/// `cargo build` invoked from a tool, a multi-second provider read) because a watchdog that
+/// cries wolf is one whose marker file nobody reads.
+pub const STALL_THRESHOLD: Duration = Duration::from_secs(45)
+
+/// How often the watcher thread samples the heartbeat. Also the granularity of the reported
+/// `unresponsive_ms` and the worst-case delay before the thread notices it has been asked to stop.
+pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5)
+
+/// The marker file's name inside the data dir.
+pub const MARKER_FILE: &str = "main-thread-hang.json"
+
+/// Monotonic origin for the heartbeat counter. `Instant`, not `SystemTime`: a clock adjustment
+/// (NTP step, DST, a suspended laptop) must not read as a 45-second stall.
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now)
+
+fn now_ms() -> u64 {
+    u64::saturating_from(PROCESS_START.elapsed().as_millis())
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since_epoch().as_secs()
+}
+
+/// What the watchdog saw, written on detection and rewritten on recovery.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HangMarker {
+    /// Wall-clock seconds at detection, for the human-facing report.
+    pub detected_unix: u64
+    /// The hung process, so a marker left by a different instance is identifiable rather than
+    /// merely confusing.
+    pub pid: u32
+    /// Longest observed gap between beats, refreshed while the stall lasts so a process that is
+    /// killed mid-hang still records how long it was wedged.
+    pub unresponsive_ms: u64
+    /// Whether beats ever resumed. Absent means no, and that is the conservative reading, not a
+    /// parse failure.
+    #[json(default)]
+    pub self_recovered: bool
+}
+
+impl HangMarker {
+    /// One line for the front end to show on the next launch.
+    pub fn summary(&self) -> String {
+        let secs = self.unresponsive_ms / 1000
+        if self.self_recovered {
+            format(
+                "The previous run stalled for {secs}s (pid {}) and recovered. If this repeats, the diagnostics log for that session has the turn it happened on.",
+                self.pid,
+            )
+        } else {
+            format(
+                "The previous run stopped responding for at least {secs}s (pid {}) and never recovered — it was killed or crashed while wedged. The session file was saved up to its last completed turn.",
+                self.pid,
+            )
+        }
+    }
+}
+
+/// Where the marker lives. One per data dir, not per session: the process that hangs may not have
+/// a session yet, and only the most recent hang is useful.
+pub fn marker_path(data_dir: &str) -> String {
+    format("{data_dir}/{MARKER_FILE}")
+}
+
+/// The process's main-loop heartbeat.
+///
+/// A process has exactly one main loop, so this is a genuine singleton — a global lets
+/// `Heartbeat::pause` be taken deep inside a blocking call without threading a handle through
+/// every front end's call chain. Tests construct their own `Heartbeat` and never touch this.
+pub fn global() -> &'static Heartbeat {
+    static GLOBAL: LazyLock<Heartbeat> = LazyLock::new(Heartbeat::new)
+    &GLOBAL
+}
+
+/// Read and delete the marker left by a previous run.
+///
+/// Consuming (rather than reading) is deliberate: the report is about *the last run*, and a
+/// marker that survived its own report would be re-announced on every subsequent launch until
+/// someone deleted it by hand.
+pub fn consume_marker(path: &str) -> Option<HangMarker> {
+    let raw = std::fs::read(path).ok()
+    let _ = std::fs::remove_file(path)
+    let text = String::from_utf8(raw?).ok()?
+    std::json::from_str::<HangMarker>(text.as_str()).ok()
+}
+
+fn write_marker(path: &str, marker: &HangMarker) {
+    let json = std::json::to_string(marker)
+    let tmp = format("{path}.tmp")
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent.to_string_lossy().as_str())
+    }
+    // The one file whose entire purpose is to outlive an unclean exit, so it goes through the
+    // durable path rather than a plain write.
+    if std::fs::write(tmp.as_str(), json.as_bytes()).is_ok() {
+        let _ = pkg::base::durable::rename_durable(&tmp, path)
+    }
+}
+
+/// Shared liveness counter. Cloning is cheap and every clone refers to the same counter, so a
+/// front end can beat from more than one place if its main loop is split.
+#[derive(Clone)]
+pub struct Heartbeat {
+    last_beat_ms: Arc<AtomicU64>
+    /// Nesting depth of active `PauseGuard`s. A counter, not a flag, so overlapping pauses cannot
+    /// have the inner one un-pause the outer.
+    paused: Arc<AtomicUsize>
+}
+
+impl Heartbeat {
+    pub fn new() -> Heartbeat {
+        Heartbeat {
+            last_beat_ms: Arc::new(AtomicU64::new(now_ms())),
+            paused: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    /// Record that the main loop is alive. Called once per loop iteration; a relaxed store of one
+    /// `u64` is cheap enough to sit on a 10 Hz path.
+    pub fn beat(&self) {
+        self.last_beat_ms.store(now_ms())
+    }
+    /// Suspend hang detection until the returned guard drops.
+    ///
+    /// For windows where the main loop is *supposed* to stop ticking — the external editor blocks
+    /// until the user quits it. The guard beats on drop so the stall clock restarts from zero
+    /// rather than from whenever the last real iteration was.
+    pub fn pause(&self) -> PauseGuard {
+        self.paused.fetch_add(1)
+        PauseGuard(self.clone())
+    }
+    fn is_paused(&self) -> bool {
+        self.paused.load() > 0
+    }
+    /// Whether a `PauseGuard` is outstanding. Public so a test can assert the nesting depth
+    /// directly rather than inferring it from a marker file.
+    pub fn paused(&self) -> bool {
+        self.is_paused()
+    }
+    fn stale_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.last_beat_ms.load())
+    }
+}
+
+/// Suspends hang detection for its lifetime. See `Heartbeat::pause`.
+pub struct PauseGuard(Heartbeat)
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.0.beat()
+        let _ = self.0.paused.fetch_sub(1)
+    }
+}
+
+/// Handle to the watcher thread. Dropping it stops the watching.
+///
+/// Stop is a channel rather than a flag the loop polls: `recv_timeout` wakes the watcher the
+/// instant `Drop` runs, where a flag would leave it asleep for up to one sample interval after
+/// the process is already tearing down.
+pub struct HangWatchdog { stop: Sender<()> }
+
+impl Drop for HangWatchdog {
+    fn drop(&mut self) {
+        let _ = self.stop.send(())
+    }
+}
+
+impl HangWatchdog {
+    /// Start watching `heartbeat`, writing any marker under `data_dir`, and return the previous
+    /// run's marker if there was one.
+    ///
+    /// Reporting the previous marker from *start* rather than a separate call is deliberate:
+    /// binding the report to the act of starting the watchdog means any front end that watches
+    /// for hangs also reports them, and cannot get half of it.
+    pub fn start(heartbeat: Heartbeat, data_dir: &str) -> (HangWatchdog, Option<HangMarker>) {
+        let path = marker_path(data_dir)
+        let previous = consume_marker(&path)
+        let (tx, rx) = std::sync::channel::<()>()
+        spawn_watcher(heartbeat, path, rx, SAMPLE_INTERVAL, STALL_THRESHOLD)
+        (HangWatchdog { stop: tx }, previous)
+    }
+    /// `start` against the app data dir, watching the process's `global` heartbeat. `None` only
+    /// when the platform data dir cannot be resolved.
+    pub fn start_in_data_dir() -> Option<(HangWatchdog, Option<HangMarker>)> {
+        let dir = pkg::base::paths::data_dir()?
+        Some(HangWatchdog::start(global().clone(), &dir.to_string_lossy()))
+    }
+}
+
+/// Milliseconds of apparent staleness attributable to the *whole process* being frozen (SIGSTOP,
+/// a debugger, a suspended container) rather than the main loop stalling — a sleep that overran by
+/// more than the interval means this thread wasn't scheduled either, so that time is credited
+/// back instead of reported as a hang. Only a watcher outside the failure domain can tell "I
+/// wasn't scheduled" from "the thing I watch wasn't scheduled". Tolerance is a full extra interval
+/// so ordinary scheduler jitter never credits anything.
+pub fn suspension_credit(slept: Duration, sample: Duration) -> u64 {
+    let overslept = slept.checked_sub(sample).unwrap_or(Duration::ZERO)
+    if overslept > sample {
+        u64::saturating_from(overslept.as_millis())
+    } else {
+        0
+    }
+}
+
+/// The sampling loop, split out so tests can drive it with a short interval and threshold instead
+/// of waiting 45 seconds.
+pub fn spawn_watcher(
+    heartbeat: Heartbeat,
+    path: String,
+    stop: Receiver<()>,
+    sample: Duration,
+    threshold: Duration,
+) {
+    let threshold_ms = u64::saturating_from(threshold.as_millis())
+    let _ = thread::spawn(
+        move fn() {
+            // `Some(marker)` while an unresolved stall is outstanding.
+            let mut outstanding: Option<HangMarker> = None
+            // Milliseconds of apparent staleness attributable to the *whole process* being frozen
+            // rather than to the main loop stalling.
+            let mut suspended_ms: u64 = 0
+            loop {
+                let before_sleep = Instant::now()
+                // Sleep *on the stop channel*, not on the clock: a poll would leave the watcher
+                // asleep for a whole interval after `Drop` and cost a wakeup per sample for
+                // nothing. `Timeout` is the ordinary case — one sample elapsed with no news.
+                let stopped = match stop.recv_timeout(sample) {
+                    Ok(_) => true
+                    Err(RecvTimeoutError::Disconnected) => true
+                    Err(RecvTimeoutError::Timeout) => false
+                }
+                // If this thread's own sleep overran badly, nothing was running (see
+                // `suspension_credit`); detectable only from here, which is why this isn't a
+                // cooperative task.
+                suspended_ms = suspended_ms.saturating_add(
+                    suspension_credit(before_sleep.elapsed(), sample),
+                )
+                if stopped {
+                    // Reaching a clean shutdown proves the loop was not dead, however long it
+                    // stalled — resolve before exiting so the next run does not report a
+                    // deadlock that never was.
+                    if let Some(mut m) = outstanding.take() {
+                        m.self_recovered = true
+                        write_marker(&path, &m)
+                    }
+                    return
+                }
+                if heartbeat.is_paused() {
+                    continue
+                }
+                let raw_stale = heartbeat.stale_ms()
+                let stale = raw_stale.saturating_sub(suspended_ms)
+                // Once the loop is demonstrably healthy the credit has done its job; carrying it
+                // forever would mask a later real hang.
+                if raw_stale < threshold_ms {
+                    suspended_ms = 0
+                }
+                let wedged = stale >= threshold_ms
+                match (&mut outstanding, wedged) {
+                    (None, true) => {
+                        let m = HangMarker {
+                            detected_unix: now_unix(),
+                            pid: u32::saturating_from(std::process::id()),
+                            unresponsive_ms: stale,
+                            self_recovered: false,
+                        }
+                        write_marker(&path, &m)
+                        outstanding = Some(m)
+                    }
+                    // Still wedged: keep the recorded duration honest, so a process killed at
+                    // minute four does not report 45 s.
+                    (Some(m), true) => {
+                        m.unresponsive_ms = stale
+                        write_marker(&path, &m)
+                    }
+                    (Some(_), false) => {
+                        let mut m = outstanding.take().unwrap()
+                        m.self_recovered = true
+                        write_marker(&path, &m)
+                    }
+                    (None, false) => {}
+                }
+            }
+        },
+    )
+    // A watchdog that cannot start must not take the app down with it.
+}

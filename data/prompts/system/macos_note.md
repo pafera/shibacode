@@ -1,0 +1,1 @@
+macOS uses BSD userland: GNU-only flags differ (no `cat -A`, `sed -i` needs an arg, `readlink -f`, `date -d`).

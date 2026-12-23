@@ -1,0 +1,1171 @@
+//! Tools: `bash_job` (list / output / wait / kill) and the `bash run_in_background` start.
+//! A wait blocks on the job's done token, the turn's
+//! cancel and the next background-subagent landing: no polling.
+use std::sync::{Arc, CancelToken, LazyLock, Mutex, Select}
+use std::time::Duration
+
+use pkg::base::limits::{BASH_JOB_CPU_IDLE_MS, BASH_JOB_CPU_MIN_AGE_MS, BASH_JOB_CPU_SAMPLE_MS, BASH_JOB_MAX_WAIT_SECS, BASH_JOB_STALL_QUIET_SECS, BASH_JOB_WAIT_OUTPUT, BASH_JOB_WAIT_OUTPUT_OK, TIMEOUT_HEADROOM_SECS}
+use pkg::base::redact
+use pkg::base::text
+use pkg::exec::group_cpu::tree_cpu_cs
+use pkg::exec::spawn
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::bash_durations
+use pkg::tools::exec::gate_credit
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::subagent::jobs
+use pkg::tools::subagent::jobs::JobTable
+
+fn effective_wait_s(requested: Option<u64>, configured: Duration) -> u64 {
+    requested.unwrap_or(configured.as_secs()).min(BASH_JOB_MAX_WAIT_SECS)
+}
+
+/// Default wait when `timeout_seconds` is omitted: the configured default, or the command's typical
+/// run time plus a margin if longer, capped at the tool max.
+pub fn default_wait_s(configured: Duration, typical_ms: Option<u64>) -> u64 {
+    let base = configured.as_secs()
+    let want = match typical_ms {
+        Some(ms) => ms / 1000 + (ms / 10000).max(30)
+        None => 0
+    }
+    base.max(want).min(BASH_JOB_MAX_WAIT_SECS)
+}
+
+/// History key for a job's wait sizing: the whole normalized command, in its own namespace (no
+/// collision with foreground rows or with other `make && ...` chains).
+pub fn job_key(command: &str) -> String {
+    format("job: {}", normalized_command(command))
+}
+
+/// Median of the recorded runs of this job's command, else its earlier run in this session.
+fn typical_ms(
+    table: &JobTable,
+    id: u64,
+    cwd: &str,
+    prior: Option<(u64, Option<u32>)>,
+) -> Option<u64> {
+    let cwd = table.job_cwd(id).unwrap_or(cwd.to_string())
+    let mut h: Vec<u64> = match table.command(id) {
+        Some(c) => bash_durations::recent(&cwd, &job_key(&c))
+        None => Vec::new()
+    }
+    if h.is_empty() {
+        return prior.map(fn(p) { p.0 })
+    }
+    h.sort()
+    Some(h[h.len() / 2])
+}
+
+/// Dispatch budget: `wait`/`output` run up to their wait plus headroom; the rest use the default.
+/// Without `timeout_seconds` the ceiling stands in for the configured default (a hang backstop only).
+pub fn timeout(a: &Args) -> Option<Duration> {
+    match a.str("action") {
+        Some("wait") => {}
+        Some("output") => {}
+        _ => return None
+    }
+    let secs = a.u64("timeout_seconds").unwrap_or(BASH_JOB_MAX_WAIT_SECS).min(
+        BASH_JOB_MAX_WAIT_SECS,
+    )
+    Some(Duration::from_secs(secs.saturating_add(TIMEOUT_HEADROOM_SECS)))
+}
+
+fn other(msg: String) -> ToolError {
+    ToolError::Other(msg)
+}
+
+fn require_id(args: &Args, action: &str) -> Result<u64, ToolError> {
+    match args.u64("id") {
+        Some(id) => Ok(id)
+        None => Err(other(format("action \"{action}\" requires an `id`")))
+    }
+}
+
+/// The tool body over the session's table.
+pub fn run(args: &Args, ctx: &ToolCtx, table: &JobTable) -> Result<String, ToolError> {
+    args.validate("bash_job")?
+    let action = args.require_str("action")?
+    match action {
+        "list" => {
+            let lines = table.list()
+            if lines.is_empty() {
+                Ok("no background jobs")
+            } else {
+                Ok(lines.join("\n"))
+            }
+        }
+        "output" => {
+            let id = require_id(args, "output")?
+            let (out, status, code) = table.read_new(id).ok_or_else(
+                fn() { other(format("no background job with id {id}")) },
+            )?
+            let mut header = format("job [{id}] {status}")
+            let lost = table.take_lost(id)
+            if lost > 0 {
+                header.push_str(&lost_note(lost, table.log_line(id).as_deref()))
+            }
+            if let Some(c) = code {
+                header.push_str(&format(" (exit {c})"))
+            }
+            if let Some(n) = masked_exit_note(code, table.masked_exit(id)) {
+                header.push_str(&n)
+            }
+            header.push_str(&table.raced_note(id).unwrap_or_default())
+            if status != "running" {
+                if let Some(l) = table.log_line(id) {
+                    header.push_str(&format("\n[{l}]"))
+                }
+            }
+            if out.is_empty() {
+                if status == "running" {
+                    if let Some(note) = job_note(table, id) {
+                        let body = wait_job(table, id, ctx, None)?
+                        return Ok(format("[output: {note}, so this waited for the job]\n{body}"))
+                    }
+                }
+                let state = if status == "running" {
+                    format(
+                        "{}\n[note] polling output costs a round trip each time; `bash_job` {{\"action\": \"wait\", \"id\": {id}}} blocks until the job finishes.",
+                        running_state(table, id, &tree_cpu_cs),
+                    )
+                } else {
+                    String::new()
+                }
+                Ok(format("{header}\n(no new output since your last read){state}"))
+            } else {
+                Ok(format("{header}\n{}", fold_passes(&out)))
+            }
+        }
+        "wait" => {
+            let id = require_id(args, "wait")?
+            wait_job(table, id, ctx, args.u64("timeout_seconds"))
+        }
+        "kill" => {
+            let id = require_id(args, "kill")?
+            match table.kill(id) {
+                Ok(true) => Ok(format("killed job [{id}] and its process group"))
+                Ok(false) => Ok(format("job [{id}] had already finished"))
+                Err(e) => Err(other(e))
+            }
+        }
+        o => Err(
+            other(
+                format(
+                    "unknown action '{o}' — expected \"list\", \"output\", \"wait\", or \"kill\"",
+                ),
+            ),
+        )
+    }
+}
+
+/// Note for a foreground command that polls a running job: its redirect log, or `ps`/`pgrep` on its
+/// pid. 34 such polls, each a round trip,
+/// where one `wait` returns when the job does.
+pub fn polling_note(ctx: &ToolCtx, command: &str) -> String {
+    if !pkg::shell::api::command_is_read_only(command) {
+        return String::new()
+    }
+    let Some(table) = &ctx.jobs else {
+        return String::new()
+    }
+    let words: Vec<&str> = command.split(
+        fn(c: char) -> bool { c.is_whitespace() || c == ';' || c == '|' },
+    ).collect()
+    for id in table.running_ids() {
+        let Some(job) = table.command(id) else {
+            continue
+        }
+        let mut log = false
+        for p in pkg::shell::api::truncating_redirect_targets(&ctx.cwd, &job) {
+            let name = match p.rsplit_once('/') {
+                Some((_, n)) => n.to_string()
+                None => p.clone()
+            }
+            let suffix = format("/{name}")
+            // Canonical `/private/tmp/x` vs typed `/tmp/x`: match on the name.
+            if words.iter().any(fn(w) { *w == name.as_str() || w.ends_with(suffix.as_str()) }) {
+                log = true
+            }
+        }
+        let pid = match table.running_pid(id) {
+            Some(p) => (command.contains("ps ") || command.contains("pgrep")) &&
+                words.contains(&p.to_string().as_str())
+            None => false
+        }
+        if log || pid {
+            return format(
+                "[note] job [{id}] is still running. Polling it costs a round trip each time; `bash_job` {{\"action\": \"wait\", \"id\": {id}}} returns when it finishes, and its exit arrives as a notice anyway.\n",
+            )
+        }
+    }
+    String::new()
+}
+
+pub fn result(text: String) -> ToolResult {
+    ToolResult {
+        text,
+        attachments: Vec::new(),
+        display: None,
+    }
+}
+
+/// Collapse runs of nextest `PASS [` lines.
+pub fn fold_passes(out: &str) -> String {
+    let mut kept = String::with_capacity(out.len().min(4096))
+    let mut run = 0usize
+    for line in out.split_inclusive('\n') {
+        if line.trim_start().starts_with("PASS [") {
+            run += 1
+            continue
+        }
+        if run > 0 {
+            kept.push_str(&format("        [{run} PASS lines folded]\n"))
+            run = 0
+        }
+        kept.push_str(line)
+    }
+    if run > 0 {
+        kept.push_str(&format("        [{run} PASS lines folded]\n"))
+    }
+    kept
+}
+
+/// Block until the job exits, the deadline passes, a background subagent lands, the wait looks
+/// hung (a prior run of the same command was much faster), or the call is cancelled.
+pub fn wait_job(table: &JobTable, id: u64, ctx: &ToolCtx, timeout_seconds: Option<u64>) -> Result<
+    String,
+    ToolError,
+> {
+    wait_job_with(table, id, ctx, timeout_seconds, &tree_cpu_cs)
+}
+
+/// [`wait_job`] over an injected tree-CPU reader (centiseconds per pid), so a test drives the idle cut
+/// on a manual clock with no `ps` and no sleep.
+pub fn wait_job_with(
+    table: &JobTable,
+    id: u64,
+    ctx: &ToolCtx,
+    timeout_seconds: Option<u64>,
+    read_cpu: &dyn Fn(u32) -> Option<u64>,
+) -> Result<String, ToolError> {
+    let prior = table.prior_run(id, same_command)
+    let wait_s = match timeout_seconds {
+        Some(_) => effective_wait_s(timeout_seconds, ctx.settings.tool_timeout)
+        None => default_wait_s(ctx.settings.tool_timeout, typical_ms(table, id, &ctx.cwd, prior))
+    }
+    let start = table.now_ms()
+    let deadline = start.saturating_add(wait_s.saturating_mul(1000))
+    let mut acc = String::new()
+    let mut dropped = 0usize
+    let landed = table.landed_token()
+    let note = job_note(table, id)
+    let mut last_output = start
+    let mut cpu = CpuWatch::new()
+    let done = table.done_token(id).ok_or_else(
+        fn() { other(format("no background job with id {id}")) },
+    )?
+    loop {
+        let (chunk, status, code) = table.read_new(id).ok_or_else(
+            fn() { other(format("no background job with id {id}")) },
+        )?
+        if !chunk.is_empty() {
+            last_output = table.now_ms()
+            stream_chunk(ctx, &chunk)
+        }
+        dropped += table.take_lost(id)
+        let log = table.log_line(id)
+        dropped += trim_tail(&mut acc, &chunk, BASH_JOB_WAIT_OUTPUT)
+        if status != "running" {
+            let mut exit = match code {
+                Some(c) => format(" (exit {c})")
+                None => String::new()
+            }
+            if let Some(n) = masked_exit_note(code, table.masked_exit(id)) {
+                exit.push_str(&n)
+            }
+            exit.push_str(&table.raced_note(id).unwrap_or_default())
+            if code == Some(0) {
+                dropped += trim_tail(&mut acc, "", BASH_JOB_WAIT_OUTPUT_OK)
+            }
+            if acc.is_empty() {
+                let cap = if code == Some(0) {
+                    BASH_JOB_WAIT_OUTPUT_OK
+                } else {
+                    BASH_JOB_WAIT_OUTPUT
+                }
+                if let Some((path, tail)) = redirected_log_tail(table, id, &ctx.cwd, cap) {
+                    acc = format("[stdout was redirected — tail of {path}]\n{tail}")
+                }
+            }
+            return Ok(wait_body_at(log.as_deref(), id, status, &exit, &acc, dropped, None, ""))
+        }
+        if landed.is_cancelled() {
+            let age = table.age_ms(id).unwrap_or(0) / 1000
+            let cpu_line = running_state(table, id, read_cpu)
+            let mut body = wait_body_at(
+                log.as_deref(),
+                id,
+                "running",
+                "",
+                &acc,
+                dropped,
+                Some(age),
+                &cpu_line,
+            )
+            if acc.is_empty() {
+                push_note(&mut body, note.as_deref())
+            }
+            body.insert_str(
+                0,
+                "[wait cut short: a background subagent finished — its result follows this round]\n",
+            )
+            return Ok(body)
+        }
+        let age = table.age_ms(id).unwrap_or(0)
+        let quiet = table.quiet_ms(id).unwrap_or(0)
+        if let Some(cut) = stall_note(prior, age, quiet) {
+            let cpu_line = running_state(table, id, read_cpu)
+            let mut body = wait_body_at(
+                log.as_deref(),
+                id,
+                "running",
+                "",
+                &acc,
+                dropped,
+                Some(age / 1000),
+                &cpu_line,
+            )
+            body.insert_str(0, &cut)
+            return Ok(body)
+        }
+        let mut now = table.now_ms()
+        if cpu.due(now) {
+            let pid = table.running_pid(id)
+            let t = match pid {
+                Some(p) => read_cpu(p)
+                None => None
+            }
+            cpu.record(now, t)
+            now = table.now_ms()
+            let sleeping = table.command(id).map(fn(c) { is_sleep_only(&c) }).unwrap_or(false)
+            if let Some(cut) = cpu_idle_note(
+                id,
+                pid,
+                age,
+                now.saturating_sub(last_output),
+                cpu.idle_for(now),
+            ).filter(fn(_) { !sleeping }) {
+                let cut = repeat_idle_cut(id, &cut)
+                let cpu_line = running_state(table, id, read_cpu)
+                let mut body = wait_body_at(
+                    log.as_deref(),
+                    id,
+                    "running",
+                    "",
+                    &acc,
+                    dropped,
+                    Some(age / 1000),
+                    &cpu_line,
+                )
+                body.insert_str(0, &cut)
+                return Ok(body)
+            }
+        }
+        if now >= deadline {
+            let cpu_line = running_state(table, id, read_cpu)
+            let mut body = wait_body_at(
+                log.as_deref(),
+                id,
+                "running",
+                "",
+                &acc,
+                dropped,
+                Some(age / 1000),
+                &cpu_line,
+            )
+            if acc.is_empty() {
+                push_note(&mut body, note.as_deref())
+            }
+            return Ok(body)
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled)
+        }
+        // Sleep until something can change the answer: exit, landing, cancel, deadline, or the stall check.
+        let mut until = deadline
+        if let Some(at) = stall_check_at(prior, now, age, quiet) {
+            until = until.min(at)
+        }
+        until = until.min(cpu.next_at(now))
+        let mut sel = Select::new()
+        let _ = sel.recv(&done)
+        let _ = sel.recv(&landed)
+        let _ = sel.recv(&ctx.cancel)
+        let _ = sel.wait_timeout(Duration::from_millis(until.saturating_sub(now).max(1)))
+    }
+}
+
+/// Stream a chunk live as `ToolProgress{name:"bash_job"}`, as foreground `bash` does (redacted).
+fn stream_chunk(ctx: &ToolCtx, chunk: &str) {
+    let Some(tx) = &ctx.events else {
+        return
+    }
+    let id = if ctx.tool_call_id.is_empty() {
+        None
+    } else {
+        Some(ctx.tool_call_id.clone())
+    }
+    for line in chunk.lines() {
+        let _ = tx.try_send(
+            Event::ToolProgress {
+                id: id.clone(),
+                name: "bash_job".to_string(),
+                line: redact::redact_secrets(line),
+                is_stderr: false,
+            },
+        )
+    }
+}
+
+/// Two commands are the same job once output filters and harmless redirects are stripped (`... |
+/// tail -8` vs `... | tail -12`).
+pub fn same_command(a: &str, b: &str) -> bool {
+    normalized_command(a) == normalized_command(b)
+}
+
+const OUTPUT_FILTERS: [&str; 6] = ["tail", "head", "grep", "sort", "wc", "cat"]
+
+fn normalized_command(command: &str) -> String {
+    let plain = pkg::shell::api::without_harmless_redirects(command)
+    let mut stages = pkg::shell::api::extract_commands(&plain)
+    while stages.len() > 1 {
+        let filter = match stages.last() {
+            Some(s) => match s.first() {
+                Some(p) => OUTPUT_FILTERS.contains(&p.as_str())
+                None => false
+            }
+            None => false
+        }
+        if !filter {
+            break
+        }
+        let _ = stages.pop()
+    }
+    if stages.is_empty() {
+        return plain.trim().to_string()
+    }
+    stages.iter().map(fn(s) { s.join(" ") }).collect::<Vec<String>>().join(" | ")
+}
+
+/// Idle cuts already returned, per job.
+static IDLE_CUTS: LazyLock<Mutex<Vec<(u64, u32)>>> = LazyLock::new(fn() { Mutex::new(Vec::new()) })
+
+/// A second idle cut on one job says so: one session read the first as "slow link" and waited
+/// out another 2.5 min of a hung suite.
+pub fn repeat_idle_cut(id: u64, cut: &str) -> String {
+    let n = IDLE_CUTS.with_mut(
+        fn(v) -> u32 {
+            for i in 0..v.len() {
+                if v[i].0 == id {
+                    v[i].1 += 1
+                    return v[i].1
+                }
+            }
+            v.push((id, 1))
+            1
+        },
+    )
+    if n < 2 {
+        return cut.to_string()
+    }
+    format(
+        "{cut}[idle cut #{n} for job {id}: CPU stayed flat across waits — it is hung, not slow. Kill it and find the stuck step; do not wait again.]\n",
+    )
+}
+
+/// Cut note when a job is old, silent and CPU-flat; no prior run needed (all ms).
+pub fn cpu_idle_note(
+    id: u64,
+    pid: Option<u32>,
+    age: u64,
+    quiet: u64,
+    cpu_idle: Option<u64>,
+) -> Option<String> {
+    let idle = cpu_idle?
+    if age < BASH_JOB_CPU_MIN_AGE_MS || quiet < BASH_JOB_CPU_IDLE_MS ||
+        idle < BASH_JOB_CPU_IDLE_MS {
+        return None
+    }
+    let secs = quiet.min(idle) / 1000
+    let p = match pid {
+        Some(p) => format(" (pid {p}; `ps -o pid,etime,stat,command -g {p}` shows what is stuck)")
+        None => String::new()
+    }
+    Some(
+        format(
+            "[wait cut short: job {id} has used almost no CPU and printed nothing for {secs}s — likely hung{p}. Inspect or kill it.]\n",
+        ),
+    )
+}
+
+/// A command that only sleeps (`sleep N; echo done`): idle CPU is expected, not a hang.
+pub fn is_sleep_only(command: &str) -> bool {
+    let cmds = pkg::shell::api::extract_commands(command)
+    cmds.iter().any(fn(c) { c.first().map(fn(p) { p.as_str() == "sleep" }).unwrap_or(false) }) &&
+        cmds.iter().all(
+            fn(c) {
+                c.first().map(
+                    fn(p) { ["sleep", "echo", "printf"].contains(&p.as_str()) },
+                ).unwrap_or(false)
+            },
+        )
+}
+
+/// Samples of a process tree's CPU time (centiseconds) on the table's ms clock.
+pub struct CpuWatch {
+    last_at: Option<u64>
+    cs: Option<u64>
+    flat_since: Option<u64>
+}
+
+impl CpuWatch {
+    pub fn new() -> CpuWatch {
+        CpuWatch { last_at: None, cs: None, flat_since: None }
+    }
+    pub fn due(&self, now: u64) -> bool {
+        match self.last_at {
+            Some(t) => now.saturating_sub(t) >= BASH_JOB_CPU_SAMPLE_MS
+            None => true
+        }
+    }
+    /// The ms at which the next sample is due.
+    pub fn next_at(&self, now: u64) -> u64 {
+        match self.last_at {
+            Some(t) => t.saturating_add(BASH_JOB_CPU_SAMPLE_MS).max(now)
+            None => now
+        }
+    }
+    pub fn record(&mut self, now: u64, cs: Option<u64>) {
+        let gap = match self.last_at {
+            Some(t) => Some(now.saturating_sub(t))
+            None => None
+        }
+        self.last_at = Some(now)
+        match (cs, self.cs) {
+            (Some(n), Some(o)) => {
+                if !gap.map(fn(g) { near_flat(n.saturating_sub(o), g) }).unwrap_or(false) {
+                    self.flat_since = Some(now)
+                }
+            }
+            (Some(_), None) => self.flat_since = Some(now)
+            (None, _) => self.flat_since = None
+        }
+        self.cs = cs
+        if self.flat_since.is_none() && cs.is_some() {
+            self.flat_since = Some(now)
+        }
+    }
+    pub fn idle_for(&self, now: u64) -> Option<u64> {
+        match self.flat_since {
+            Some(t) => Some(now.saturating_sub(t))
+            None => None
+        }
+    }
+}
+
+/// Under 2% of a core counts as flat: a poll loop that never settles (10 s CPU
+/// over a 904 s wait) is as hung as a blocked read.
+pub fn near_flat(delta_cs: u64, gap_ms: u64) -> bool {
+    delta_cs * 50 <= gap_ms / 10
+}
+
+/// Last CPU sample per running job (by pid), for the trend on the next empty poll.
+static CPU_SEEN: LazyLock<Mutex<Vec<(u32, u64)>>> = LazyLock::new(new_cpu_seen)
+
+fn new_cpu_seen() -> Mutex<Vec<(u32, u64)>> {
+    Mutex::new(Vec::new())
+}
+
+/// One line for an empty `output` poll: age, tree CPU, trend since the last poll.
+/// Empty when the job has no live pid or the tree is gone.
+pub fn running_state(table: &JobTable, id: u64, read_cpu: &dyn Fn(u32) -> Option<u64>) -> String {
+    let (Some(pid), Some(age)) = (table.running_pid(id), table.age_ms(id)) else {
+        return String::new()
+    }
+    let Some(b) = read_cpu(pid) else {
+        return String::new()
+    }
+    let prev: Option<u64> = CPU_SEEN.with_mut(
+        fn(v) {
+            let mut old: Option<u64> = None
+            for i in 0..v.len() {
+                if v[i].0 == pid {
+                    old = Some(v[i].1)
+                    v[i].1 = b
+                }
+            }
+            if old.is_none() {
+                v.push((pid, b))
+            }
+            old
+        },
+    )
+    let trend = match prev {
+        Some(a) => if b > a {
+            ", advancing"
+        } else {
+            ", unchanged since the last poll"
+        }
+        None => ""
+    }
+    format(
+        "\nrunning {}s, process group CPU {}:{:02}.{:02}{trend}",
+        age / 1000,
+        b / 6000,
+        b % 6000 / 100,
+        b % 100,
+    )
+}
+
+fn stall_limit_ms(took_ms: u64) -> u64 {
+    took_ms.saturating_mul(4).max(took_ms.saturating_add(120_000))
+}
+
+/// The earliest mono ms at which `stall_note` could fire, given no new output.
+fn stall_check_at(
+    prior: Option<(u64, Option<u32>)>,
+    now: u64,
+    age: u64,
+    quiet: u64,
+) -> Option<u64> {
+    let (took, _) = prior?
+    let by_age = stall_limit_ms(took).saturating_sub(age)
+    let by_quiet = (BASH_JOB_STALL_QUIET_SECS * 1000).saturating_sub(quiet)
+    Some(now.saturating_add(by_age.max(by_quiet)))
+}
+
+/// The stall note for a quiet job (ms inputs; text in whole seconds).
+pub fn stall_note(prior: Option<(u64, Option<u32>)>, age_ms: u64, quiet_ms: u64) -> Option<String> {
+    let (took, pid) = prior?
+    if age_ms < stall_limit_ms(took) || quiet_ms < BASH_JOB_STALL_QUIET_SECS * 1000 {
+        return None
+    }
+    let pid = match pid {
+        Some(p) => format(" (pid {p}; `ps -o pid,etime,command -g {p}` shows what is stuck)")
+        None => String::new()
+    }
+    Some(
+        format(
+            "[wait cut short: this exact command finished in {}s earlier this session; this run is {}s old with no output for {}s — likely hung{pid}. Inspect or kill it.]\n",
+            took / 1000,
+            age_ms / 1000,
+            quiet_ms / 1000,
+        ),
+    )
+}
+
+fn push_note(s: &mut String, note: Option<&str>) {
+    if let Some(n) = note {
+        s.push('\n')
+        s.push_str(n)
+    }
+}
+
+fn job_note(table: &JobTable, id: u64) -> Option<String> {
+    let c = table.command(id)?
+    buffered_tail_note(&c)
+}
+
+/// Append `chunk`, keep the last `cap` bytes; bytes dropped.
+pub fn trim_tail(acc: &mut String, chunk: &str, cap: usize) -> usize {
+    acc.push_str(chunk)
+    if acc.len() <= cap {
+        return 0
+    }
+    let cut = acc.len() - text::tail(acc, cap).len()
+    let _ = acc.drain(..cut)
+    cut
+}
+
+pub fn wait_body(
+    id: u64,
+    status: &str,
+    exit: &str,
+    out: &str,
+    dropped: usize,
+    gave_up_after: Option<u64>,
+    // `running_state` line: slow vs hung.
+    cpu: &str,
+) -> String {
+    wait_body_at(None, id, status, exit, out, dropped, gave_up_after, cpu)
+}
+
+/// Output that fell out of the job's memory before it was read.
+fn lost_note(lost: usize, log: Option<&str>) -> String {
+    match log {
+        Some(l) => format("\n[{lost} bytes of earlier output are NOT shown; {l}]")
+        None => format("\n[{lost} bytes of earlier output were dropped and are not shown]")
+    }
+}
+
+/// [`wait_body`] naming `log`, the file holding the job's whole output, when the summary is cut.
+pub fn wait_body_at(
+    log: Option<&str>,
+    id: u64,
+    status: &str,
+    exit: &str,
+    out: &str,
+    dropped: usize,
+    gave_up_after: Option<u64>,
+    cpu: &str,
+) -> String {
+    let mut s = format("job [{id}] {status}{exit}")
+    if let Some(secs) = gave_up_after {
+        s.push_str(
+            &format(
+                "\nstill running {secs}s after it started — this is not an error and the job was NOT stopped; call wait again (raise `timeout_seconds`) or kill it. Any output so far is below.",
+            ),
+        )
+        s.push_str(cpu)
+    }
+    if dropped > 0 {
+        match log {
+            Some(l) => s.push_str(
+                &format(
+                    "\n[{dropped} earlier bytes are NOT shown: the text below is only the TAIL of the output, so a search of it proves nothing about the rest; {l}]",
+                ),
+            )
+            None => s.push_str(
+                &format(
+                    "\n[{dropped} earlier bytes dropped — the text below is only the TAIL of the output; no complete log file is available (no session, or writing it failed)]",
+                ),
+            )
+        }
+    }
+    if out.is_empty() {
+        s.push_str("\n(no output)")
+    } else {
+        s.push('\n')
+        s.push_str(out)
+    }
+    s
+}
+
+pub fn masked_exit_note(code: Option<i32>, stage: Option<String>) -> Option<String> {
+    let stage = stage?
+    if code != Some(0) {
+        return None
+    }
+    if stage == "echo" || stage == "printf" {
+        return Some(
+            format(
+                " — that 0 is the trailing `{stage}`'s, not the command's: its real status is the `$?` it printed",
+            ),
+        )
+    }
+    Some(
+        format(
+            " — that 0 is `{stage}`'s, not the command's: a failed earlier stage still reports 0 through a pipe",
+        ),
+    )
+}
+
+// ---- command shape ------------------------------------------------------------------------------------
+const BUFFER_TO_EOF: [&str; 3] = ["tail", "sort", "wc"]
+
+const MASKS_EXIT: [&str; 15] = [
+    "tail", "head", "sort", "wc", "tee", "grep", "cat", "cut", "uniq", "tr", "sed", "awk", "jq",
+    "column", "nl",
+]
+
+fn is_assignment(t: &str) -> bool {
+    match t.split_once('=') {
+        Some((k, _)) => !k.is_empty() &&
+            k.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '_' })
+        None => false
+    }
+}
+
+/// The last stage's program (basename) and its arguments, when there are at least two commands.
+fn last_stage(command: &str) -> Option<(String, Vec<String>)> {
+    let stages = pkg::shell::api::extract_commands(command)
+    if stages.len() < 2 {
+        return None
+    }
+    let argv = stages.last()?
+    let n = argv.iter().take_while(fn(t) { is_assignment(t.as_str()) }).count()
+    let prog = argv.get(n)?
+    let name = match prog.rsplit_once('/') {
+        Some((_, b)) => b.to_string()
+        None => prog.clone()
+    }
+    Some((name, argv[n + 1..].to_vec()))
+}
+
+/// Launch-notice prefix for a buffering last stage.
+pub fn launch_buffer_note(command: &str) -> String {
+    match buffered_tail_note(command) {
+        Some(n) => format("{n}, so `output` polls are useless: call `wait`. ")
+        None => String::new()
+    }
+}
+
+pub fn buffered_tail_note(command: &str) -> Option<String> {
+    let (prog, args) = last_stage(command)?
+    if prog == "grep" && !args.iter().any(fn(a) { a == "--line-buffered" }) {
+        return Some(
+            "output will not appear until the command exits: its last stage `grep` block-buffers into a pipe",
+        )
+    }
+    if !BUFFER_TO_EOF.contains(&prog.as_str()) {
+        return None
+    }
+    let follows = args.iter().any(
+        fn(a) {
+            a.starts_with("--follow") ||
+                (a.starts_with("-") && !a.starts_with("--") && (a.contains('f') || a.contains('F')))
+        },
+    )
+    if prog == "tail" && follows {
+        return None
+    }
+    Some(
+        format(
+            "output will not appear until the command exits: its last stage `{prog}` buffers to EOF",
+        ),
+    )
+}
+
+pub fn masking_stage(command: &str) -> Option<String> {
+    let (prog, args) = last_stage(command)?
+    let echoes_status = (prog == "echo" || prog == "printf") &&
+        args.iter().any(fn(a) { a.contains("$?") })
+    if echoes_status || MASKS_EXIT.contains(&prog.as_str()) {
+        Some(prog)
+    } else {
+        None
+    }
+}
+
+fn all_digits(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(fn(b) { b.is_ascii_digit() })
+}
+
+/// `cmd | tail [-n N]` -> `cmd` (the job streams anyway; the exit status stays the command's).
+pub fn drop_trailing_tail(command: &str) -> Option<String> {
+    let mut quote: Option<char> = None
+    let mut depth = 0i32
+    let mut esc = false
+    let mut cut: Option<usize> = None
+    let b = command.as_bytes()
+    for (i, c) in command.char_indices() {
+        if esc {
+            esc = false
+            continue
+        }
+        if c == '\\' && quote != Some('\'') {
+            esc = true
+            continue
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None
+            }
+            continue
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c)
+        } else if c == '(' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == '}' {
+            depth -= 1
+        } else if c == '|' && depth == 0 {
+            let next_ok = i + 1 >= b.len() || (b[i + 1] != b'|' && b[i + 1] != b'&')
+            let prev_ok = i == 0 || b[i - 1] != b'|'
+            if next_ok && prev_ok {
+                cut = Some(i)
+            }
+        }
+    }
+    let at = cut?
+    let head = command[..at].trim_end()
+    let rest = command[at + 1..].trim()
+    if head.is_empty() || rest.chars().any(fn(c) { ";&|<>(){}`$\\\n'\"".contains(c) }) {
+        return None
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect()
+    if words.is_empty() || words[0] != "tail" {
+        return None
+    }
+    let args = &words[1..]
+    let ok = if args.is_empty() {
+        true
+    } else if args.len() == 1 {
+        let a = args[0]
+        if let Some(n) = a.strip_prefix("-n") {
+            all_digits(n)
+        } else if let Some(n) = a.strip_prefix("--lines=") {
+            all_digits(n)
+        } else if let Some(n) = a.strip_prefix("-") {
+            all_digits(n)
+        } else {
+            false
+        }
+    } else if args.len() == 2 {
+        (args[0] == "-n" || args[0] == "--lines") && all_digits(args[1])
+    } else {
+        false
+    }
+    if ok {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+/// The tail of a log the job's stdout was redirected into, written since the job started.
+fn redirected_log_tail(table: &JobTable, id: u64, cwd: &str, cap: usize) -> Option<(
+    String,
+    String,
+)> {
+    let command = table.command(id)?
+    let age_ms = table.age_ms(id)?
+    let now_ms = pkg::base::clock::Clock::real().now_unix_ms()
+    let started_s = now_ms.saturating_sub(age_ms.saturating_add(2000)) / 1000
+    let targets = pkg::shell::api::truncating_redirect_targets(cwd, &command)
+    for p in targets.iter().rev() {
+        if pkg::base::sensitive_paths::sensitive_file(p) {
+            continue
+        }
+        let Ok(meta) = std::fs::metadata(p.as_str()) else {
+            continue
+        }
+        if !meta.is_file() || meta.mtime() < i64::saturating_from(started_s) {
+            continue
+        }
+        let Ok(bytes) = std::fs::read(p.as_str()) else {
+            continue
+        }
+        let from = bytes.len().saturating_sub(cap)
+        let s = String::from_utf8_lossy(&bytes[from..])
+        let tail = text::tail(&s, cap).to_string()
+        if tail.trim().is_empty() {
+            return None
+        }
+        return Some((p.clone(), tail))
+    }
+    None
+}
+
+// ---- bash run_in_background ------------------------------------------------------------------------------
+/// Starts a background `bash` job with the gate credit (the finish notice has no
+/// write probe `note_write_probe`). `command` is the rewritten one.
+pub fn spawn_background(command: &str, ctx: &ToolCtx, table: &Arc<JobTable>) -> Result<
+    String,
+    ToolError,
+> {
+    let stripped = drop_trailing_tail(command)
+    let command = match &stripped {
+        Some(s) => s.as_str()
+        None => command
+    }
+    // A backgrounded declared gate earns the pass a foreground one does, under `pipefail` when piped;
+    // a `;`-chained one credits each checking segment off its own status file.
+    let bg_gates = gate_credit::plan_background(ctx, command)
+    let bg_gated = bg_gates.is_some()
+    let segs = if bg_gated {
+        None
+    } else {
+        gate_credit::plan_segments(ctx, command)
+    }
+    let script = match (&bg_gates, &segs) {
+        (Some(b), _) => b.script.clone()
+        (None, Some(s)) => s.script.clone()
+        (None, None) => command.to_string()
+    }
+    // Concurrent gates failed a wall-clock budget; queue.
+    let ahead: Vec<(u64, u32)> = if bg_gated {
+        table.running_gate_pids()
+    } else {
+        Vec::new()
+    }
+    let script = if ahead.is_empty() {
+        script
+    } else {
+        let pids: Vec<String> = ahead.iter().map(fn(a) { a.1.to_string() }).collect()
+        format(
+            "for p in {}; do while kill -0 $p 2>/dev/null; do sleep 2; done; done\n{script}",
+            pids.join(" "),
+        )
+    }
+    // Confined like a foreground command: a background job outlives the call, so skipping confinement
+    // here would be a loophole in the mode.
+    let shell = pkg::tools::exec::bash_notes::shell_for(command)
+    let args: Vec<String> = vec!["-c".to_string(), script]
+    let policy = pkg::tools::exec::bash::spawn_policy(ctx)
+    let mut cmd = pkg::tools::exec::bash::command_at(&shell, &args, policy.as_ref(), &ctx.cwd)
+    spawn::scrub_env(&mut cmd)
+    cmd.current_dir(ctx.cwd.as_str())
+    // A test-shaped command needs its own data dir for the reason the foreground path gives it one; the
+    // child reads it for its whole lifetime, which outlives this call, so the directory is kept.
+    if pkg::tools::exec::bash_words::looks_like_a_test_run(command) {
+        if let Ok(dir) = pkg::exec::env::isolate_data_dir(&mut cmd, "shibacode-test-data-") {
+            let _ = dir.keep()
+        }
+    }
+    // Sampled before the spawn: a write while the job runs voids the credit. Segmented: each segment
+    // credits itself, never the job's masked exit.
+    // `cd <cwd> && suite` verifies too.
+    // A leading `cd` into the project runs the suite there: judged, and credited, there.
+    let (site, at_site) = pkg::tools::exec::unsuited_commit::suite_site(&ctx.cwd, command)
+    let verifies = segs.is_none() && pkg::tools::exec::bash_words::chain_verifies(&ctx.cwd, command)
+    // The suite is the project's test command (not a gate script, which runs more than tests).
+    let suite_verifies = segs.is_none() &&
+        pkg::tools::exec::bash_words::chain_verifies(&site, &at_site)
+    // A gate script is a whole suite but not a verification.
+    let links = pkg::tools::exec::gate_status::and_segments(&at_site)
+    let suite = segs.is_none() &&
+        pkg::tools::exec::bash_words::inert_links(&site, &links[..links.len().saturating_sub(1)]) &&
+        pkg::tools::exec::unsuited_commit::background_whole_suite(&site, &at_site)
+    let suite_tree = if suite {
+        pkg::git::tree_id::working_tree_id(&site)
+    } else {
+        None
+    }
+    let credit: Option<(jobs::CreditHandle, u64)> = if verifies || suite || bg_gated ||
+        segs.is_some() {
+        match &ctx.check_gate {
+            Some(g) => {
+                let at = g.writes_total()
+                let c = gate_credit::BashCredit {
+                    gate: g.clone(),
+                    verifies,
+                    suite,
+                    suite_verifies,
+                    suite_start: if suite_verifies && suite {
+                        Some(pkg::tools::suite::head_baseline::suite_start(&site))
+                    } else {
+                        None
+                    },
+                    suite_dir: site.clone(),
+                    suite_tree,
+                    gates: bg_gates,
+                    segs,
+                }
+                let h: jobs::CreditHandle = Arc::new(Box::new(c))
+                Some((h, at))
+            }
+            None => None
+        }
+    } else {
+        None
+    }
+    let race = match (&credit, &ctx.check_gate) {
+        // Only writes in the tree the job ran in race it.
+        (Some(c), Some(g)) => {
+            let ran_in = pkg::shell::api::cd_escape_dir(&ctx.cwd, command).unwrap_or(
+                ctx.cwd.clone(),
+            )
+            Some((c.1, gate_credit::gate_probe(g, c.1, &ran_in)))
+        }
+        _ => None
+    }
+    // Files the job writes are this session's (a backgrounded reviewer's record was
+    // refused as another session's at `git add -A`). `files_changed` always
+    // exists, so `snapshot_tree` returns `Ok(None)` outside a repo.
+    //
+    // Sampled BEFORE the spawn: `snapshot_tree` shells out to `git`, and running it
+    // after the spawn widens the window between a job starting and the round's drain of its finish
+    // notice. A job that finishes inside that window is announced in the round that started it, so
+    // the notice lands one node too early (`backgrounded_processes_stop_with_their_worktree…`).
+    let snap_root = {
+        let p = pkg::tools::exec::script_writes::leading_cd(command, &ctx.cwd)
+        if std::fs::metadata(p.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+            p
+        } else {
+            ctx.cwd.clone()
+        }
+    }
+    let attribution = if pkg::shell::api::command_is_read_only(command) {
+        None
+    } else {
+        pkg::git::snapshot::snapshot_tree(&snap_root).ok().flatten()
+    }
+    let id = jobs::spawn_detached_logged(
+        table,
+        cmd,
+        command,
+        &ctx.cwd,
+        credit,
+        ctx.session_path.clone(),
+    ).map_err(other)?
+    if let Some(snap) = attribution {
+        let writes = ctx.files_changed.clone()
+        let root = snap_root.clone()
+        table.note_exit_hook(
+            id,
+            Box::new(
+                move fn() {
+                    let Ok(changes) = pkg::git::snapshot::changes_since(&root, &snap) else {
+                        return
+                    }
+                    writes.with_mut(
+                        fn(w) {
+                            for c in changes.iter() {
+                                let abs = format("{}/{}", root.trim_end_matches('/'), c.path)
+                                let canon = pkg::base::path_access::canonicalize_for_access(
+                                    &abs,
+                                ).unwrap_or(abs)
+                                if !w.contains(&canon) {
+                                    w.push(canon)
+                                }
+                            }
+                        },
+                    )
+                },
+            ),
+        )
+    }
+    if !bg_gated {
+        if let Some(stage) = masking_stage(command) {
+            table.note_masked_exit(id, &stage)
+        }
+    }
+    if let Some((at, probe)) = race {
+        table.note_write_probe(id, at, probe)
+    }
+    if bg_gated {
+        table.note_gate(id)
+    }
+    let mut out = format(
+        "started background job [{id}]: {command}\n{}{}",
+        launch_buffer_note(command),
+        jobs::collect_instructions(id),
+    )
+    if !ahead.is_empty() {
+        let ids: Vec<String> = ahead.iter().map(fn(a) { format("[{}]", a.0) }).collect()
+        out.push_str(
+            &format(
+                "\nqueued: it starts when gate job(s) {} exit — concurrent gates share the CPU and fail timing budgets",
+                ids.join(" "),
+            ),
+        )
+    }
+    if let Some(n) = buffered_tail_note(command) {
+        out.push('\n')
+        out.push_str(&n)
+    }
+    let gn = gate_credit::gate_note(ctx, command)
+    if !gn.is_empty() {
+        out.push('\n')
+        out.push_str(gn.trim_end())
+    }
+    if stripped.is_some() {
+        out.push_str(
+            "\nthe trailing `| tail` was dropped: output streams as the job runs, `wait` returns its tail, and the exit status is the command's own",
+        )
+    }
+    Ok(out)
+}

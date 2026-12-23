@@ -1,0 +1,631 @@
+//! The stateful approver: session/directory/subdirectory grants, mode cells,
+//! the prompt exchange. Every decision is `decide::decide` over `Live` facts; this file only holds state.
+use std::collections::Set
+use std::json::Value
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64}
+use std::sync::{Arc, CancelToken, Mutex, Select}
+
+use pkg::config::project::{list_of, Store, APPROVED_FILES, APPROVED_SUBDIRECTORIES, BASH_ALLOW, BASH_DENY, FILE_ALLOW, FILE_DENY}
+use pkg::config::settings::BashApproval
+use pkg::model::command::ApprovalDecision
+use pkg::model::event::ToolApprovalRequest
+use pkg::model::wire::ApprovalMeta
+use pkg::tools::approval::decide
+use pkg::tools::approval::decide::{Answer, AutoClass, Effects, Facts, Mode, Persist, RuleView, Verdict}
+use pkg::tools::approval::guards
+use pkg::tools::approval::hunks::{resolve_mask, HunkSelection, Resolved}
+use pkg::tools::approval::preview
+use pkg::tools::approval::rules::RuleSet
+use pkg::tools::approval::shell_facts::ShellFacts
+
+/// What the approval gate decided for one tool call.
+pub enum ApprovalOutcome {
+    Approved
+    /// Approved with the user's amended arguments JSON (only the offered field can differ).
+    ApprovedEdited(String)
+    /// Approved for the accepted hunks only.
+    ApprovedHunks(Arc<HunkSelection>)
+    Denied
+}
+
+impl ApprovalOutcome {
+    pub fn approved(&self) -> bool {
+        match self {
+            ApprovalOutcome::Denied => false
+            _ => true
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ApprovalError {
+    /// The prompt itself failed (no way to ask / no answer will come).
+    Failed(String)
+    /// The turn was cancelled while the prompt was open.
+    Cancelled
+}
+
+impl ApprovalError {
+    pub fn message(&self) -> String {
+        match self {
+            ApprovalError::Failed(m) => m.clone()
+            ApprovalError::Cancelled => "cancelled".to_string()
+        }
+    }
+}
+
+/// The human's side of one prompt.
+pub enum Asked {
+    Decision(ApprovalDecision)
+    /// The channel that carries answers closed.
+    Closed
+    /// The front end is gone.
+    Disconnected
+    Cancelled
+}
+
+/// How a request reaches the human and the answer comes back (the agent layer wires this to events
+/// and the turn inbox; tests script it).
+pub trait Prompter {
+    /// Announce `req` and block until its answer (by `req.id`) arrives.
+    fn ask(&mut self, req: &ToolApprovalRequest) -> Asked
+    /// A `System` notice for the transcript.
+    fn notice(&mut self, text: &str)
+    /// The asking turn's token: a wait for the modal behind another prompt ends when it fires.
+    fn cancel(&self) -> Option<CancelToken> {
+        None
+    }
+}
+
+/// The bash tokenizer's view of a command (`ShellFacts` implements it).
+pub trait BashFacts {
+    fn rule_view(&self, command: &str) -> RuleView
+    /// `bash_auto_approvable`'s classifier legs for `command` run in `cwd`.
+    fn auto_class(&self, cwd: &str, command: &str, session_writes: &Vec<String>) -> AutoClass
+}
+
+/// The sandbox egress answer: unasked, granted, refused.
+const UNASKED: u32 = 0
+
+const GRANTED: u32 = 1
+
+const REFUSED: u32 = 2
+
+/// State shared by a session's approver and its subagents' children.
+pub struct Shared {
+    session: Mutex<Set<String>>
+    subdirs: Mutex<Vec<String>>
+    directory: AtomicBool
+    network: AtomicU32
+    /// One human, one modal: prompts are serialised (`true` = a modal is open). Never held across a
+    /// wait: `freed` is replaced and cancelled on each release (`ModalSlot`).
+    modal: Mutex<bool>
+    freed: Mutex<CancelToken>
+    next_id: AtomicU64
+    /// `appr-<prefix>-`: unique per `Shared` in the process, so an answer meant for a prompt of an
+    /// approver since rebuilt (ChangeDir, `/new`) can never match a prompt of the new one.
+    id_prefix: u64
+    /// The agent-mode-without-sandbox notice was shown (`take_unsandboxed_notice`).
+    unsandboxed_noticed: AtomicBool
+}
+
+/// Source of [`Shared::id_prefix`].
+static NEXT_APPROVER: AtomicU64 = AtomicU64::new(1)
+
+fn grant_key(tool: &str, key: &str) -> String {
+    format("{tool}\u{1}{key}")
+}
+
+#[derive(Clone)]
+pub struct ToolApprover {
+    shared: Arc<Shared>
+    rules: Arc<RuleSet>
+    agent: Arc<AtomicBool>
+    auto: Arc<AtomicBool>
+    bash_mode: Arc<Mutex<BashApproval>>
+    cwd: Option<String>
+    store: Option<Store>
+    subagent_id: Option<u64>
+    writes: Option<Arc<Mutex<Vec<String>>>>
+    bash: Arc<Box<dyn BashFacts + Send + Sync>>
+    /// False: nobody can answer (headless); a request that needs a prompt is denied unasked.
+    interactive: bool
+}
+
+impl ToolApprover {
+    pub fn new(
+        bash_mode: BashApproval,
+        agent_mode: bool,
+        auto_approve_mode: bool,
+        cwd: Option<String>,
+        store: Option<Store>,
+        rules: RuleSet,
+        interactive: bool,
+    ) -> ToolApprover {
+        let mut directory = false
+        let mut subdirs: Vec<String> = Vec::new()
+        if let (Some(s), Some(c)) = (&store, &cwd) {
+            if let Some(m) = s.load(c) {
+                directory = m.get("always_approve_directory").and_then(
+                    fn(v) { v.as_bool() },
+                ).unwrap_or(false)
+                if directory && !pkg::base::dir_grant::is_grantable_dir(c) {
+                    directory = false
+                    warn_root_directory_once(c)
+                }
+                for d in list_of(&m, APPROVED_SUBDIRECTORIES) {
+                    if pkg::base::dir_grant::is_grantable_dir(&d) {
+                        subdirs.push(d)
+                    }
+                }
+            }
+        }
+        let b: Box<dyn BashFacts + Send + Sync> = Box::new(ShellFacts {})
+        ToolApprover {
+            shared: Arc::new(
+                Shared {
+                    session: Mutex::new(Set::new()),
+                    subdirs: Mutex::new(subdirs),
+                    directory: AtomicBool::new(directory),
+                    network: AtomicU32::new(UNASKED),
+                    modal: Mutex::new(false),
+                    freed: Mutex::new(CancelToken::new()),
+                    next_id: AtomicU64::new(1),
+                    id_prefix: NEXT_APPROVER.fetch_add(1),
+                    unsandboxed_noticed: AtomicBool::new(false),
+                },
+            ),
+            rules: Arc::new(rules),
+            agent: Arc::new(AtomicBool::new(agent_mode)),
+            auto: Arc::new(AtomicBool::new(auto_approve_mode)),
+            bash_mode: Arc::new(Mutex::new(bash_mode)),
+            cwd,
+            store,
+            subagent_id: None,
+            writes: None,
+            bash: Arc::new(b),
+            interactive,
+        }
+    }
+    /// The session's live `session_writes` (the write-then-run leg of bash classification).
+    pub fn with_session_writes(mut self, w: Arc<Mutex<Vec<String>>>) -> ToolApprover {
+        self.writes = Some(w)
+        self
+    }
+    /// The prefix of this approver's request ids; the n-th prompt is `{prefix}{n}`.
+    pub fn request_id_prefix(&self) -> String {
+        format("appr-{}-", self.shared.id_prefix)
+    }
+    fn next_request_id(&self) -> String {
+        format("{}{}", self.request_id_prefix(), self.shared.next_id.fetch_add(1))
+    }
+    /// Swap in the bash tokenizer.
+    pub fn with_bash(mut self, b: Box<dyn BashFacts + Send + Sync>) -> ToolApprover {
+        self.bash = Arc::new(b)
+        self
+    }
+    /// A child approver sharing the parent's grants and rules. `no_bypass` gives it its OWN mode cells
+    /// pinned to false: a worker spawned confined stays confined whatever `/agent` does later.
+    pub fn for_subagent(&self, id: u64, no_bypass: bool) -> ToolApprover {
+        let mut c = self.clone()
+        c.subagent_id = Some(id)
+        if no_bypass {
+            c.agent = Arc::new(AtomicBool::new(false))
+            c.auto = Arc::new(AtomicBool::new(false))
+        }
+        c
+    }
+    pub fn bash_approval_mode(&self) -> BashApproval {
+        self.bash_mode.with(fn(m) { m.clone() })
+    }
+    pub fn set_bash_approval_mode(&self, m: BashApproval) {
+        self.bash_mode.with_mut(fn(x) { *x = m })
+    }
+    /// Whether every prompt is short-circuited (auto-approve is deliberately not included).
+    pub fn approvals_bypassed(&self) -> bool {
+        self.agent.load()
+    }
+    pub fn set_agent_mode(&self, on: bool) {
+        self.agent.store(on)
+    }
+    pub fn set_auto_approve_mode(&self, on: bool) {
+        self.auto.store(on)
+    }
+    /// Drop session-scoped grants (`/new`, `/resume`); the directory flag is a project setting and stays.
+    pub fn clear_cache(&self) {
+        self.shared.session.with_mut(fn(v) { v.clear() })
+        self.shared.subdirs.with_mut(fn(v) { v.clear() })
+        self.shared.network.store(UNASKED)
+    }
+    /// This session's sandbox egress answer: None while unasked.
+    pub fn network_grant(&self) -> Option<bool> {
+        let v = self.shared.network.load()
+        if v == GRANTED {
+            Some(true)
+        } else if v == REFUSED {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    pub fn set_network_grant(&self, granted: bool) {
+        self.shared.network.store(
+            if granted {
+                GRANTED
+            } else {
+                REFUSED
+            },
+        )
+    }
+    /// The deny-rule verdict for one call, independent of prompts. `path` is the
+    /// canonical file target.
+    pub fn deny_reason(&self, tool: &str, args: &str, path: Option<&str>) -> Option<String> {
+        let live = Live { a: self }
+        decide::deny_reason(tool, args, path, self.approvals_bypassed(), &self.rules, &live)
+    }
+    /// `deny_reason` without the agent-mode credential-store half (a caller-vetted write).
+    pub fn deny_reason_rules_only(
+        &self,
+        tool: &str,
+        args: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        let live = Live { a: self }
+        decide::deny_reason(tool, args, path, false, &self.rules, &live)
+    }
+    /// The decision up to a prompt, without asking (what the vector and other tests observe).
+    pub fn verdict(&self, tool: &str, args: &str, scope: Option<&str>) -> Verdict {
+        let live = Live { a: self }
+        let mode = Mode { agent: self.agent.load(), auto: self.auto.load() }
+        decide::decide(tool, args, scope, &self.rules, &mode, self.cwd.as_deref(), &live)
+    }
+    /// Bool view of `request_outcome`: an edited approval reads as NOT approved (a caller that cannot
+    /// carry the amended arguments must not run the original).
+    pub fn request(
+        &self,
+        tool: &str,
+        args: &str,
+        reason: &str,
+        scope: Option<&str>,
+        p: &mut dyn Prompter,
+    ) -> Result<bool, ApprovalError> {
+        match self.request_outcome(tool, args, reason, scope, p)? {
+            ApprovalOutcome::Approved => Ok(true)
+            _ => Ok(false)
+        }
+    }
+    /// Run the gate for one tool call. Blocks only while a human answers.
+    pub fn request_outcome(
+        &self,
+        tool: &str,
+        args: &str,
+        reason: &str,
+        scope: Option<&str>,
+        p: &mut dyn Prompter,
+    ) -> Result<ApprovalOutcome, ApprovalError> {
+        let flags = match self.verdict(tool, args, scope) {
+            Verdict::Approved(_) => return Ok(ApprovalOutcome::Approved)
+            Verdict::Denied(_) => return Ok(ApprovalOutcome::Denied)
+            Verdict::Prompt(f) => f
+        }
+        if !self.interactive {
+            return Ok(ApprovalOutcome::Denied)
+        }
+        let Some(_one) = take_modal(&self.shared, p.cancel()) else {
+            return Err(ApprovalError::Cancelled)
+        }
+        // The exact changes a per-hunk answer is checked against, cut before the prompt is shown.
+        let sources = self.hunk_sources(tool, args)
+        let id = self.next_request_id()
+        let req = ToolApprovalRequest {
+            id,
+            tool_name: tool.to_string(),
+            arguments: args.to_string(),
+            reason: reason.to_string(),
+            subagent_id: self.subagent_id,
+            cacheable: flags.cacheable,
+            directory_cacheable: flags.directory_cacheable,
+            file_cacheable: flags.file_cacheable,
+            parent_dir_cacheable: flags.parent_dir_cacheable,
+            binary_candidate: flags.binary_candidate.clone(),
+            glob_candidate: flags.glob_candidate.clone(),
+        }
+        let d = match p.ask(&req) {
+            Asked::Decision(d) => d
+            Asked::Closed => {
+                return Err(
+                    ApprovalError::Failed(
+                        "tool approval prompt failed: decision channel closed".to_string(),
+                    ),
+                )
+            }
+            Asked::Disconnected => {
+                return Err(
+                    ApprovalError::Failed(
+                        "tool approval prompt failed: UI disconnected".to_string(),
+                    ),
+                )
+            }
+            Asked::Cancelled => return Err(ApprovalError::Cancelled)
+        }
+        let (answer, effects) = decide::apply(
+            &d,
+            tool,
+            scope,
+            &flags.binary_candidate,
+            self.cwd.as_deref(),
+        )
+        self.apply_effects(&effects)
+        if let Some(n) = &effects.notice {
+            p.notice(n)
+        }
+        Ok(self.settle(answer, tool, args, sources, p))
+    }
+    /// True exactly once per session (shared with its subagents' children; a rebuilt approver
+    /// starts over): whether to show `notes::AGENT_MODE_UNSANDBOXED_NOTICE` now.
+    pub fn take_unsandboxed_notice(&self) -> bool {
+        !self.shared.unsandboxed_noticed.swap(true)
+    }
+    fn settle(
+        &self,
+        answer: Answer,
+        tool: &str,
+        args: &str,
+        sources: Option<Vec<(String, String)>>,
+        p: &mut dyn Prompter,
+    ) -> ApprovalOutcome {
+        match answer {
+            Answer::Approved => ApprovalOutcome::Approved
+            Answer::Denied => ApprovalOutcome::Denied
+            Answer::Edited(value) => {
+                let meta = ApprovalMeta::resolve(tool, args, self.subagent_id)
+                match apply_edit(&meta, args, &value) {
+                    Some(edited) => {
+                        p.notice(&format("edited before running \u{2014} {tool} ran: {value}"))
+                        ApprovalOutcome::ApprovedEdited(edited)
+                    }
+                    None => ApprovalOutcome::Denied
+                }
+            }
+            Answer::Hunks(mask) => match resolve_mask(sources, mask) {
+                Err(why) => {
+                    p.notice(
+                        &format(
+                            "per-hunk approval could not be applied ({why}) \u{2014} {tool} was denied",
+                        ),
+                    )
+                    ApprovalOutcome::Denied
+                }
+                Ok(Resolved::Approved) => ApprovalOutcome::Approved
+                Ok(Resolved::Denied) => ApprovalOutcome::Denied
+                Ok(Resolved::Partial(sel, kept, total)) => {
+                    p.notice(
+                        &format(
+                            "approved {kept} of {total} hunks \u{2014} {tool} writes only those",
+                        ),
+                    )
+                    ApprovalOutcome::ApprovedHunks(Arc::new(sel))
+                }
+            }
+        }
+    }
+    fn hunk_sources(&self, tool: &str, args: &str) -> Option<Vec<(String, String)>> {
+        let cwd = self.cwd.as_ref()?
+        if !ApprovalMeta::resolve(tool, args, self.subagent_id).hunk_selectable {
+            return None
+        }
+        preview::hunk_sources(tool, args, cwd)
+    }
+    /// Cache and settings effects of an answer; a failed write is logged, never fatal.
+    fn apply_effects(&self, e: &Effects) {
+        for (t, k) in &e.session {
+            let key = grant_key(t, k)
+            self.shared.session.with_mut(fn(s) { s.insert(key.clone()) })
+        }
+        if e.directory {
+            self.shared.directory.store(true)
+        }
+        if let Some(d) = e.subdir.as_ref() {
+            self.shared.subdirs.with_mut(
+                fn(v) {
+                    if !v.contains(d) {
+                        v.push(d.clone())
+                    }
+                },
+            )
+        }
+        let (Some(store), Some(cwd)) = (&self.store, &self.cwd) else {
+            return
+        }
+        let c = cwd.as_str()
+        for p in &e.persist {
+            let r = match p {
+                Persist::Directory => store.add_approved_directory(c)
+                Persist::File(k) => store.add_item(c, APPROVED_FILES, k)
+                Persist::Subdir(k) => store.add_item(c, APPROVED_SUBDIRECTORIES, k)
+                Persist::BashAllow(k) => store.add_item(c, BASH_ALLOW, k)
+                Persist::BashDeny(k) => store.add_item(c, BASH_DENY, k)
+                Persist::FileAllow(k) => store.add_item(c, FILE_ALLOW, k)
+                Persist::FileDeny(k) => store.add_item(c, FILE_DENY, k)
+            }
+            if let Err(m) = r {
+                pkg::base::log::warn("approval", &format("failed to persist a grant for {c}: {m}"))
+            }
+        }
+    }
+}
+
+static WARNED_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false)
+
+/// One warning per process for a stored root directory grant.
+fn warn_root_directory_once(cwd: &str) {
+    if !WARNED_ROOT.swap(true) {
+        pkg::base::log::warn(
+            "project_settings",
+            &format(
+                "ignoring always_approve_directory for {cwd:?}: the filesystem root cannot be an auto-approved directory",
+            ),
+        )
+    }
+}
+
+/// The open modal; dropping it frees the slot and wakes the waiters.
+struct ModalSlot { shared: Arc<Shared> }
+
+impl Drop for ModalSlot {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.modal.lock()
+            *g = false
+        }
+        let old = {
+            let mut g = self.shared.freed.lock()
+            std::mem::replace(&mut *g, CancelToken::new())
+        }
+        old.cancel()
+    }
+}
+
+/// Wait for the modal (abandoned with a cancelled turn); `None` when
+/// `cancel` fired first.
+fn take_modal(shared: &Arc<Shared>, cancel: Option<CancelToken>) -> Option<ModalSlot> {
+    loop {
+        // Token first, then the flag: a release in between still wakes the wait.
+        let freed = {
+            let g = shared.freed.lock()
+            g.clone()
+        }
+        let got = {
+            let mut g = shared.modal.lock()
+            if *g {
+                false
+            } else {
+                *g = true
+                true
+            }
+        }
+        if got {
+            return Some(ModalSlot { shared: shared.clone() })
+        }
+        let mut sel = Select::new()
+        let _ = sel.recv(&freed)
+        if let Some(c) = &cancel {
+            if c.is_cancelled() {
+                return None
+            }
+            let _ = sel.recv(c)
+        }
+        let _ = sel.wait()
+    }
+}
+
+/// Decision facts over the approver's live state.
+struct Live<'a> { a: &'a ToolApprover }
+
+impl<'a> Facts for Live<'a> {
+    fn session_has(&self, tool: &str, key: &str) -> bool {
+        let k = grant_key(tool, key)
+        self.a.shared.session.with(fn(s) { s.contains(&k) })
+    }
+    fn directory_granted(&self) -> bool {
+        self.a.shared.directory.load()
+    }
+    fn subdir_covers(&self, path: &str) -> bool {
+        self.a.shared.subdirs.with(
+            fn(v) {
+                v.iter().any(
+                    fn(d) {
+                        pkg::base::dir_grant::is_grantable_dir(d) &&
+                            std::path::Path::new(path).starts_with(d.as_str())
+                    },
+                )
+            },
+        )
+    }
+    fn persisted_file(&self, key: &str) -> bool {
+        let (Some(s), Some(c)) = (&self.a.store, &self.a.cwd) else {
+            return false
+        }
+        match s.load(c) {
+            Some(m) => list_of(&m, APPROVED_FILES).iter().any(fn(f) { f.as_str() == key })
+            None => false
+        }
+    }
+    fn rule_view(&self, command: &str) -> RuleView {
+        self.a.bash.rule_view(command)
+    }
+    fn auto_class(&self, command: &str) -> AutoClass {
+        let Some(cwd) = &self.a.cwd else {
+            return AutoClass::No
+        }
+        // A root cwd makes every path "inside the project": never auto-approve.
+        if pkg::base::dir_grant::is_filesystem_root(cwd) {
+            return AutoClass::No
+        }
+        let writes: Vec<String> = match &self.a.writes {
+            Some(w) => w.with(fn(s) { s.clone() })
+            None => Vec::new()
+        }
+        self.a.bash.auto_class(cwd, command, &writes)
+    }
+}
+
+pub fn sort_keys(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.sort_keys()
+            let keys: Vec<String> = o.keys().map(fn(k) { k.to_string() }).collect()
+            for k in keys {
+                if let Some(x) = o.get_mut(&k) {
+                    sort_keys(x)
+                }
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                sort_keys(x)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `arguments` with the editable field set to `value`; None when the
+/// call has no editable field or its arguments are not a JSON object: an edit that cannot be applied
+/// must never fall back to the original command. Keys come out sorted (serde_json's map).
+pub fn apply_edit(meta: &ApprovalMeta, args: &str, value: &str) -> Option<String> {
+    let field = meta.editable_field.as_ref()?
+    let mut v = std::json::parse(args).ok()?
+    match &mut v {
+        Value::Object(o) => {
+            o.insert(field.clone(), Value::text(value))
+        }
+        _ => return None
+    }
+    sort_keys(&mut v)
+    Some(std::json::to_string(&v))
+}
+
+/// The unconditional auto-denies, then the approver. No approver is
+/// an error (nobody can be asked).
+pub fn request_tool_approval_in(
+    cwd: &str,
+    approver: Option<&ToolApprover>,
+    tool: &str,
+    args: &str,
+    reason: &str,
+    scope: Option<&str>,
+    p: &mut dyn Prompter,
+) -> Result<ApprovalOutcome, ApprovalError> {
+    if guards::auto_denied(cwd, tool, args, scope) {
+        return Ok(ApprovalOutcome::Denied)
+    }
+    match approver {
+        Some(a) => a.request_outcome(tool, args, reason, scope, p)
+        None => Err(
+            ApprovalError::Failed(
+                "outside-project tool use requires interactive approval".to_string(),
+            ),
+        )
+    }
+}

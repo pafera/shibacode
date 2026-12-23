@@ -1,0 +1,338 @@
+//! Tests: the pane protocol's host side (request/reply over the helper's pipe).
+use std::sync::Arc
+use std::sync::Mutex
+use std::time::Duration
+
+use pkg::front::gui::browser::backend::{decode_pane_event, decode_reply, HelperError, LoadPhase, PaneEvent}
+use pkg::front::gui::ctx::HelperLink
+
+/// A sink that records the pane events it is handed.
+struct Recorder { seen: Mutex<Vec<PaneEvent>> }
+
+impl Recorder {
+    fn new() -> Arc<Recorder> {
+        Arc::new(Recorder { seen: Mutex::new(Vec::new()) })
+    }
+    fn events(&self) -> Vec<PaneEvent> {
+        self.seen.with(fn(v) { v.clone() })
+    }
+}
+
+#[cfg(test)]
+fn sink_of(r: &Arc<Recorder>) -> pkg::front::gui::browser::backend::PaneSink {
+    let held = r.clone()
+    Arc::new(move fn(ev: PaneEvent) { held.seen.with_mut(fn(v) { v.push(ev) }) })
+}
+
+/// A script that answers the first request with `ok` and then waits, so the link has something to
+/// read. `id` is deterministic: a fresh link's counter starts at 1.
+#[cfg(test)]
+fn answering_helper(reply: &str) -> (HelperLink, std::process::Child) {
+    let script = std::env::temp_dir().join(format("shibacode-pane-{}.sh", std::process::id()))
+    std::fs::write(
+        script.to_string_lossy().as_str(),
+        format("#!/bin/sh\nread line\necho '{reply}'\nsleep 2\n"),
+    ).unwrap()
+    let _ = std::process::Command::new("chmod").arg("+x").arg(&script.to_string_lossy()).output()
+    let mut cmd = std::process::Command::new(&script.to_string_lossy())
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    cmd.stderr(std::process::Stdio::null())
+    let mut child = cmd.spawn().expect("the fake pane helper started")
+    let out = child.stdout.take().expect("stdout")
+    let pipe = child.stdin.take().expect("stdin")
+    let link = HelperLink::with_stdout(pipe, out)
+    (link, child)
+}
+
+/// The pump the real host runs: read lines, offer each to `deliver`.
+#[cfg(test)]
+fn pump(link: HelperLink) -> std::thread::JoinHandle<()> {
+    let reader = link.reader().expect("a reader")
+    std::thread::spawn(
+        move fn() {
+            let mut buffer: Vec<u8> = Vec::new()
+            let mut chunk = [0u8; 1024]
+            loop {
+                let count = std::io::read(reader, &mut chunk)
+                if count == 0 {
+                    break
+                }
+                for at in 0..count {
+                    if chunk[at] == 10 {
+                        let text = String::from_utf8_lossy(buffer.as_slice())
+                        let _ = link.deliver(&text)
+                        buffer.clear()
+                    } else {
+                        buffer.push(chunk[at])
+                    }
+                }
+            }
+            // Mirrors the real pump: EOF means the helper is gone, so every waiter is failed at once
+            // rather than left to time out. A test pump that skipped this hid the gap it now pins.
+            link.abandon()
+        },
+    )
+}
+
+/// The reply has to reach the call that is blocked waiting for it — through a *clone* of the link,
+/// because that is what the pump holds. A field that was not an `Arc` would silently be a second,
+/// empty map and the request would wait out its whole deadline.
+#[test]
+fn a_reply_reaches_the_request_that_sent_it() {
+    if cfg(target_os = "windows") {
+        // The fake helper is a `#!/bin/sh` script; Windows cannot start one.
+        return
+    }
+    let (link, mut child) = answering_helper(
+        "{\"event\":\"reply\",\"id\":1,\"ok\":{\"hello\":\"world\"}}",
+    )
+    let pumped = pump(link.clone())
+    let v = link.request("pane.url", std::json::Object::new(), Duration::from_secs(10)).expect(
+        "the reply arrives",
+    )
+    assert_eq(v.get_str("hello"), Some("world"))
+    // What the helper was told: the command, and the id it must answer with.
+    let sent = link.sent()
+    assert_eq(sent.len(), 1)
+    assert(sent[0].contains("\"cmd\":\"pane.url\""), sent[0].as_str())
+    assert(sent[0].contains("\"id\":1"), sent[0].as_str())
+    let _ = child.wait()
+    let _ = pumped.join()
+}
+
+/// Replies may arrive in any order — the helper's window thread and its webview thread are not the
+/// same — so matching is by id, not by arrival.
+#[test]
+fn replies_out_of_order_are_matched_by_id() {
+    let link = HelperLink::fake()
+    let (tx1, rx1) = std::sync::sync_channel::<Result<std::json::Value, String>>(1)
+    let (tx2, rx2) = std::sync::sync_channel::<Result<std::json::Value, String>>(1)
+    link.pending_of().with_mut(
+        fn(p) {
+            p.insert(7, tx1)
+            p.insert(9, tx2)
+        },
+    )
+    assert(link.deliver("{\"event\":\"reply\",\"id\":9,\"ok\":\"nine\"}"))
+    assert(link.deliver("{\"event\":\"reply\",\"id\":7,\"ok\":\"seven\"}"))
+    assert_eq(rx2.recv().unwrap().unwrap().as_str(), Some("nine"))
+    assert_eq(rx1.recv().unwrap().unwrap().as_str(), Some("seven"))
+}
+
+/// A late reply must be dropped, not delivered to whatever request came next. `request` removes the
+/// id on timeout for exactly this reason; if it left it, the next request would reuse the slot.
+#[test]
+fn a_late_reply_after_a_timeout_is_dropped() {
+    let link = HelperLink::fake()
+    let (tx, _rx) = std::sync::sync_channel::<Result<std::json::Value, String>>(1)
+    link.pending_of().with_mut(fn(p) { p.insert(3, tx) })
+    // The requester gave up.
+    link.pending_of().with_mut(fn(p) { p.remove(&3) })
+    // Consumed (it *is* a reply line) but delivered nowhere, and no panic.
+    assert(link.deliver("{\"event\":\"reply\",\"id\":3,\"ok\":\"late\"}"))
+    assert(!link.pending_of().with(fn(p) { p.contains_key(&3) }))
+}
+
+/// A `pane.load` belongs to the pane, not the page: the window's own decoder knows nothing about it,
+/// so `deliver` must claim it and hand it to the sink.
+#[test]
+fn a_pane_load_line_reaches_the_sink_not_the_page() {
+    let link = HelperLink::fake()
+    let rec = Recorder::new()
+    link.on_pane_event(sink_of(&rec))
+    assert(link.deliver("{\"event\":\"pane.load\",\"pane\":\"browser-1\",\"phase\":\"started\"}"))
+    assert(link.deliver("{\"event\":\"pane.load\",\"pane\":\"browser-1\",\"phase\":\"finished\"}"))
+    assert(link.deliver("{\"event\":\"pane.closed\",\"pane\":\"browser-1\"}"))
+    assert_eq(
+        rec.events(),
+        vec![
+            PaneEvent::Load { pane: "browser-1".to_string(), phase: LoadPhase::Started },
+            PaneEvent::Load { pane: "browser-1".to_string(), phase: LoadPhase::Finished },
+            PaneEvent::Closed { pane: "browser-1".to_string() },
+        ],
+    )
+}
+
+/// The two protocols share one pipe, so a line the pane protocol does not own has to fall through
+/// untouched — otherwise `ready`, `drop`, `drag` and `blocked` would all vanish.
+#[test]
+fn existing_lines_still_reach_handle_line() {
+    let link = HelperLink::fake()
+    let rec = Recorder::new()
+    link.on_pane_event(sink_of(&rec))
+    for line in [
+        "{\"event\":\"ready\"}",
+        "{\"event\":\"drop\",\"paths\":[],\"x\":1,\"y\":2}",
+        "{\"event\":\"blocked\",\"url\":\"http://x\"}",
+        "not json at all",
+        "",
+    ] {
+        assert(!link.deliver(line), line)
+    }
+    assert(rec.events().is_empty())
+}
+
+/// No pipe is not a timeout: it is the answer that arrives at once, so a build with no window does
+/// not hang for the deadline on every pane call.
+#[test]
+fn a_link_with_no_pipe_answers_gone_at_once() {
+    let link = HelperLink::fake()
+    let t0 = std::time::Instant::now()
+    let e = link.request("pane.url", std::json::Object::new(), Duration::from_secs(30)).unwrap_err()
+    assert_eq(e, HelperError::Gone)
+    assert(t0.elapsed() < Duration::from_secs(5), "it must not wait for the deadline")
+}
+
+/// A reply line with an `err` is the helper's own failure, and its text is what the model should see
+/// — not a generic "the helper failed".
+#[test]
+fn a_reply_error_carries_the_helpers_text() {
+    let v = std::json::parse(
+        "{\"event\":\"reply\",\"id\":4,\"err\":\"the browser pane is not open\"}",
+    ).unwrap()
+    let (id, answer) = decode_reply(&v).expect("a reply")
+    assert_eq(id, 4)
+    assert_eq(answer, Err("the browser pane is not open".to_string()))
+}
+
+/// Anything that is not a reply is not decoded as one — including a window-protocol line that
+/// happens to carry an `id`.
+#[test]
+fn only_reply_lines_decode_as_replies() {
+    for line in [
+        "{\"event\":\"ready\"}",
+        "{\"event\":\"pane.load\",\"pane\":\"p\",\"phase\":\"started\"}",
+        "{\"event\":\"reply\"}",
+        "{}",
+    ] {
+        assert_eq(decode_reply(&std::json::parse(line).unwrap()), None, line)
+    }
+}
+
+/// An unknown phase is dropped rather than guessed at: a future helper's third phase must not read
+/// as `finished`, which is what releases a pending navigation.
+#[test]
+fn an_unknown_load_phase_is_not_a_finish() {
+    let v = std::json::parse(
+        "{\"event\":\"pane.load\",\"pane\":\"p\",\"phase\":\"redirected\"}",
+    ).unwrap()
+    assert_eq(decode_pane_event(&v), None)
+}
+
+/// wry hands a string result back JSON-quoted and anything else as a description; `null` and an
+/// `error` kind are both "nothing came back". Quoting twice or not at all are the two ways this
+/// goes wrong, and both make `eval` unusable for anything but `console.log`-style scripts.
+#[test]
+fn wry_text_quotes_a_string_once_and_passes_other_values_through() {
+    use pkg::front::gui::browser::backend::wry_text
+    assert_eq(wry_text("string", "hi"), "\"hi\"".to_string())
+    // A string that itself contains a quote is still one valid JSON string.
+    assert_eq(wry_text("string", "a\"b"), "\"a\\\"b\"".to_string())
+    // A number or an object arrives already serialized; quoting it would corrupt it.
+    assert_eq(wry_text("other", "42"), "42".to_string())
+    assert_eq(wry_text("other", "{\"a\":1}"), "{\"a\":1}".to_string())
+    // `null` is the empty string, not the text `null` — a truthy result the model would reason about.
+    assert_eq(wry_text("null", ""), String::new())
+    // `error` is the helper saying the script did not compile: also nothing.
+    assert_eq(wry_text("error", "SyntaxError: Unexpected token"), String::new())
+}
+
+/// A backend with no helper must name the binary and where it comes from, on every operation. A
+/// bare "unavailable" leaves the model retrying a call that cannot work on this machine.
+#[test]
+fn without_a_helper_every_operation_names_it() {
+    use pkg::front::gui::browser::backend::{DetachedHelperBackend, PaneBackend, NO_HELPER}
+    let b = DetachedHelperBackend::new(None, false)
+    let e = b.create("p", 0.0, 0.0, 10.0, 10.0, "", false).unwrap_err()
+    assert_eq(e, NO_HELPER.to_string())
+    assert(e.contains("shibacode-webview"), e.as_str())
+    assert(!e.contains("M16"), format("names no platform: {e}"))
+    for e in [
+        b.set_frame("p", 0.0, 0.0, 1.0, 1.0).unwrap_err(),
+        b.navigate("p", "http://x").unwrap_err(),
+        b.reload("p").unwrap_err(),
+        b.close("p").unwrap_err(),
+    ] {
+        assert_eq(e, NO_HELPER.to_string())
+    }
+    // The two that answer `Option` say nothing rather than failing loudly.
+    assert_eq(b.url("p"), None)
+    assert_eq(b.window_size(), None)
+    match b.eval("p", "1", Duration::from_secs(1)) {
+        pkg::front::gui::browser::backend::EvalOutcome::Done(Err(m)) => {
+            assert_eq(m, NO_HELPER.to_string())
+        }
+        other => panic(&format("expected the helper's absence, got {other:?}"))
+    }
+}
+
+// ---- round-1 review regressions --------------------------------------------------------------
+/// `error` means the evaluation failed, so the helper's text is the failure.
+/// Reporting it as an empty success lost the engine's own message, which is the only thing that says
+/// *why* a script was rejected — and made `eval_json`'s "The engine reported: …" arm unreachable.
+#[test]
+fn an_error_kind_is_a_failure_not_an_empty_success() {
+    use pkg::front::gui::browser::backend::{eval_reply_of, EvalOutcome}
+    let v = std::json::parse(
+        "{\"kind\":\"error\",\"text\":\"SyntaxError: Unexpected token\"}",
+    ).unwrap()
+    match eval_reply_of(Ok(v)) {
+        EvalOutcome::Done(Err(m)) => {
+            assert(m.contains("eval failed"), m.as_str())
+            assert(m.contains("SyntaxError"), &format("the engine's text survives: {m}"))
+        }
+        other => panic(&format("expected Done(Err), got {other:?}"))
+    }
+    // The three kinds that are not failures keep their old mapping.
+    for (kind, want) in [("string", "\"hi\""), ("other", "42"), ("null", "")] {
+        let v = std::json::parse(&format("{{\"kind\":\"{kind}\",\"text\":\"hi\"}}")).unwrap()
+        let got = match eval_reply_of(Ok(v)) {
+            EvalOutcome::Done(Ok(s)) => s
+            other => panic(&format("{kind}: expected Done(Ok), got {other:?}"))
+        }
+        if kind != "other" {
+            assert_eq(got, want.to_string(), kind)
+        }
+    }
+}
+
+/// A helper that exits must fail the requests still waiting on it **at once**.
+///
+/// Without `abandon`, the pump's EOF only stopped reading: the pending senders stayed alive, so every
+/// in-flight request waited out its whole deadline and `browser open` reported "the browser pane did
+/// not answer within 20s" for a process that was already gone. The answer is "the page went away before the script
+/// returned".
+#[test]
+fn a_helper_that_exits_fails_its_waiters_at_once() {
+    if cfg(target_os = "windows") {
+        // The fake helper is a `#!/bin/sh` script; Windows cannot start one.
+        return
+    }
+    // A helper that answers nothing and exits: the pump reads EOF immediately.
+    let script = std::env::temp_dir().join(format("shibacode-exit-{}.sh", std::process::id()))
+    std::fs::write(script.to_string_lossy().as_str(), "#!/bin/sh\nexit 0\n").unwrap()
+    let _ = std::process::Command::new("chmod").arg("+x").arg(&script.to_string_lossy()).output()
+    let mut cmd = std::process::Command::new(&script.to_string_lossy())
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    cmd.stderr(std::process::Stdio::null())
+    let mut child = cmd.spawn().expect("the fake helper started")
+    let out = child.stdout.take().expect("stdout")
+    let pipe = child.stdin.take().expect("stdin")
+    let link = HelperLink::with_stdout(pipe, out)
+    let pumped = pump(link.clone())
+    let start = std::time::Instant::now()
+    // A long deadline, so a wait that returns in milliseconds proves `abandon` fired rather than the
+    // clock running out.
+    let e = link.request("pane.url", std::json::Object::new(), Duration::from_secs(30)).unwrap_err()
+    assert_eq(e, HelperError::Gone)
+    assert(
+        start.elapsed() < Duration::from_secs(5),
+        format("it must not wait out the deadline: {:?}", start.elapsed()),
+    )
+    assert(link.pending_of().with(fn(p) { p.is_empty() }), "the pending map is cleared")
+    let _ = child.wait()
+    let _ = pumped.join()
+    let _ = std::fs::remove_file(script.to_string_lossy().as_str())
+}

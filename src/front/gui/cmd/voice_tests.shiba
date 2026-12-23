@@ -1,0 +1,807 @@
+//! Tests: the five `voice` commands and the host-side capture they start.
+//!
+//! Every test that is not deliberately feeding a WAV runs under `TestHost`, which sets
+//! `SHIBACODE_NO_AUDIO=1`: with it set the app never opens a capture device,
+//! so a capture that starts and finds no source emits an `Error` rather than recording. The two
+//! tests that do feed audio set `SHIBACODE_VOICE_INPUT_WAV` and clear `SHIBACODE_NO_AUDIO` inside
+//! a `WavAudio` guard, which mutates the environment the host already claimed.
+use std::io::{Read, Write}
+use std::json::{Object, Value}
+use std::net::TcpListener
+use std::sync::Arc
+use std::sync::atomic::AtomicU64
+use std::time::{Duration, Instant}
+
+use pkg::audio::voice::download::{PARAKEET_DIR, PARAKEET_FILES, Source, sherpa_lib_names}
+use pkg::audio::voice::transcribe::TranscriptionMode
+use pkg::config::settings::Settings
+use pkg::front::gui::cmd::voice::{dispatch, local_engine_handle, model_to_transport_parts, set_install_sources_for_tests}
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::testkit::TestHost
+use pkg::llm::data_policy::DataPolicy
+
+const SPEECH: &str = "tests/data/voice/speech_then_silence.wav"
+
+/// A JSON object from `pairs`.
+fn args_of(pairs: Vec<(&str, Value)>) -> Value {
+    let mut o = Object::new()
+    for (k, v) in pairs {
+        let _ = o.insert(k.to_string(), v)
+    }
+    Value::object(o)
+}
+
+/// Run one command through the module's own entry point.
+fn call(ctx: &GuiCtx, cmd: &str, args: Value) -> Result<Value, CmdError> {
+    dispatch(ctx, cmd, &args).unwrap_or_else(fn() { panic(&format("voice must own {cmd}")) })
+}
+
+/// The rejection a command produced, as the wire spells it.
+fn rejection(r: Result<Value, CmdError>) -> Value {
+    match r {
+        Ok(v) => panic(&format("expected a rejection, got {}", std::json::to_string(&v)))
+        Err(e) => e.to_json()
+    }
+}
+
+/// Open a session on a fresh work dir and answer its id.
+fn open_session(h: &mut TestHost, name: &str) -> String {
+    let cwd = h.work_dir(name)
+    match h.invoke("new_session", args_of(vec![("cwd", Value::text(&cwd))])) {
+        Ok(v) => match v.as_str() {
+            Some(s) => s.to_string()
+            None => panic("new_session must answer the id")
+        }
+        Err(e) => panic(&format("new_session rejected: {e:?}"))
+    }
+}
+
+/// Feed audio through the WAV source for this test's scope.
+///
+/// `TestHost` holds the process-wide environment claim for its whole life, so mutating the
+/// environment here is serialized against every other host; `Drop` puts both names back. The
+/// capture therefore reads the fixture and never opens the real microphone.
+struct WavAudio {
+    prior_wav: Option<String>
+    prior_no_audio: Option<String>
+}
+
+impl WavAudio {
+    fn feed(path: &str) -> WavAudio {
+        let guard = WavAudio {
+            prior_wav: std::env::var("SHIBACODE_VOICE_INPUT_WAV").ok(),
+            prior_no_audio: std::env::var("SHIBACODE_NO_AUDIO").ok(),
+        }
+        std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", path)
+        std::env::remove_var("SHIBACODE_NO_AUDIO")
+        guard
+    }
+}
+
+impl Drop for WavAudio {
+    fn drop(&mut self) {
+        match &self.prior_wav {
+            Some(v) => std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", v.as_str())
+            None => std::env::remove_var("SHIBACODE_VOICE_INPUT_WAV")
+        }
+        match &self.prior_no_audio {
+            Some(v) => std::env::set_var("SHIBACODE_NO_AUDIO", v.as_str())
+            None => std::env::remove_var("SHIBACODE_NO_AUDIO")
+        }
+    }
+}
+
+/// A `tests/e2e/fakellm` server, which answers `/v1/audio/transcriptions` with
+/// `{"text": "fake transcript"}` — `TestHost::fake_llm` speaks SSE for every request, which a
+/// transcription POST cannot parse.
+struct FakeTranscriber {
+    child: std::process::Child
+    base: String
+    log: String
+}
+
+impl Drop for FakeTranscriber {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+/// `None` when there is no python3 or no fake server: nothing to probe.
+fn fake_transcriber(tag: &str) -> Option<FakeTranscriber> {
+    let root = std::env::var("SHIBA_FAKELLM").unwrap_or("tests/e2e/fakellm/server.py".to_string())
+    if !std::path::Path::new(&root).exists() {
+        return None
+    }
+    let dir = format("/tmp/fakellm-voice-gui-{tag}-{}", std::process::id())
+    let _ = std::fs::create_dir_all(&dir)
+    let sc = format("{dir}/s.json")
+    let pf = format("{dir}/port")
+    let log = format("{dir}/requests.jsonl")
+    let _ = std::fs::remove_file(&pf)
+    std::fs::write(
+        &sc,
+        "{\"id\":\"t\",\"turns\":[{\"prompt\":\"x\",\"rounds\":[{\"text\":\"ok\"}]}]}",
+    ).unwrap()
+    let spawned = std::process::Command::new(&pkg::testing::python_exe()).arg("-I").arg(&root).arg(
+        &sc,
+    ).arg("--log").arg(&log).arg("--port-file").arg(&pf).stdout(std::process::Stdio::null()).stderr(
+        std::process::Stdio::null(),
+    ).spawn()
+    let Ok(child) = spawned else {
+        return None
+    }
+    let mut port = 0u16
+    for _ in 0..1200 {
+        if let Ok(t) = std::fs::read_to_string(&pf) {
+            if let Ok(p) = t.trim().parse::<u16>() {
+                port = p
+                break
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    assert(port != 0, "fakellm never wrote its port")
+    Some(FakeTranscriber { child, base: format("http://127.0.0.1:{port}/v1"), log })
+}
+
+/// Write the global config the voice commands read (`voice_server_url` / `voice_model`).
+fn write_global(h: &TestHost, body: &str) {
+    let data = h.sessions_dir_parent().to_string_lossy()
+    std::fs::write(format("{data}/config.toml"), body).unwrap()
+}
+
+// ------------------------------------------------------------ the pure routing
+#[test]
+fn model_to_transport_parts_routes_by_model() {
+    assert_eq(
+        model_to_transport_parts("whisper-1"),
+        (TranscriptionMode::Whisper, "/v1/audio/transcriptions"),
+    )
+    assert_eq(
+        model_to_transport_parts("voxtral-small"),
+        (TranscriptionMode::ChatAudio, "/v1/chat/completions"),
+    )
+    assert_eq(
+        model_to_transport_parts("gpt-4o-audio-preview"),
+        (TranscriptionMode::ChatAudio, "/v1/chat/completions"),
+    )
+}
+
+// ------------------------------------------------------------ the local engine seam
+#[test]
+fn an_engine_that_is_off_is_none() {
+    let s = Settings::defaults("/tmp")
+    match local_engine_handle(&s) {
+        Ok(None) => {}
+        Ok(Some(_)) => panic("off selects no engine")
+        Err(e) => panic(&format("off is not an error: {e}"))
+    }
+}
+
+#[test]
+fn a_selected_but_missing_engine_names_the_fix() {
+    let mut s = Settings::defaults("/tmp")
+    let _ = s.values.insert("voice.local_engine".to_string(), Value::text("parakeet"))
+    let Err(e) = local_engine_handle(&s) else {
+        panic("a selected but missing engine is an error naming the fix")
+    }
+    assert_eq(
+        e,
+        "the local voice engine is selected but not installed; run /voiceprovider local parakeet",
+    )
+}
+
+// ------------------------------------------------------------ the commands, over the wire
+#[test]
+fn start_voice_on_an_unknown_session_is_not_found() {
+    let mut h = TestHost::start()
+    let reply = h.invoke(
+        "start_voice",
+        args_of(vec![("sessionId", Value::text("no-such-session"))]),
+    )
+    match reply {
+        Err(Value::Object(o)) => {
+            let Some(Value::String(s)) = o.get("NotFound") else {
+                panic(&format("expected NotFound, got {o:?}"))
+            }
+            assert_eq(s, "no live session to record into: no-such-session")
+        }
+        other => panic(&format("expected NotFound, got {other:?}"))
+    }
+    h.close()
+}
+
+#[test]
+fn submit_and_cancel_on_an_unknown_session_are_ok() {
+    // `submit_voice`/`cancel_voice` answer `Ok(())` whatever the session table holds: the
+    // capture they would stop is already gone, which is the state the caller wanted.
+    let mut h = TestHost::start()
+    for cmd in ["submit_voice", "cancel_voice", "stop_hands_free"] {
+        let reply = h.invoke(cmd, args_of(vec![("sessionId", Value::text("no-such-session"))]))
+        match reply {
+            Ok(v) => assert(v.is_null(), &format("{cmd} answers null"))
+            Err(e) => panic(&format("{cmd} rejected: {e:?}"))
+        }
+    }
+    h.close()
+}
+
+#[test]
+fn a_refusing_data_policy_is_bad_arguments() {
+    // The session's data policy refuses the voice URL, so the command answers
+    // `BadArguments("voice capture refused: {why}")` and no capture starts.
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "refused")
+    write_global(
+        &h,
+        "voice_server_url = \"https://api.openai.com/v1\"\nvoice_model = \"whisper-1\"\nzero_data_retention = true\n",
+    )
+    let reply = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    match reply {
+        Err(Value::Object(o)) => {
+            let Some(Value::String(s)) = o.get("BadArguments") else {
+                panic(&format("expected BadArguments, got {o:?}"))
+            }
+            assert(
+                s.starts_with("voice capture refused: "),
+                &format("the refusal names itself, got `{s}`"),
+            )
+        }
+        other => panic(&format("expected BadArguments, got {other:?}"))
+    }
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn start_voice_streams_level_then_submitted() {
+    // A WAV take: the meter emits `voice_level` frames, then the take ends on VAD silence and the
+    // transcript is submitted (a completed push-to-talk capture means "send this").
+    let Some(fake) = fake_transcriber("level") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "level")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let started = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    match started {
+        Ok(v) => assert(v.is_null(), "start_voice answers null")
+        Err(e) => panic(&format("start_voice rejected: {e:?}"))
+    }
+    let mut saw_level = false
+    let mut submitted: Option<String> = None
+    let mut seen: Vec<String> = Vec::new()
+    let deadline = Instant::now() + Duration::from_secs(30)
+    while Instant::now() < deadline && submitted.is_none() {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(10)) else {
+            break
+        }
+        let kind = ev.get_str("kind").unwrap_or("?").to_string()
+        match kind {
+            "voice_level" => saw_level = true
+            "voice_submitted" => submitted = ev.get_str("text").map(fn(t) { t.to_string() })
+            _ => seen.push(kind)
+        }
+    }
+    assert(saw_level, &format("the meter streamed a level before the take ended: {seen:?}"))
+    assert_eq(submitted, Some("fake transcript".to_string()), &format("{seen:?}"))
+    drop(audio)
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn cancel_voice_discards_the_take() {
+    // Esc/Cancel: the submit flag stays false, so the capture drops the audio and emits nothing.
+    let Some(fake) = fake_transcriber("discard") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "discard")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let _ = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    // Let the take start, then discard it.
+    let _ = h.next_event("agent_event", Duration::from_secs(5))
+    let cancelled = h.invoke("cancel_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    match cancelled {
+        Ok(v) => assert(v.is_null(), "cancel_voice answers null")
+        Err(e) => panic(&format("cancel_voice rejected: {e:?}"))
+    }
+    let deadline = Instant::now() + Duration::from_secs(30)
+    while Instant::now() < deadline {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(2)) else {
+            break
+        }
+        let kind = ev.get_str("kind").unwrap_or("")
+        assert(
+            kind != "voice_submitted" && kind != "voice_transcribed",
+            &format("a discarded take emits no transcript, got {kind}"),
+        )
+    }
+    drop(audio)
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn stop_hands_free_exits_once() {
+    let Some(fake) = fake_transcriber("hands-free-stop") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "hands-free-stop")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let started = h.invoke("start_hands_free", args_of(vec![("sessionId", Value::text(&id))]))
+    match started {
+        Ok(v) => assert(v.is_null(), "start_hands_free answers null")
+        Err(e) => panic(&format("start_hands_free rejected: {e:?}"))
+    }
+    let stopped = h.invoke("stop_hands_free", args_of(vec![("sessionId", Value::text(&id))]))
+    match stopped {
+        Ok(v) => assert(v.is_null(), "stop_hands_free answers null")
+        Err(e) => panic(&format("stop_hands_free rejected: {e:?}"))
+    }
+    let mut exits = 0
+    let deadline = Instant::now() + Duration::from_secs(30)
+    while Instant::now() < deadline && exits == 0 {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(5)) else {
+            break
+        }
+        if ev.get_str("kind") == Some("hands_free_exited") {
+            exits += 1
+        }
+    }
+    assert_eq(exits, 1, "a stop emits exactly one hands_free_exited")
+    drop(audio)
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn closing_a_session_stops_its_capture() {
+    // `close` fires the voice stop before tearing the session down, so
+    // the capture ends as a user stop — discarded, never transcribed — rather than outliving the
+    // session with the device still open.
+    let Some(fake) = fake_transcriber("close-stops") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "close-stops")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let _ = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    let _ = h.next_event("agent_event", Duration::from_secs(5))
+    let closed = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    if let Err(e) = closed {
+        panic(&format("close_session rejected: {e:?}"))
+    }
+    assert(!h.ctx.agents.has_session(&id), "the session is gone after close")
+    // The stop the close fired marked the take a user stop with no submit request, so it is
+    // discarded: no transcript reaches the window.
+    let deadline = Instant::now() + Duration::from_secs(10)
+    while Instant::now() < deadline {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(2)) else {
+            break
+        }
+        let kind = ev.get_str("kind").unwrap_or("")
+        assert(
+            kind != "voice_submitted" && kind != "voice_transcribed",
+            &format("a capture stopped by close emits no transcript, got {kind}"),
+        )
+    }
+    // A later submit finds no capture: the slot was taken by the close.
+    let after = h.invoke("submit_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    match after {
+        Ok(v) => assert(v.is_null(), "submit_voice on a closed session is a no-op")
+        Err(e) => panic(&format("submit_voice rejected: {e:?}"))
+    }
+    drop(audio)
+    h.close()
+}
+
+#[test]
+fn a_second_start_fires_the_first_captures_stop() {
+    // The GUI's commands have no mode gate (the TUI has `app.mode.is_normal()`), so a second
+    // `start_voice` for the same session used to overwrite the live capture's StopSignal without
+    // firing it: the first microphone stayed open with its stop unreachable. The second start fires
+    // the old stop first, so the first take ends as a user stop and emits no transcript.
+    let Some(fake) = fake_transcriber("second-start") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "second-start")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let first = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    if let Err(e) = first {
+        panic(&format("the first start_voice rejected: {e:?}"))
+    }
+    let _ = h.next_event("agent_event", Duration::from_secs(5))
+    let second = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    if let Err(e) = second {
+        panic(&format("the second start_voice rejected: {e:?}"))
+    }
+    // The first capture was stopped with no submit request, so it must not submit. Drain a short
+    // window and check no transcript for it arrives before the second take's own event.
+    let deadline = Instant::now() + Duration::from_secs(3)
+    let mut submitted = 0
+    while Instant::now() < deadline {
+        let Some(ev) = h.next_event("agent_event", Duration::from_millis(400)) else {
+            continue
+        }
+        let kind = ev.get_str("kind").unwrap_or("")
+        if kind == "voice_submitted" || kind == "voice_transcribed" {
+            submitted += 1
+        }
+    }
+    assert(
+        submitted <= 1,
+        &format("the orphaned first capture must not submit as well, saw {submitted} transcripts"),
+    )
+    // The slot now belongs to the second capture, so a submit reaches it rather than nothing.
+    let after = h.invoke("submit_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    match after {
+        Ok(v) => assert(v.is_null(), "submit_voice answers null")
+        Err(e) => panic(&format("submit_voice rejected: {e:?}"))
+    }
+    drop(audio)
+    h.close()
+}
+
+#[test]
+fn start_hands_free_echoes_then_sends_the_message() {
+    // A matched "<wake> … engage" utterance echoes as `UserEcho` before the turn it starts, so a
+    // front end that never sees the direct injection can show the prompt first. The fake
+    // transcript carries no wake word, so this asserts the loop starts, answers, and exits once.
+    let Some(fake) = fake_transcriber("hands-free-echo") else {
+        return
+    }
+    let mut h = TestHost::start()
+    let id = open_session(&mut h, "hands-free-echo")
+    write_global(&h, &format("voice_server_url = \"{}\"\nvoice_model = \"whisper-1\"\n", fake.base))
+    let audio = WavAudio::feed(SPEECH)
+    let started = h.invoke("start_hands_free", args_of(vec![("sessionId", Value::text(&id))]))
+    match started {
+        Ok(v) => assert(v.is_null(), "start_hands_free answers null")
+        Err(e) => panic(&format("start_hands_free rejected: {e:?}"))
+    }
+    // The fake transcript is "fake transcript", which carries no wake word, so the loop discards
+    // it. What the command must still do is start the loop and answer: the echo path itself is
+    // asserted by the session's own test (`hands_free_submits_after_the_wake_word_and_a_long_gap_engage`).
+    let _ = h.invoke("stop_hands_free", args_of(vec![("sessionId", Value::text(&id))]))
+    let deadline = Instant::now() + Duration::from_secs(30)
+    let mut exited = false
+    while Instant::now() < deadline && !exited {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(5)) else {
+            break
+        }
+        if ev.get_str("kind") == Some("hands_free_exited") {
+            exited = true
+        }
+    }
+    assert(exited, "the loop started and answered the stop with hands_free_exited")
+    drop(audio)
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+// ------------------------------------------------------------ the module's own shape
+#[test]
+fn the_module_answers_none_for_a_command_it_does_not_own() {
+    let ctx = GuiCtx::new()
+    assert(dispatch(&ctx, "send_message", &Value::Null).is_none(), "that is agent's")
+}
+
+#[test]
+fn a_missing_session_id_is_the_tauri_text() {
+    let ctx = GuiCtx::new()
+    assert_eq(
+        rejection(call(&ctx, "start_voice", args_of(Vec::new()))),
+        Value::text(
+            "invalid args `sessionId` for command `start_voice`: command start_voice missing required key sessionId",
+        ),
+    )
+}
+
+#[test]
+fn every_voice_command_is_claimed() {
+    for cmd in [
+        "cancel_voice",
+        "start_hands_free",
+        "start_voice",
+        "stop_hands_free",
+        "submit_voice",
+    ].iter() {
+        assert(pkg::front::gui::cmd::voice::claimed(cmd), &format("voice owns {cmd}"))
+    }
+}
+
+#[test]
+fn a_configured_voice_url_builds_the_http_transport() {
+    // `voice_transport` reads the global file only, and
+    // an unrestricted policy does not refuse the upload.
+    let h = TestHost::start()
+    write_global(
+        &h,
+        "voice_server_url = \"https://api.openai.com/v1\"\nvoice_model = \"whisper-1\"\n",
+    )
+    match pkg::front::gui::cmd::voice::voice_transport(DataPolicy::none()) {
+        Ok((transport, local)) => {
+            assert(!local, "a configured voice URL means the HTTP path")
+            let Some(t) = transport else {
+                panic("the transport is built")
+            }
+            assert_eq(t.model, "whisper-1")
+            assert_eq(t.url, "https://api.openai.com/v1/audio/transcriptions")
+            assert(t.mode == TranscriptionMode::Whisper, "whisper-1 is the Whisper shape")
+        }
+        Err(e) => panic(&format("an unrestricted policy does not refuse: {}", e.message()))
+    }
+    h.close()
+}
+
+#[test]
+fn no_voice_url_means_the_local_engine() {
+    let h = TestHost::start()
+    write_global(&h, "model = \"test-model\"\n")
+    match pkg::front::gui::cmd::voice::voice_transport(DataPolicy::none()) {
+        Ok((transport, local)) => {
+            assert(local, "no voice URL selects the local engine")
+            assert(transport.is_none(), "and builds no HTTP transport")
+        }
+        Err(e) => panic(&format("no voice URL is not a refusal: {}", e.message()))
+    }
+    h.close()
+}
+
+// ------------------------------------------------------------ first-activation install
+/// Clears the install-source seam on drop, so a failed assert cannot leak the fixture server.
+struct InstallSeam
+
+impl Drop for InstallSeam {
+    fn drop(&mut self) {
+        set_install_sources_for_tests(None)
+    }
+}
+
+/// A loopback server serving the two fixture archives by path; counts requests per run.
+fn archive_server(libs: Vec<u8>, model: Vec<u8>) -> (String, Arc<AtomicU64>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let hits = Arc::new(AtomicU64::new(0))
+    let counter = hits.clone()
+    std::thread::spawn(
+        move fn() {
+            loop {
+                let Ok((mut c, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 2048]
+                let n = c.read(&mut buf).unwrap_or(0)
+                let head = String::from_utf8_lossy(&buf[..n])
+                let path = head.lines().next().unwrap_or("").split(' ').nth(1).unwrap_or(
+                    "",
+                ).to_string()
+                counter.fetch_add(1)
+                let body = if path == "/libs.tar.bz2" {
+                    &libs
+                } else {
+                    &model
+                }
+                let _ = c.write_all(
+                    format(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len(),
+                    ).as_bytes(),
+                )
+                let _ = c.write_all(body)
+                let _ = c.flush()
+            }
+        },
+    )
+    (format("http://127.0.0.1:{port}"), hits)
+}
+
+/// Archive `entries` under `root` into `<root>/<out>` and answer its bytes.
+fn tar_bytes(root: &str, out: &str, entries: &[&str]) -> Vec<u8> {
+    let dest = format("{root}/{out}")
+    let mut cmd = std::process::Command::new("tar")
+    cmd.arg("-cjf").arg(&dest).arg("-C").arg(root)
+    for e in entries {
+        cmd.arg(e)
+    }
+    assert(cmd.status().unwrap().success(), "tar failed")
+    std::fs::read(dest.as_str()).unwrap()
+}
+
+fn source_for(url: String, bytes: &[u8]) -> Source {
+    Source {
+        url,
+        sha256: digest::to_hex(&digest::sha256::sha256(bytes)),
+        size_cap: 4 * 1024 * 1024,
+    }
+}
+
+#[test]
+fn a_selected_but_missing_engine_downloads_and_answers_ok() {
+    // `voice.local_engine = parakeet`, nothing installed: `start_voice` answers Ok, starts the
+    // install on a thread with its events on the session's stream, and a second press starts
+    // no second download. Fixture archives on loopback; no real network.
+    let fx = std::fs::TempDir::with_prefix("shibacode-gui-voice-dl").unwrap()
+    let root = fx.path().to_string_lossy()
+    let lib_dir = format("{root}/sherpa-onnx-v2.0.4-osx-arm64-shared/lib")
+    std::fs::create_dir_all(lib_dir.as_str()).unwrap()
+    for name in sherpa_lib_names() {
+        std::fs::write(format("{lib_dir}/{name}").as_str(), b"lib").unwrap()
+    }
+    let model_dir = format("{root}/{PARAKEET_DIR}")
+    std::fs::create_dir_all(model_dir.as_str()).unwrap()
+    for name in PARAKEET_FILES {
+        std::fs::write(format("{model_dir}/{name}").as_str(), b"model").unwrap()
+    }
+    let libs = tar_bytes(&root, "libs.tar.bz2", &["sherpa-onnx-v2.0.4-osx-arm64-shared"])
+    let model = tar_bytes(&root, "model.tar.bz2", &[PARAKEET_DIR])
+    let (base, hits) = archive_server(libs.clone(), model.clone())
+    let mut h = TestHost::start()
+    write_global(&h, "[voice]\nlocal_engine = \"parakeet\"\n")
+    let id = open_session(&mut h, "dl")
+    let _seam = InstallSeam
+    set_install_sources_for_tests(
+        Some(
+            (
+                source_for(format("{base}/libs.tar.bz2"), &libs),
+                source_for(format("{base}/model.tar.bz2"), &model),
+            ),
+        ),
+    )
+    for _ in 0..2 {
+        match h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))])) {
+            Ok(v) => assert(v.is_null(), "start_voice answers null")
+            Err(e) => panic(&format("start_voice rejected: {e:?}"))
+        }
+    }
+    let mut phases: Vec<String> = Vec::new()
+    let deadline = Instant::now() + Duration::from_secs(30)
+    while Instant::now() < deadline {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(5)) else {
+            break
+        }
+        if ev.get_str("kind") == Some("voice_model_download") {
+            let phase = ev.get_str("phase").unwrap_or("?").to_string()
+            let done = phase == "ready" || phase == "failed"
+            phases.push(phase)
+            if done {
+                break
+            }
+        }
+    }
+    assert_eq(phases.last().cloned(), Some("ready".to_string()), &format("{phases:?}"))
+    assert_eq(phases.iter().filter(fn(p) { p.as_str() == "started" }).count(), 2usize)
+    // The second press's thread waits on the guard, finds it installed, and stays silent.
+    std::thread::sleep(Duration::from_millis(500))
+    assert_eq(hits.load(), 2u64, "each archive was fetched once")
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+// ------------------------------------------------------------ the install offer (no voice path)
+/// The `voice_model_download` phases on the stream until `stop` or a quiet 5 s.
+fn download_phases(h: &mut TestHost, stop: &[&str]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    let deadline = Instant::now() + Duration::from_secs(30)
+    while Instant::now() < deadline {
+        let Some(ev) = h.next_event("agent_event", Duration::from_secs(5)) else {
+            break
+        }
+        if ev.get_str("kind") == Some("voice_model_download") {
+            let phase = ev.get_str("phase").unwrap_or("?").to_string()
+            let done = stop.contains(&phase.as_str())
+            out.push((phase, ev.get_str("error").unwrap_or("").to_string()))
+            if done {
+                break
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn no_provider_and_engine_off_offers_the_install() {
+    let mut h = TestHost::start()
+    write_global(&h, "model = \"test-model\"\n")
+    let id = open_session(&mut h, "offer")
+    for cmd in ["start_voice", "start_hands_free"] {
+        match h.invoke(cmd, args_of(vec![("sessionId", Value::text(&id))])) {
+            Ok(v) => assert(v.is_null(), "answers null")
+            Err(e) => panic(&format("{cmd} rejected: {e:?}"))
+        }
+        let phases = download_phases(&mut h, &["offer", "unsupported"])
+        let Some((phase, text)) = phases.last().cloned() else {
+            panic(&format("{cmd}: no voice_model_download event"))
+        }
+        assert_eq(phase, "offer".to_string(), cmd)
+        assert(text.contains("download"), &text)
+    }
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn accepting_the_offer_selects_and_installs_the_engine() {
+    let fx = std::fs::TempDir::with_prefix("shibacode-gui-voice-offer").unwrap()
+    let root = fx.path().to_string_lossy()
+    let lib_dir = format("{root}/sherpa-onnx-v2.0.4-osx-arm64-shared/lib")
+    std::fs::create_dir_all(lib_dir.as_str()).unwrap()
+    for name in sherpa_lib_names() {
+        std::fs::write(format("{lib_dir}/{name}").as_str(), b"lib").unwrap()
+    }
+    let model_dir = format("{root}/{PARAKEET_DIR}")
+    std::fs::create_dir_all(model_dir.as_str()).unwrap()
+    for name in PARAKEET_FILES {
+        std::fs::write(format("{model_dir}/{name}").as_str(), b"model").unwrap()
+    }
+    let libs = tar_bytes(&root, "libs.tar.bz2", &["sherpa-onnx-v2.0.4-osx-arm64-shared"])
+    let model = tar_bytes(&root, "model.tar.bz2", &[PARAKEET_DIR])
+    let (base, _hits) = archive_server(libs.clone(), model.clone())
+    let mut h = TestHost::start()
+    write_global(&h, "model = \"test-model\"\n")
+    let id = open_session(&mut h, "accept")
+    let _seam = InstallSeam
+    set_install_sources_for_tests(
+        Some(
+            (
+                source_for(format("{base}/libs.tar.bz2"), &libs),
+                source_for(format("{base}/model.tar.bz2"), &model),
+            ),
+        ),
+    )
+    let cwd = h.work_dir("accept")
+    let out = h.invoke(
+        "run_command",
+        args_of(
+            vec![
+                ("sessionId", Value::text(&id)),
+                ("cwd", Value::text(&cwd)),
+                ("line", Value::text("/voiceprovider local parakeet yes")),
+            ],
+        ),
+    ).unwrap()
+    assert_eq(out.get_str("level"), Some("info"))
+    let phases = download_phases(&mut h, &["ready", "failed"])
+    assert_eq(
+        phases.last().map(fn(p) { p.0.clone() }),
+        Some("ready".to_string()),
+        &format("{phases:?}"),
+    )
+    let data = h.sessions_dir_parent().to_string_lossy()
+    let cfg = std::fs::read_to_string(format("{data}/config.toml").as_str()).unwrap()
+    assert(cfg.contains("local_engine = \"parakeet\""), &cfg)
+    // The engine selected after the session opened counts: no second offer.
+    let _ = h.invoke("start_voice", args_of(vec![("sessionId", Value::text(&id))]))
+    let after = download_phases(&mut h, &["offer", "unsupported", "started"])
+    assert(after.iter().all(fn(p) { p.0 != "offer" }), &format("{after:?}"))
+    let _ = h.invoke("close_session", args_of(vec![("sessionId", Value::text(&id))]))
+    h.close()
+}
+
+#[test]
+fn accepting_with_no_session_asks_for_one() {
+    let mut h = TestHost::start()
+    let out = h.invoke(
+        "run_command",
+        args_of(
+            vec![
+                ("sessionId", Value::text("")),
+                ("cwd", Value::text("/")),
+                ("line", Value::text("/voiceprovider local parakeet yes")),
+            ],
+        ),
+    ).unwrap()
+    assert_eq(out.get("needs_session").and_then(fn(v) { v.as_bool() }), Some(true))
+    h.close()
+}

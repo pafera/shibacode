@@ -1,0 +1,203 @@
+//! Agent: cost-aware role routing and the combined per-round decision.
+//! A turn opens on the routing tier and escalates to the main model, for the rest of the turn, the moment
+//! the assistant writes prose or calls a tool outside `READ_ONLY_TOOLS`. Derived from history, never latched,
+//! so it survives a cancelled turn, a resume and a compaction. Behaviour summary: `agent::prefix_probe`.
+use std::sync::Arc
+
+use pkg::agent::navigation::{navigation_decision, DownshiftPrice, LookupBash, NavigationDecision}
+use pkg::model::message::{Message, Role}
+
+/// Tools whose result is a lookup (wider than the navigation list; `bash` is read-only only by intent).
+pub const READ_ONLY_TOOLS: [&str; 13] = [
+    "read_text_file",
+    "read_binary_file",
+    "grep",
+    "glob",
+    "find_relevant",
+    "symbols",
+    "document_symbols",
+    "session_read",
+    "session_search",
+    "search_notes",
+    "resolve_note",
+    "expand_output",
+    "load_tools",
+]
+
+/// Which tier the round trip `msgs` will produce is sent at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tier {
+    /// The configured cheap provider/model.
+    Routed
+    /// The session's own client: routing off, unconfigured, or the turn escalated.
+    Main
+}
+
+/// Whether one assistant message is more than a lookup: non-blank prose or a call outside the read-only set.
+fn escalates(m: &Message) -> bool {
+    if let Some(t) = m.content.as_text() {
+        if !t.trim().is_empty() {
+            return true
+        }
+    }
+    m.tool_calls.iter().any(fn(c) { !READ_ONLY_TOOLS.contains(&c.name.as_str()) })
+}
+
+/// Whether the current turn already produced something that is not a lookup. Scans back to the turn
+/// boundary (the last user message, synthetic ones included).
+fn turn_has_escalated(msgs: &[Arc<Message>]) -> bool {
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        let m = &msgs[i]
+        match m.role {
+            Role::Tool => continue
+            Role::System => continue
+            Role::User => return false
+            Role::Assistant => {
+                if escalates(m) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Decide the tier. Both `enabled` (`cost_routing`) and `configured` (a routing provider/model exists) must hold.
+pub fn tier_for(msgs: &[Arc<Message>], enabled: bool, configured: bool) -> Tier {
+    if !enabled || !configured {
+        return Tier::Main
+    }
+    if turn_has_escalated(msgs) {
+        Tier::Main
+    } else {
+        Tier::Routed
+    }
+}
+
+/// Incremental form of `turn_has_escalated`: remembers how far this turn has been scanned, so a lookup chain of
+/// n rounds costs O(new messages) per round instead of O(n). The memo is keyed on the identity of the turn
+/// boundary and of the last scanned message; anything else (compaction, rollback, a rewritten tail) rescans.
+pub struct EscalationMemo {
+    /// The user message the scan restarted after (`None`: no user message seen).
+    anchor: Option<Arc<Message>>
+    /// Index of the first message after the anchor.
+    start: usize
+    /// Messages below this index have been examined.
+    scanned: usize
+    last: Option<Arc<Message>>
+    escalated: bool
+}
+
+impl EscalationMemo {
+    pub fn new() -> EscalationMemo {
+        EscalationMemo {
+            anchor: None,
+            start: 0,
+            scanned: 0,
+            last: None,
+            escalated: false,
+        }
+    }
+    fn valid_for(&self, msgs: &[Arc<Message>]) -> bool {
+        if self.scanned > msgs.len() {
+            return false
+        }
+        let anchor_ok = match &self.anchor {
+            Some(a) => self.start >= 1 && self.start - 1 < msgs.len() &&
+                Arc::ptr_eq(a, &msgs[self.start - 1])
+            None => self.start == 0
+        }
+        if !anchor_ok {
+            return false
+        }
+        match &self.last {
+            Some(l) => self.scanned >= 1 && Arc::ptr_eq(l, &msgs[self.scanned - 1])
+            None => self.scanned == 0
+        }
+    }
+    pub fn escalated(&mut self, msgs: &[Arc<Message>]) -> bool {
+        if !self.valid_for(msgs) {
+            *self = EscalationMemo::new()
+        }
+        for i in self.scanned..msgs.len() {
+            let m = &msgs[i]
+            match m.role {
+                Role::User => {
+                    self.anchor = Some(m.clone())
+                    self.start = i + 1
+                    self.escalated = false
+                }
+                Role::Assistant => {
+                    if escalates(m) {
+                        self.escalated = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.scanned = msgs.len()
+        self.last = match msgs.last() {
+            Some(m) => Some(m.clone())
+            None => None
+        }
+        self.escalated
+    }
+    pub fn tier_for(&mut self, msgs: &[Arc<Message>], enabled: bool, configured: bool) -> Tier {
+        if !enabled || !configured {
+            return Tier::Main
+        }
+        if self.escalated(msgs) {
+            Tier::Main
+        } else {
+            Tier::Routed
+        }
+    }
+}
+
+/// Switches of the two mechanisms, from the settings snapshot.
+#[derive(Clone)]
+pub struct GateConfig {
+    /// `cost_routing`.
+    pub cost_routing: bool
+    /// A routing provider/model pair exists.
+    pub routing_configured: bool
+    /// `navigation_reasoning` label (the master switch of the downshift).
+    pub navigation_effort: Option<String>
+}
+
+/// What one round trip's gates concluded.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RoutingDecision {
+    pub tier: Tier
+    pub navigation: NavigationDecision
+}
+
+/// Facts about the client of one tier that navigation reads: its reasoning effort and the price ratios of the
+/// route it goes out on (the URL kind comes off the chosen client, the model name off the config).
+#[derive(Clone)]
+pub struct TierFacts {
+    pub effort: Option<String>
+    pub price: DownshiftPrice
+}
+
+/// Routing then navigation, in that order: the tier picks the client whose effort and prices navigation reads.
+pub fn decide<F>(
+    memo: &mut EscalationMemo,
+    msgs: &[Arc<Message>],
+    cfg: &GateConfig,
+    facts: F,
+    lookup: LookupBash<'_>,
+) -> RoutingDecision where F: Fn(Tier) -> TierFacts {
+    let tier = memo.tier_for(msgs, cfg.cost_routing, cfg.routing_configured)
+    let f = facts(tier)
+    let navigation = navigation_decision(
+        msgs,
+        f.effort.as_deref(),
+        cfg.navigation_effort.as_deref(),
+        &f.price,
+        lookup,
+    )
+    RoutingDecision { tier, navigation }
+}

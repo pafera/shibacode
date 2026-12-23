@@ -1,0 +1,1 @@
+Dispatch a SINGLE critic covering EVERY lens above in one brief, since the diff is small enough that per-lens fan-out would cost more in bootstrap context than it would save in signal. The critic is read-only and MUST emit ONE fenced ```findings block combining all lenses.

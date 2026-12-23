@@ -1,0 +1,491 @@
+//! Tests: the HTTP transport against the mock's
+//! `--http` mode.
+use std::collections::Map
+use std::sync::mpsc
+
+use pkg::base::redact::redact_known_secrets
+use pkg::config::grants::Vault
+use pkg::config::grants::mcp::resolve_mcp_headers
+use pkg::config::grants::policy_tests::{Proj, empty_project}
+use pkg::config::grants::store::add_grant
+use pkg::config::grants::types::{GrantMode, SecretGrant}
+use pkg::mcp::config::McpServerConfig
+use pkg::mcp::http::{Oauth, check_egress_with, spawn_http, spawn_http_full, spawn_http_with, status_text}
+use pkg::mcp::transport::{Kind, Line, LineReader, Transport}
+use pkg::testing::vectors::repo_root
+
+const SERVER: &str = "remote"
+
+const HEADER_SECRET: &str = "SHIBACODE_TEST_MCP_HTTP_HEADER_KEY"
+
+const HEADER_SECRET_VALUE: &str = "sk-mcp-http-header-0123456789abcdef"
+
+/// A mock server started on a free port; `Drop` kills it.
+struct Mock {
+    child: std::process::Child
+    port: u16
+}
+
+impl Mock {
+    fn start(args: &[&str]) -> Mock {
+        let script = format("{}/tests/data/mcp/mock_server.py", repo_root())
+        let mut cmd = std::process::Command::new(&pkg::testing::python_exe())
+        cmd.arg(&script)
+        cmd.arg("--http")
+        cmd.arg("0")
+        for a in args {
+            cmd.arg(*a)
+        }
+        cmd.stdout(std::process::Stdio::piped())
+        let mut child = cmd.spawn().unwrap()
+        let mut line = String::new()
+        let stdout = child.stdout.take().unwrap()
+        let mut reader = std::io::BufReader::new(stdout)
+        let _ = reader.read_line(&mut line)
+        let port = line.trim().strip_prefix("PORT=").unwrap_or("0").to_string()
+        let port = port.parse::<u16>().unwrap_or(0)
+        Mock { child, port }
+    }
+    fn url(&self) -> String {
+        format("http://127.0.0.1:{}/", self.port)
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+fn remote(url: &str) -> McpServerConfig {
+    McpServerConfig {
+        command: None,
+        args: Vec::new(),
+        env: Map::new(),
+        url: Some(url.to_string()),
+        headers: Map::new(),
+        enabled: None,
+    }
+}
+
+/// A vault that panics when read.
+struct NoVault {}
+
+impl Vault for NoVault {
+    fn get(&self, _name: &str) -> Option<String> {
+        panic("the vault must not be read")
+    }
+}
+
+fn spawn(p: &Proj, cfg: &McpServerConfig) -> Transport {
+    match spawn_http(&p.store, &NoVault {}, &p.cwd, SERVER, cfg, cfg.url.as_deref().unwrap()) {
+        Ok(t) => t
+        Err(e) => panic(&format("spawn failed: {e}"))
+    }
+}
+
+fn spawn_err(p: &Proj, cfg: &McpServerConfig) -> String {
+    let Err(e) = spawn_http(
+        &p.store,
+        &NoVault {},
+        &p.cwd,
+        SERVER,
+        cfg,
+        cfg.url.as_deref().unwrap(),
+    ) else {
+        panic("expected a spawn error")
+    }
+    e
+}
+
+/// The next reply, bounded: a lost reply fails the test instead of hanging it.
+fn next_reply(t: &mut Transport) -> String {
+    let mut reader = t.take_reader()
+    let (tx, rx) = mpsc::channel::<(Line, LineReader)>()
+    let _ = std::thread::spawn(
+        move fn() {
+            let line = reader.next_line()
+            let _ = tx.send((line, reader))
+        },
+    )
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok((Line::Line(s), r)) => {
+            t.put_reader(r)
+            s
+        }
+        Ok(_) => panic("the bridge closed without a reply line")
+        Err(_) => panic("no reply within 10 s")
+    }
+}
+
+fn error_of(line: &str) -> (std::json::Value, String) {
+    let v = std::json::parse(line).unwrap()
+    let msg = v.get("error").unwrap().get_str("message").unwrap_or("").to_string()
+    (v, msg)
+}
+
+/// What the mock saw: every POST as `method@session`, `!404` when it was rejected.
+fn mock_log(m: &Mock) -> Vec<String> {
+    let url = format("{}__log", m.url())
+    let client = pkg::llm::transport::builder_for_url(&url).unwrap().build()
+    let mut resp = client.send(&http::Request::get(&url), &std::sync::CancelToken::new()).unwrap()
+    let bytes = resp.body.read_all(1024 * 1024).unwrap()
+    let v = std::json::parse(&String::from_utf8_lossy(&bytes)).unwrap()
+    let mut out: Vec<String> = Vec::new()
+    for e in v.as_array().unwrap().iter() {
+        out.push(e.as_str().unwrap_or("").to_string())
+    }
+    out
+}
+
+fn initialize() -> &'static str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+}
+
+fn initialized() -> &'static str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+fn tools_list() -> &'static str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+}
+
+#[test]
+fn http_transport_round_trips_a_json_rpc_call() {
+    let m = Mock::start(&[])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    let line = t.receive().unwrap().unwrap()
+    assert(line.contains("mock-server"), &line)
+    t.send(tools_list()).unwrap()
+    let line = t.receive().unwrap().unwrap()
+    assert(line.contains("mock_tool"), &line)
+    t.shutdown()
+}
+
+#[test]
+fn http_transport_unwraps_sse_frames() {
+    let m = Mock::start(&["--sse"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    let line = t.receive().unwrap().unwrap()
+    // The `data:` wrapper is gone; what is left is one JSON message.
+    assert(line.starts_with('{'), &line)
+    assert(!line.contains("data:"), &line)
+    assert(line.contains("mock-server"), &line)
+    t.shutdown()
+}
+
+/// One SSE event split over two `data:` lines is joined by a newline and flattened to spaces, so
+/// the client's line reader still sees one JSON message rather than a fragment.
+#[test]
+fn http_transport_joins_multi_line_sse_data() {
+    let m = Mock::start(&["--sse-split"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    let line = next_reply(&mut t)
+    let v = std::json::parse(&line).unwrap_or(std::json::Value::Null)
+    assert(!line.contains('\n'), "a joined event is flattened")
+    assert_eq(v.get("id").and_then(fn(i) { i.as_i64() }), Some(1))
+    assert(line.contains("mock-server"), &line)
+    t.shutdown()
+}
+
+/// The per-request timeout is `mcp`, not `mcp_init`. `mcp_init = 1` and a mock that
+/// sleeps 1.5 s per reply, so every call outlasts the init timeout and must still answer.
+#[test]
+fn http_transport_survives_a_tool_call_slower_than_init_timeout() {
+    let m = Mock::start(&["--slow-ms", "1500"])
+    let p = empty_project()
+    let t = std::json::parse("{\"mcp_init\":1}").unwrap()
+    let timeouts = pkg::config::timeouts::resolve(Some(&t), None, None, None)
+    assert(timeouts.mcp_init_timeout() < std::time::Duration::from_millis(1500))
+    assert(timeouts.mcp_init_timeout() < timeouts.mcp_timeout())
+    let cfg = remote(&m.url())
+    let mut tr = match spawn_http_full(
+        &p.store,
+        &NoVault {},
+        &p.cwd,
+        SERVER,
+        &cfg,
+        cfg.url.as_deref().unwrap(),
+        pkg::mcp::http::default_oauth(),
+        timeouts,
+    ) {
+        Ok(t) => t
+        Err(e) => panic(&format("spawn failed: {e}"))
+    }
+    tr.send(initialize()).unwrap()
+    assert(next_reply(&mut tr).contains("mock-server"))
+    let start = std::time::Instant::now()
+    tr.send(tools_list()).unwrap()
+    let line = next_reply(&mut tr)
+    assert(line.contains("mock_tool"), &line)
+    assert(
+        start.elapsed() >= std::time::Duration::from_millis(1400),
+        "the mock must really have slept past the init timeout",
+    )
+    tr.shutdown()
+}
+
+#[test]
+fn http_transport_surfaces_a_non_2xx_status() {
+    let m = Mock::start(&["--require-bearer", "the-right-token"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").unwrap()
+    let line = next_reply(&mut t)
+    let (v, msg) = error_of(&line)
+    // The 401 comes back as a JSON-RPC error for the request that was sent.
+    assert_eq(v.get("id").and_then(fn(i) { i.as_i64() }), Some(3), &line)
+    assert(msg.starts_with("HTTP 401 Unauthorized: "), &msg)
+    assert(msg.contains("requires OAuth"), &msg)
+    assert(msg.contains("/mcp login remote"), &msg)
+    // The code is the JSON-RPC server error, an integer on the wire.
+    assert(line.contains("\"code\":-32000"), &line)
+    t.shutdown()
+}
+
+/// A notification has no id to answer, so a failed POST for one yields no error frame: the next
+/// reply read is the one for the request sent after it.
+#[test]
+fn an_id_less_notification_gets_no_error_reply_over_http() {
+    let m = Mock::start(&["--require-bearer", "the-right-token"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialized()).unwrap()
+    t.send(tools_list()).unwrap()
+    let line = next_reply(&mut t)
+    let (v, msg) = error_of(&line)
+    assert_eq(v.get("id").and_then(fn(i) { i.as_i64() }), Some(2), &line)
+    assert(msg.contains("HTTP 401"), &msg)
+    t.shutdown()
+}
+
+/// A 202 for a notification carries no body, so nothing is written back for it.
+#[test]
+fn an_accepted_notification_writes_nothing_back() {
+    let m = Mock::start(&[])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    assert(next_reply(&mut t).contains("mock-server"))
+    t.send(initialized()).unwrap()
+    t.send(tools_list()).unwrap()
+    let line = next_reply(&mut t)
+    assert(line.contains("mock_tool"), &line)
+    t.shutdown()
+}
+
+/// A redirect is reported, not followed: following one would carry the bearer header to whatever
+/// host it names. The mock would answer normally at `/redirected`.
+#[test]
+fn a_redirect_is_not_followed() {
+    let m = Mock::start(&["--redirect"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(tools_list()).unwrap()
+    let (v, msg) = error_of(&next_reply(&mut t))
+    assert_eq(v.get("id").and_then(fn(i) { i.as_i64() }), Some(2))
+    assert(msg.starts_with("HTTP 307 Temporary Redirect: "), &msg)
+    t.shutdown()
+}
+
+/// A response body past `MAX_MCP_LINE_BYTES` (8 MiB) is refused with an error for the request.
+#[test]
+fn a_response_body_past_the_cap_is_refused() {
+    let m = Mock::start(&["--huge-body-mb", "9"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(tools_list()).unwrap()
+    let (v, msg) = error_of(&next_reply(&mut t))
+    assert_eq(v.get("id").and_then(fn(i) { i.as_i64() }), Some(2))
+    assert(msg.starts_with("MCP HTTP response unreadable"), &msg)
+    t.shutdown()
+}
+
+/// The code plus its canonical reason, whatever the server wrote.
+#[test]
+fn the_status_text_carries_the_canonical_reason() {
+    assert_eq(status_text(401), "401 Unauthorized")
+    assert_eq(status_text(404), "404 Not Found")
+    assert_eq(status_text(500), "500 Internal Server Error")
+    assert_eq(status_text(599), "599 <unknown status code>")
+}
+
+/// On shutdown the bridge thread must exit rather than stay parked in
+/// `recv`.
+#[test]
+fn shutdown_ends_the_bridge_thread() {
+    let m = Mock::start(&[])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    assert(next_reply(&mut t).contains("mock-server"))
+    t.shutdown()
+    let (_w, _r, kind) = t.into_parts()
+    let Kind::Http(h) = &kind else {
+        panic("expected an HTTP transport")
+    }
+    let th = h.thread.as_ref().unwrap()
+    let start = std::time::Instant::now()
+    while !th.is_finished() && start.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(10))
+    }
+    assert(th.is_finished(), "the bridge thread outlived shutdown")
+}
+
+#[test]
+fn killing_a_transport_ends_the_bridge_thread() {
+    let m = Mock::start(&[])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.kill()
+    let (_w, _r, kind) = t.into_parts()
+    let Kind::Http(h) = &kind else {
+        panic("expected an HTTP transport")
+    }
+    let th = h.thread.as_ref().unwrap()
+    let start = std::time::Instant::now()
+    while !th.is_finished() && start.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(10))
+    }
+    assert(th.is_finished(), "the bridge thread outlived kill")
+}
+
+#[test]
+fn http_transport_reinitializes_after_session_404() {
+    let m = Mock::start(&["--expire-session-after", "2"])
+    let p = empty_project()
+    let mut t = spawn(&p, &remote(&m.url()))
+    t.send(initialize()).unwrap()
+    assert(t.receive().unwrap().is_some(), "initialize answers")
+    t.send(initialized()).unwrap()
+    t.send(tools_list()).unwrap()
+    // The session expired; the bridge re-initializes and replays, so this still answers.
+    let line = next_reply(&mut t)
+    assert(line.contains("mock_tool"), &line)
+    // The mock issued a fresh session id and rejected the stale one: initialize and initialized
+    // were re-POSTed (on `s2`) before the original request was replayed.
+    let want: Vec<String> = vec![
+        "initialize@-",
+        "notifications/initialized@s1",
+        "tools/list@s1!404",
+        "initialize@-",
+        "notifications/initialized@s2",
+        "tools/list@s2",
+    ]
+    assert_eq(mock_log(&m), want)
+    t.shutdown()
+}
+
+#[test]
+fn http_transport_sends_configured_headers() {
+    let m = Mock::start(&["--require-bearer", "the-right-token"])
+    let p = empty_project()
+    let mut cfg = remote(&m.url())
+    let _ = cfg.headers.insert("Authorization", "Bearer the-right-token")
+    let mut t = spawn(&p, &cfg)
+    t.send(initialize()).unwrap()
+    let line = t.receive().unwrap().unwrap()
+    assert(line.contains("mock-server"), &line)
+    t.shutdown()
+}
+
+#[test]
+fn http_transport_refreshes_once_on_401_and_replays() {
+    // The config pins no Authorization header, the `bearer` hook supplies a stale token, and the
+    // `refresh` hook supplies the right one: the replay must succeed.
+    fn stale(_url: &str) -> Option<String> {
+        Some("Bearer stale-token")
+    }
+    fn refresh(_url: &str) -> Result<Option<String>, String> {
+        Ok(Some("the-right-token"))
+    }
+    let m = Mock::start(&["--require-bearer", "the-right-token"])
+    let p = empty_project()
+    let cfg = remote(&m.url())
+    let mut t = match spawn_http_with(
+        &p.store,
+        &NoVault {},
+        &p.cwd,
+        SERVER,
+        &cfg,
+        cfg.url.as_deref().unwrap(),
+        Oauth { bearer: stale, refresh },
+    ) {
+        Ok(t) => t
+        Err(e) => panic(&format("spawn failed: {e}"))
+    }
+    t.send(initialize()).unwrap()
+    let line = t.receive().unwrap().unwrap()
+    assert(line.contains("mock-server"), &line)
+    t.shutdown()
+}
+
+#[test]
+fn secret_header_resolves_and_is_registered_with_the_redactor() {
+    let p = empty_project()
+    let mut g = SecretGrant::new(HEADER_SECRET)
+    g.mode = GrantMode::Always
+    g.mcp_servers = vec![SERVER.to_string()]
+    add_grant(&p.store, &p.cwd, g).unwrap()
+    let d = std::fs::TempDir::new().unwrap()
+    let cfg_path = format("{}/config.toml", d.path().to_string_lossy())
+    std::fs::write(
+        cfg_path.as_str(),
+        format("[vault_secrets]\n{HEADER_SECRET} = \"{HEADER_SECRET_VALUE}\"\n").as_str(),
+    ).unwrap()
+    let v = pkg::config::grants::ConfigVault {
+        secrets: pkg::config::secrets::SecretStore::memory(),
+        config_path: cfg_path,
+    }
+    let mut headers: Map<String, String> = Map::new()
+    let _ = headers.insert("Authorization", format("secret://{HEADER_SECRET}"))
+    let r = resolve_mcp_headers(&p.store, &v, &p.cwd, SERVER, &headers).unwrap()
+    // The reference IS the value, so the resolved header is the bare secret.
+    let got = r.get("Authorization").cloned().unwrap_or_default()
+    assert_eq(got, HEADER_SECRET_VALUE)
+    let red = redact_known_secrets(&format("Authorization: {got}"))
+    assert(!red.contains(HEADER_SECRET_VALUE), &red)
+    assert(red.contains(pkg::base::redact::MARKER), &red)
+}
+
+#[test]
+fn secret_header_without_a_grant_refuses_with_the_remedy() {
+    let p = empty_project()
+    let mut cfg = remote("http://127.0.0.1:1/")
+    let _ = cfg.headers.insert("Authorization", format("secret://{HEADER_SECRET}"))
+    let e = spawn_err(&p, &cfg)
+    assert(e.contains("/secret grant"), &e)
+    assert(e.contains(SERVER), &e)
+    assert(e.contains("not passed through"), &e)
+}
+
+#[test]
+fn a_remote_endpoint_is_refused_under_a_restricted_data_policy() {
+    let mut policy = pkg::llm::data_policy::DataPolicy::none()
+    policy.zero_data_retention = true
+    let e = check_egress_with(&policy, SERVER, "https://example.com/mcp").unwrap_err()
+    assert(e.contains("refusing to reach remote endpoint"), &e)
+    assert(e.contains("data_policy_exempt_urls"), &e)
+    // A local endpoint is always allowed.
+    assert_eq(check_egress_with(&policy, SERVER, "http://127.0.0.1:8080/"), Ok(()))
+    // An exempt URL is allowed too.
+    let mut exempt = pkg::llm::data_policy::DataPolicy::none()
+    exempt.zero_data_retention = true
+    exempt.exempt_urls = vec!["https://example.com"]
+    assert_eq(check_egress_with(&exempt, SERVER, "https://example.com/mcp"), Ok(()))
+    // A sibling host is not covered by that exemption.
+    assert(check_egress_with(&exempt, SERVER, "https://example.com.evil/mcp").is_err())
+}
+
+#[test]
+fn an_unrestricted_policy_allows_a_remote_endpoint() {
+    let policy = pkg::llm::data_policy::DataPolicy::none()
+    assert_eq(check_egress_with(&policy, SERVER, "https://example.com/mcp"), Ok(()))
+}

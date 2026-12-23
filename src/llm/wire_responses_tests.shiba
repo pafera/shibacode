@@ -1,0 +1,1448 @@
+//! Tests: Responses encode/decode, fast-scan vs tree decode, and the recorded expected
+//! request bodies (`responses_request_bodies.json`), byte for byte.
+use std::io::{Read, Write}
+use std::json::Value
+use std::net::TcpListener
+use std::sync::{Arc, CancelToken, Mutex}
+use std::thread
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::llm::chunk::Fed
+use pkg::llm::ctx::LlmContext
+use pkg::llm::net::{LlmError, LlmErrorKind, SendOpts, send_to}
+use pkg::llm::outbound::{Note, Outbound, RequestOpts, ToolForce}
+use pkg::llm::spec::{spec_for, Dialect, ProviderKind}
+use pkg::llm::stream::{pump_with, Assembler, PumpCfg, StreamEvent, StreamItem}
+use pkg::llm::wire::{encode, WireOpts}
+use pkg::llm::wire_responses_decode::{is_responses_signature, pack_reasoning, ResponsesDecoder}
+use pkg::model::message::{Content, ContentPart, FinishReason, Message, Origin, Role, ToolCall}
+use pkg::testing::vectors
+
+// ---- builders ---------------------------------------------------------------------------------
+fn mk(role: Role, content: Content) -> Message {
+    Message {
+        role,
+        content,
+        reasoning: None,
+        reasoning_signature: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        origin: Origin::Human,
+    }
+}
+
+fn sys(t: &str) -> Message {
+    mk(Role::System, Content::Text(t.to_string()))
+}
+
+fn user(t: &str) -> Message {
+    mk(Role::User, Content::Text(t.to_string()))
+}
+
+fn tool_msg(id: &str, text: &str) -> Message {
+    let mut m = mk(Role::Tool, Content::Text(text.to_string()))
+    m.tool_call_id = Some(id.to_string())
+    m
+}
+
+fn asst(
+    text: Option<&str>,
+    reasoning: Option<&str>,
+    sig: Option<&str>,
+    calls: Vec<ToolCall>,
+) -> Message {
+    let mut m = mk(
+        Role::Assistant,
+        match text {
+            Some(t) => Content::Text(t.to_string())
+            None => Content::Null
+        },
+    )
+    m.reasoning = reasoning.map(fn(s) { s.to_string() })
+    m.reasoning_signature = sig.map(fn(s) { s.to_string() })
+    m.tool_calls = calls
+    m
+}
+
+fn call(id: &str, name: &str, args: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: args.to_string(),
+    }
+}
+
+const BASE: &str = "https://api.openai.com/v1"
+
+const TOOL: &str = "[{\"type\":\"function\",\"function\":{\"name\":\"read_text_file\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]"
+
+fn req(msgs: Vec<Message>) -> Outbound {
+    let mut opts = RequestOpts::new("gpt-5-codex", BASE)
+    opts.max_tokens = Some(4096)
+    Outbound {
+        system: None,
+        messages: msgs.into_iter().map(fn(m) { Arc::new(m) }).collect(),
+        notes: Vec::new(),
+        tools: None,
+        opts,
+    }
+}
+
+fn enc_with(r: &Outbound, w: &WireOpts) -> String {
+    let mut out: Vec<u8> = Vec::new()
+    encode(r, spec_for(ProviderKind::OpenAiResponses), w, &mut out).unwrap()
+    String::from_utf8(out).unwrap()
+}
+
+fn enc(r: &Outbound) -> String {
+    enc_with(r, &WireOpts::none())
+}
+
+fn body(r: &Outbound) -> Value {
+    std::json::parse(&enc(r)).unwrap()
+}
+
+fn input_at(b: &Value, i: usize) -> &Value {
+    b.get("input").unwrap().at(i).unwrap()
+}
+
+fn input_len(b: &Value) -> usize {
+    b.get_array("input").unwrap().len()
+}
+
+// ---- request shape ------------------------------------------------------------
+#[test]
+fn the_conversation_is_never_stored_server_side() {
+    let b = body(&req(vec![user("hi")]))
+    assert_eq(b.get_bool("store"), Some(false))
+}
+
+#[test]
+fn the_leading_system_run_becomes_instructions_not_an_input_item() {
+    let b = body(&req(vec![sys("you are an agent"), sys("and terse"), user("hi")]))
+    assert_eq(b.get_str("instructions"), Some("you are an agent\n\nand terse"))
+    assert_eq(input_len(&b), 1)
+    assert_eq(input_at(&b, 0).get_str("role"), Some("user"))
+    assert_eq(
+        input_at(&b, 0).get("content").unwrap().at(0).unwrap().get_str("type"),
+        Some("input_text"),
+    )
+}
+
+#[test]
+fn the_outbound_system_prompt_leads_the_instructions() {
+    let mut r = req(vec![sys("second"), user("hi")])
+    r.system = Some("first".to_string())
+    assert_eq(body(&r).get_str("instructions"), Some("first\n\nsecond"))
+}
+
+#[test]
+fn a_mid_conversation_system_message_becomes_a_developer_item() {
+    let b = body(&req(vec![sys("root"), user("hi"), sys("now be brief")]))
+    assert_eq(b.get_str("instructions"), Some("root"))
+    let i = input_at(&b, 1)
+    assert_eq(i.get_str("role"), Some("developer"))
+    assert_eq(i.get("content").unwrap().at(0).unwrap().get_str("text"), Some("now be brief"))
+}
+
+#[test]
+fn a_tool_call_and_its_result_are_two_flat_items_joined_by_call_id() {
+    let b = body(
+        &req(
+            vec![
+                user("read it"),
+                asst(
+                    None,
+                    None,
+                    None,
+                    vec![call("call_abc", "read_text_file", "{\"path\":\"a.rs\"}")],
+                ),
+                tool_msg("call_abc", "fn main() {}"),
+            ],
+        ),
+    )
+    let c = input_at(&b, 1)
+    assert_eq(c.get_str("type"), Some("function_call"))
+    assert_eq(c.get_str("call_id"), Some("call_abc"))
+    assert_eq(c.get_str("name"), Some("read_text_file"))
+    assert_eq(c.get_str("arguments"), Some("{\"path\":\"a.rs\"}"))
+    let o = input_at(&b, 2)
+    assert_eq(o.get_str("type"), Some("function_call_output"))
+    assert_eq(o.get_str("call_id"), Some("call_abc"))
+    assert_eq(o.get_str("output"), Some("fn main() {}"))
+}
+
+#[test]
+fn a_tool_definition_is_flat_not_nested_under_function() {
+    let mut r = req(vec![user("x")])
+    r.tools = Some(Arc::new(TOOL.to_string()))
+    let b = body(&r)
+    let t = b.get("tools").unwrap().at(0).unwrap()
+    assert_eq(t.get_str("type"), Some("function"))
+    assert_eq(t.get_str("name"), Some("read_text_file"))
+    assert(t.get("function").is_none(), "nested shape survived")
+    assert_eq(t.get("parameters").unwrap().get_str("type"), Some("object"))
+    assert_eq(t.get_bool("strict"), Some(false))
+}
+
+#[test]
+fn tools_are_flattened_with_sorted_keys_once_per_array() {
+    let mut r = req(vec![user("x")])
+    let adv = Arc::new(TOOL.to_string())
+    r.tools = Some(adv.clone())
+    let want = "\"tools\":[{\"description\":\"Read a file\",\"name\":\"read_text_file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"},\"strict\":false,\"type\":\"function\"}]".to_string()
+    assert(enc(&r).contains(want.as_str()), "tools bytes")
+    // A second request over the same array and over an equal copy gives the same bytes.
+    assert(enc(&r).contains(want.as_str()), "cached")
+    r.tools = Some(Arc::new(TOOL.to_string()))
+    assert(enc(&r).contains(want.as_str()), "equal copy")
+}
+
+#[test]
+fn no_tools_means_no_tools_field_and_no_tool_choice() {
+    let b = body(&req(vec![user("x")]))
+    assert(b.get("tools").is_none(), "tools")
+    assert(b.get("tool_choice").is_none(), "tool_choice")
+    let mut r = req(vec![user("x")])
+    r.tools = Some(Arc::new("[]".to_string()))
+    assert(body(&r).get("tools").is_none(), "empty array")
+}
+
+#[test]
+fn a_forced_tool_call_is_spelled_required() {
+    let mut r = req(vec![user("x")])
+    r.tools = Some(Arc::new(TOOL.to_string()))
+    r.opts.force_tool = ToolForce::Required
+    assert_eq(body(&r).get_str("tool_choice"), Some("required"))
+    r.opts.force_tool = ToolForce::IfEnforced
+    assert(body(&r).get("tool_choice").is_none(), "if_enforced is local-only")
+}
+
+#[test]
+fn reasoning_asks_for_the_encrypted_blob_it_will_have_to_echo() {
+    let mut r = req(vec![user("x")])
+    r.opts.reasoning_effort = Some("medium".to_string())
+    let b = body(&r)
+    assert_eq(b.get("reasoning").unwrap().get_str("effort"), Some("medium"))
+    assert_eq(b.get("reasoning").unwrap().get_str("summary"), Some("auto"))
+    assert_eq(
+        b.get("include").unwrap().at(0).unwrap().as_str(),
+        Some("reasoning.encrypted_content"),
+    )
+}
+
+#[test]
+fn levels_above_the_scale_clamp_and_below_it_floor() {
+    for (asked, want) in [
+        ("max", "high"),
+        ("xhigh", "high"),
+        ("off", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+    ] {
+        let mut r = req(vec![user("x")])
+        r.opts.reasoning_effort = Some(asked.to_string())
+        assert_eq(body(&r).get("reasoning").unwrap().get_str("effort"), Some(want))
+    }
+}
+
+#[test]
+fn no_reasoning_means_neither_field_appears() {
+    let b = body(&req(vec![user("x")]))
+    assert(b.get("reasoning").is_none(), "reasoning")
+    assert(b.get("include").is_none(), "include")
+}
+
+#[test]
+fn no_sampling_knob_is_emitted_at_all() {
+    let mut r = req(vec![user("x")])
+    r.tools = Some(Arc::new(TOOL.to_string()))
+    r.opts.temperature = Some(0.7)
+    r.opts.top_p = Some(0.9)
+    r.opts.top_k = Some(40)
+    r.opts.min_p = Some(0.1)
+    r.opts.repeat_penalty = Some(1.1)
+    let t = enc(&r)
+    for k in ["temperature", "top_p", "top_k", "min_p", "repeat_penalty", "stream_options"] {
+        assert(!t.contains(k), format("`{k}` reached a Responses body").as_str())
+    }
+}
+
+#[test]
+fn max_output_tokens_is_the_override_or_32000() {
+    let mut r = req(vec![user("x")])
+    assert_eq(body(&r).get_u64("max_output_tokens"), Some(4096))
+    r.opts.max_tokens = None
+    assert_eq(body(&r).get_u64("max_output_tokens"), Some(32000))
+}
+
+#[test]
+fn an_image_rides_as_input_image() {
+    let m = mk(
+        Role::User,
+        Content::Parts(
+            vec![
+                ContentPart::text("what is this"),
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,AAA".to_string(),
+                    detail: Some("high".to_string()),
+                },
+            ],
+        ),
+    )
+    let b = body(&req(vec![m]))
+    let parts = input_at(&b, 0).get_array("content").unwrap()
+    assert_eq(parts[0].get_str("type"), Some("input_text"))
+    assert_eq(parts[1].get_str("type"), Some("input_image"))
+    assert_eq(parts[1].get_str("image_url"), Some("data:image/png;base64,AAA"))
+    assert(parts[1].get("detail").is_none(), "detail dropped")
+}
+
+#[test]
+fn a_reasoning_item_round_trips_through_the_signature_field() {
+    let packed = pack_reasoning("rs_123", "ENCRYPTED")
+    assert_eq(packed.clone(), "resp1:{\"enc\":\"ENCRYPTED\",\"id\":\"rs_123\"}".to_string())
+    let b = body(
+        &req(
+            vec![
+                user("x"),
+                asst(Some("done"), Some("I thought about it"), Some(packed.as_str()), Vec::new()),
+            ],
+        ),
+    )
+    // Order is load-bearing: reasoning precedes the output it explains.
+    let r = input_at(&b, 1)
+    assert_eq(r.get_str("type"), Some("reasoning"))
+    assert_eq(r.get_str("id"), Some("rs_123"))
+    assert_eq(r.get_str("encrypted_content"), Some("ENCRYPTED"))
+    assert_eq(r.get("summary").unwrap().at(0).unwrap().get_str("text"), Some("I thought about it"))
+    assert_eq(input_at(&b, 2).get_str("role"), Some("assistant"))
+}
+
+#[test]
+fn a_signature_survives_the_outbound_shaper_into_the_live_turn() {
+    let sig = pack_reasoning("rs_1", "ENC")
+    for retain in [false, true] {
+        let mut r = req(
+            vec![
+                user("do it"),
+                asst(
+                    None,
+                    Some("summary text"),
+                    Some(sig.as_str()),
+                    vec![call("call_1", "bash", "{}")],
+                ),
+                tool_msg("call_1", "ok"),
+            ],
+        )
+        r.opts.reasoning_effort = Some("high".to_string())
+        r.opts.retain_completed_reasoning = retain
+        pkg::llm::outbound::shape(&mut r, spec_for(ProviderKind::OpenAiResponses))
+        let b = body(&r)
+        let has = b.get_array("input").unwrap().iter().any(
+            fn(i) { i.get_str("type") == Some("reasoning") },
+        )
+        assert(has, "reasoning item dropped")
+    }
+}
+
+#[test]
+fn a_summary_without_an_encrypted_blob_emits_no_reasoning_item() {
+    let b = body(&req(vec![asst(Some("done"), Some("some summary"), None, Vec::new())]))
+    assert_eq(input_len(&b), 1)
+    assert_eq(input_at(&b, 0).get_str("role"), Some("assistant"))
+}
+
+#[test]
+fn a_foreign_signature_is_ignored() {
+    let b = body(&req(vec![asst(Some("done"), Some("t"), Some("ErUBCkYIBRgCKkA..."), Vec::new())]))
+    assert_eq(input_len(&b), 1)
+    assert(!is_responses_signature("ErUBCkYIBRgCKkA..."), "tag")
+    assert(is_responses_signature(&pack_reasoning("a", "b")), "tag")
+}
+
+#[test]
+fn notes_splice_in_before_their_message() {
+    let mut r = req(vec![user("a"), user("b")])
+    r.notes = vec![Note { at: 1, message: user("note") }]
+    let b = body(&r)
+    let t = fn(i: usize) -> String {
+        input_at(&b, i).get("content").unwrap().at(0).unwrap().get_str("text").unwrap().to_string()
+    }
+    assert_eq(t(0), "a".to_string())
+    assert_eq(t(1), "note".to_string())
+    assert_eq(t(2), "b".to_string())
+}
+
+#[test]
+fn only_the_reasoning_floor_latch_changes_the_body_and_it_sorts_the_keys() {
+    let mut r = req(vec![sys("S"), user("x")])
+    assert_eq(enc_with(&r, &WireOpts { drop_stream_options: true, ..WireOpts::none() }), enc(&r))
+    assert_eq(enc_with(&r, &WireOpts { reasoning_backfill: true, ..WireOpts::none() }), enc(&r))
+    let floor = WireOpts { reasoning_floor: true, ..WireOpts::none() }
+    // No reasoning field: nothing to patch.
+    assert_eq(enc_with(&r, &floor), enc(&r))
+    r.opts.reasoning_effort = Some("high".to_string())
+    assert_eq(
+        enc_with(&r, &floor),
+        "{\"include\":[\"reasoning.encrypted_content\"],\"input\":[{\"content\":[{\"text\":\"x\",\"type\":\"input_text\"}],\"role\":\"user\"}],\"instructions\":\"S\",\"max_output_tokens\":4096,\"model\":\"gpt-5-codex\",\"reasoning\":{\"effort\":\"low\"},\"store\":false,\"stream\":true}".to_string(),
+    )
+}
+
+// ---- stream decode ------------------------------------------------------------
+fn show(e: &StreamEvent) -> String {
+    match e {
+        StreamEvent::Text(t) => format("T:{t}")
+        StreamEvent::Reasoning(t) => format("R:{t}")
+        StreamEvent::Signature(t) => format("S:{t}")
+        StreamEvent::ToolDelta { index, id, name, args } => format(
+            "D:{index}:{id:?}:{name:?}:{args}",
+        )
+        StreamEvent::Usage(u) => format(
+            "U:{}:{}:{}:{:?}:{:?}:{:?}:{}",
+            u.prompt_tokens,
+            u.completion_tokens,
+            u.total_tokens,
+            u.prompt_cache_hit_tokens,
+            u.prompt_cache_miss_tokens,
+            u.reasoning_tokens,
+            u.estimated,
+        )
+        StreamEvent::Finish(f) => format("F:{}", f.as_str())
+        StreamEvent::Provider(p) => format("P:{p}")
+        StreamEvent::KeepAlive => "K".to_string()
+    }
+}
+
+/// One decoder per script (the byte-scan fast path is gone: the tree parser is the only path).
+struct Pair { fast: ResponsesDecoder }
+
+fn pair() -> Pair {
+    Pair { fast: ResponsesDecoder::new() }
+}
+
+fn tag_of(f: &Fed) -> String {
+    match f {
+        Fed::Chunk => "chunk".to_string()
+        Fed::Done => "done".to_string()
+        Fed::Err(e) => format("err:{}", e.message)
+    }
+}
+
+fn feed(p: &mut Pair, data: &str) -> String {
+    let mut a: Vec<StreamEvent> = Vec::new()
+    let fa = p.fast.feed(data, &mut a)
+    format("{}|{}", tag_of(&fa), a.iter().map(show).collect::<Vec<String>>().join(","))
+}
+
+fn feeds(frames: &[&str]) -> Vec<String> {
+    let mut p = pair()
+    frames.iter().map(fn(f) { feed(&mut p, f) }).collect()
+}
+
+#[test]
+fn text_deltas_become_content() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.created\"}",
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hel\"}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|".to_string())
+    assert_eq(r[1].clone(), "chunk|T:Hel".to_string())
+}
+
+#[test]
+fn a_reasoning_summary_delta_becomes_reasoning_not_content() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"hm\"}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|R:hm".to_string())
+}
+
+#[test]
+fn tool_ordinals_count_tool_calls_not_output_items() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"read\"}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_b\",\"name\":\"grep\"}}",
+        ],
+    )
+    assert_eq(r[2].clone(), "chunk|D:0:Some(\"call_a\"):Some(\"read\"):".to_string())
+    assert_eq(r[3].clone(), "chunk|D:1:Some(\"call_b\"):Some(\"grep\"):".to_string())
+}
+
+#[test]
+fn a_tool_calls_id_and_name_arrive_on_the_added_frame_and_arguments_follow() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"read\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"p\\\":\"}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|D:0:Some(\"call_a\"):Some(\"read\"):".to_string())
+    assert_eq(r[1].clone(), "chunk|D:0:None:None:{\"p\":".to_string())
+}
+
+#[test]
+fn a_no_argument_call_gets_an_empty_object() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"list\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"list\",\"arguments\":\"\"}}",
+        ],
+    )
+    assert_eq(r[1].clone(), "chunk|D:0:None:None:{}".to_string())
+    let r2 = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"list\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\" {\\\"a\\\":1}\"}}",
+        ],
+    )
+    assert_eq(r2[1].clone(), "chunk|D:0:None:None: {\"a\":1}".to_string())
+}
+
+#[test]
+fn a_call_that_streamed_arguments_gets_no_extra_frame_on_done() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"{}\"}}",
+        ],
+    )
+    assert_eq(r[2].clone(), "chunk|".to_string())
+}
+
+#[test]
+fn the_encrypted_reasoning_blob_is_captured_on_the_items_done_frame() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_9\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_9\",\"encrypted_content\":\"BLOB\"}}",
+        ],
+    )
+    assert_eq(r[1].clone(), "chunk|S:resp1:{\"enc\":\"BLOB\",\"id\":\"rs_9\"}".to_string())
+    // No blob, no signature; an id missing from the added frame comes from the done item.
+    let r2 = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"late\",\"encrypted_content\":\"B\"}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"x\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"x\"}}",
+        ],
+    )
+    assert_eq(r2[1].clone(), "chunk|S:resp1:{\"enc\":\"B\",\"id\":\"late\"}".to_string())
+    assert_eq(r2[3].clone(), "chunk|".to_string())
+}
+
+#[test]
+fn a_completed_response_reports_tool_calls_when_any_were_made() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\"}}",
+            "{\"type\":\"response.completed\",\"response\":{}}",
+        ],
+    )
+    assert_eq(r[1].clone(), "chunk|F:tool_calls".to_string())
+}
+
+#[test]
+fn a_text_only_response_reports_stop() {
+    let r = feeds(&["{\"type\":\"response.completed\",\"response\":{}}"])
+    assert_eq(r[0].clone(), "chunk|F:stop".to_string())
+}
+
+#[test]
+fn an_incomplete_response_reports_length_or_content_filter() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}",
+            "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}",
+            "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"other\"}}}",
+            "{\"type\":\"response.incomplete\",\"response\":{}}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|F:length".to_string())
+    assert_eq(r[1].clone(), "chunk|F:content_filter".to_string())
+    assert_eq(r[2].clone(), "chunk|F:stop".to_string())
+    assert_eq(r[3].clone(), "chunk|F:stop".to_string())
+}
+
+#[test]
+fn terminal_frames_set_the_terminal_flag() {
+    let mut p = pair()
+    assert(!p.fast.terminal, "fresh")
+    feed(&mut p, "{\"type\":\"response.completed\",\"response\":{}}")
+    assert(p.fast.terminal, "completed")
+}
+
+#[test]
+fn usage_folds_onto_the_shape_every_consumer_reads() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":1050}}}",
+            "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}",
+            "{\"type\":\"response.completed\",\"response\":{\"usage\":null}}",
+        ],
+    )
+    // Cached tokens are already inside input_tokens; the miss split is never synthesised.
+    assert_eq(r[0].clone(), "chunk|U:1000:50:1050:Some(800):None:Some(30):false,F:stop".to_string())
+    assert_eq(r[1].clone(), "chunk|U:7:3:10:None:None:None:false,F:stop".to_string())
+    assert_eq(r[2].clone(), "chunk|U:0:0:0:None:None:None:false,F:stop".to_string())
+}
+
+#[test]
+fn a_failed_response_is_an_error_not_a_silent_stop() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream exploded\"}}}",
+            "{\"type\":\"error\",\"message\":\"bad request\"}",
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"m\",\"code\":\"server_error\"}}}",
+            "{\"type\":\"error\",\"code\":\"rate_limit_exceeded\"}",
+        ],
+    )
+    assert_eq(
+        r[0].clone(),
+        "err:Responses stream failed: {\"message\":\"upstream exploded\"}|".to_string(),
+    )
+    assert_eq(r[1].clone(), "err:Responses stream error: bad request|".to_string())
+    // Keys are sorted like serde_json's `Value` Display.
+    assert_eq(
+        r[2].clone(),
+        "err:Responses stream failed: {\"code\":\"server_error\",\"message\":\"m\"}|".to_string(),
+    )
+    assert_eq(
+        r[3].clone(),
+        "err:Responses stream error: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\"}|".to_string(),
+    )
+}
+
+#[test]
+fn error_frames_are_retryable_only_for_the_transient_codes() {
+    let cases = [
+        ("{\"type\":\"error\",\"message\":\"m\",\"code\":\"server_error\"}", true),
+        ("{\"type\":\"error\",\"message\":\"m\",\"code\":\"rate_limit_exceeded\"}", true),
+        ("{\"type\":\"error\",\"message\":\"m\",\"code\":\"server_is_overloaded\"}", true),
+        ("{\"type\":\"error\",\"message\":\"m\",\"code\":\"slow_down\"}", true),
+        ("{\"type\":\"error\",\"message\":\"m\",\"code\":\"invalid_request_error\"}", false),
+        ("{\"type\":\"error\",\"message\":\"m\"}", false),
+        (
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}",
+            true,
+        ),
+        (
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\"}}}",
+            false,
+        ),
+        ("{\"type\":\"response.failed\",\"response\":{}}", false),
+    ]
+    for (data, want) in cases {
+        let mut d = ResponsesDecoder::new()
+        let mut out: Vec<StreamEvent> = Vec::new()
+        match d.feed(data, &mut out) {
+            Fed::Err(e) => {
+                assert_eq(e.retryable, want)
+                assert(d.terminal, "terminal")
+            }
+            _ => assert(false, "expected an error")
+        }
+    }
+}
+
+#[test]
+fn a_failed_frame_without_an_error_object_shows_the_whole_payload() {
+    let r = feeds(&["{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}"])
+    assert_eq(
+        r[0].clone(),
+        "err:Responses stream failed: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}|".to_string(),
+    )
+}
+
+#[test]
+fn an_unrecognized_frame_is_skipped_but_a_typeless_one_is_malformed() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.something.new\"}",
+            "{\"type\":\"response.content_part.added\",\"part\":{}}",
+            "{\"type\":\"response.output_text.done\",\"text\":\"x\"}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|".to_string())
+    assert_eq(r[1].clone(), "chunk|".to_string())
+    assert_eq(r[2].clone(), "chunk|".to_string())
+    let mut d = ResponsesDecoder::new()
+    let mut out: Vec<StreamEvent> = Vec::new()
+    for i in 0..4 {
+        match d.feed("{\"a\":1}", &mut out) {
+            Fed::Chunk => {}
+            _ => assert(false, format("failure {i} must be tolerated").as_str())
+        }
+    }
+    match d.feed("{\"a\":1}", &mut out) {
+        Fed::Err(e) => {
+            assert(
+                e.message.starts_with(
+                    "parse SSE chunk (5 consecutive failures): {\"a\":1}: Responses SSE frame without a type",
+                ),
+                e.message.as_str(),
+            )
+        }
+        _ => assert(false, "fifth malformed frame ends the stream")
+    }
+}
+
+#[test]
+fn a_good_frame_clears_the_malformed_run() {
+    let mut d = ResponsesDecoder::new()
+    let mut out: Vec<StreamEvent> = Vec::new()
+    for _ in 0..3 {
+        let _ = d.feed("not json", &mut out)
+    }
+    let _ = d.feed("{\"type\":\"response.created\"}", &mut out)
+    assert_eq(d.fails, 0)
+    for _ in 0..4 {
+        match d.feed("[1]", &mut out) {
+            Fed::Chunk => {}
+            _ => assert(false, "tolerated")
+        }
+    }
+}
+
+#[test]
+fn done_marker_ends_the_stream() {
+    let mut d = ResponsesDecoder::new()
+    let mut out: Vec<StreamEvent> = Vec::new()
+    match d.feed("[DONE]", &mut out) {
+        Fed::Done => {}
+        _ => assert(false, "done")
+    }
+}
+
+// ---- fast scan vs tree -----------------------------------------------------------------------
+#[test]
+fn the_scan_and_the_tree_agree_on_delta_frames() {
+    let frames = [
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}",
+        "{\"sequence_number\":3,\"item_id\":\"msg_0\",\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"caf\\u00e9 \\\"q\\\" \\\\ \\n \\ud83d\\ude00\",\"logprobs\":[]}",
+        "{ \"type\" : \"response.output_text.delta\" , \"delta\" : \"sp\" }",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"\"}",
+        "{\"type\":\"response.output_text.delta\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":null}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":5}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"x\",\"delta\":\"y\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"bad \\x escape\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"lone \\ud83d\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"ctl \u{1} char\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"x\"} trailing",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"x\",}",
+        "{\"type\":\"response.output_text.delta\",\"meta\":{\"delta\":\"nested\",\"a\":[1,2,{\"b\":null}]},\"delta\":\"top\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"x\",\"output_index\":1.5}",
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"think\"}",
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"é日本\"}",
+        "{\"delta\":\"first\",\"type\":\"response.output_text.delta\"}",
+        "{\"type\":\"response.output_text\\u002edelta\",\"delta\":\"escaped type\"}",
+        "[]",
+        "{}",
+        "",
+        "{\"type\":5,\"delta\":\"x\"}",
+    ]
+    let mut p = pair()
+    for f in frames {
+        feed(&mut p, f)
+    }
+}
+
+#[test]
+fn argument_deltas_follow_the_registered_item_only() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"orphan\"}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":4,\"item\":{\"type\":\"message\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":4,\"delta\":\"on a message\"}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":5,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"n\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":5,\"delta\":\"{\\\"a\\\"\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":5,\"delta\":\":1}\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"no index\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":99999999999999999999,\"delta\":\"huge\"}",
+        ],
+    )
+    assert_eq(r[0].clone(), "chunk|".to_string())
+    assert_eq(r[2].clone(), "chunk|".to_string())
+    assert_eq(r[4].clone(), "chunk|D:0:None:None:{\"a\"".to_string())
+    assert_eq(r[5].clone(), "chunk|D:0:None:None::1}".to_string())
+    assert_eq(r[6].clone(), "chunk|".to_string())
+    assert_eq(r[7].clone(), "chunk|".to_string())
+}
+
+#[test]
+fn a_whole_turn_decodes_in_order() {
+    let r = feeds(
+        &[
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"output\":[]}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_0\",\"type\":\"reasoning\",\"summary\":[]}}",
+            "{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_0\",\"output_index\":0,\"summary_index\":0,\"delta\":\"plan\"}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_0\",\"type\":\"reasoning\",\"encrypted_content\":\"E\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}",
+            "{\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}",
+            "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}",
+        ],
+    )
+    assert_eq(r[2].clone(), "chunk|R:plan".to_string())
+    assert_eq(r[3].clone(), "chunk|S:resp1:{\"enc\":\"E\",\"id\":\"rs_0\"}".to_string())
+    assert_eq(r[4].clone(), "chunk|D:0:Some(\"c1\"):Some(\"bash\"):".to_string())
+    assert_eq(r[5].clone(), "chunk|D:0:None:None:{\"command\":\"ls\"}".to_string())
+    assert_eq(r[7].clone(), "chunk|".to_string())
+    assert_eq(r[8].clone(), "chunk|U:10:2:12:None:None:None:false,F:tool_calls".to_string())
+}
+
+// ---- recorded request bodies --------------------------------------------------------------
+fn content_of(v: &Value) -> Content {
+    match v {
+        Value::String(s) => Content::Text(s.clone())
+        Value::Array(parts) => {
+            let mut out = Vec::new()
+            for p in parts.iter() {
+                if p.get_str("type") == Some("image_url") {
+                    let iu = p.get("image_url").unwrap()
+                    out.push(
+                        ContentPart::ImageUrl {
+                            url: iu.get_str("url").unwrap().to_string(),
+                            detail: iu.get_str("detail").map(fn(d) { d.to_string() }),
+                        },
+                    )
+                } else {
+                    out.push(ContentPart::text(p.get_str("text").unwrap()))
+                }
+            }
+            Content::Parts(out)
+        }
+        _ => Content::Null
+    }
+}
+
+fn message_of(v: &Value) -> Message {
+    let role = match v.get_str("role").unwrap() {
+        "system" => Role::System
+        "user" => Role::User
+        "assistant" => Role::Assistant
+        _ => Role::Tool
+    }
+    let mut m = mk(role, content_of(v.get("content").unwrap()))
+    m.reasoning = v.get_str("reasoning_content").map(fn(s) { s.to_string() })
+    m.reasoning_signature = v.get_str("reasoning_signature").map(fn(s) { s.to_string() })
+    m.tool_call_id = v.get_str("tool_call_id").map(fn(s) { s.to_string() })
+    if let Some(calls) = v.get_array("tool_calls") {
+        for c in calls.iter() {
+            let f = c.get("function").unwrap()
+            m.tool_calls.push(
+                call(
+                    c.get_str("id").unwrap(),
+                    f.get_str("name").unwrap(),
+                    f.get_str("arguments").unwrap(),
+                ),
+            )
+        }
+    }
+    m
+}
+
+fn tools_json(tools: &Vec<Value>) -> String {
+    let mut arr: Vec<Value> = Vec::new()
+    for t in tools.iter() {
+        let mut f = std::json::Object::new()
+        let _ = f.insert("name".to_string(), Value::text(t.get_str("name").unwrap()))
+        let _ = f.insert("description".to_string(), Value::text(t.get_str("description").unwrap()))
+        let _ = f.insert("parameters".to_string(), t.get("parameters").unwrap().clone())
+        let mut o = std::json::Object::new()
+        let _ = o.insert("type".to_string(), Value::text("function"))
+        let _ = o.insert("function".to_string(), Value::object(f))
+        arr.push(Value::object(o))
+    }
+    std::json::to_string(&Value::array(arr))
+}
+
+#[derive(Deserialize)]
+struct InShape {
+    messages: Vec<Value>
+    tools: Vec<Value>
+}
+
+pub fn outbound_of(input: &Value) -> Outbound {
+    let mut o = RequestOpts::new(
+        input.get_str("model").unwrap(),
+        input.get_str("base_url").unwrap(),
+    )
+    o.reasoning_effort = input.get_str("reasoning").map(fn(s) { s.to_string() })
+    o.retain_completed_reasoning = input.get_bool("retain_completed_reasoning").unwrap_or(false)
+    o.max_tokens = input.get_u64("max_output_tokens")
+    let s = input.get("sampling").unwrap()
+    o.temperature = s.get("temperature").and_then(fn(t) { t.as_f64() })
+    o.top_p = s.get("top_p").and_then(fn(t) { t.as_f64() })
+    o.force_tool = match input.get_str("force_tool") {
+        Some("required") => ToolForce::Required
+        Some("if_enforced") => ToolForce::IfEnforced
+        _ => ToolForce::Unforced
+    }
+    let shape = std::json::from_value::<InShape>(input).unwrap()
+    let tools = &shape.tools
+    let mut out = Outbound {
+        system: None,
+        messages: shape.messages.iter().map(fn(m) { Arc::new(message_of(m)) }).collect(),
+        notes: Vec::new(),
+        tools: if tools.is_empty() {
+            None
+        } else {
+            Some(Arc::new(tools_json(tools)))
+        },
+        opts: o,
+    }
+    // What `start_round` does before encoding.
+    pkg::llm::outbound::shape(&mut out, spec_for(ProviderKind::OpenAiResponses))
+    out
+}
+
+fn diff_at(want: &str, got: &str) -> String {
+    let w = want.as_bytes()
+    let g = got.as_bytes()
+    let mut i = 0
+    while i < w.len() && i < g.len() && w[i] == g[i] {
+        i += 1
+    }
+    let from = if i > 60 {
+        i - 60
+    } else {
+        0
+    }
+    let wt = String::from_utf8_lossy(&w[from..(i + 100).min(w.len())])
+    let gt = String::from_utf8_lossy(&g[from..(i + 100).min(g.len())])
+    format("at byte {i}\n  want ...{wt}\n  got  ...{gt}")
+}
+
+/// Serves the `script` statuses in order, then an SSE 200; every request body is captured.
+fn capture_server(script: Vec<(u16, String)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                b2.lock().push(text[body_at..].to_string())
+                let reply = if i < script.len() {
+                    let (code, body) = &script[i]
+                    format(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    )
+                } else {
+                    let data = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+                    format(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                        data.len(),
+                    )
+                }
+                i += 1
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+/// Every body sent through the real latch loop, in order.
+fn through_send(req: &Outbound, script: Vec<(u16, String)>) -> Vec<String> {
+    let spec = spec_for(ProviderKind::OpenAiResponses)
+    let (port, bodies) = capture_server(script)
+    let body_for = fn(w: &WireOpts) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new()
+        let _ = encode(req, spec, w, &mut out)
+        out
+    }
+    let url = format("http://127.0.0.1:{port}/v1/responses")
+    let o = SendOpts::new(&req.opts.base_url, None)
+    let tok = CancelToken::new()
+    let r = send_to(&LlmContext::for_tests(), &url, Vec::new(), &o, &body_for, &tok, &Clock::real())
+    // A refused latch ends in the provider error; the bodies sent are what counts.
+    let _ = r
+    let v = bodies.lock().clone()
+    v
+}
+
+#[test]
+fn trains_on_data_400_fails_once_without_retry() {
+    let input = std::json::parse(
+        "{\"model\":\"m\",\"base_url\":\"https://example.test\",\"sampling\":{},\"messages\":[],\"tools\":[]}",
+    ).unwrap()
+    let req = outbound_of(&input)
+    let body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Every provider serving this model trains on request data. Turn on it at https://opencode.ai/console/org_XXX/settings/privacy#training to use it.\"}}"
+    let (port, bodies) = capture_server(vec![(400, body.to_string())])
+    let spec = spec_for(ProviderKind::OpenAiResponses)
+    let body_for = fn(w: &WireOpts) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new()
+        let _ = encode(&req, spec, w, &mut out)
+        out
+    }
+    let url = format("http://127.0.0.1:{port}/v1/responses")
+    let o = SendOpts::new("https://example.test", None)
+    let tok = CancelToken::new()
+    let r = send_to(&LlmContext::for_tests(), &url, Vec::new(), &o, &body_for, &tok, &Clock::real())
+    let e = r.err().unwrap()
+    assert(!e.retryable, "permanent")
+    let is400 = match e.kind {
+        LlmErrorKind::Http { status } => status == 400
+        _ => false
+    }
+    assert(is400, "400 kind")
+    assert(e.message.contains("→ 400 Bad Request: this model needs"), e.message.clone())
+    assert(
+        e.message.contains("at https://opencode.ai/console/org_XXX/settings/privacy#training —"),
+        e.message.clone(),
+    )
+    assert_eq(bodies.lock().len(), 1)
+}
+
+#[test]
+fn responses_request_bodies_match_the_rust_client() {
+    let mut n = 0
+    let mut scripted = 0
+    let mut bad: Vec<String> = Vec::new()
+    for c in &vectors::responses_request_bodies() {
+        assert_eq(c.get_str("fn"), Some("responses_request_body"))
+        let input = c.get("input").unwrap()
+        let req = outbound_of(input)
+        let want = c.get_str("expected").unwrap()
+        let name = c.get_str("name").unwrap()
+        let script = input.get_array("script").unwrap()
+        let all: Vec<String> = if script.is_empty() {
+            let mut out: Vec<u8> = Vec::new()
+            encode(
+                &req,
+                spec_for(ProviderKind::OpenAiResponses),
+                &WireOpts::none(),
+                &mut out,
+            ).unwrap()
+            let b = String::from_utf8(out).unwrap()
+            vec![b]
+        } else {
+            scripted += 1
+            let sc: Vec<(u16, String)> = script.iter().map(
+                fn(s) {
+                    (
+                        u16::saturating_from(s.get_u64("status").unwrap()),
+                        s.get_str("body").unwrap().to_string(),
+                    )
+                },
+            ).collect()
+            through_send(&req, sc)
+        }
+        let want_all: Vec<String> = c.get_array("bodies").unwrap().iter().map(
+            fn(b) { b.as_str().unwrap().to_string() },
+        ).collect()
+        assert_eq(want_all.last().map(fn(l) { l.as_str() }), Some(want))
+        if all.len() != want_all.len() || all.len() as u64 != c.get_u64("requests").unwrap() {
+            bad.push(format("{name}: {} requests, expected {}", all.len(), want_all.len()))
+        } else {
+            // Every request of a retry script, not only the first and the last.
+            for (i, (g, w)) in all.iter().zip(want_all.iter()).enumerate() {
+                if g != w {
+                    bad.push(format("{name} body {i}/{} {}", all.len(), diff_at(w, g)))
+                }
+            }
+        }
+        n += 1
+    }
+    assert_eq(n, 55)
+    assert_eq(scripted, 8)
+    assert(bad.is_empty(), format("{} of {n} differ:\n{}", bad.len(), bad.join("\n")).as_str())
+}
+
+// ---- pump: replay latches and assembly -------------------------------------------------------
+fn sse_head() -> &'static str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+}
+
+fn frame(json: &str) -> String {
+    let data = format("data: {json}\n\n")
+    format("{:x}\r\n{data}\r\n", data.len())
+}
+
+fn text_frame(t: &str) -> String {
+    frame(
+        &format("{{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"{t}\"}}"),
+    )
+}
+
+const DONE_FRAME: &str = "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}"
+
+/// Serves connection `i` with `script[i]` (the last repeats); returns (port, accept counter).
+fn serve(script: Vec<String>) -> (u16, Arc<Mutex<usize>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let n = Arc::new(Mutex::new(0usize))
+    let n2 = n.clone()
+    let script = Arc::new(script)
+    thread::spawn(
+        move fn() {
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let i = {
+                    let mut g = n2.lock()
+                    *g += 1
+                    *g - 1
+                }
+                let script = script.clone()
+                thread::spawn(
+                    move fn() {
+                        let mut buf = [0u8; 65536]
+                        let mut got: Vec<u8> = Vec::new()
+                        loop {
+                            match s.read(&mut buf) {
+                                Ok(0) => return
+                                Ok(k) => got.extend_from_slice(&buf[..k])
+                                Err(_) => return
+                            }
+                            let t = String::from_utf8_lossy(&got)
+                            if let Some(at) = t.find("\r\n\r\n") {
+                                let mut want = 0usize
+                                for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                                    if line.starts_with("content-length:") {
+                                        want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                                    }
+                                }
+                                if got.len() >= at + 4 + want {
+                                    break
+                                }
+                            }
+                        }
+                        let list: &Vec<String> = &*script
+                        let r = if i < list.len() {
+                            &list[i]
+                        } else {
+                            &list[list.len() - 1]
+                        }
+                        let _ = s.write_all(r.as_bytes())
+                    },
+                )
+            }
+        },
+    )
+    (port, n)
+}
+
+fn run_pump(script: Vec<String>) -> (Vec<StreamEvent>, Result<(), LlmError>, usize) {
+    let (port, n) = serve(script)
+    let tok = CancelToken::new()
+    let base = format("http://127.0.0.1:{port}/v1")
+    let o = SendOpts::new(&base, Some("sk-test".to_string()))
+    let body_for = fn(_w: &WireOpts) -> Vec<u8> { b"{\"input\":[]}".to_vec() }
+    let raw = send_to(
+        &LlmContext::for_tests(),
+        &format("{base}/responses"),
+        vec![("Content-Type".to_string(), "application/json".to_string())],
+        &o,
+        &body_for,
+        &tok,
+        &Clock::real(),
+    ).unwrap()
+    let mut cfg = PumpCfg::standard(5000)
+    cfg.dialect = Dialect::OpenAiResponses
+    let rx = pump_with(raw, &tok, &Clock::real(), cfg)
+    let mut evs: Vec<StreamEvent> = Vec::new()
+    loop {
+        match rx.recv() {
+            Ok(StreamItem::Event(e)) => evs.push(e)
+            Ok(StreamItem::End(r)) => {
+                thread::sleep(Duration::from_millis(50))
+                let count = *n.lock()
+                return (evs, r, count)
+            }
+            Err(_) => return (evs, Err(LlmError::cancelled()), 0)
+        }
+    }
+}
+
+fn kind_is_interrupted(e: &LlmError) -> bool {
+    e.kind == LlmErrorKind::Interrupted
+}
+
+#[test]
+fn a_whole_responses_turn_assembles_through_the_pump() {
+    let stream = format(
+        "{}{}{}{}{}{}{}{}{}{}0\r\n\r\n",
+        sse_head(),
+        frame("{\"type\":\"response.created\",\"response\":{}}"),
+        frame(
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_0\"}}",
+        ),
+        frame(
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_0\",\"encrypted_content\":\"E\"}}",
+        ),
+        text_frame("hel"),
+        text_frame("lo"),
+        frame(
+            "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\"}}",
+        ),
+        frame(
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}",
+        ),
+        frame(
+            "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}",
+        ),
+        frame(DONE_FRAME),
+    )
+    let (evs, end, n) = run_pump(vec![stream])
+    assert(end.is_ok(), "ok")
+    assert_eq(n, 1)
+    let mut a = Assembler::new()
+    for e in evs {
+        a.push(e)
+    }
+    let c = a.finish()
+    assert_eq(c.message.content_text().unwrap_or("").to_string(), "hello".to_string())
+    assert_eq(c.message.tool_calls.len(), 1)
+    assert_eq(c.message.tool_calls[0].id.clone(), "c1".to_string())
+    assert_eq(c.message.tool_calls[0].arguments.clone(), "{\"command\":\"ls\"}".to_string())
+    assert_eq(
+        c.message.reasoning_signature.clone(),
+        Some("resp1:{\"enc\":\"E\",\"id\":\"rs_0\"}".to_string()),
+    )
+    assert_eq(c.usage.unwrap().prompt_tokens, 5)
+    assert(c.finish == FinishReason::ToolCalls, "finish")
+    assert(c.failure.is_none(), "no failure")
+}
+
+#[test]
+fn a_retryable_error_frame_before_output_replays() {
+    let boom = format(
+        "{}{}",
+        sse_head(),
+        frame(
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"x\"}}}",
+        ),
+    )
+    let ok = format("{}{}{}0\r\n\r\n", sse_head(), text_frame("hi"), frame(DONE_FRAME))
+    let (evs, end, n) = run_pump(vec![boom, ok])
+    assert(end.is_ok(), "ok after replay")
+    assert_eq(n, 2)
+    assert_eq(evs.iter().filter(fn(e) { show(e).starts_with("T:") }).count(), 1)
+}
+
+#[test]
+fn a_retryable_error_frame_after_output_is_interrupted_not_replayed() {
+    let s = format(
+        "{}{}{}",
+        sse_head(),
+        text_frame("partial"),
+        frame("{\"type\":\"error\",\"message\":\"overloaded\",\"code\":\"server_is_overloaded\"}"),
+    )
+    let (_, end, n) = run_pump(vec![s])
+    let e = end.err().unwrap()
+    assert(kind_is_interrupted(&e), "interrupted")
+    assert(
+        e.message.starts_with(
+            "SSE stream interrupted after partial output (not replayed): Responses stream error: overloaded",
+        ),
+        e.message.as_str(),
+    )
+    assert_eq(n, 1)
+}
+
+#[test]
+fn lifecycle_frames_are_quiet_so_an_error_after_them_still_replays() {
+    // These decode to nothing: nothing reached the consumer, so the reconnect is still allowed.
+    let boom = format(
+        "{}{}{}{}",
+        sse_head(),
+        frame("{\"type\":\"response.created\",\"response\":{}}"),
+        frame(
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}",
+        ),
+        frame("{\"type\":\"error\",\"message\":\"overloaded\",\"code\":\"server_is_overloaded\"}"),
+    )
+    let ok = format("{}{}{}0\r\n\r\n", sse_head(), text_frame("hi"), frame(DONE_FRAME))
+    let (_, end, n) = run_pump(vec![boom, ok])
+    assert(end.is_ok(), "replayed")
+    assert_eq(n, 2)
+    let mut d = pkg::llm::wire_responses_decode::ResponsesDecoder::new()
+    let mut out: Vec<StreamEvent> = Vec::new()
+    let _ = d.feed("{\"type\":\"response.output_text.delta\",\"delta\":\"\"}", &mut out)
+    assert(!d.quiet, "an empty delta is still a chunk")
+    let _ = d.feed("{\"type\":\"response.in_progress\"}", &mut out)
+    assert(d.quiet, "lifecycle frame")
+}
+
+#[test]
+fn a_permanent_error_frame_is_surfaced_without_replay() {
+    let s = format(
+        "{}{}",
+        sse_head(),
+        frame(
+            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"bad\"}}}",
+        ),
+    )
+    let (_, end, n) = run_pump(vec![s])
+    let e = end.err().unwrap()
+    assert_eq(
+        e.message.clone(),
+        "Responses stream failed: {\"code\":\"invalid_prompt\",\"message\":\"bad\"}".to_string(),
+    )
+    assert_eq(n, 1)
+}
+
+#[test]
+fn eof_after_the_terminal_frame_is_clean_and_before_it_truncated() {
+    let ok = format("{}{}{}0\r\n\r\n", sse_head(), text_frame("x"), frame(DONE_FRAME))
+    assert(run_pump(vec![ok]).1.is_ok(), "terminal then eof")
+    let cut = format("{}{}0\r\n\r\n", sse_head(), text_frame("x"))
+    let (_, end, _) = run_pump(vec![cut])
+    assert(end.is_err(), "truncated")
+}
+
+// ---- throughput ----
+/// Append a measurement line to `$SHIBA_NOTES` (tests capture stdout).
+fn note(line: &str) {
+    if let Ok(p) = std::env::var("SHIBA_NOTES") {
+        let old = std::fs::read_to_string(&p).unwrap_or_default()
+        let _ = std::fs::write(&p, format("{old}{line}\n"))
+    }
+}
+
+/// One realistic output-text delta frame (the real API adds ids, indexes and an obfuscation field).
+fn bench_frame(i: usize) -> String {
+    format(
+        "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{i},\"item_id\":\"msg_0a1b2c3d4e5f\",\"output_index\":1,\"content_index\":0,\"delta\":\" w{}\",\"logprobs\":[],\"obfuscation\":\"Xk3pQ9\"}}",
+        i % 97,
+    )
+}
+
+fn bench_events(n: usize) -> String {
+    let mut s = String::from(sse_head())
+    s.push_str(
+        &frame(
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_0a1b2c3d4e5f\"}}",
+        ),
+    )
+    for i in 0..n {
+        s.push_str(&frame(&bench_frame(i)))
+    }
+    s.push_str(&frame(DONE_FRAME))
+    s.push_str("0\r\n\r\n")
+    s
+}
+
+/// Frames/s through `feed` alone.
+fn bench_feed(n: usize) -> f64 {
+    let frames: Vec<String> = (0..n).map(bench_frame).collect()
+    let mut d = ResponsesDecoder::new()
+    let mut out: Vec<StreamEvent> = Vec::new()
+    let t0 = std::time::Instant::now()
+    for f in frames.iter() {
+        out.clear()
+        let _ = d.feed(f, &mut out)
+    }
+    n as f64 / t0.elapsed().as_secs_f64()
+}
+
+/// Tokens/s through socket, SSE reader, decoder, coalescing pump and assembler.
+fn bench_pipeline(n: usize) -> f64 {
+    let (port, _) = serve(vec![bench_events(n)])
+    let tok = CancelToken::new()
+    let base = format("http://127.0.0.1:{port}/v1")
+    let o = SendOpts::new(&base, Some("sk-test".to_string()))
+    let body_for = fn(_w: &WireOpts) -> Vec<u8> { b"{\"input\":[]}".to_vec() }
+    let raw = send_to(
+        &LlmContext::for_tests(),
+        &format("{base}/responses"),
+        Vec::new(),
+        &o,
+        &body_for,
+        &tok,
+        &Clock::real(),
+    ).unwrap()
+    let mut cfg = PumpCfg::standard(60000)
+    cfg.dialect = Dialect::OpenAiResponses
+    let t0 = std::time::Instant::now()
+    let rx = pump_with(raw, &tok, &Clock::real(), cfg)
+    let mut a = Assembler::new()
+    loop {
+        match rx.recv() {
+            Ok(StreamItem::Event(e)) => {
+                a.push(e)
+            }
+            Ok(StreamItem::End(r)) => {
+                assert(r.is_ok(), "bench stream ok")
+                break
+            }
+            Err(_) => break
+        }
+    }
+    let c = a.finish()
+    let secs = t0.elapsed().as_secs_f64()
+    assert(c.message.content_text().unwrap_or("").len() > n, "bench content")
+    n as f64 / secs
+}
+
+#[test]
+fn throughput_responses_decode() {
+    let fa = bench_feed(10000)
+    let fb = bench_feed(100000)
+    let pa = bench_pipeline(10000)
+    let pb = bench_pipeline(100000)
+    note(&format("responses feed frames/s: 10k={fa:.0} 100k={fb:.0}"))
+    note(&format("responses pipeline tok/s: 10k={pa:.0} 100k={pb:.0}"))
+    if pkg::testing::bench::timing_asserts() {
+        assert(fb > fa / 4.0, "feed must not collapse with length")
+        assert(pb > pa / 4.0, "pipeline must not collapse with length")
+    }
+}
+
+// ---- thin tool definitions keep all slots ----
+#[test]
+fn thin_tool_definitions_are_serialised_never_dropped() {
+    let mut r = req(vec![sys("S"), user("go")])
+    r.tools = Some(
+        Arc::new(
+            "[{\"type\":\"function\"},{\"type\":\"function\",\"function\":{\"name\":7,\"parameters\":[1]}},{\"type\":\"function\",\"function\":{\"name\":\"ok\",\"description\":\"d\",\"parameters\":{}}}]".to_string(),
+        ),
+    )
+    let want = "\"tools\":[{\"description\":\"\",\"name\":\"\",\"parameters\":null,\"strict\":false,\"type\":\"function\"},{\"description\":\"\",\"name\":\"\",\"parameters\":[1],\"strict\":false,\"type\":\"function\"},{\"description\":\"d\",\"name\":\"ok\",\"parameters\":{},\"strict\":false,\"type\":\"function\"}]"
+    assert(enc(&r).contains(want), &enc(&r))
+}

@@ -1,0 +1,1354 @@
+//! Tests: dispatch, multi-read, hold-back, batches, and cancel mid-batch.
+use std::sync::{Arc, CancelToken, LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::agent::dispatch::{expand, path_starts_with, pin_round, with_pin_note, seen_output_attribution, build_batches, call_parallel_eligible, dispatch_round, hold_back_split, truncate_for_storage, Batch, RoundDispatch, TurnTools, HELD}
+use pkg::agent::dispatch_one::{cache_hit_message, cross_turn_hit_message}
+use pkg::agent::dispatch_seams::{CacheHit, LoopHooks, Seams}
+use pkg::agent::outcome::TurnCarry
+use pkg::agent::run::RunCtx
+use pkg::agent::turn_io::TurnIo
+use pkg::base::clock::Clock
+use pkg::base::limits::MAX_REVIEWS_PER_TREE
+use pkg::base::limits::{CACHE_REPLAY_LIMIT_BYTES, MAX_TOOL_RESULT_BYTES}
+use pkg::config::settings::Settings
+use pkg::lsp::integration_tests::mock_wrapper
+use pkg::model::event::Event
+use pkg::model::message::ToolCall
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry
+use pkg::tools::registry::{Class, ToolError, ToolResult, ToolSpec}
+
+// ---- fixtures ---------------------------------------------------------------------------------------
+fn rctx_with(cwd: &str, s: Settings) -> (RunCtx, std::sync::Receiver<Event>) {
+    let (tx, rx) = std::sync::sync_channel::<Event>(1024)
+    let c = pkg::agent::run::test_ctx(s, tx)
+    (c, rx)
+}
+
+fn rctx(cwd: &str) -> (RunCtx, std::sync::Receiver<Event>) {
+    rctx_with(cwd, Settings::defaults(cwd))
+}
+
+fn call(id: &str, name: &str, args: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: args.to_string(),
+    }
+}
+
+fn tempdir() -> (std::fs::TempDir, String) {
+    let t = std::fs::TempDir::new().unwrap()
+    let d = std::fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+fn ok_text(s: &str) -> Result<ToolResult, ToolError> {
+    Ok(
+        ToolResult {
+            text: s.to_string(),
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+fn no_timeout(_a: &Args) -> Option<Duration> {
+    None
+}
+
+fn short_timeout(_a: &Args) -> Option<Duration> {
+    Some(Duration::from_millis(50))
+}
+
+fn no_targets(_a: &Args) -> Vec<String> {
+    Vec::new()
+}
+
+/// Per-test signals (tests run concurrently in one process, so every test has its own key).
+static SIGNALS: LazyLock<Mutex<Vec<(String, CancelToken)>>> = LazyLock::new(new_signals)
+
+fn new_signals() -> Mutex<Vec<(String, CancelToken)>> {
+    Mutex::new(Vec::new())
+}
+
+fn signal(key: &str) -> CancelToken {
+    SIGNALS.with_mut(
+        fn(v) {
+            if let Some(e) = v.iter().find(fn(e) { e.0 == key }) {
+                return e.1.clone()
+            }
+            let t = CancelToken::new()
+            v.push((key.to_string(), t.clone()))
+            t
+        },
+    )
+}
+
+static COUNTS: LazyLock<Mutex<Vec<(String, u32)>>> = LazyLock::new(new_counts)
+
+fn new_counts() -> Mutex<Vec<(String, u32)>> {
+    Mutex::new(Vec::new())
+}
+
+fn bump(key: &str) {
+    COUNTS.with_mut(
+        fn(v) {
+            match v.iter_mut().find(fn(e) { e.0 == key }) {
+                Some(e) => e.1 += 1
+                None => v.push((key.to_string(), 1))
+            }
+        },
+    )
+}
+
+fn count(key: &str) -> u32 {
+    COUNTS.with(fn(v) { v.iter().find(fn(e) { e.0 == key }).map(fn(e) { e.1 }).unwrap_or(0) })
+}
+
+/// The tag the test passes in `{"t": ...}`.
+fn tag(a: &Args) -> String {
+    a.str("t").unwrap_or("").to_string()
+}
+
+fn t_echo(a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    bump(&format("echo:{}", tag(a)))
+    ok_text(&format("echo {}", tag(a)))
+}
+
+/// Records a side effect at once, then tells its batch-mate.
+fn t_touch(a: &Args, c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    c.files_changed.lock().push(a.str("t").unwrap_or("").to_string())
+    ok_text("touched")
+}
+
+fn t_fast_writer(a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    bump(&format("fast:{}", tag(a)))
+    signal(&format("fast-done:{}", tag(a))).cancel()
+    ok_text("wrote 1 file")
+}
+
+/// Waits for its batch-mate, cancels the turn, then hangs until its own token fires.
+fn t_cancel_then_hang(a: &Args, c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    signal(&format("fast-done:{}", tag(a))).wait()
+    signal(&format("turn:{}", tag(a))).cancel()
+    c.cancel.wait()
+    Err(ToolError::Cancelled)
+}
+
+/// Cancels the turn and returns at once (its effect is real).
+fn t_cancel_and_return(a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    signal(&format("turn:{}", tag(a))).cancel()
+    ok_text("done anyway")
+}
+
+/// Hangs until told to stop (deadline test).
+fn t_hang(_a: &Args, c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    c.cancel.wait()
+    Err(ToolError::Cancelled)
+}
+
+#[test]
+fn an_expired_commit_says_whether_it_landed() {
+    use pkg::agent::dispatch::commit_state
+    let at = fn(p: &str) -> &'static str { commit_state(&format(" (in phase `{p}` for 3s)")) }
+    assert(at("commit_format").contains("Nothing had been committed"), "before")
+    assert(at("commit_git").contains("git log -1"), "during")
+    assert(at("commit_landed").contains("LANDED"), "after")
+    assert_eq(at("stuck_probe"), "")
+    assert_eq(commit_state(""), "")
+}
+
+/// Marks two phases, then hangs in the second.
+fn t_phased_hang(_a: &Args, c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    pkg::tools::phase::mark("setup_probe")
+    pkg::tools::phase::mark("stuck_probe")
+    c.cancel.wait()
+    Err(ToolError::Cancelled)
+}
+
+fn t_big(_a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    ok_text(&"y".repeat(50_000))
+}
+
+fn t_noop(a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    bump(&format("noop:{}", tag(a)))
+    ok_text("no-op done")
+}
+
+/// Streams one progress line stamped with the id of the call it belongs to.
+fn t_progress(_a: &Args, c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    if let Some(tx) = &c.events {
+        let _ = tx.try_send(
+            Event::ToolProgress {
+                id: Some(c.tool_call_id.clone()),
+                name: "progress_tool",
+                line: "tick",
+                is_stderr: false,
+            },
+        )
+    }
+    ok_text("ok")
+}
+
+/// `update_plan_task` stub: `t` = status, or `fail`.
+fn t_plan_update(a: &Args, _c: &ToolCtx) -> Result<ToolResult, ToolError> {
+    if tag(a) == "fail" {
+        return Err(ToolError::Other("no such task".to_string()))
+    }
+    ok_text(&format("task 'a' in plan 'p' \u{2192} {}", tag(a)))
+}
+
+const NO_ALIASES: &[(&str, &str)] = &[]
+
+const OPEN_SCHEMA: &str = "{\"type\":\"function\",\"function\":{\"name\":\"x\",\"parameters\":{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"string\"}}}}}"
+
+fn stub(
+    name: &'static str,
+    par: bool,
+    timeout: registry::TimeoutFn,
+    call: registry::CallFn,
+) -> ToolSpec {
+    ToolSpec {
+        name,
+        schema: OPEN_SCHEMA,
+        class: Class::Read,
+        core: false,
+        plan_safe: true,
+        parallel_safe: par,
+        mutates_files: false,
+        registers_read: false,
+        forwards_unknown_args: false,
+        cacheable: false,
+        requires: None,
+        implemented: true,
+        aliases: NO_ALIASES,
+        timeout,
+        targets: no_targets,
+        call,
+    }
+}
+
+static STUBS: LazyLock<Vec<ToolSpec>> = LazyLock::new(build_stubs)
+
+fn build_stubs() -> Vec<ToolSpec> {
+    let mut needs = stub("needs_bash", false, no_timeout, t_echo)
+    needs.requires = Some("bash")
+    vec![
+        needs,
+        stub("echo_seq", false, no_timeout, t_echo),
+        stub("echo_par", true, no_timeout, t_echo),
+        stub("fast_writer", true, no_timeout, t_fast_writer),
+        stub("touch_file", false, no_timeout, t_touch),
+        stub("cancel_then_hang", true, no_timeout, t_cancel_then_hang),
+        stub("cancel_and_return", false, no_timeout, t_cancel_and_return),
+        stub("hang", false, short_timeout, t_hang),
+        stub("phased_hang", false, short_timeout, t_phased_hang),
+        stub("spill_probe", false, no_timeout, t_big),
+        stub("update_plan_task", false, no_timeout, t_plan_update),
+        stub("loop_probe", false, no_timeout, t_noop),
+        stub("progress_tool", true, no_timeout, t_progress),
+    ]
+}
+
+fn stub_lookup(name: &str) -> Option<&'static ToolSpec> {
+    match STUBS.force().iter().find(fn(t) { t.name == name }) {
+        Some(t) => Some(t)
+        None => registry::lookup(name)
+    }
+}
+
+fn tools() -> TurnTools {
+    let mut s = Seams::defaults()
+    s.lookup = stub_lookup
+    TurnTools::with_seams(s)
+}
+
+fn run(
+    c: &RunCtx,
+    st: &mut TurnTools,
+    calls: &Vec<ToolCall>,
+    cancel: &CancelToken,
+) -> RoundDispatch {
+    dispatch_round(
+        calls.as_slice(),
+        c,
+        st,
+        &mut TurnCarry::new(),
+        &c.cwd,
+        cancel,
+        &mut TurnIo::detached(),
+    )
+}
+
+/// (kind, id) of every ToolCall/ToolResult event, in order.
+fn events(rx: &std::sync::Receiver<Event>) -> Vec<(String, String, bool, String)> {
+    let mut out = Vec::new()
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            Event::ToolCall { id, name: _, arguments: _ } => out.push(
+                (String::from("call"), id, true, String::new()),
+            )
+            Event::ToolResult { id, name: _, ok, output, error_kind: _ } => out.push(
+                ("result", id, ok, output),
+            )
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ids(r: &RoundDispatch) -> Vec<String> {
+    r.results.iter().map(fn(x) { x.call.id.clone() }).collect()
+}
+
+fn sv(v: &[&str]) -> Vec<String> {
+    v.iter().map(fn(s) { s.to_string() }).collect()
+}
+
+// ---- batches and eligibility ---------------------------------------------------------------------------
+#[test]
+fn spawn_subagent_parallel_eligible_only_when_fanout_enabled() {
+    assert(!call_parallel_eligible("spawn_subagent", false, false, false), "no fanout")
+    assert(call_parallel_eligible("spawn_subagent", false, true, false), "subagent fanout")
+    assert(!call_parallel_eligible("spawn_subagent", false, false, true), "goal fanout only")
+    assert(call_parallel_eligible("read_text_file", true, false, false), "safe tool")
+    assert(call_parallel_eligible("read_text_file", true, true, true), "safe tool, fanouts")
+    assert(!call_parallel_eligible("write_file", false, true, true), "unsafe tool")
+}
+
+#[test]
+fn run_goal_parallel_eligible_only_when_goal_fanout_enabled() {
+    assert(!call_parallel_eligible("run_goal", false, false, false), "none")
+    assert(!call_parallel_eligible("run_goal", false, true, false), "subagent fanout")
+    assert(call_parallel_eligible("run_goal", false, false, true), "goal fanout")
+}
+
+fn batches_of(calls: &Vec<ToolCall>) -> Vec<Batch> {
+    let argv: Vec<Option<Args>> = calls.iter().map(
+        fn(c) { std::json::parse(&c.arguments).ok().map(fn(v) { Args::new(v) }) },
+    ).collect()
+    let specs: Vec<Option<&'static ToolSpec>> = calls.iter().map(
+        fn(c) { stub_lookup(&c.name) },
+    ).collect()
+    let order: Vec<usize> = (0..calls.len()).collect()
+    build_batches(order.as_slice(), calls.as_slice(), &argv, &specs, false, false)
+}
+
+#[test]
+fn batch_read_conflicts_with_an_overlapping_read() {
+    let calls = vec![
+        call("r1", "read_text_file", "{\"paths\":[\"a.txt\",\"b.txt\"]}"),
+        call("r2", "read_text_file", "{\"path\":\"b.txt\"}"),
+    ]
+    let b = batches_of(&calls)
+    assert_eq(b.len(), 2)
+    let Batch::Sequential(i) = &b[0] else {
+        panic("the batch read is alone")
+    }
+    assert_eq(*i, 0)
+    let Batch::Sequential(i) = &b[1] else {
+        panic("the overlapping read must not run beside it")
+    }
+    assert_eq(*i, 1)
+}
+
+#[test]
+fn adjacent_safe_calls_group_and_unsafe_or_unparseable_break_the_run() {
+    let calls = vec![
+        call("1", "echo_par", "{}"),
+        call("2", "nope_unknown", "{}"),
+        call("3", "echo_par", "{bad"),
+        call("4", "echo_seq", "{}"),
+        call("5", "echo_par", "{}"),
+        call("6", "echo_par", "{}"),
+    ]
+    let b = batches_of(&calls)
+    let shape: Vec<String> = b.iter().map(
+        fn(x) {
+            match x {
+                Batch::Sequential(i) => format("s{i}")
+                Batch::Parallel(v) => format("p{}", v.len())
+            }
+        },
+    ).collect()
+    assert_eq(shape, sv(&["p2", "s2", "s3", "p2"]))
+}
+
+// ---- hold-back ------------------------------------------------------------------------------------------
+fn held_names(cwd: &str, calls: Vec<ToolCall>) -> (Vec<String>, Vec<String>) {
+    let argv: Vec<Option<Args>> = calls.iter().map(
+        fn(c) { std::json::parse(&c.arguments).ok().map(fn(v) { Args::new(v) }) },
+    ).collect()
+    let (run, held) = hold_back_split(cwd, calls.as_slice(), &argv)
+    (
+        run.iter().map(
+            fn(item) {
+                let &i = item
+                calls[i].name.clone()
+            },
+        ).collect(),
+        held.iter().map(
+            fn(item) {
+                let &i = item
+                calls[i].name.clone()
+            },
+        ).collect(),
+    )
+}
+
+#[test]
+fn reads_beside_a_foreground_spawn_are_held() {
+    let (run, held) = held_names(
+        "/w",
+        vec![
+            call("1", "spawn_subagent", "{\"prompt\":\"explore\"}"),
+            call("2", "find_relevant", "{\"query\":\"pause\"}"),
+            call("3", "bash", "{\"command\":\"ls\"}"),
+        ],
+    )
+    assert_eq(run, sv(&["spawn_subagent", "bash"]))
+    assert_eq(held, sv(&["find_relevant"]))
+}
+
+#[test]
+fn background_spawn_or_no_spawn_holds_nothing() {
+    for first in [
+        call("1", "spawn_subagent", "{\"prompt\":\"x\",\"background\":true}"),
+        call("1", "glob", "{}"),
+    ] {
+        let (run, held) = held_names("/w", vec![first, call("2", "grep", "{}")])
+        assert_eq(run.len(), 2)
+        assert(held.is_empty(), "nothing held")
+    }
+}
+
+#[test]
+fn reads_outside_the_briefed_roots_run() {
+    let (run, held) = held_names(
+        "/w/port",
+        vec![
+            call("1", "spawn_subagent", "{\"prompt\":\"Read-only task in /r/ref. Do NOT edit.\"}"),
+            call("2", "read_text_file", "{\"paths\":[\"src/a.rs\",{\"path\":\"/w/port/b.rs\"}]}"),
+            call("3", "grep", "{\"pattern\":\"x\",\"path\":\"/r/ref/src\"}"),
+            call("4", "find_relevant", "{\"query\":\"x\"}"),
+        ],
+    )
+    assert_eq(run, sv(&["spawn_subagent", "read_text_file"]))
+    assert_eq(held, sv(&["grep", "find_relevant"]))
+}
+
+#[test]
+fn a_read_above_a_briefed_root_is_held() {
+    let (_, held) = held_names(
+        "/w",
+        vec![
+            call("1", "spawn_subagent", "{\"prompt\":\"look at `/r/ref/src`.\"}"),
+            call("2", "glob", "{\"pattern\":\"*.rs\",\"path\":\"/r\"}"),
+        ],
+    )
+    assert_eq(held, sv(&["glob"]))
+}
+
+#[test]
+fn held_reads_are_answered_last_in_history_without_events() {
+    let (_t, dir) = tempdir()
+    let (c, rx) = rctx(&dir)
+    let mut st = tools()
+    let calls = vec![
+        call("g", "glob", "{\"pattern\":\"*.txt\"}"),
+        call("e", "echo_seq", "{\"t\":\"held-order\"}"),
+    ]
+    // No spawn: nothing held, call order.
+    let r = run(&c, &mut st, &calls, &CancelToken::new())
+    assert_eq(ids(&r), sv(&["g", "e"]))
+    let _ = events(&rx)
+    let held = vec![
+        call("g", "glob", "{\"pattern\":\"*.txt\"}"),
+        call("s", "spawn_subagent", "{\"prompt\":\"explore\",\"background\":false}"),
+    ]
+    let r = run(&c, &mut st, &held, &CancelToken::new())
+    assert_eq(ids(&r), sv(&["s", "g"]))
+    assert_eq(r.results[1].output.clone(), HELD)
+    assert(!r.results[1].started, "history only")
+    let ev = events(&rx)
+    assert(!ev.iter().any(fn(e) { e.1 == "g" }), "no event for a held call")
+}
+
+// ---- result shaping ------------------------------------------------------------------------------------
+#[test]
+fn truncate_passes_short_strings_unchanged() {
+    assert_eq(truncate_for_storage("hello"), "hello")
+}
+
+#[test]
+fn truncate_caps_large_strings_and_records_size() {
+    let raw = "x".repeat(MAX_TOOL_RESULT_BYTES + 34_464)
+    let out = truncate_for_storage(&raw)
+    assert(out.len() <= MAX_TOOL_RESULT_BYTES + 200, "capped")
+    assert(
+        out.contains(format("…[truncated; full output was {} bytes]", raw.len()).as_str()),
+        "size recorded",
+    )
+}
+
+#[test]
+fn truncate_lands_on_utf8_boundary() {
+    let raw = "𝐀".repeat(MAX_TOOL_RESULT_BYTES / 4 + 5000)
+    let out = truncate_for_storage(&raw)
+    let cut = if MAX_TOOL_RESULT_BYTES < out.len() {
+        MAX_TOOL_RESULT_BYTES
+    } else {
+        out.len()
+    }
+    assert(out.is_char_boundary(cut), "char boundary")
+}
+
+#[test]
+fn cache_hit_replays_small_results_verbatim() {
+    let small = "src/a.rs\nsrc/b.rs\n"
+    let m = cache_hit_message(small, false)
+    assert(m.starts_with("(cached from earlier this turn)\n"), m.as_str())
+    assert(m.contains(small), "replayed in full")
+}
+
+#[test]
+fn cache_hit_stubs_large_results_to_save_context() {
+    let large = "x".repeat(2000)
+    let m = cache_hit_message(&large, false)
+    assert(!m.contains(large.as_str()), "not replayed")
+    assert(m.contains("2000 bytes"), m.as_str())
+    assert(m.contains("shown above"), m.as_str())
+    assert(m.len() < 300, "small")
+}
+
+#[test]
+fn cross_turn_hits_never_degrade_to_a_pointer() {
+    let large = "x".repeat(CACHE_REPLAY_LIMIT_BYTES * 4)
+    let m = cache_hit_message(&large, true)
+    assert(m.starts_with("(cached from an earlier turn)\n"), "label")
+    assert(m.contains(large.as_str()), "full body")
+    let hit = fn(cross_turn: bool) {
+        CacheHit {
+            body: Arc::new("y".repeat(2000)),
+            cross_turn,
+        }
+    }
+    let same = cross_turn_hit_message(&hit(false))
+    assert(same.starts_with("(cached from earlier this turn)\n") && same.len() > 2000, "same turn")
+    assert(
+        cross_turn_hit_message(&hit(true)).starts_with("(cached from an earlier turn)\n"),
+        "cross",
+    )
+}
+
+/// A unique prefix runs, renamed, and the result says so.
+#[test]
+fn a_unique_prefix_key_is_renamed_and_runs() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.txt"), "hello\n").unwrap()
+    let (c, _rx) = rctx(&dir)
+    let r = run(
+        &c,
+        &mut tools(),
+        &vec![call("1", "read_text_file", "{\"path\":\"a.txt\",\"off\":1}")],
+        &CancelToken::new(),
+    )
+    let o = r.results[0].output.clone()
+    assert(o.contains("hello"), o.as_str())
+    assert(o.contains("`off` -> `offset`"), o.as_str())
+}
+
+/// Too short, or the real key also supplied: still refused.
+#[test]
+fn a_short_or_already_supplied_prefix_is_still_refused() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.txt"), "hello\n").unwrap()
+    for args in ["{\"path\":\"a.txt\",\"of\":1}", "{\"path\":\"a.txt\",\"offset\":1,\"off\":1}"] {
+        let (c, _rx) = rctx(&dir)
+        let r = run(&c, &mut tools(), &vec![call("1", "read_text_file", args)], &CancelToken::new())
+        assert(!r.results[0].ok, args)
+    }
+}
+
+#[test]
+fn unknown_key_names_the_closest_valid_one_and_does_not_run() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.txt"), "alpha\n").unwrap()
+    let (c, _rx) = rctx(&dir)
+    let r = run(
+        &c,
+        &mut tools(),
+        &vec![call("1", "read_text_file", "{\"pth\":\"a.txt\"}")],
+        &CancelToken::new(),
+    )
+    let o = r.results[0].output.clone()
+    assert(o.contains("unknown argument key: `pth` (did you mean `path`?)"), o.as_str())
+    assert_eq(r.results[0].error_kind.clone(), Some(String::from("bad_arguments")))
+}
+
+#[test]
+fn salvage_only_refuses_everything_but_the_write_path() {
+    let (_t, dir) = tempdir()
+    let (c, _rx) = rctx(&dir)
+    let mut st = tools()
+    st.salvage_only = true
+    let r = run(
+        &c,
+        &mut st,
+        &vec![
+            call("1", "echo_seq", "{\"t\":\"salvage\"}"),
+            call("2", "write_file", "{\"path\":\"w.txt\",\"content\":\"x\"}"),
+        ],
+        &CancelToken::new(),
+    )
+    assert(
+        r.results[0].output.contains("tool-call budget is spent — 'echo_seq' is refused"),
+        "refused",
+    )
+    assert_eq(count("echo:salvage"), 0)
+    assert(r.results[1].ok, r.results[1].output.as_str())
+}
+
+#[test]
+fn outer_deadline_expiry_is_attributed_and_counted() {
+    let (c, _rx) = rctx("/tmp")
+    let mut carry = TurnCarry::new()
+    let r = dispatch_round(
+        vec![call("1", "hang", "{}")].as_slice(),
+        &c,
+        &mut tools(),
+        &mut carry,
+        "/tmp",
+        &CancelToken::new(),
+        &mut TurnIo::detached(),
+    )
+    assert(r.results[0].timed_out, "timed out")
+    assert(
+        r.results[0].output.contains("dispatcher's outer deadline"),
+        r.results[0].output.as_str(),
+    )
+    assert_eq(carry.tool_timeouts, 1)
+    assert_eq(carry.tool_errors, 1)
+}
+
+#[test]
+fn outer_deadline_expiry_names_the_phase_it_caught() {
+    let (c, _rx) = rctx("/tmp")
+    let mut carry = TurnCarry::new()
+    let r = dispatch_round(
+        vec![call("phase-probe-1", "phased_hang", "{}")].as_slice(),
+        &c,
+        &mut tools(),
+        &mut carry,
+        "/tmp",
+        &CancelToken::new(),
+        &mut TurnIo::detached(),
+    )
+    let out = r.results[0].output.as_str()
+    assert(r.results[0].timed_out, out)
+    assert(out.contains("(in phase `stuck_probe` for "), out)
+    assert(out.contains("before: setup_probe "), out)
+    assert(out.contains("dispatcher's outer deadline"), out)
+}
+
+#[test]
+fn oversized_result_is_replaced_and_persisted() {
+    let (_t, dir) = tempdir()
+    let mut s = Settings::defaults(&dir)
+    s.tool_output_spill_bytes = Some(1024)
+    let (mut c, _rx) = rctx_with(&dir, s)
+    c.session_path = Some(format("{dir}/sessions/spill-probe-session.json"))
+    let r = run(&c, &mut tools(), &vec![call("1", "spill_probe", "{}")], &CancelToken::new())
+    let text = r.results[0].output.clone()
+    assert(text.len() <= 1024, "cap respected")
+    assert(text.contains("(Omitted 50000 bytes."), text.as_str())
+    let locator = text.split("stored at: ").nth(1).unwrap().lines().next().unwrap().to_string()
+    assert_eq(std::fs::read_to_string(locator.as_str()).unwrap(), "y".repeat(50_000))
+}
+
+#[test]
+fn batch_paths_read_does_not_clear_the_caches() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.txt"), "alpha\n").unwrap()
+    let (c, _rx) = rctx(&dir)
+    let glob = call("g", "glob", "{\"pattern\":\"*.txt\"}")
+    let mut st = tools()
+    // Separate rounds: inside one parallel batch no call sees a sibling's insert.
+    let _ = run(&c, &mut st, &vec![glob.clone()], &CancelToken::new())
+    let b = run(
+        &c,
+        &mut st,
+        &vec![call("b", "read_text_file", "{\"paths\":[\"a.txt\"]}")],
+        &CancelToken::new(),
+    )
+    assert(b.results[0].ok, b.results[0].output.as_str())
+    let r = run(&c, &mut st, &vec![glob], &CancelToken::new())
+    assert(
+        r.results[0].output.starts_with("(cached from earlier this turn)"),
+        r.results[0].output.as_str(),
+    )
+}
+
+// ---- read multi -----------------------------------------------------------------------------------
+fn edit(id: &str, name: &str, old: &str, new: &str) -> ToolCall {
+    call(
+        id,
+        "edit_file",
+        &format("{{\"path\":\"{name}\",\"old_string\":\"{old}\",\"new_string\":\"{new}\"}}"),
+    )
+}
+
+#[test]
+fn multi_read_registers_every_path() {
+    let (_t, dir) = tempdir()
+    for (n, b) in [("a.txt", "alpha\n"), ("b.txt", "beta\n"), ("c.txt", "gamma\n")] {
+        std::fs::write(format("{dir}/{n}"), b).unwrap()
+    }
+    let (c, _rx) = rctx(&dir)
+    let mut st = tools()
+    let r = run(
+        &c,
+        &mut st,
+        &vec![call("t1", "read_text_file", "{\"paths\":[\"a.txt\",\"b.txt\",\"c.txt\"]}")],
+        &CancelToken::new(),
+    )
+    assert(
+        r.results[0].ok && r.results[0].output.contains("═══ b.txt ═══"),
+        r.results[0].output.as_str(),
+    )
+    for (n, o, w) in [
+        ("a.txt", "alpha", "alpha-edited"),
+        ("b.txt", "beta", "beta-edited"),
+        ("c.txt", "gamma", "gamma-edited"),
+    ] {
+        let e = run(&c, &mut st, &vec![edit("t2", n, o, w)], &CancelToken::new())
+        assert(e.results[0].ok, e.results[0].output.as_str())
+        assert(std::fs::read_to_string(format("{dir}/{n}")).unwrap().contains(w), "applied")
+    }
+}
+
+#[test]
+fn multi_read_registers_every_path_on_a_repeat_read() {
+    let (_t, dir) = tempdir()
+    for (n, b) in [("a.txt", "alpha\n"), ("b.txt", "beta\n"), ("c.txt", "gamma\n")] {
+        std::fs::write(format("{dir}/{n}"), b).unwrap()
+    }
+    let (c, _rx) = rctx(&dir)
+    let mut st = tools()
+    let read = call("t1", "read_text_file", "{\"paths\":[\"a.txt\",\"b.txt\",\"c.txt\"]}")
+    let _ = run(&c, &mut st, &vec![read.clone()], &CancelToken::new())
+    // New turn: the gate map resets, the within-turn cache does not; the repeat must go to disk.
+    c.read_times.with_mut(fn(m) { m.clear() })
+    let r2 = run(&c, &mut st, &vec![read], &CancelToken::new())
+    let t = r2.results[0].output.clone()
+    assert(!t.starts_with("(cached from "), t.as_str())
+    assert(t.contains("═══ b.txt ═══"), t.as_str())
+    for (n, o, w) in [
+        ("a.txt", "alpha", "alpha-edited"),
+        ("b.txt", "beta", "beta-edited"),
+        ("c.txt", "gamma", "gamma-edited"),
+    ] {
+        let e = run(&c, &mut st, &vec![edit("t3", n, o, w)], &CancelToken::new())
+        assert(e.results[0].ok, e.results[0].output.as_str())
+    }
+}
+
+#[test]
+fn batch_read_with_missing_path_does_not_register_it() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/ok.txt"), "alpha\n").unwrap()
+    let (c, _rx) = rctx(&dir)
+    let mut st = tools()
+    let r = run(
+        &c,
+        &mut st,
+        &vec![call("t1", "read_text_file", "{\"paths\":[\"ok.txt\",\"missing.txt\"]}")],
+        &CancelToken::new(),
+    )
+    assert(r.results[0].ok, r.results[0].output.as_str())
+    assert(
+        r.results[0].output.contains("error: cannot read missing.txt"),
+        r.results[0].output.as_str(),
+    )
+    std::fs::write(format("{dir}/missing.txt"), "zeta\n").unwrap()
+    let e = run(
+        &c,
+        &mut st,
+        &vec![edit("t2", "missing.txt", "zeta", "zeta-edited")],
+        &CancelToken::new(),
+    )
+    assert(e.results[0].output.contains("was not read this turn"), e.results[0].output.as_str())
+    let e = run(
+        &c,
+        &mut st,
+        &vec![edit("t3", "ok.txt", "alpha", "alpha-edited")],
+        &CancelToken::new(),
+    )
+    assert(e.results[0].ok, e.results[0].output.as_str())
+    assert(
+        std::fs::read_to_string(format("{dir}/ok.txt")).unwrap().contains("alpha-edited"),
+        "applied",
+    )
+}
+
+// ---- sequential order, parallel slots, cancel ----------------------------------------------------------
+#[test]
+fn dispatches_run_sequentially_in_call_order() {
+    let (c, rx) = rctx("/tmp")
+    let r = run(
+        &c,
+        &mut tools(),
+        &vec![
+            call("0", "echo_seq", "{\"t\":\"seq-a\"}"),
+            call("1", "echo_seq", "{\"t\":\"seq-b\"}"),
+        ],
+        &CancelToken::new(),
+    )
+    assert_eq(ids(&r), sv(&["0", "1"]))
+    assert_eq(r.results[0].output.clone(), "echo seq-a")
+    let ev: Vec<String> = events(&rx).iter().map(fn(e) { format("{}:{}", e.0, e.1) }).collect()
+    assert_eq(ev, sv(&["call:0", "result:0", "call:1", "result:1"]))
+}
+
+#[test]
+fn parallel_batch_emits_every_call_first_and_results_in_call_order() {
+    let mut s = Settings::defaults("/tmp")
+    s.parallel_tools = 2
+    let (c, rx) = rctx_with("/tmp", s)
+    let calls: Vec<ToolCall> = (0..5).map(
+        fn(i) { call(&format("p{i}"), "echo_par", &format("{{\"t\":\"par{i}\"}}")) },
+    ).collect()
+    let r = run(&c, &mut tools(), &calls, &CancelToken::new())
+    assert_eq(ids(&r), sv(&["p0", "p1", "p2", "p3", "p4"]))
+    let ev: Vec<String> = events(&rx).iter().map(fn(e) { format("{}:{}", e.0, e.1) }).collect()
+    assert_eq(
+        ev,
+        sv(
+            &[
+                "call:p0",
+                "call:p1",
+                "call:p2",
+                "call:p3",
+                "call:p4",
+                "result:p0",
+                "result:p1",
+                "result:p2",
+                "result:p3",
+                "result:p4",
+            ],
+        ),
+    )
+    for i in 0..5 {
+        assert_eq(count(&format("echo:par{i}")), 1)
+    }
+}
+
+#[test]
+fn a_completed_call_reports_truthfully_when_its_batch_is_cancelled() {
+    let (c, rx) = rctx("/tmp")
+    let turn = signal("turn:truth")
+    let calls = vec![
+        call("fast", "fast_writer", "{\"t\":\"truth\"}"),
+        call("slow", "cancel_then_hang", "{\"t\":\"truth\"}"),
+        call("later", "echo_seq", "{\"t\":\"truth-later\"}"),
+    ]
+    let r = run(&c, &mut tools(), &calls, &turn)
+    assert_eq(count("fast:truth"), 1)
+    assert_eq(ids(&r), sv(&["fast", "slow", "later"]))
+    assert(
+        r.results[0].ok && r.results[0].output == "wrote 1 file",
+        "the write is reported as done",
+    )
+    assert(!r.results[1].ok, "the interrupted call is an error")
+    assert_eq(
+        r.results[1].output.clone(),
+        "error: tool call cancelled before it returned — parallel tool batch cancelled",
+    )
+    assert(!r.results[2].started, "the next batch never started")
+    assert_eq(
+        r.results[2].output.clone(),
+        "error: tool call never dispatched — the turn was cancelled before this batch started",
+    )
+    assert_eq(count("echo:truth-later"), 0)
+    assert_eq(r.tally.cancelled.clone(), Some(String::from("parallel tool batch cancelled")))
+    let ev = events(&rx)
+    let fast = ev.iter().find(fn(e) { e.0 == "result" && e.1 == "fast" }).unwrap()
+    assert(fast.2, "fast event ok")
+    assert(!ev.iter().any(fn(e) { e.1 == "later" }), "no event for the undispatched call")
+}
+
+#[test]
+fn a_cancel_mid_round_closes_the_remaining_batches_in_history() {
+    let (c, rx) = rctx("/tmp")
+    let turn = signal("turn:mid")
+    let calls = vec![
+        call("1", "echo_seq", "{\"t\":\"mid-1\"}"),
+        call("2", "cancel_and_return", "{\"t\":\"mid\"}"),
+        call("3", "echo_par", "{\"t\":\"mid-3\"}"),
+        call("4", "echo_par", "{\"t\":\"mid-4\"}"),
+    ]
+    let mut carry = TurnCarry::new()
+    let r = dispatch_round(
+        calls.as_slice(),
+        &c,
+        &mut tools(),
+        &mut carry,
+        "/tmp",
+        &turn,
+        &mut TurnIo::detached(),
+    )
+    assert_eq(ids(&r), sv(&["1", "2", "3", "4"]))
+    assert(
+        r.results[1].ok && r.results[1].output == "done anyway",
+        "a returned call keeps its result",
+    )
+    for k in [2, 3] {
+        assert(!r.results[k].started, "history only")
+        assert(r.results[k].output.starts_with("error: tool call never dispatched — "), "closed")
+    }
+    assert_eq(count("echo:mid-3") + count("echo:mid-4"), 0)
+    assert_eq(carry.tool_calls, 2)
+    assert(r.tally.cancelled.is_some(), "round cancelled")
+    let calls_seen = events(&rx).iter().filter(fn(e) { e.0 == "call" }).count()
+    assert_eq(calls_seen, 2)
+}
+
+// ---- loop hooks seam (blocked_loop_tests) ---------------------------------------------------------
+/// Tier 2 after four identical successes; the fifth is blocked.
+struct Probe {
+    seen: u32
+    blocked: bool
+}
+
+impl LoopHooks for Probe {
+    fn observe(&mut self, _name: &str, _args: &str) -> Option<u32> {
+        None
+    }
+    fn is_blocked(&self, _name: &str, _args: &str) -> bool {
+        self.blocked
+    }
+    fn blocked_message(&self, name: &str, args: &str) -> String {
+        format("`{name}` with these arguments is blocked for the rest of this turn")
+    }
+    fn observe_result(&mut self, _name: &str, _args: &str, _output: &str, ok: bool) -> bool {
+        if ok {
+            self.seen += 1
+        }
+        self.seen == 4
+    }
+    fn block(&mut self, _name: &str, _args: &str) {
+        self.blocked = true
+    }
+}
+
+#[test]
+fn a_loop_break_blocks_the_pair_for_the_rest_of_the_turn() {
+    let (c, _rx) = rctx("/tmp")
+    let mut st = tools()
+    st.seams.loops = Box::new(Probe { seen: 0, blocked: false })
+    let mut refused = 0
+    let mut detected = false
+    for _ in 0..5 {
+        let r = run(
+            &c,
+            &mut st,
+            &vec![call("lp", "loop_probe", "{\"t\":\"loop\"}")],
+            &CancelToken::new(),
+        )
+        assert_eq(r.results.len(), 1)
+        if !r.results[0].ok {
+            refused += 1
+            assert(r.results[0].output.contains("blocked"), r.results[0].output.as_str())
+        }
+        detected = detected || r.tally.loop_detected
+    }
+    assert_eq(refused, 1)
+    assert(detected, "tier-2 break reported")
+    assert_eq(count("noop:loop"), 4)
+}
+
+/// Blocked from the start; counts what reaches `observe_result`.
+struct Blocked { results: u32 }
+
+impl LoopHooks for Blocked {
+    fn observe(&mut self, _name: &str, _args: &str) -> Option<u32> {
+        None
+    }
+    fn is_blocked(&self, _name: &str, _args: &str) -> bool {
+        true
+    }
+    fn blocked_message(&self, name: &str, args: &str) -> String {
+        format("`{name}` with these arguments is blocked for the rest of this turn")
+    }
+    fn observe_result(&mut self, _name: &str, _args: &str, _output: &str, _ok: bool) -> bool {
+        self.results += 1
+        self.results == 2
+    }
+    fn block(&mut self, _name: &str, _args: &str) {}
+}
+
+/// Blocked calls reach the detector, parallel or sequential, so repeating one still breaks the loop.
+#[test]
+fn blocked_calls_are_observed() {
+    let (c, _rx) = rctx("/tmp")
+    let mut st = tools()
+    st.seams.loops = Box::new(Blocked { results: 0 })
+    let r = run(
+        &c,
+        &mut st,
+        &vec![call("a", "echo_par", "{\"t\":\"x\"}"), call("b", "echo_par", "{\"t\":\"x\"}")],
+        &CancelToken::new(),
+    )
+    assert(r.results.iter().all(fn(x) { !x.ok }), "both refused")
+    assert(r.tally.loop_detected, "the repeat broke the loop")
+    let mut st2 = tools()
+    st2.seams.loops = Box::new(Blocked { results: 0 })
+    let r2 = run(
+        &c,
+        &mut st2,
+        &vec![call("s", "echo_seq", "{\"t\":\"x\"}"), call("t", "echo_seq", "{\"t\":\"x\"}")],
+        &CancelToken::new(),
+    )
+    assert(r2.tally.loop_detected, "a sequential repeat breaks the loop too")
+}
+
+/// A parallel batch's progress carries each call's own id, not the previous sequential call's.
+#[test]
+fn parallel_progress_carries_its_own_call_id() {
+    let (_t, dir) = tempdir()
+    let (c, rx) = rctx(&dir)
+    let r = run(
+        &c,
+        &mut tools(),
+        &vec![call("p1", "progress_tool", "{}"), call("p2", "progress_tool", "{}")],
+        &CancelToken::new(),
+    )
+    assert_eq(r.results.len(), 2)
+    let mut ids: Vec<String> = Vec::new()
+    while let Ok(e) = rx.try_recv() {
+        if let Event::ToolProgress { id: Some(id), name: _, line: _, is_stderr: _ } = e {
+            ids.push(id)
+        }
+    }
+    ids.sort()
+    assert_eq(ids, vec![String::from("p1"), "p2"])
+}
+
+fn attribution(cwd: &str, name: &str, args: &str) -> Vec<String> {
+    match stub_lookup(name) {
+        Some(spec) => seen_output_attribution(
+            spec,
+            &Args::new(std::json::parse(args).unwrap()),
+            cwd,
+        )
+        None => Vec::new()
+    }
+}
+
+fn canon(cwd: &str, rel: &str) -> String {
+    pkg::tools::fs::write_file::canon_for_access(&format("{cwd}/{rel}"))
+}
+
+/// The key the recorder stores must be the key `edit_file` looks up, or the exemption never fires.
+#[test]
+fn path_bearing_tool_attributes_to_its_canonical_target() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.md"), "body\n").unwrap()
+    let got = attribution(&dir, "read_text_file", "{\"path\":\"a.md\"}")
+    assert_eq(got, vec![canon(&dir, "a.md")])
+}
+
+/// A `paths` batch read vouches for EVERY named path.
+#[test]
+fn paths_batch_read_attributes_to_every_named_path() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/a.md"), "body a\n").unwrap()
+    std::fs::write(format("{dir}/b.md"), "body b\n").unwrap()
+    let got = attribution(&dir, "read_text_file", "{\"paths\":[\"a.md\",\"b.md\"]}")
+    assert_eq(got, vec![canon(&dir, "a.md"), canon(&dir, "b.md")])
+}
+
+/// One compound `bash` command reading two files: both may be vouched for by its output.
+#[test]
+fn bash_attributes_to_every_stage_operand() {
+    let (_t, dir) = tempdir()
+    std::fs::write(format("{dir}/Cargo.lock"), "version = 4\n").unwrap()
+    std::fs::create_dir_all(format("{dir}/docs")).unwrap()
+    std::fs::write(format("{dir}/docs/x.md"), "bullet\n").unwrap()
+    let args = "{\"command\":\"grep -m2 -n 'version' Cargo.lock | head -3; echo ===; tail -25 docs/x.md\"}"
+    let got = attribution(&dir, "bash", args)
+    for want in ["Cargo.lock", "docs/x.md"] {
+        assert(got.contains(&canon(&dir, want)), format("missing {want}: {got:?}").as_str())
+    }
+}
+
+/// A tool with no identifiable file source vouches for nothing.
+#[test]
+fn unattributable_tool_yields_no_paths() {
+    let (_t, dir) = tempdir()
+    assert(attribution(&dir, "check", "{}").is_empty(), "check output is not about any one file")
+}
+
+/// Answers every finished call with a repeat note.
+struct Noting {}
+
+impl LoopHooks for Noting {
+    fn observe(&mut self, _name: &str, _args: &str) -> Option<u32> {
+        None
+    }
+    fn is_blocked(&self, _name: &str, _args: &str) -> bool {
+        false
+    }
+    fn blocked_message(&self, name: &str, args: &str) -> String {
+        format("`{name}` is blocked")
+    }
+    fn observe_result(&mut self, _name: &str, _args: &str, _output: &str, _ok: bool) -> bool {
+        false
+    }
+    fn block(&mut self, _name: &str, _args: &str) {}
+    fn repeat_note(&mut self, _name: &str, _args: &str, _ok: bool) -> Option<String> {
+        Some("[note] REPEAT".to_string())
+    }
+}
+
+#[test]
+fn a_repeat_note_from_the_loop_seam_is_appended_to_the_tool_result() {
+    let (c, _rx) = rctx("/tmp")
+    let mut st = tools()
+    st.seams.loops = Box::new(Noting {})
+    let r = run(
+        &c,
+        &mut st,
+        &vec![call("lp", "loop_probe", "{\"t\":\"note\"}")],
+        &CancelToken::new(),
+    )
+    assert(r.results[0].output.ends_with("\n[note] REPEAT"), r.results[0].output.as_str())
+}
+
+// After the round, every path the round wrote is passed to `notify_file_changed`.
+#[test]
+fn a_round_that_wrote_a_file_notifies_the_running_server() {
+    let (_t, root) = tempdir()
+    std::fs::write(format("{root}/Gemfile").as_str(), "x").unwrap()
+    std::fs::write(format("{root}/a.rb").as_str(), "puts 1").unwrap()
+    std::fs::create_dir_all(format("{root}/.git").as_str()).unwrap()
+    let data = std::fs::TempDir::new().unwrap()
+    let data_dir = std::fs::canonicalize(data.path()).unwrap().to_string_lossy()
+    pkg::config::project::Store::new(&data_dir).set(
+        &root,
+        "trust_repo_commands",
+        std::json::Value::boolean(true),
+    ).unwrap()
+    let _g = std::env::scoped_var("SHIBACODE_DATA_DIR", data_dir.as_str())
+    let log = format("{root}/log.jsonl")
+    let wrapper = mock_wrapper(&format("{root}/mock-wrapper.sh"), &["--log", log.as_str()])
+    pkg::lsp::registry::global().set_override(pkg::lsp::language::Language::Ruby, wrapper)
+    let session = pkg::lsp::registry::global().get_or_spawn(
+        &root,
+        pkg::lsp::language::Language::Ruby,
+    ).unwrap()
+    let _ = session.ensure_document_open(&format("{root}/a.rb"), "ruby").unwrap()
+    let (c, _rx) = rctx(&root)
+    let mut st = tools()
+    let rd = run(
+        &c,
+        &mut st,
+        &vec![call("t1", "touch_file", &format("{{\"t\":\"{root}/a.rb\"}}"))],
+        &CancelToken::new(),
+    )
+    assert_eq(rd.results[0].output.clone(), String::from("touched"))
+    let ok = pkg::lsp::integration_tests::wait_for(
+        Duration::from_secs(10),
+        fn() {
+            std::fs::read_to_string(log.as_str()).unwrap_or_default().contains(
+                "textDocument/didClose",
+            )
+        },
+    )
+    pkg::lsp::registry::global().clear_override(pkg::lsp::language::Language::Ruby)
+    assert(ok, "the running server saw didChange/didClose for the written file")
+}
+
+fn asked_probe(_g: &pkg::agent::dispatch_seams::GateCall, _c: &RunCtx) -> Result<
+    Option<pkg::agent::dispatch_seams::Ask>,
+    ToolError,
+> {
+    bump("disabled_probe_ask")
+    Err(ToolError::Rejected("asked"))
+}
+
+fn disabled_results(disabled: &[&str], name: &str) -> Vec<(String, String, bool, String)> {
+    let mut s = Settings::defaults("/w")
+    s.disabled_tools = disabled.iter().map(fn(d) { d.to_string() }).collect()
+    let (c, rx) = rctx_with("/w", s)
+    let mut st = tools()
+    st.seams.needs_approval = asked_probe
+    let cancel = CancelToken::new()
+    let _ = run(&c, &mut st, &vec![call("1", name, "{}")], &cancel)
+    events(&rx)
+}
+
+#[test]
+fn a_disabled_tool_is_refused_without_an_approval_prompt() {
+    let ev = disabled_results(&["echo_seq"], "echo_seq")
+    assert_eq(count("disabled_probe_ask"), 0)
+    let r = ev.iter().find(fn(e) { e.0 == "result" }).unwrap()
+    assert(!r.2, "refused")
+    assert(r.3.contains("is disabled for this project"), "text")
+}
+
+#[test]
+fn a_tool_whose_required_tool_is_disabled_is_refused_without_a_prompt() {
+    let ev = disabled_results(&["bash"], "needs_bash")
+    assert_eq(count("disabled_probe_ask"), 0)
+    let r = ev.iter().find(fn(e) { e.0 == "result" }).unwrap()
+    assert(!r.2, "refused")
+    assert(r.3.contains("requires 'bash'"), "names the required tool")
+}
+
+// ---- git_commit redirect pins -------------------------------------------------
+/// Two git repos; `there/src/a.txt` written by the session. (holders, here, there, ctx)
+fn pin_fixture() -> Option<(std::fs::TempDir, std::fs::TempDir, String, String, ToolCtx)> {
+    let (h, here) = tempdir()
+    let (t, there) = tempdir()
+    for d in [here.as_str(), there.as_str()] {
+        match pkg::git::hardened::git_hardened(d, &["init", "-q"]) {
+            Ok(o) if o.status == 0 => {}
+            _ => return None
+        }
+    }
+    std::fs::create_dir_all(format("{there}/src")).unwrap()
+    std::fs::write(format("{there}/src/a.txt").as_str(), "a").unwrap()
+    let c = ToolCtx::for_test(&here)
+    c.files_changed.with_mut(fn(v) { v.push(format("{there}/src/a.txt")) })
+    Some((h, t, here, there, c))
+}
+
+const COMMIT_A: &str = "{\"message\":\"m\",\"paths\":[\"src/a.txt\"]}"
+
+/// A commit alone (or after reads) is pinned to the sibling repo.
+#[test]
+fn a_commit_after_reads_is_pinned_to_the_redirect_root() {
+    let Some((_h, _t, here, there, c)) = pin_fixture() else {
+        return
+    }
+    let mut calls = vec![
+        call("1", "read_text_file", "{\"path\":\"x.txt\"}"),
+        call("2", "git_commit", COMMIT_A),
+    ]
+    let pins = pin_round(&mut calls, registry::lookup, &c)
+    assert(pins[0].is_none(), "not a commit")
+    assert_eq(pins[1].clone(), Some((there.clone(), pkg::base::path_access::slashed(&here))))
+    assert(
+        calls[1].arguments.contains(format("\"path\":\"{there}\"").as_str()),
+        calls[1].arguments.as_str(),
+    )
+}
+
+/// A write earlier in the round may land first — no pin, arguments untouched.
+#[test]
+fn a_write_before_the_commit_in_one_round_blocks_the_pin() {
+    let Some((_h, _t, _here, _there, c)) = pin_fixture() else {
+        return
+    }
+    let mut calls = vec![
+        call("1", "write_file", "{\"path\":\"src/a.txt\",\"content\":\"x\"}"),
+        call("2", "git_commit", COMMIT_A),
+    ]
+    let pins = pin_round(&mut calls, registry::lookup, &c)
+    assert(pins.iter().all(fn(p) { p.is_none() }), "no pin")
+    assert_eq(calls[1].arguments.as_str(), COMMIT_A)
+}
+
+/// Subagent and shell tools before the commit may write — no pin; an
+/// allowlisted classless tool does not block it.
+#[test]
+fn subagent_and_shell_calls_before_the_commit_block_the_pin() {
+    let Some((_h, _t, _here, _there, c)) = pin_fixture() else {
+        return
+    }
+    for (name, args) in [
+        ("delegate_edit", "{\"task\":\"x\"}"),
+        ("spawn_subagent", "{\"task\":\"x\"}"),
+        ("bash", "{\"command\":\"true\"}"),
+    ] {
+        let mut calls = vec![call("1", name, args), call("2", "git_commit", COMMIT_A)]
+        let pins = pin_round(&mut calls, registry::lookup, &c)
+        assert(pins.iter().all(fn(p) { p.is_none() }), name)
+        assert_eq(calls[1].arguments.as_str(), COMMIT_A)
+    }
+    let mut calls = vec![call("1", "check", "{}"), call("2", "git_commit", COMMIT_A)]
+    assert(pin_round(&mut calls, registry::lookup, &c)[1].is_some(), "check is pure")
+}
+
+/// The note leads a pinned success and trails a pinned error; an unpinned result is untouched.
+#[test]
+fn the_pin_note_leads_success_and_trails_an_error() {
+    let pin = Some(("/r/there".to_string(), "/r/here".to_string()))
+    let ok = with_pin_note(true, "committed 1 path(s)".to_string(), &pin)
+    assert(
+        ok.starts_with("note: committed in /r/there — every path was there, not in /r/here\n"),
+        ok.as_str(),
+    )
+    let err = with_pin_note(false, "error: git_commit: staging failed".to_string(), &pin)
+    assert(err.starts_with("error: git_commit: staging failed"), err.as_str())
+    assert(
+        err.ends_with("[note: `path` was set to /r/there — every path was there, not in /r/here]"),
+        err.as_str(),
+    )
+    assert_eq(with_pin_note(true, "x".to_string(), &None), "x")
+}
+
+#[test]
+fn only_a_status_changing_plan_update_resets_the_review_cap() {
+    let (c, _rx) = rctx("/tmp")
+    let d = "/tmp/dispatch-review-cap"
+    let spend = fn() {
+        for i in 0..MAX_REVIEWS_PER_TREE {
+            let _ = c.bg.reviews.admit_brief(d, &format("scope {i}"), 1)
+        }
+    }
+    let upd = fn(t: &str) {
+        let args = format("{{\"t\":\"{t}\"}}")
+        let _ = run(
+            &c,
+            &mut tools(),
+            &vec![call("1", "update_plan_task", &args)],
+            &CancelToken::new(),
+        )
+    }
+    spend()
+    upd("fail")
+    assert(c.bg.reviews.admit(d, 1).is_err(), "failed update keeps the cap")
+    upd("in_progress")
+    assert(c.bg.reviews.admit_brief(d, "fresh", 1).is_ok(), "status change resets")
+    spend()
+    upd("in_progress")
+    assert(c.bg.reviews.admit(d, 1).is_err(), "no-op update keeps the cap")
+    upd("done")
+    assert(c.bg.reviews.admit_brief(d, "fresh", 1).is_ok(), "next status change resets")
+}
+
+#[test]
+fn expand_keeps_a_windows_absolute_path() {
+    assert_eq(expand("/x/y", Some("/c")), Some("/x/y".to_string()))
+    assert_eq(expand("y", Some("/c")), Some("/c/y".to_string()))
+    if cfg(target_os = "windows") {
+        assert_eq(expand("C:/x/y", Some("C:/c")), Some("C:/x/y".to_string()))
+        assert_eq(expand("y", Some("C:/c")), Some("C:/c/y".to_string()))
+    }
+}
+
+#[test]
+fn windows_spellings_overlap_by_component() {
+    if !cfg(target_os = "windows") {
+        return
+    }
+    assert_eq(expand("C:\\repo\\sub", Some("C:/c")), Some("C:/repo/sub".to_string()))
+    assert(path_starts_with("C:\\repo\\sub", "c:/repo"), "backslash path under a lowercase drive")
+    assert(path_starts_with("c:/REPO/sub", "C:/repo"), "case-folded")
+    assert(!path_starts_with("C:/repo2", "C:/repo"), "whole components only")
+}

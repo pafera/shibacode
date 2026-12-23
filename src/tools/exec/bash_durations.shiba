@@ -1,0 +1,238 @@
+//! How long a foreground command took here before (keys and
+//! rows). Rows live in the ledger database's `command_durations` table; the
+//! tools layer reads and writes it directly (best effort: a failure costs an advisory, never a result).
+use sqlite::{Connection, Value}
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{BASH_SLOW_COMMAND_FLOOR_MS, COMMAND_DURATIONS_KEPT}
+use pkg::base::redact::redact_secrets
+use pkg::llm::ledger
+use pkg::shell::api
+use pkg::tools::check::gates::gate_run
+use pkg::tools::exec::gate_status
+
+/// Programs that only reshape the output of the stage before them.
+const OUTPUT_FILTERS: [&str; 6] = ["tail", "head", "grep", "sort", "wc", "cat"]
+
+/// The key a command's durations are recorded under: every stage that is not pure setup, up to the last
+/// stage that is not an output filter (later filters only reshape its output), flags and all, joined with ` | `; a trailing all-digit token (a redirect's fd) is dropped
+/// from each. The whole significant command is the key, so a cheap `git status` never shares a key
+/// with `git status | head; shibac test …`, while `shibac test | tail -5` and `shibac test | head`
+/// still key alike. Without such a stage the first stage keys (a lone `cd`, a lone `cat f`).
+pub fn command_duration_key(command: &str) -> Option<String> {
+    let stages = api::extract_commands(command)
+    // Output filters count only before the last significant stage (`grep -r p / | xargs rm`,
+    // `sort big | uniq -c`); after it they just reshape its output.
+    let last = stages.iter().rposition(fn(a) { !is_setup_stage(a) && !is_output_filter(a) })
+    let mut picked: Vec<String> = Vec::new()
+    if let Some(last) = last {
+        for (i, argv) in stages.iter().enumerate() {
+            if i > last || is_setup_stage(argv) {
+                continue
+            }
+            if let Some(k) = stage_key(argv) {
+                picked.push(k)
+            }
+        }
+    }
+    if picked.is_empty() {
+        return stages.first().and_then(stage_key)
+    }
+    Some(picked.join(" | "))
+}
+
+fn is_output_filter(argv: &Vec<String>) -> bool {
+    argv.first().map(fn(t) { OUTPUT_FILTERS.contains(&t.as_str()) }) == Some(true)
+}
+
+fn stage_key(argv: &Vec<String>) -> Option<String> {
+    let mut argv = argv.clone()
+    while argv.last().map(
+        fn(t) { !t.is_empty() && t.chars().all(fn(c) { c.is_ascii_digit() }) },
+    ) == Some(true) {
+        let _ = argv.pop()
+    }
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv.join(" "))
+    }
+}
+
+/// Seconds the newest earlier run of this command held the foreground, when that reached the slow floor
+/// and the run was not a lone outlier: of the newest three runs (`history` is newest first), more than
+/// half must have been slow. One slow run among fast ones (antivirus, a lock) does not detach a command
+/// that is normally quick; with no other history there is no evidence of an outlier, so it counts.
+pub fn auto_background_secs(history: &Vec<u64>) -> Option<u64> {
+    let last = *history.first()?
+    if last < BASH_SLOW_COMMAND_FLOOR_MS {
+        return None
+    }
+    let window = history.len().min(3)
+    let slow = history.iter().take(window).filter(
+        fn(d) { **d >= BASH_SLOW_COMMAND_FLOOR_MS },
+    ).count()
+    if slow * 2 > window {
+        Some(last / 1000)
+    } else {
+        None
+    }
+}
+
+/// `started` is a background start's result; appends why it was backgrounded, with the wait call.
+pub fn auto_background_note(started: &str, secs: u64) -> String {
+    let id = started.split("started background job [").nth(1).and_then(
+        fn(r) { r.split(']').next() },
+    ).unwrap_or("?")
+    format(
+        "{started}\n[note] started in the background because it held the foreground {secs}s last time; wait with bash_job {{action: wait, id: {id}}}",
+    )
+}
+
+/// `argv` runs the gate itself: `gate.sh`/`ci.sh gate` as the program, or the script of sh/bash/zsh/dash.
+fn argv_is_gate(argv: &Vec<String>) -> bool {
+    let base = fn(t: &String) -> String { t.rsplit('/').next().unwrap_or("").to_string() }
+    let mut at = 0
+    if argv.first().map(
+        fn(t) { ["sh", "bash", "zsh", "dash"].contains(&base(t).as_str()) },
+    ) == Some(true) {
+        at = 1
+    }
+    let Some(prog) = argv.get(at) else {
+        return false
+    }
+    let b = base(prog)
+    b == "gate.sh" || (b == "ci.sh" && argv.get(at + 1).map(fn(n) { n.as_str() }) == Some("gate"))
+}
+
+/// `command` runs a known gate: `gate.sh`, `ci.sh gate`, or a declared gate. Only as the last link
+/// of an `&&` chain (leading `cd`s allowed, its own pipe allowed); anything after it stays foreground.
+pub fn is_gate_command(cwd: &str, command: &str) -> bool {
+    let stripped = api::without_harmless_redirects(command)
+    if stripped.contains(";") || stripped.contains("\n") || stripped.contains("||") ||
+        stripped.replace("&&", "").contains("&") {
+        return false
+    }
+    let links = gate_status::and_segments(&stripped)
+    let Some(last) = links.last() else {
+        return false
+    }
+    for l in &links[..links.len() - 1] {
+        if l.contains("|") || !api::extract_commands(l).iter().all(is_setup_stage) {
+            return false
+        }
+    }
+    let stages = api::extract_commands(last)
+    if let Some(first) = stages.first() {
+        if argv_is_gate(first) {
+            return true
+        }
+    }
+    gate_run(cwd, command).is_some()
+}
+
+/// Some stage of `command` runs a gate (so a slow history must not detach a chain that continues past it).
+pub fn runs_gate_stage(command: &str) -> bool {
+    api::extract_commands(command).iter().any(argv_is_gate)
+}
+
+/// `started` is a background start's result; appends why a gate was backgrounded.
+pub fn gate_background_note(started: &str) -> String {
+    let id = started.split("started background job [").nth(1).and_then(
+        fn(r) { r.split(']').next() },
+    ).unwrap_or("?")
+    format(
+        "{started}\n[note] gate started in the background; wait with bash_job {{action: wait, id: {id}}}",
+    )
+}
+
+/// Whether a pipeline stage only arranges for the next one: navigation, environment, or a banner.
+pub fn is_setup_stage(argv: &Vec<String>) -> bool {
+    let setup = [
+        "cd", "pushd", "popd", "export", "unset", "set", "source", ".", "echo", "printf", "true",
+    ]
+    for t in argv {
+        if t.starts_with('-') || (t.contains('=') && !t.starts_with('=')) {
+            continue
+        }
+        return setup.contains(&t.as_str()) || t == ":"
+    }
+    true
+}
+
+fn db_path() -> Option<String> {
+    let d = pkg::base::paths::data_dir()?
+    Some(d.join("shibacode.db").to_string_lossy())
+}
+
+/// Earlier durations of `key` in `cwd`, newest first; empty on any failure.
+pub fn recent(cwd: &str, key: &str) -> Vec<u64> {
+    match db_path() {
+        Some(p) => recent_at(&p, cwd, key)
+        None => Vec::new()
+    }
+}
+
+/// Record one run; errors are dropped.
+pub fn record(cwd: &str, key: &str, duration_ms: u64) {
+    if let Some(p) = db_path() {
+        let _ = std::fs::create_dir_all(
+            std::path::Path::new(p.as_str()).parent().map(fn(d) { d.to_string_lossy() }).unwrap_or(
+                String::new(),
+            ).as_str(),
+        )
+        let _ = record_at(&p, cwd, key, duration_ms)
+    }
+}
+
+/// [`recent`] against the database at `path`. The key is redacted the way [`record_at`] writes it.
+pub fn recent_at(path: &str, cwd: &str, key: &str) -> Vec<u64> {
+    let Ok(conn) = ledger::open_at(path) else {
+        return Vec::new()
+    }
+    let key = redact_secrets(key)
+    let params: Vec<Value> = vec![
+        cwd.into(),
+        key.as_str().into(),
+        Value::Integer(COMMAND_DURATIONS_KEPT),
+    ]
+    pkg::base::sqlite_rows::or_default(
+        conn.query_map_rows(
+            "SELECT duration_ms FROM command_durations WHERE cwd = ?1 AND command_key = ?2 ORDER BY id DESC LIMIT ?3",
+            params.as_slice(),
+            fn(r) { Ok(u64::saturating_from(r.i64(0))) },
+        ),
+        "reading command durations",
+    )
+}
+
+/// [`record`] against the database at `path`, trimming to the newest [`COMMAND_DURATIONS_KEPT`].
+pub fn record_at(path: &str, cwd: &str, key: &str, duration_ms: u64) -> Result<(), String> {
+    let conn: Connection = ledger::open_at(path)?
+    // The key is argv verbatim; an inline `Bearer sk-…` would hit disk.
+    let key = redact_secrets(key)
+    let created = std::time::DateTime::from_unix(
+        i64::saturating_from(Clock::real().now_unix()),
+        0,
+    ).to_rfc3339()
+    let ins: Vec<Value> = vec![
+        cwd.into(),
+        key.as_str().into(),
+        Value::Integer(i64::saturating_from(duration_ms)),
+        created.as_str().into(),
+    ]
+    let mut st = conn.prepare(
+        "INSERT INTO command_durations (cwd, command_key, duration_ms, created_at) VALUES (?1, ?2, ?3, ?4)",
+    ).map_err(fn(e) { format("inserting command_durations row: {}", e.message) })?
+    st.execute(&ins).map_err(fn(e) { format("inserting command_durations row: {}", e.message) })?
+    let del: Vec<Value> = vec![
+        cwd.into(),
+        key.as_str().into(),
+        Value::Integer(COMMAND_DURATIONS_KEPT),
+    ]
+    let mut st2 = conn.prepare(
+        "DELETE FROM command_durations WHERE cwd = ?1 AND command_key = ?2 AND id NOT IN (SELECT id FROM command_durations WHERE cwd = ?1 AND command_key = ?2 ORDER BY id DESC LIMIT ?3)",
+    ).map_err(fn(e) { format("trimming command_durations: {}", e.message) })?
+    let _ = st2.execute(&del)
+    Ok(())
+}

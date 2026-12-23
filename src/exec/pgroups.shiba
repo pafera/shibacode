@@ -1,0 +1,341 @@
+//! Exec: process-wide registry of live process groups.
+//! Foreground groups are held while a call runs; a group whose leader exited with members left is
+//! adopted (a `cat` sentinel keeps the pgid from being reused). `kill_all` SIGKILLs both at exit.
+use std::process::{Child, Command, Stdio}
+use std::sync::{LazyLock, Mutex}
+
+use pkg::base::limits::{MAX_STRAY_GROUPS}
+use pkg::exec::sandbox::container::NAME_PREFIX
+
+const SIGKILL: i32 = 9
+
+struct Stray {
+    pgid: u32
+    cwd: String
+    /// Reads a pipe this process holds: it exits when we do.
+    sentinel: Child
+}
+
+struct Container {
+    pgid: u32
+    runtime: String
+    name: String
+}
+
+struct Groups {
+    containers: Vec<Container>
+    foreground: Vec<u32>
+    strays: Vec<Stray>
+}
+
+static GROUPS: LazyLock<Mutex<Groups>> = LazyLock::new(new_groups)
+
+fn new_groups() -> Mutex<Groups> {
+    Mutex::new(
+        Groups {
+            containers: Vec::new(),
+            foreground: Vec::new(),
+            strays: Vec::new(),
+        },
+    )
+}
+
+/// Holds `pgid` in the foreground set until dropped.
+pub struct Foreground { pgid: u32 }
+
+impl Foreground {
+    pub fn register(pgid: u32) -> Foreground {
+        GROUPS.with_mut(fn(g) { g.foreground.push(pgid) })
+        Foreground { pgid }
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let p = self.pgid
+        GROUPS.with_mut(
+            fn(g) {
+                if let Some(i) = g.foreground.iter().position(fn(x) { *x == p }) {
+                    let _ = g.foreground.remove(i)
+                }
+                g.containers.retain(fn(c) { c.pgid != p })
+            },
+        )
+    }
+}
+
+/// Raw signal numbers (macOS, else Linux).
+const SIGSTOP: i32 = if cfg(target_os = "macos") {
+    17
+} else {
+    19
+}
+
+const SIGCONT: i32 = if cfg(target_os = "macos") {
+    19
+} else {
+    18
+}
+
+const SIGTERM: i32 = 15
+
+/// SIGTERM the whole group with every member stopped, so no shell in it, nested or not, can start its
+/// next command. The leader is signalled last: macOS ends a stopped process at once, and when the
+/// leader dies before the others resume, they get SIGHUP before their SIGTERM handlers run.
+pub fn term(pgid: u32) {
+    if cfg(target_os = "windows") {
+        let _ = std::process::kill_group(pgid, SIGTERM)
+        return
+    }
+    let _ = std::process::kill_group(pgid, SIGSTOP)
+    let Some(members) = members(pgid) else {
+        let _ = std::process::kill_group(pgid, SIGTERM)
+        let _ = std::process::kill_group(pgid, SIGCONT)
+        return
+    }
+    for sig in [SIGTERM, SIGCONT] {
+        for p in &members {
+            if *p != pgid {
+                let _ = std::process::kill(*p, sig)
+            }
+        }
+    }
+    let _ = std::process::kill(pgid, SIGTERM)
+    let _ = std::process::kill(pgid, SIGCONT)
+}
+
+/// The pids in group `pgid`, via `ps`; `None` when it fails.
+fn members(pgid: u32) -> Option<Vec<u32>> {
+    let mut cmd = Command::new("ps")
+    cmd.args(&vec!["-axo".to_string(), "pid=,pgid=".to_string()])
+    pkg::exec::env::scrub_env_std(&mut cmd)
+    cmd.stdin(Stdio::null())
+    cmd.stderr(Stdio::null())
+    let out = cmd.output().ok()?
+    let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout).lines().filter_map(
+        fn(l) {
+            let mut it = l.split_whitespace()
+            let pid = it.next()?.parse::<u32>().ok()?
+            if it.next()?.parse::<u32>().ok()? == pgid {
+                Some(pid)
+            } else {
+                None
+            }
+        },
+    ).collect()
+    if pids.is_empty() {
+        None
+    } else {
+        Some(pids)
+    }
+}
+
+/// Remember the sandbox container `cmd`, running as `pgid`, starts: it lives in the daemon, so
+/// killing the client leaves it running. Forgotten when the group's `Foreground` drops.
+pub fn track_container(pgid: u32, cmd: &Command) {
+    let args: Vec<String> = cmd.get_args().map(fn(a) { a.to_string_lossy() }).collect()
+    if args.first().map_or(true, fn(a) { a != "run" }) {
+        return
+    }
+    let Some(i) = args.iter().position(fn(a) { a == "--name" }) else {
+        return
+    }
+    let Some(name) = args.get(i + 1).filter(fn(n) { n.starts_with(NAME_PREFIX) }) else {
+        return
+    }
+    let c = Container {
+        pgid,
+        runtime: cmd.get_program().to_string_lossy(),
+        name: name.clone(),
+    }
+    GROUPS.with_mut(fn(g) { g.containers.push(c) })
+}
+
+/// `rm -f` the container group `pgid` started. Not waited for: a kill path must not block.
+fn remove_container(pgid: u32) {
+    let hit = GROUPS.with_mut(
+        fn(g) {
+            let i = g.containers.iter().position(fn(c) { c.pgid == pgid })
+            i.map(fn(i) { g.containers.remove(i) })
+        },
+    )
+    let Some(c) = hit else {
+        return
+    }
+    let mut cmd = Command::new(&c.runtime)
+    cmd.args(&vec!["rm".to_string(), "-f".to_string(), c.name])
+    pkg::exec::spawn::scrub_env(&mut cmd)
+    cmd.stdin(Stdio::null())
+    cmd.stdout(Stdio::null())
+    cmd.stderr(Stdio::null())
+    // Its own group: it must outlive this process.
+    cmd.process_group(0)
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::spawn(
+            move fn() {
+                let _ = child.wait()
+            },
+        )
+    }
+}
+
+/// SIGKILL the whole group; whether it existed. The kernel signals members one at a time, so a shell
+/// whose child dies first starts the next command of `a; b` (macOS: 6 in 10): stop them all first.
+pub fn kill_hard(pgid: u32) -> bool {
+    // On Windows any signal ends the job at once.
+    if !cfg(target_os = "windows") {
+        let _ = std::process::kill_group(pgid, SIGSTOP)
+    }
+    let hit = std::process::kill_group(pgid, SIGKILL).is_ok()
+    remove_container(pgid)
+    hit
+}
+
+/// Whether any process is left in group `pgid`.
+pub fn alive(pgid: u32) -> bool {
+    std::process::kill_group(pgid, 0).is_ok()
+}
+
+/// Canonical form for prefix matching: a `kill_under` root and an
+/// adopted cwd must agree across `/var` vs `/private/var` (macOS) and `..` segments.
+pub fn canonical(p: &str) -> String {
+    let trimmed = p.trim_end_matches('/')
+    let at = if trimmed.is_empty() {
+        p
+    } else {
+        trimmed
+    }
+    // Forward-slashed: the caller's `under` prefix match joins with `/`, and `canonicalize` on
+    // Windows hands out `\\?\C:\...` (or `C:\...`), which no `/`-joined prefix can match.
+    match std::fs::canonicalize(at) {
+        Ok(c) => pkg::base::path_access::slashed(&c.to_string_lossy())
+        Err(_) => pkg::base::path_access::slashed(at)
+    }
+}
+
+/// Call once `pgid`'s leader is reaped: park a sentinel in the group if members remain.
+pub fn adopt(pgid: u32, cwd: &str) {
+    if !alive(pgid) {
+        return
+    }
+    if GROUPS.with(fn(g) { g.strays.len() >= MAX_STRAY_GROUPS }) {
+        return
+    }
+    let mut cmd = Command::new("cat")
+    pkg::exec::spawn::scrub_env(&mut cmd)
+    cmd.stdin(Stdio::piped())
+    cmd.stdout(Stdio::null())
+    cmd.stderr(Stdio::null())
+    cmd.process_group(i32::saturating_from(pgid))
+    let Ok(sentinel) = cmd.spawn() else {
+        return
+    }
+    let stray = Stray {
+        pgid,
+        cwd: canonical(cwd),
+        sentinel,
+    }
+    GROUPS.with_mut(fn(g) { g.strays.push(stray) })
+}
+
+fn kill_strays(hit: Vec<Stray>) -> usize {
+    let n = hit.len()
+    for mut s in hit {
+        let _ = kill_hard(s.pgid)
+        let _ = s.sentinel.wait()
+    }
+    n
+}
+
+/// SIGKILL group `pgid` only if this registry holds it (foreground or adopted) and it is alive.
+pub fn kill_registered(pgid: u32) -> bool {
+    let (fg, stray) = GROUPS.with_mut(
+        fn(g) {
+            let fg = g.foreground.contains(&pgid)
+            let i = g.strays.iter().position(fn(s) { s.pgid == pgid })
+            (fg, i.map(fn(i) { g.strays.remove(i) }))
+        },
+    )
+    let mut hit = false
+    if fg && alive(pgid) {
+        hit = kill_hard(pgid)
+    }
+    if let Some(mut s) = stray {
+        hit = alive(pgid) && kill_hard(pgid)
+        let _ = s.sentinel.wait()
+    }
+    hit
+}
+
+/// SIGKILL every foreground and adopted group (exit and signal paths); returns how many.
+pub fn kill_all() -> usize {
+    let (fg, strays) = GROUPS.with_mut(
+        fn(g) { (std::mem::take(&mut g.foreground), std::mem::take(&mut g.strays)) },
+    )
+    for p in &fg {
+        let _ = kill_hard(*p)
+    }
+    fg.len() + kill_strays(strays)
+}
+
+/// Kill adopted groups spawned in `dir` or below it.
+pub fn kill_under(dir: &str) -> usize {
+    let root = canonical(dir)
+    let hit = GROUPS.with_mut(
+        fn(g) {
+            let all = std::mem::take(&mut g.strays)
+            let mut hit: Vec<Stray> = Vec::new()
+            for s in all {
+                // not a gate: kill scope
+                if s.cwd == root || s.cwd.starts_with(format("{root}/").as_str()) {
+                    hit.push(s)
+                } else {
+                    g.strays.push(s)
+                }
+            }
+            hit
+        },
+    )
+    kill_strays(hit)
+}
+
+/// (foreground, adopted) counts.
+pub fn counts() -> (usize, usize) {
+    GROUPS.with(fn(g) { (g.foreground.len(), g.strays.len()) })
+}
+
+// ---- process-wide kill under a dir ----
+/// A registered kill scope (`kill_under_all` runs it too): the `JobTable` and `TerminalTable` hooks.
+/// An `Arc` closure, not a bare `fn`: the tables' `kill_under` takes `&self`.
+pub type KillHook = Arc<dyn Fn(&str) -> usize + Send + Sync>
+
+static KILL_HOOKS: LazyLock<Mutex<Vec<(&'static str, KillHook)>>> = LazyLock::new(new_kill_hooks)
+
+fn new_kill_hooks() -> Mutex<Vec<(&'static str, KillHook)>> {
+    Mutex::new(Vec::new())
+}
+
+/// Register a hook `kill_under_all` runs beside [`kill_under`] (e.g. jobs and
+/// adopted strays). Keyed by `name`, so a table created once per
+/// session registers once.
+pub fn register_kill_hook(name: &'static str, hook: KillHook) {
+    KILL_HOOKS.with_mut(
+        fn(v) {
+            if v.iter().any(fn(e) { e.0 == name }) {
+                return
+            }
+            v.push((name, hook))
+        },
+    )
+}
+
+/// Kill every adopted group spawned in `dir` or below it, plus everything every registered hook
+/// knows lives under `dir`. Returns how many processes/process groups it signalled.
+pub fn kill_under_all(dir: &str) -> usize {
+    let mut n = kill_under(dir)
+    let hooks = KILL_HOOKS.with(fn(v) { v.clone() })
+    for e in hooks {
+        n = n.saturating_add(e.1(dir))
+    }
+    n
+}

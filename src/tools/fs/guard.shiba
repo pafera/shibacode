@@ -1,0 +1,801 @@
+//! Path guard shared by read/write/edit/glob/grep — gates over
+//! `base::path_access`. Every containment test that is a gate or a grant is `within_root`
+//!; the rest say `// not a gate: <why>`.
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{LazyLock, Mutex}
+
+use pkg::base::dir_grant::within_root
+use pkg::base::path_access as pa
+use pkg::base::sensitive_paths
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::fs::path_guard
+use pkg::tools::registry::ToolError
+
+/// Canonical path; for a missing file, its deepest existing ancestor canonicalised plus the rest.
+pub fn canon_for_access(path: &str) -> String {
+    pa::canonicalize_for_access(path).unwrap_or_else(fn(_) { path.to_string() })
+}
+
+/// Canonical project root, or `cwd` as given when it cannot be resolved.
+pub fn root_of(cwd: &str) -> String {
+    match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(_) => cwd.to_string()
+    }
+}
+
+/// `p` is `root` or lies below it (component-wise).
+pub fn under(root: &str, p: &str) -> bool {
+    pa::under(root, p)
+}
+
+/// `path` relative to `cwd` when under it (also via canonical cwd), else as given.
+pub fn display_rel(cwd: &str, path: &str) -> String {
+    pa::display_rel(cwd, path)
+}
+
+/// Modification time in ms since the epoch; 0 when unreadable.
+pub fn mtime_ms(path: &str) -> u64 {
+    pkg::base::fsutil::mtime_ms(path)
+}
+
+/// Follows symlinks: a regular file.
+pub fn is_file(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file()
+        Err(_) => false
+    }
+}
+
+// ---- read tracking (ctx.read_times: canonical path -> mtime ms at read) -------------------
+/// Record `canon` as read this turn (stamped with its current mtime).
+pub fn mark_read(ctx: &ToolCtx, canon: &str) {
+    let ms = mtime_ms(canon)
+    let mut g = ctx.read_times.lock()
+    for e in g.iter_mut() {
+        if e.0 == canon {
+            e.1 = ms
+            return
+        }
+    }
+    g.push((canon.to_string(), ms))
+}
+
+pub fn is_read(ctx: &ToolCtx, canon: &str) -> bool {
+    let g = ctx.read_times.lock()
+    g.iter().any(fn(e) { e.0 == canon })
+}
+
+// ---- containment -----------------------------------------------------------------------------
+/// Symlink escape guard: stage 1, a path lexically in the project must also
+/// resolve inside it; stage 2, `path_guard::verify_beneath` walks the canonical path by descriptor
+/// so a component swapped for a symlink since stage 1 is refused. `within_root` makes a root cwd
+/// inert here — nothing is "inside" a filesystem root, so nothing claims to be inside and the
+/// canonical recheck is skipped; the outside gates below are what refuse at a root cwd.
+pub fn check_toctou(path: &str, cwd: &str, verb: &str) -> Result<(), ToolError> {
+    if let Some(why) = pa::windows_name_problem(path) {
+        return Err(ToolError::Other(format("refusing to {verb}: {path} is {why}")))
+    }
+    let root = match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(e) => return Err(ToolError::Other(e.message()))
+    }
+    let lexical = pa::lexical_normalize(path)
+    if within_root(&lexical, cwd) || within_root(&lexical, &root) {
+        let canonical = canon_for_access(path)
+        if !within_root(&canonical, &root) {
+            return Err(
+                ToolError::Other(
+                    format(
+                        "refusing to {verb}: {path} resolves to {canonical} which is outside the project tree {root}",
+                    ),
+                ),
+            )
+        }
+        if let Err(e) = path_guard::verify_beneath(&root, &canonical) {
+            return Err(ToolError::Other(format("refusing to {verb}: {e}")))
+        }
+    }
+    Ok(())
+}
+
+/// Atomic write to `path` after `check_toctou`: lands on the symlink-resolved target and keeps
+/// an existing file's exact mode. The destination's `(dev, ino)` is pinned, re-verified, and the
+/// walk that re-verifies it hands back the directory's descriptor, so the staging file and the
+/// rename happen through that descriptor, closing the rename window. Returns the
+/// target written.
+pub fn guarded_write(ctx: &ToolCtx, path: &str, data: &str, verb: &str) -> Result<
+    String,
+    ToolError,
+> {
+    check_toctou(path, &ctx.cwd, verb)?
+    let target = canon_for_access(path)
+    let pin = path_guard::pin_destination(&target, &ctx.cwd)
+    let mode = match std::fs::metadata(target.as_str()) {
+        Ok(m) => {
+            if m.is_file() {
+                Some(m.mode() & 0o7777)
+            } else {
+                None
+            }
+        }
+        _ => None
+    }
+    let held = path_guard::open_write_dir(&target, &pin).map_err(ToolError::Other)?
+    let written = match held {
+        Some(w) => write_through(&w, &target, data, mode)
+        // Unpinned (outside the tree, or unenforced): nothing to hold on to; rename by path.
+        None => write_by_path(&target, data, mode)
+    }
+    if let Err(e) = written {
+        return Err(ToolError::Other(e))
+    }
+    pkg::tools::fs::reread::forget_file(&target)
+    Ok(target)
+}
+
+/// `WriteTarget::rename_onto` through the destination directory's descriptor: re-check the pin
+/// (`open_write_dir`), `renameat` the staged sibling `tmp` onto the entry, then fsync the
+/// directory through the same descriptor. Only `tmp`'s name is used, so the entry is never
+/// resolved by path again; `tmp` must therefore be a sibling of `target`. Unpinned or unenforced
+/// targets rename by path.
+pub fn rename_staged_onto(target: &str, pin: &Option<path_guard::Pin>, tmp: &str) -> Result<
+    (),
+    String,
+> {
+    let held = path_guard::open_write_dir(target, pin)?
+    let Some(w) = held else {
+        return match std::fs::rename(tmp, target) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e.message())
+        }
+    }
+    let name = std::path::Path::new(tmp).file_name().ok_or_else(
+        fn() { format("cannot rename {tmp} onto {target}: the temp has no file name") },
+    )?
+    if let Err(e) = w.dir.rename_at(name, &w.dir, &w.name) {
+        return Err(e.message())
+    }
+    match sync_dir(&w.dir) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.message())
+    }
+}
+
+/// `write_atomic`'s new-file mode (0666, trimmed by the umask).
+const NEW_FILE_MODE: u32 = 0o666
+
+/// `NAME_MAX` on the filesystems the tools run on.
+const NAME_MAX: usize = 255
+
+/// `write_atomic`'s staging-name attempts before it gives up on `AlreadyExists`.
+const TEMP_TRIES: u32 = 8
+
+/// Counter for staging names (std `write_atomic`'s `ATOMIC_SEQ`).
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0)
+
+/// `write_atomic`'s staging name: a sibling of the target, shortened to the suffix alone when the
+/// target's own name is near `NAME_MAX`.
+fn temp_name(name: &str) -> String {
+    let suffix = format(".tmp.{}.{}", std::process::id(), WRITE_SEQ.fetch_add(1))
+    if name.len() + suffix.len() > NAME_MAX {
+        suffix
+    } else {
+        format("{name}{suffix}")
+    }
+}
+
+/// Fsync `dir` through its own descriptor (std's `sync_dir` opens the directory by path; the
+/// `Dir::sync_all` is `fsync` on the descriptor the guard already holds, so the parent is never
+/// resolved again). A filesystem that cannot sync a directory is not an error — the same errnos
+/// std ignores (EINVAL/ENOTSUP on the sync).
+fn sync_dir(dir: &std::fs::Dir) -> Result<(), std::io::Error> {
+    match dir.sync_all() {
+        Err(e) => {
+            let ignored = match e.raw_os_error() {
+                Some(c) => c == 22 || c == 45 || c == 95
+                None => false
+            }
+            if ignored {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        done => done
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "c" {
+    fn copyfile(from: *const u8, to: *const u8, state: *mut u8, flags: u32) -> i32
+}
+
+/// Copy `from`'s ACL and extended attributes onto the staged `to`; best effort.
+#[cfg(target_os = "macos")]
+fn copy_attrs(from: &str, to: &str) {
+    const ACL_AND_XATTR: u32 = 1 | 4
+    let (a, b) = (format("{from}\0"), format("{to}\0"))
+    unsafe {
+        let _ = copyfile(a.as_ptr(), b.as_ptr(), std::ptr::null_mut(), ACL_AND_XATTR)
+    }
+}
+
+#[cfg(target_os = "linux")]
+extern "c" {
+    fn listxattr(path: *const u8, list: *mut u8, size: usize) -> isize
+    fn getxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize
+    fn setxattr(path: *const u8, name: *const u8, value: *const u8, size: usize, flags: i32) -> i32
+}
+
+/// Copy `from`'s extended attributes (ACLs are `system.posix_acl_*`) onto `to`; best effort.
+#[cfg(target_os = "linux")]
+fn copy_attrs(from: &str, to: &str) {
+    // The kernel's caps on a name list and a value.
+    const MAX: usize = 65536
+    let (a, b) = (format("{from}\0"), format("{to}\0"))
+    let mut names = vec![0u8; MAX]
+    let n = unsafe {
+        listxattr(a.as_ptr(), names.as_mut_ptr(), MAX)
+    }
+    if n <= 0 {
+        return
+    }
+    let mut value = vec![0u8; MAX]
+    for name in names[..n as usize].split(fn(c) { *c == 0 }) {
+        if name.is_empty() {
+            continue
+        }
+        let mut z = name.to_vec()
+        z.push(0)
+        unsafe {
+            let len = getxattr(a.as_ptr(), z.as_ptr(), value.as_mut_ptr(), MAX)
+            if len >= 0 {
+                let _ = setxattr(b.as_ptr(), z.as_ptr(), value.as_ptr(), len as usize, 0)
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn copy_attrs(_from: &str, _to: &str) {}
+
+/// Write through `w`'s directory descriptor: stage a sibling (`create_file_at`, `O_EXCL`), sync it,
+/// `renameat` it onto the entry, then fsync the directory through the same descriptor. Same
+/// observable result as `std::fs::write_atomic_mode` (same staging name, exact mode, ignored
+/// directory-sync errnos); the difference is that the parent and the entry are not resolved by
+/// path again.
+fn write_through(w: &path_guard::WriteDir, target: &str, data: &str, mode: Option<u32>) -> Result<
+    (),
+    String,
+> {
+    let dir = &w.dir
+    let parent = match std::path::Path::new(target).parent() {
+        Some(p) => p.to_string_lossy()
+        None => ".".to_string()
+    }
+    let mut tries = 0
+    loop {
+        let tmp = temp_name(&w.name)
+        let tmp_path = pa::join(&parent, &tmp)
+        let create_mode = match mode {
+            Some(m) => m
+            None => NEW_FILE_MODE
+        }
+        let mut f = match dir.create_file_at(&tmp, create_mode, true) {
+            Ok(f) => f
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::AlreadyExists && tries < TEMP_TRIES {
+                    tries += 1
+                    continue
+                }
+                return Err(e.message())
+            }
+        }
+        let mut done = std::io::Write::write_all(&mut f, data.as_bytes())
+        if done.is_ok() {
+            if let Some(m) = mode {
+                done = std::fs::set_permissions(
+                    tmp_path.as_str(),
+                    std::fs::Permissions::from_mode(m),
+                )
+                copy_attrs(target, &tmp_path)
+            }
+        }
+        if done.is_ok() {
+            done = f.sync_all()
+        }
+        drop(f)
+        if done.is_ok() {
+            done = dir.rename_at(&tmp, dir, &w.name)
+            if done.is_ok() {
+                done = sync_dir(dir)
+            }
+        }
+        if done.is_err() {
+            let _ = std::fs::remove_file(tmp_path.as_str())
+        }
+        return match done {
+            Ok(_) => Ok(())
+            Err(e) => Err(e.message())
+        }
+    }
+}
+
+/// The unpinned or unenforced case: std's own atomic write, which re-resolves the parent by path.
+fn write_by_path(target: &str, data: &str, mode: Option<u32>) -> Result<(), String> {
+    let written = match mode {
+        Some(m) => std::fs::write_atomic_mode(target, data, m)
+        None => std::fs::write_atomic(target, data)
+    }
+    match written {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.message())
+    }
+}
+
+// ---- read-side policy ------------------------------------------------------------------------
+/// Reason prefix for a read refused because its target does not exist.
+pub const MISSING_READ_TARGET: &str = "no file exists at this path"
+
+/// The model-facing text for a refused tool call.
+pub fn refusal_message(reason: &str) -> String {
+    pkg::tools::approval::refusal::refusal_message(reason)
+}
+
+/// A path-gate verdict: why approval is needed, and the cacheable per-path key.
+#[derive(Debug)]
+pub struct Approval {
+    pub reason: String
+    pub scope_key: Option<String>
+}
+
+/// Config `--add-dir` roots (read+write) and `read_roots` (read only), canonical; set once at
+/// config resolution. Empty = project tree only.
+pub fn set_roots(extra: Vec<String>, read: Vec<String>) {
+    pa::set_extra_roots(extra)
+    pa::read_roots_set(read)
+}
+
+/// `candidate` under an `--add-dir` root or (reads only) a read root. A grant: `within_root`, so a
+/// filesystem root named either way contains nothing.
+pub fn in_roots(extra: &Vec<String>, read: &Vec<String>, candidate: &str, write: bool) -> bool {
+    let inside = fn(r: &String) -> bool { within_root(candidate, r) }
+    extra.iter().any(&inside) || (!write && read.iter().any(&inside))
+}
+
+fn in_configured_root(candidate: &str, write: bool) -> bool {
+    pa::in_extra_root(candidate) || (!write && pa::read_roots_contains(candidate))
+}
+
+/// Cargo registry/git checkouts, rustup toolchains, Go module cache.
+pub fn dependency_source_roots() -> Vec<String> {
+    pa::dependency_source_roots()
+}
+
+/// Render the allowed-roots list for a denial message.
+fn allowed_roots_note(root: &str, origin: Option<&String>) -> String {
+    const CACHES: &str = "the dependency source caches (cargo registry/git checkouts, rustup toolchains, Go module cache), which are readable directly"
+    match origin {
+        Some(o) => format("{root}, {CACHES}, {o} (origin checkout, read-only access)")
+        None => format("{root}, {CACHES}")
+    }
+}
+
+/// Outside-project gate for READ access: the project tree, the
+/// `--add-dir` roots, the read roots, the dependency source caches, and — from a goal worktree —
+/// the origin checkout. Writes use `outside_write_path_reason`, which admits neither of the last.
+pub fn outside_path_reason(cwd: &str, path_str: &str) -> Option<String> {
+    let root = match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(e) => return Some(format("cannot resolve the project root {cwd}: {}", e.message()))
+    }
+    let resolved = pa::resolve(cwd, path_str)
+    let candidate = match pa::canonicalize_for_access(&resolved) {
+        Ok(c) => c
+        Err(e) => return Some(format("cannot resolve {resolved}: {e}"))
+    }
+    if within_root(&candidate, &root) || in_configured_root(&candidate, false) {
+        return None
+    }
+    if pa::is_dependency_source(&candidate) {
+        return None
+    }
+    // Another `git worktree` of this repo is the same project.
+    if pkg::base::same_repo::in_sibling_worktree(&root, &candidate) {
+        return None
+    }
+    let origin = pa::worktree_origin_root(cwd)
+    // Read-only origin allowance: a grant, so `within_root` (an origin of `/` admits nothing).
+    if let Some(o) = &origin {
+        if within_root(&candidate, o) {
+            return None
+        }
+    }
+    Some(
+        format(
+            "path {candidate} is outside the project root ({root}); allowed roots: {}",
+            allowed_roots_note(&root, origin.as_ref()),
+        ),
+    )
+}
+
+/// Outside-project gate for WRITE access: the project tree and
+/// the `--add-dir` roots only. The origin checkout of a goal worktree is NOT writable — direct
+/// writes there while the goal branch is unmerged cause split-brain merge conflicts.
+pub fn outside_write_path_reason(cwd: &str, path_str: &str) -> Option<String> {
+    let root = match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(e) => return Some(format("cannot resolve the project root {cwd}: {}", e.message()))
+    }
+    let resolved = pa::resolve(cwd, path_str)
+    let cand = match pa::canonicalize_for_access(&resolved) {
+        Ok(c) => c
+        Err(e) => return Some(format("cannot resolve {resolved}: {e}"))
+    }
+    if within_root(&cand, &root) || pa::in_extra_root(&cand) {
+        return None
+    }
+    let mut reason = format(
+        "path {cand} is outside the project root ({root}); writes are allowed only under the project root or a root added with --add-dir",
+    )
+    if let Some(o) = pa::worktree_origin_root(cwd) {
+        // not a gate: names the sanctioned route for a path already refused above.
+        if pa::under(&o, &cand) {
+            reason.push_str(
+                &format(
+                    " \u{2014} the origin checkout ({o}) is read-only from this worktree; use `merge_goal` to integrate changes instead of writing to it directly",
+                ),
+            )
+        }
+    }
+    Some(reason)
+}
+
+/// The glob gate: a `..` segment, or a literal base that resolves
+/// outside the project. Globbing is read-only, so the dependency caches and the origin checkout
+/// are allowed roots — but extra roots and read roots are NOT.
+pub fn outside_glob_reason(cwd: &str, pattern: &str) -> Option<String> {
+    if pattern.split("/").any(fn(seg) { seg == ".." }) {
+        return Some(
+            format(
+                "glob pattern {} can traverse outside the project tree {cwd}",
+                pkg::tools::fs::grep_widen::debug_str(pattern),
+            ),
+        )
+    }
+    let base = pa::glob_base(pattern)
+    let candidate = if base.is_empty() {
+        cwd.to_string()
+    } else if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(pattern)) {
+        // `glob_base` walks `Path` components, so a Windows pattern comes back as `C:/\\/Users/..`
+        // (the root component spelled `\`); one spelling, empty components dropped.
+        pa::lexical_normalize(&pa::slashed(&base))
+    } else {
+        pa::join(cwd, &base)
+    }
+    let root = match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(e) => return Some(format("cannot resolve the project root {cwd}: {}", e.message()))
+    }
+    // Both sides canonicalized, so an outward-pointing symlink is caught.
+    let cand = match pa::canonicalize_for_access(&candidate) {
+        Ok(c) => c
+        Err(e) => return Some(format("cannot resolve {candidate}: {e}"))
+    }
+    if within_root(&cand, &root) {
+        return None
+    }
+    if pa::is_dependency_source(&cand) {
+        return None
+    }
+    let origin = pa::worktree_origin_root(cwd)
+    if let Some(o) = &origin {
+        // The same read-only origin allowance `outside_path_reason` makes (`within_root`); extra
+        // roots/read roots are deliberately NOT admitted here.
+        if within_root(&cand, o) {
+            return None
+        }
+    }
+    Some(
+        format(
+            "glob pattern {} reaches outside the project root ({root}); allowed roots: {}",
+            pkg::tools::fs::grep_widen::debug_str(pattern),
+            allowed_roots_note(&root, origin.as_ref()),
+        ),
+    )
+}
+
+// ---- goal worktree provenance ---------------------------------------------------------------
+/// One-line provenance marker for a read of the ORIGIN checkout from a goal worktree. Purely
+/// additive labelling — allow/deny is decided by `outside_path_reason`.
+pub fn origin_access_note(cwd: &str, target: &str) -> Option<String> {
+    let origin = pa::worktree_origin_root(cwd)?
+    let Ok(c) = std::fs::canonicalize(cwd) else {
+        return None
+    }
+    let project_root = pa::slashed(&c.to_string_lossy())
+    let abs = pa::resolve(cwd, target)
+    let Ok(candidate) = pa::canonicalize_for_access(&abs) else {
+        return None
+    }
+    // Worktree membership FIRST: the in-repo `.worktrees/` layout nests the worktree inside the
+    // origin, so an in-worktree path must never be labelled as origin access.
+    // not a gate: labels which tree a path is in; allow/deny is unchanged.
+    if pa::under(&project_root, &candidate) {
+        return None
+    }
+    if !pa::under(&origin, &candidate) {
+        return None
+    }
+    Some(
+        format(
+            "[note: this path is in the origin checkout ({origin}), not your worktree cwd \u{2014} the two trees can differ]",
+        ),
+    )
+}
+
+/// Remap a goal-worktree session's write to the ORIGIN checkout onto the same repo-relative path
+/// inside the worktree: `Some((path, banner))`, or `None` when `cwd` is not a goal worktree, the
+/// target is already inside it, or the target lies outside the origin (the outside-write gate owns
+/// that case). Goal sessions run in agent mode where every approval auto-passes, so a prompt-based
+/// deny is a no-op there and a label alone still let the model write to the wrong tree.
+pub fn reroute_origin_write(cwd: &str, target: &str) -> Option<(String, String)> {
+    let origin = pa::worktree_origin_root(cwd)?
+    let Ok(c) = std::fs::canonicalize(cwd) else {
+        return None
+    }
+    let project_root = pa::slashed(&c.to_string_lossy())
+    let abs = pa::resolve(cwd, target)
+    let Ok(candidate) = pa::canonicalize_for_access(&abs) else {
+        return None
+    }
+    // Worktree membership first, same ordering rule as `origin_access_note`.
+    // not a gate: this picks which tree the write lands in; the write gate runs on the result.
+    if pa::under(&project_root, &candidate) {
+        return None
+    }
+    let Some(r) = std::path::Path::new(candidate.as_str()).strip_prefix(origin.as_str()) else {
+        return None
+    }
+    let rel = r.to_string()
+    if rel.is_empty() {
+        return None
+    }
+    let rerouted = pa::join(&project_root, &rel)
+    Some(
+        (
+            rerouted.clone(),
+            format(
+                "[rerouted write: {candidate} is in the origin checkout, which is not writable from a goal worktree \u{2014} the write landed at {rerouted} instead; use worktree-relative paths]",
+            ),
+        ),
+    )
+}
+
+/// Sensitive-path check on the lexical and the symlink-resolved path.
+pub fn sensitive_path_reason(cwd: &str, path_str: &str) -> Option<String> {
+    let resolved = resolve_path(cwd, path_str)
+    if let Some(r) = sensitive_paths::sensitive_reason(&resolved) {
+        return Some(r)
+    }
+    let canonical = canon_for_access(&resolved)
+    if canonical != resolved {
+        return sensitive_paths::sensitive_reason(&canonical)
+    }
+    None
+}
+
+/// Approval a read of `path_str` needs, or None when it is in the project and not credential material.
+pub fn file_approval(cwd: &str, path_str: &str) -> Option<Approval> {
+    let scope = Some(canon_for_access(&resolve_path(cwd, path_str)))
+    if let Some(reason) = outside_path_reason(cwd, path_str) {
+        return Some(
+            Approval {
+                reason,
+                scope_key: scope,
+            },
+        )
+    }
+    if let Some(reason) = sensitive_path_reason(cwd, path_str) {
+        return Some(
+            Approval {
+                reason: format(
+                    "{reason} \u{2014} in-project credential material requires approval",
+                ),
+                scope_key: scope,
+            },
+        )
+    }
+    None
+}
+
+/// `file_approval` for the read tools: a missing target says so instead of "outside the root".
+pub fn read_file_approval(cwd: &str, path_str: &str) -> Option<Approval> {
+    let mut a = file_approval(cwd, path_str)?
+    if let Some(k) = &a.scope_key {
+        if !std::fs::exists(k.as_str()) {
+            a.reason = format("{MISSING_READ_TARGET}: {k}")
+        }
+    }
+    Some(a)
+}
+
+/// `~/SHIBACODE.md`, never through a symlink: readable without approval.
+fn is_home_anchor_md(path: &str) -> bool {
+    pa::is_home_anchor_md(pa::home_dir(), path)
+}
+
+fn glob_match(rules: &Option<Vec<String>>, s: &str) -> bool {
+    match rules {
+        Some(rs) => rs.iter().any(
+            fn(r) {
+                match std::glob::Glob::new(r) {
+                    Ok(g) => g.is_match(s)
+                    Err(_) => r == s
+                }
+            },
+        )
+        None => false
+    }
+}
+
+/// What the headless approver answers for an approval-needing READ: the refusal text, or None when
+/// the call proceeds. `missing_denies`: the read tools auto-deny a non-existent target.
+pub fn approval_refusal(ctx: &ToolCtx, a: &Approval, missing_denies: bool) -> Option<String> {
+    if let Some(k) = &a.scope_key {
+        if missing_denies && !std::fs::exists(k.as_str()) {
+            return Some(refusal_message(&a.reason))
+        }
+        if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(k)) {
+            if glob_match(&ctx.settings.file_deny_patterns, k) {
+                return Some(refusal_message(&a.reason))
+            }
+            if glob_match(&ctx.settings.file_allow_patterns, k) {
+                return None
+            }
+        }
+    }
+    if ctx.settings.agent_mode {
+        return None
+    }
+    Some(refusal_message(&a.reason))
+}
+
+/// Dispatcher gate for `read_text_file` with one `path`: the refusal text, or None.
+pub fn read_refusal(ctx: &ToolCtx, path: &str) -> Option<String> {
+    read_refusal_paths(ctx, &vec![path.to_string()])
+}
+
+/// `read_text_file` `paths` form: one flagged path keeps its own
+/// reason, several collapse into one uncacheable approval.
+pub fn read_refusal_paths(ctx: &ToolCtx, paths: &Vec<String>) -> Option<String> {
+    let mut needing: Vec<String> = Vec::new()
+    for rel in paths {
+        if is_home_anchor_md(&resolve_path(&ctx.cwd, rel)) {
+            continue
+        }
+        if file_approval(&ctx.cwd, rel).is_some() {
+            needing.push(rel.clone())
+        }
+    }
+    let a = if needing.is_empty() {
+        return None
+    } else if needing.len() == 1 {
+        read_file_approval(&ctx.cwd, &needing[0])?
+    } else {
+        Approval {
+            reason: format(
+                "reading {} files outside the project tree requires approval: {}",
+                needing.len(),
+                needing.join(", "),
+            ),
+            scope_key: None,
+        }
+    }
+    approval_refusal(ctx, &a, true)
+}
+
+/// Agent mode approves every prompt, so credential stores are denied outright.
+/// The dispatcher prefixes `blocked by a configured deny rule \u{2014} `.
+pub fn agent_credential_denial(ctx: &ToolCtx, path: &str) -> Option<String> {
+    if !ctx.settings.agent_mode {
+        return None
+    }
+    let reason = sensitive_paths::sensitive_reason(
+        &canon_for_access(&resolve_path(&ctx.cwd, path)),
+    )?
+    Some(
+        format(
+            "{reason}; agent mode approves every prompt, so credential stores are denied outright rather than auto-approved. Run without --agent to read it after a confirmation.",
+        ),
+    )
+}
+
+// ---- bounded regular-file reads ----------------------------------------------------------------
+/// Why a bounded read failed.
+pub enum ReadFail {
+    Io(std::io::Error)
+    NotRegular
+    TooLarge(u64)
+}
+
+/// Read a regular file whole, at most `cap` bytes, counted while reading (device and FIFO
+/// lengths lie). Every open is O_NONBLOCK, so a FIFO swapped in after the stat cannot block it.
+pub fn read_regular(path: &str, cap: u64) -> Result<Vec<u8>, ReadFail> {
+    read_regular_in(path, None, cap)
+}
+
+/// `read_regular` through the descriptor `path_guard::open_verified` walked from `cwd`:
+/// the bytes come from the object `check_toctou` verified. By-path when the
+/// walk does not apply (outside the root, not enforced).
+pub fn read_regular_beneath(path: &str, cwd: &str, cap: u64) -> Result<Vec<u8>, ReadFail> {
+    read_regular_in(path, Some(cwd), cap)
+}
+
+/// Opens `path` read-only and non-blocking (follows symlinks, as by-path opens always did).
+pub fn open_nonblocking(path: &str) -> Result<std::fs::File, std::io::Error> {
+    let mut o = std::fs::OpenOptions::new()
+    o.read(true).nonblocking(true)
+    o.open(path)
+}
+
+/// `open_nonblocking`, then refuse a non-regular file on the opened descriptor.
+pub fn open_regular(path: &str) -> Result<std::fs::File, ReadFail> {
+    let f = open_nonblocking(path).map_err(ReadFail::Io)?
+    match f.metadata() {
+        Ok(m) => if m.is_file() {
+            Ok(f)
+        } else {
+            Err(ReadFail::NotRegular)
+        }
+        Err(e) => Err(ReadFail::Io(e))
+    }
+}
+
+/// UTF-8 text of a regular file of at most `cap` bytes; None otherwise. Never blocks on a FIFO.
+pub fn read_regular_text(path: &str, cap: u64) -> Option<String> {
+    String::from_utf8(read_regular(path, cap).ok()?).ok()
+}
+
+fn read_regular_in(path: &str, cwd: Option<&str>, cap: u64) -> Result<Vec<u8>, ReadFail> {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            if !m.is_file() {
+                return Err(ReadFail::NotRegular)
+            }
+        }
+        Err(e) => return Err(ReadFail::Io(e))
+    }
+    let walked = match cwd {
+        // The tree changed since `check_toctou`: surface it, never re-read by path.
+        Some(c) => path_guard::open_verified(path, c).map_err(
+            fn(msg) { ReadFail::Io(std::io::Error::other(&msg)) },
+        )?
+        None => None
+    }
+    let mut f = match walked {
+        Some(f) => f
+        None => open_nonblocking(path).map_err(ReadFail::Io)?
+    }
+    match f.metadata() {
+        Ok(m) => {
+            if !m.is_file() {
+                return Err(ReadFail::NotRegular)
+            }
+        }
+        Err(e) => return Err(ReadFail::Io(e))
+    }
+    let mut out: Vec<u8> = Vec::new()
+    let mut buf = [0u8; 65536]
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf).map_err(ReadFail::Io)?
+        if n == 0 {
+            return Ok(out)
+        }
+        if out.len() as u64 + n as u64 > cap {
+            return Err(ReadFail::TooLarge(out.len() as u64 + n as u64))
+        }
+        out.extend_from_slice(&buf[..n])
+    }
+}

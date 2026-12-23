@@ -1,0 +1,782 @@
+//! Llm catalog: model-list wire shapes per vendor, `list_models`, `resolve_model_for`.
+//! The catalog is never cached on disk; learned facts persist through config (`probe::learn_model_facts`).
+use std::json::Value
+use std::sync::{CancelToken, LazyLock}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::aux_http
+use pkg::llm::aux_http::{Call}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::error::{auth_message, LlmError, LlmErrorKind}
+use pkg::llm::errtext
+use pkg::llm::pricing
+use pkg::llm::spec::{ProviderKind, ProviderSpec, split_azure_base}
+
+#[derive(Clone, PartialEq, Debug, Deserialize)]
+pub struct Pricing {
+    pub prompt: Option<String>
+    pub completion: Option<String>
+    pub input_cache_read: Option<String>
+}
+
+/// One `/v1/models` row.
+#[derive(Clone, Deserialize)]
+pub struct ModelInfo {
+    pub id: String
+    pub context_length: Option<u64>
+    pub pricing: Option<Pricing>
+    pub created: Option<u64>
+    /// GitHub Models (input, output) token multipliers.
+    #[json(skip)]
+    pub gh_multiplier: Option<(f64, f64)>
+    /// Copilot per-request multiplier.
+    #[json(skip)]
+    pub copilot_multiplier: Option<f64>
+    /// Human-readable catalog name when published (OpenCode Go `name`).
+    #[json(skip)]
+    pub name: Option<String>
+    /// Canonical upstream id when published (OpenCode Go `canonical_id`).
+    #[json(skip)]
+    pub canonical_id: Option<String>
+}
+
+impl ModelInfo {
+    fn bare(id: String, context_length: Option<u64>) -> ModelInfo {
+        ModelInfo {
+            id,
+            context_length,
+            pricing: None,
+            created: None,
+            gh_multiplier: None,
+            copilot_multiplier: None,
+            name: None,
+            canonical_id: None,
+        }
+    }
+    /// Id plus any published name/canonical id, space-separated, for picker filtering.
+    pub fn search_text(&self) -> String {
+        let mut out = self.id.clone()
+        if let Some(name) = &self.name {
+            if name != &self.id {
+                out.push(' ')
+                out.push_str(name)
+            }
+        }
+        if let Some(canonical) = &self.canonical_id {
+            if canonical != &self.id && Some(canonical) != self.name.as_ref() {
+                out.push(' ')
+                out.push_str(canonical)
+            }
+        }
+        out
+    }
+    /// The picker label: the wire id (what gets applied) plus any published
+    /// human name and canonical id, e.g. `deepseek-v4.1-flash — DeepSeek V4.1 Flash 1214 [deepseek/deepseek-v4.1-flash-1214]`.
+    pub fn display_label(&self) -> String {
+        let mut out = self.id.clone()
+        if let Some(name) = &self.name {
+            if !name.is_empty() && name != &self.id {
+                out.push_str(" — ")
+                out.push_str(name)
+            }
+        }
+        if let Some(canonical) = &self.canonical_id {
+            if !canonical.is_empty() && canonical != &self.id &&
+                Some(canonical) != self.name.as_ref() {
+                out.push_str(" [")
+                out.push_str(canonical)
+                out.push(']')
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ToolChoiceSupport {
+    pub none: bool
+    pub auto: bool
+    pub required: bool
+    pub function: bool
+}
+
+/// One upstream a gateway can route a model to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ModelEndpoint {
+    pub provider_name: String
+    pub name: Option<String>
+    pub context_length: Option<u64>
+    pub pricing: Option<Pricing>
+    pub uptime_last_30m: Option<f64>
+    pub throughput_last_30m: Option<f64>
+    pub quantization: Option<String>
+    pub max_completion_tokens: Option<u64>
+    pub supports_tool_choice: Option<ToolChoiceSupport>
+    pub supports_implicit_caching: Option<bool>
+    pub region: Option<String>
+    /// OpenRouter's endpoint tag (`"sail-research/fp4/us"`). One provider can publish several
+    /// endpoints; this is the only field that tells them apart.
+    pub tag: Option<String>
+}
+
+impl ModelEndpoint {
+    /// The tag minus its provider slug (`"fp4/us"`); `None` for a bare tag.
+    pub fn variant(&self) -> Option<&str> {
+        let Some(t) = &self.tag else {
+            return None
+        }
+        let t = t.as_str()
+        match t.split_once('/') {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
+/// USD per token as the picker stores it: 15 decimals, trailing zeros and dot trimmed.
+pub fn pricing_f64_to_string(v: f64) -> String {
+    let s = format("{v:.15}")
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+// ---- price-table seam (vendored tsv under data/pricing) ----
+pub type IdFn = fn(&str) -> Option<String>
+
+pub type PairFn = fn(&str) -> Option<(f64, f64)>
+
+pub type ScalarFn = fn(&str) -> Option<f64>
+
+/// The price lookups catalogs fold in; tests inject their own.
+pub struct Tables {
+    /// OpenRouter catalog id for a bare model name (`or_pricing::catalog_id`).
+    pub or_catalog_id: IdFn
+    /// GitHub Models (input, output) multipliers.
+    pub gh: PairFn
+    pub copilot: ScalarFn
+    /// ZenMux per-token (input, output).
+    pub zenmux: PairFn
+    /// Anthropic per-token (input, output).
+    pub anthropic: PairFn
+}
+
+pub fn or_catalog_id(model: &str) -> Option<String> {
+    pricing::or_catalog_id(model).map(fn(s) { s.to_string() })
+}
+
+fn anthropic_lookup(id: &str) -> Option<(f64, f64)> {
+    let p = pricing::anthropic_lookup(id)?
+    Some((p.input, p.output))
+}
+
+impl Tables {
+    pub fn standard() -> Tables {
+        Tables {
+            or_catalog_id,
+            gh: pricing::gh_lookup,
+            copilot: pricing::copilot_lookup,
+            zenmux: pricing::zenmux_lookup,
+            anthropic: anthropic_lookup,
+        }
+    }
+}
+
+static STANDARD: LazyLock<Tables> = LazyLock::new(Tables::standard)
+
+pub fn standard_tables() -> &'static Tables {
+    STANDARD.force()
+}
+
+/// An OpenRouter client gets the catalog id for a model configured without its `vendor/` prefix (or renamed);
+/// every other provider, and every ambiguous or prefixed name, passes through.
+pub fn resolve_model_for(kind: ProviderKind, model: &str, tables: &Tables) -> String {
+    if kind != ProviderKind::OpenRouter {
+        return model.to_string()
+    }
+    (tables.or_catalog_id)(model).unwrap_or_else(fn() { model.to_string() })
+}
+
+// ---- wire shapes ----
+// Each parser returns `None` where serde would reject the shape (wrong type, missing required field, null for a
+// non-Option). Absent and `null` both mean "no value" for Option fields.
+fn opt_u64(v: &Value, key: &str) -> Option<Option<u64>> {
+    match v.get(key) {
+        None => Some(None)
+        Some(x) => if x.is_null() {
+            Some(None)
+        } else {
+            Some(Some(uint_of(x)?))
+        }
+    }
+}
+
+/// serde `u64`: an integer in range; floats and negatives are rejected.
+fn uint_of(x: &Value) -> Option<u64> {
+    let n = x.as_number()?
+    if n.is_f64() {
+        None
+    } else {
+        n.as_u64()
+    }
+}
+
+fn opt_f64(v: &Value, key: &str) -> Option<Option<f64>> {
+    match v.get(key) {
+        None => Some(None)
+        Some(x) => if x.is_null() {
+            Some(None)
+        } else {
+            Some(Some(x.as_f64()?))
+        }
+    }
+}
+
+fn opt_string(v: &Value, key: &str) -> Option<Option<String>> {
+    match v.get(key) {
+        None => Some(None)
+        Some(x) => if x.is_null() {
+            Some(None)
+        } else {
+            Some(Some(x.as_str()?.to_string()))
+        }
+    }
+}
+
+fn opt_bool(v: &Value, key: &str) -> Option<Option<bool>> {
+    match v.get(key) {
+        None => Some(None)
+        Some(x) => if x.is_null() {
+            Some(None)
+        } else {
+            Some(Some(x.as_bool()?))
+        }
+    }
+}
+
+fn req_string(v: &Value, key: &str) -> Option<String> {
+    Some(v.get(key)?.as_str()?.to_string())
+}
+
+/// A required array of objects (`data`).
+fn rows<'a>(v: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    v.get(key)?.as_array()
+}
+
+fn obj_or_null<'a>(v: &'a Value, key: &str) -> Option<Option<&'a Value>> {
+    match v.get(key) {
+        None => Some(None)
+        Some(x) => if x.is_null() {
+            Some(None)
+        } else if x.is_object() {
+            Some(Some(x))
+        } else {
+            None
+        }
+    }
+}
+
+fn strings_or_empty(v: &Value, key: &str) -> Option<Vec<String>> {
+    match v.get(key) {
+        None => Some(Vec::new())
+        Some(x) => {
+            let arr = x.as_array()?
+            let mut out: Vec<String> = Vec::new()
+            for s in arr.iter() {
+                out.push(s.as_str()?.to_string())
+            }
+            Some(out)
+        }
+    }
+}
+
+fn row_standard(r: &Value) -> Option<ModelInfo> {
+    strict_uints(r)?
+    std::json::from_value::<ModelInfo>(r).ok()
+}
+
+/// The derive reads `8.0` as a `u64`; serde rejects it.
+fn strict_uints(r: &Value) -> Option<()> {
+    opt_u64(r, "context_length")?
+    opt_u64(r, "created")?
+    Some(())
+}
+
+/// `{ data: [ModelInfo] }`: OpenAI, OpenRouter, ZenMux, Cortecs, llama.cpp, Azure, DeepSeek.
+pub fn parse_standard(v: &Value) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        out.push(row_standard(r)?)
+    }
+    Some(out)
+}
+
+/// OpenCode Go's `cost.text.*.price` is USD per MILLION tokens; `Pricing` holds USD per token.
+fn opencode_pricing(r: &Value) -> Option<Pricing> {
+    let cost = obj_or_null(r, "cost")??
+    let text = obj_or_null(cost, "text")??
+    let input = obj_or_null(text, "input")??
+    let per_mtok_in = opt_f64(input, "price")??
+    let per_mtok_out = opt_f64(obj_or_null(text, "output")??, "price")??
+    let cache = match obj_or_null(input, "cache")? {
+        Some(c) => opt_f64(c, "read")?
+        None => None
+    }
+    Some(
+        Pricing {
+            prompt: Some(pricing_f64_to_string(per_mtok_in / 1000000.0)),
+            completion: Some(pricing_f64_to_string(per_mtok_out / 1000000.0)),
+            input_cache_read: cache.map(fn(c) { pricing_f64_to_string(c / 1000000.0) }),
+        },
+    )
+}
+
+/// OpenCode Go `/inference/go/openai/v1/models`: `{ data: [{ id, type, limit: { context }, cost: {
+/// text: { input: { price, cache: { read } }, output: { price } } } }] }`. The list is shared with
+/// embedding models, which the chat picker must not show.
+pub fn parse_opencode(v: &Value) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        if !r.is_object() {
+            return None
+        }
+        // The list is shared with embedding models (`type: "embedding"`), which a chat picker must not show.
+        if r.get_str("type") == Some("embedding") {
+            continue
+        }
+        let id = req_string(r, "id")?
+        let ctx = match obj_or_null(r, "limit")? {
+            Some(l) => opt_u64(l, "context")?
+            None => None
+        }
+        let mut m = ModelInfo::bare(id, ctx)
+        m.name = opt_string(r, "name")?
+        m.canonical_id = opt_string(r, "canonical_id")?
+        m.pricing = opencode_pricing(r)
+        out.push(m)
+    }
+    Some(out)
+}
+
+/// ZenMux without prices: back-fill from the vendored table.
+pub fn zenmux_backfill(models: &mut Vec<ModelInfo>, tables: &Tables) {
+    for m in models.iter_mut() {
+        if m.pricing.is_none() {
+            if let Some((i, o)) = (tables.zenmux)(&m.id) {
+                m.pricing = Some(
+                    Pricing {
+                        prompt: Some(pricing_f64_to_string(i)),
+                        completion: Some(pricing_f64_to_string(o)),
+                        input_cache_read: None,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Eden's LiteLLM-named numeric pricing mapped to the string `Pricing`.
+#[derive(Deserialize)]
+struct EdenPricing {
+    #[json(rename = "input_cost_per_token")]
+    prompt: Option<f64>
+    #[json(rename = "output_cost_per_token")]
+    completion: Option<f64>
+    #[json(rename = "cache_read_input_token_cost")]
+    input_cache_read: Option<f64>
+}
+
+impl EdenPricing {
+    fn into_pricing(self) -> Pricing {
+        Pricing {
+            prompt: self.prompt.map(pricing_f64_to_string),
+            completion: self.completion.map(pricing_f64_to_string),
+            input_cache_read: self.input_cache_read.map(pricing_f64_to_string),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EdenRow {
+    id: String
+    context_length: Option<u64>
+    pricing: Option<EdenPricing>
+    created: Option<u64>
+}
+
+/// `GET /v3/models` on Eden AI.
+pub fn parse_eden(v: &Value) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        strict_uints(r)?
+        let row = std::json::from_value::<EdenRow>(r).ok()?
+        out.push(
+            ModelInfo {
+                id: row.id,
+                context_length: row.context_length,
+                pricing: row.pricing.map(fn(p) { p.into_pricing() }),
+                created: row.created,
+                gh_multiplier: None,
+                copilot_multiplier: None,
+                name: None,
+                canonical_id: None,
+            },
+        )
+    }
+    Some(out)
+}
+
+/// `GET /v1/models` on Anthropic: context window from `max_input_tokens`, prices back-filled from the table.
+pub fn parse_anthropic(v: &Value, tables: &Tables) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        if !r.is_object() {
+            return None
+        }
+        let id = req_string(r, "id")?
+        let ctx = opt_u64(r, "max_input_tokens")?
+        let pricing = match (tables.anthropic)(&id) {
+            Some((i, o)) => Some(
+                Pricing {
+                    prompt: Some(pricing_f64_to_string(i)),
+                    completion: Some(pricing_f64_to_string(o)),
+                    input_cache_read: None,
+                },
+            )
+            None => None
+        }
+        let mut m = ModelInfo::bare(id, ctx)
+        m.pricing = pricing
+        out.push(m)
+    }
+    Some(out)
+}
+
+/// `GET /catalog/models` on GitHub Models: a bare array of `{ id, limits: { max_input_tokens } }`.
+pub fn parse_github(v: &Value, tables: &Tables) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for r in v.as_array()?.iter() {
+        if !r.is_object() {
+            return None
+        }
+        let id = req_string(r, "id")?
+        let ctx = match obj_or_null(r, "limits")? {
+            Some(l) => opt_u64(l, "max_input_tokens")?
+            None => None
+        }
+        let mut m = ModelInfo::bare(id, ctx)
+        m.gh_multiplier = (tables.gh)(&m.id)
+        out.push(m)
+    }
+    Some(out)
+}
+
+/// Copilot `/models`: chat models the picker shows. `None` = no `data` array.
+pub fn parse_copilot(v: &Value, tables: &Tables) -> Option<Vec<ModelInfo>> {
+    let mut out: Vec<ModelInfo> = Vec::new()
+    for e in v.get("data")?.as_array()?.iter() {
+        if e.get_bool("model_picker_enabled") == Some(false) {
+            continue
+        }
+        let caps = e.get("capabilities")
+        let kind = caps.and_then(fn(c) { c.get_str("type") }).unwrap_or("chat")
+        if kind != "chat" {
+            continue
+        }
+        let Some(i) = e.get_str("id") else {
+            continue
+        }
+        let id = i.to_string()
+        let ctx = caps.and_then(fn(c) { c.get("limits") }).and_then(
+            fn(l) { l.get("max_context_window_tokens") },
+        ).and_then(fn(v) { v.as_u64() })
+        let mut m = ModelInfo::bare(id, ctx)
+        m.copilot_multiplier = (tables.copilot)(&m.id)
+        out.push(m)
+    }
+    Some(out)
+}
+
+/// Cortecs `{ data: [{ id, providers: [slug] }] }`: the upstream slugs per model.
+pub fn parse_cortecs(v: &Value) -> Option<Vec<(String, Vec<String>)>> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        if !r.is_object() {
+            return None
+        }
+        out.push((req_string(r, "id")?, strings_or_empty(r, "providers")?))
+    }
+    Some(out)
+}
+
+#[derive(Deserialize)]
+struct EdenCaps { supports_tool_choice: Option<bool> }
+
+#[derive(Deserialize)]
+struct EdenRegion { code: Option<String> }
+
+#[derive(Deserialize)]
+struct EdenEndpoint {
+    owned_by: Option<String>
+    context_length: Option<u64>
+    pricing: Option<EdenPricing>
+    capabilities: Option<EdenCaps>
+    #[json(default)]
+    regions: Vec<EdenRegion>
+}
+
+fn eden_endpoint(e: &Value) -> Option<ModelEndpoint> {
+    let w = std::json::from_value::<EdenEndpoint>(e).ok()?
+    let pricing = w.pricing.map(fn(p) { p.into_pricing() })
+    let supports = w.capabilities.and_then(fn(c) { c.supports_tool_choice })
+    let mut codes: Vec<String> = Vec::new()
+    for r in w.regions.iter() {
+        if let Some(c) = &r.code {
+            codes.push(
+                if c == "global" {
+                    "Global".to_string()
+                } else {
+                    c.to_ascii_uppercase()
+                },
+            )
+        }
+    }
+    Some(
+        ModelEndpoint {
+            provider_name: w.owned_by.unwrap_or(String::new()),
+            name: None,
+            context_length: w.context_length,
+            pricing,
+            uptime_last_30m: None,
+            throughput_last_30m: None,
+            quantization: None,
+            max_completion_tokens: None,
+            supports_tool_choice: supports.map(
+                fn(required) {
+                    ToolChoiceSupport {
+                        none: false,
+                        auto: false,
+                        required,
+                        function: false,
+                    }
+                },
+            ),
+            supports_implicit_caching: None,
+            region: if codes.is_empty() {
+                None
+            } else {
+                Some(codes.join("/"))
+            },
+            tag: None,
+        },
+    )
+}
+
+/// Eden `GET /v3/models?view=models`: grouped model id -> its upstream endpoints.
+pub fn parse_eden_grouped(v: &Value) -> Option<Vec<(String, Vec<ModelEndpoint>)>> {
+    let mut out: Vec<(String, Vec<ModelEndpoint>)> = Vec::new()
+    for r in rows(v, "data")?.iter() {
+        if !r.is_object() {
+            return None
+        }
+        let mut eps: Vec<ModelEndpoint> = Vec::new()
+        if let Some(es) = r.get("endpoints") {
+            for e in es.as_array()?.iter() {
+                eps.push(eden_endpoint(e)?)
+            }
+        }
+        out.push((req_string(r, "id")?, eps))
+    }
+    Some(out)
+}
+
+/// The shape parser for `kind`, over an already-parsed body. `None` = unparseable (context in `parse_context`).
+pub fn parse_for(kind: ProviderKind, v: &Value, tables: &Tables) -> Option<Vec<ModelInfo>> {
+    match kind {
+        ProviderKind::GithubModels => parse_github(v, tables)
+        ProviderKind::EdenAi => parse_eden(v)
+        ProviderKind::Anthropic => parse_anthropic(v, tables)
+        ProviderKind::Copilot => parse_copilot(v, tables)
+        ProviderKind::OpencodeGo => parse_opencode(v)
+        ProviderKind::ZenMux => {
+            let mut m = parse_standard(v)?
+            zenmux_backfill(&mut m, tables)
+            Some(m)
+        }
+        _ => parse_standard(v)
+    }
+}
+
+/// The context a catalog parse error carries (`Display` shows only it).
+pub fn parse_context(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::GithubModels => "parsing /catalog/models"
+        ProviderKind::EdenAi => "parsing Eden AI /v3/models"
+        ProviderKind::Anthropic => "parsing Anthropic /v1/models"
+        ProviderKind::Copilot => "parsing Copilot catalog"
+        ProviderKind::OpencodeGo => "parsing OpenCode Go /v1/models"
+        _ => "parsing /v1/models"
+    }
+}
+
+// ---- request ----
+/// `Client::endpoint(path)` for the `/v1/...` paths the client speaks: `base_url` joined per kind.
+pub fn endpoint_url(kind: ProviderKind, base_url: &str, model: &str, path: &str) -> String {
+    let base = base_url.trim_end_matches('/')
+    let suffix = path.strip_prefix("/v1").unwrap_or(path)
+    match kind {
+        ProviderKind::GithubModels => if path == "/v1/models" {
+            format("{base}/catalog/models")
+        } else {
+            format("{base}{path}")
+        }
+        ProviderKind::Copilot => if path == "/v1/models" {
+            format("{base}/models")
+        } else {
+            format("{base}{path}")
+        }
+        ProviderKind::EdenAi => {
+            if base.ends_with("/v3") {
+                format("{base}{suffix}")
+            } else {
+                format("{base}/v3{suffix}")
+            }
+        }
+        ProviderKind::Azure => {
+            let (b, version) = split_azure_base(base)
+            let b = b.trim_end_matches('/')
+            if suffix == "/models" {
+                format("{b}/openai/models?api-version={version}")
+            } else {
+                format("{b}/openai/deployments/{model}{suffix}?api-version={version}")
+            }
+        }
+        ProviderKind::Bedrock => {
+            if base.ends_with("/openai/v1") {
+                format("{base}{suffix}")
+            } else {
+                format("{base}/openai/v1{suffix}")
+            }
+        }
+        ProviderKind::Vertex => format("{base}{suffix}")
+        _ => if base.ends_with("/v1") {
+            format("{base}{suffix}")
+        } else {
+            format("{base}{path}")
+        }
+    }
+}
+
+pub fn models_url(kind: ProviderKind, base_url: &str, model: &str) -> String {
+    endpoint_url(kind, base_url, model, "/v1/models")
+}
+
+fn fail(kind: LlmErrorKind, msg: &str) -> LlmError {
+    LlmError::new(kind, false, msg)
+}
+
+/// `GET <base>/v1/models` for `spec`, parsed per vendor. On a llama.cpp server with no advertised context
+/// window, `/props` fills it in (`probe::probe_context_length`).
+pub fn list_models(
+    ctx: &LlmContext,
+    spec: &ProviderSpec,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    tables: &Tables,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<Vec<ModelInfo>, LlmError> {
+    let kind = spec.kind
+    let url = models_url(kind, base_url, model)
+    let breaker = ctx.named_breaker(
+        "list_models",
+        limits::BREAKER_FAILURES,
+        limits::BREAKER_COOLDOWN_SECS * 1000,
+    )
+    if let Err(e) = breaker.allow_request(clock) {
+        return Err(
+            fail(
+                LlmErrorKind::Provider { retryable: false },
+                &format("list_models circuit breaker open: {e}"),
+            ),
+        )
+    }
+    let mut headers = aux_http::plain_headers(spec, api_key)
+    if kind == ProviderKind::GithubModels {
+        headers.push(("accept".to_string(), "application/vnd.github+json".to_string()))
+    }
+    let call = Call::get(
+        &url,
+        headers,
+        Duration::from_secs(limits::CATALOG_LIST_TIMEOUT_SECS),
+        limits::CATALOG_BODY_MAX_BYTES,
+    )
+    let reply = match aux_http::with_retry(
+        ctx,
+        &call,
+        &breaker,
+        "list_models",
+        limits::RETRY_MAX_ATTEMPTS,
+        limits::RETRY_BASE_DELAY_MS,
+        limits::RETRY_MAX_DELAY_MS,
+        cancel,
+        clock,
+    ) {
+        Ok(r) => r
+        Err(e) => {
+            if e.is_cancelled() {
+                return Err(LlmError::cancelled())
+            }
+            // The context, then the transport cause
+            let msg = match aux_http::transport_hint(&e, base_url) {
+                Some(h) => format("{h}: {e}")
+                None => format("GET {url}: {e}")
+            }
+            return Err(fail(LlmErrorKind::Connect, &msg))
+        }
+    }
+    let status = reply.status
+    if status == 401 || status == 403 {
+        let sent = match api_key {
+            Some(k) => !k.is_empty()
+            None => false
+        }
+        let body = errtext::auth_error_body(&reply.body)
+        let msg = auth_message(status, sent, body.as_ref().map(fn(b) { b.as_str() }))
+        return Err(fail(LlmErrorKind::Auth { status, key_sent: sent }, &msg))
+    }
+    if status < 200 || status >= 300 {
+        let msg = errtext::http_error("GET", &url, status, &reply.body)
+        return Err(fail(LlmErrorKind::Http { status }, &msg))
+    }
+    let (parsed, valid_json) = match std::json::parse(&reply.body) {
+        Ok(v) => (parse_for(kind, &v, tables), true)
+        Err(_) => (None, false)
+    }
+    let Some(mut models) = parsed else {
+        // Copilot reports a well-formed body with no `data` array in its own words.
+        let msg = if valid_json && kind == ProviderKind::Copilot {
+            "Copilot catalog: missing 'data' array"
+        } else {
+            parse_context(kind)
+        }
+        return Err(fail(LlmErrorKind::Provider { retryable: false }, msg))
+    }
+    let standard_family = match kind {
+        ProviderKind::GithubModels => false
+        ProviderKind::EdenAi => false
+        ProviderKind::Anthropic => false
+        ProviderKind::Copilot => false
+        _ => true
+    }
+    if standard_family && models.iter().all(fn(m) { m.context_length.is_none() }) {
+        if let Some(n) = pkg::llm::probe::probe_context_length(ctx, base_url, kind, cancel) {
+            for m in models.iter_mut() {
+                m.context_length = Some(n)
+            }
+        }
+    }
+    breaker.record_success()
+    Ok(models)
+}

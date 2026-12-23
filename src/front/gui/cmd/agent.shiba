@@ -1,0 +1,290 @@
+//! The `agent` module -- opening, feeding and closing a live session.
+//!
+//! `open_session`, `new_session`, `message_input`, `send_message`,
+//! `approve_tool`, `cancel_turn`, `is_turn_active`, `close_session`. The commands here
+//! are the whole live half of the window: without them a tab is a file browser.
+//!
+//! Two invariants:
+//!
+//! * **A dropped input wedges the composer.** The front end flips `busy`
+//!   optimistically on send and only a terminal event clears it, so a rejected
+//!   `send_message` must be an error the invoke can roll back from -- never a
+//!   silently dropped message.
+//! * **A dropped approval blocks the turn forever.** Same reasoning, one step
+//!   worse: the turn is parked on the approval channel behind a prompt the
+//!   front end has already dismissed.
+use std::json::Value
+use std::path::PathBuf
+
+use pkg::config::settings::{CliExtra, CliOverrides, Settings}
+use pkg::front::gui::agent_host::ApproveOutcome
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::decisions
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::user_dirs
+use pkg::model::command::Command
+use pkg::session::select
+use pkg::session::select::Resume
+
+/// `agent`'s commands. `None` means "not mine".
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    Some(
+        match cmd {
+            "open_session" => open_session(ctx, args)
+            "attach_session" => attach_session(ctx, args)
+            "new_session" => new_session(ctx, args)
+            "send_message" => send_message(ctx, args)
+            "approve_tool" => approve_tool(ctx, args)
+            "cancel_turn" => cancel_turn(ctx, args)
+            "is_turn_active" => is_turn_active(ctx, args)
+            "close_session" => close_session(ctx, args)
+            _ => return None
+        },
+    )
+}
+
+/// Pick the input variant for a composed message: a non-empty image data URL
+/// routes to the multimodal path, otherwise a plain text message.
+///
+/// A pure seam, so the routing is testable without a running agent.
+pub fn message_input(text: String, image: Option<String>) -> Command {
+    match image {
+        Some(data_url) => {
+            if data_url.is_empty() {
+                Command::Message(text)
+            } else {
+                Command::MessageWithImage { text, data_url }
+            }
+        }
+        None => Command::Message(text)
+    }
+}
+
+/// The settings for a session's own cwd, with the window's explicit choices on
+/// top -- the same chain `src/front/acp.shiba` uses (`session_config`).
+///
+/// The per-project file and the repo policy apply to the directory the session
+/// runs in, not to the directory the GUI process was started from.
+pub fn session_config(base: &Settings, cwd: &str) -> Result<std::sync::Arc<Settings>, String> {
+    let cli = CliOverrides {
+        server_url: Some(base.server_url.clone()),
+        model: Some(base.model.clone()),
+        cwd: Some(String::from(cwd)),
+        session_dir: base.session_dir.clone(),
+        system_prompt: base.system_prompt.clone(),
+        agent_mode: Some(base.agent_mode),
+        auto_approve: Some(base.auto_approve),
+        plan_mode: Some(base.plan_mode),
+    }
+    Settings::resolve_with(&cli, &CliExtra::none())
+}
+
+/// The window's launch settings, resolved once per command.
+///
+/// A GUI session has no command line of its own, so every override is `None`
+/// and the cwd is the one the tab names.
+fn settings_for(cwd: &str) -> Result<std::sync::Arc<Settings>, CmdError> {
+    let cli = CliOverrides {
+        server_url: None,
+        model: None,
+        cwd: Some(String::from(cwd)),
+        session_dir: None,
+        system_prompt: None,
+        agent_mode: None,
+        auto_approve: None,
+        plan_mode: None,
+    }
+    Settings::resolve_with(&cli, &CliExtra::none()).map_err(CmdError::Internal)
+}
+
+/// The sessions directory, or the `Internal` a command answers when it cannot be
+/// resolved (no data dir means no session can be opened at all).
+fn sessions_dir() -> Result<PathBuf, CmdError> {
+    pkg::base::paths::sessions_dir(None).map_err(fn(e) { CmdError::Internal(e) })
+}
+
+/// Reopen a session file as a live tab, and answer its id.
+///
+/// The file is validated (inside the sessions dir, `.json`) before it is read,
+/// so a path the window chose cannot point the agent at an arbitrary file. A
+/// read failure is `NotFound`, which is what the front end renders as "that
+/// session is gone".
+fn open_session(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "open_session"
+    let path = args::req_str(args, cmd, "path")?
+    let dir = sessions_dir()?
+    let resolved = user_dirs::validate_session_path(
+        &path,
+        std::path::Path::new(dir.to_string_lossy().as_str()),
+    ).map_err(CmdError::Internal)?
+    let text = std::fs::read_to_string(resolved.as_str()).map_err(
+        fn(e) { CmdError::NotFound(e.message()) },
+    )?
+    let file: Value = std::json::from_str(text.as_str()).map_err(
+        fn(e) { CmdError::Internal(e.message().to_string()) },
+    )?
+    let Some(s) = file.get_str("id") else {
+        return Err(CmdError::Internal(format("{path} has no session id")))
+    }
+    let id = s.to_string()
+    // Already running (a reloaded page): opening again would replace the agent and kill its turn.
+    if ctx.agents.attach_state(&id).is_some() {
+        return Ok(Value::text(&id))
+    }
+    let Some(s) = file.get_str("cwd") else {
+        return Err(CmdError::Internal(format("{path} has no cwd")))
+    }
+    let cwd = pkg::base::path_access::slashed(s)
+    let file_model = file.get_str("model").map(fn(s) { s.to_string() })
+    // A session's own model is the last resort, not the first: reopening an old
+    // session must not retarget it at the bare placeholder, and it must not
+    // outrank a configured layer either.
+    let base = settings_for(&cwd)?
+    let settings = match &file_model {
+        Some(m) => {
+            if base.model == "local" && !m.is_empty() {
+                let cli = CliOverrides {
+                    server_url: Some(base.server_url.clone()),
+                    model: Some(m.clone()),
+                    cwd: Some(cwd.clone()),
+                    session_dir: base.session_dir.clone(),
+                    system_prompt: base.system_prompt.clone(),
+                    agent_mode: Some(base.agent_mode),
+                    auto_approve: Some(base.auto_approve),
+                    plan_mode: Some(base.plan_mode),
+                }
+                Settings::resolve_with(&cli, &CliExtra::none()).map_err(CmdError::Internal)?
+            } else {
+                session_config(&base, &cwd).map_err(CmdError::Internal)?
+            }
+        }
+        None => session_config(&base, &cwd).map_err(CmdError::Internal)?
+    }
+    // `select::open` acquires the lock, sweeps stale artifacts and prunes, so a
+    // GUI session matches a TUI one; `Resume::Target` makes a load failure a hard
+    // error rather than a silent fresh session.
+    let opened = select::open(settings.clone(), &Resume::Target(path.clone())).map_err(
+        fn(e) { CmdError::Internal(e) },
+    )?
+    let first = Command::ResumeSession {
+        path: String::from(resolved.to_string_lossy()),
+        id: id.clone(),
+    }
+    ctx.agents.open(ctx, settings, opened.session, id.clone(), cwd, None, first).map_err(
+        fn(e) { CmdError::Internal(e) },
+    )?
+    Ok(Value::text(&id))
+}
+
+/// The state of a session that is already running, or `null`: by `sessionId`, or by the `path` of
+/// its file. Never starts an agent.
+fn attach_session(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    if let Some(id) = args::opt_str(args, "sessionId") {
+        return Ok(ctx.agents.attach_state(&id).unwrap_or(Value::Null))
+    }
+    let path = args::req_str(args, "attach_session", "path")?
+    let dir = sessions_dir()?
+    let resolved = user_dirs::validate_session_path(
+        &path,
+        std::path::Path::new(dir.to_string_lossy().as_str()),
+    ).map_err(CmdError::Internal)?
+    let text = std::fs::read_to_string(resolved.as_str()).map_err(
+        fn(e) { CmdError::NotFound(e.message()) },
+    )?
+    let file: Value = std::json::from_str(text.as_str()).map_err(
+        fn(e) { CmdError::Internal(e.message().to_string()) },
+    )?
+    match file.get_str("id") {
+        Some(id) => Ok(ctx.agents.attach_state(id).unwrap_or(Value::Null))
+        None => Ok(Value::Null)
+    }
+}
+
+/// Start a fresh session in `cwd` under a new id, and answer the id.
+///
+/// The id is a uuid and the file is `<sessions>/<id>.json`, which is what makes
+/// `job_owner_key` equal the id for a GUI-minted session.
+// new_session answers an id without waiting on the agent.
+fn new_session(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "new_session"
+    let cwd = pkg::base::path_access::slashed(&args::req_str(args, cmd, "cwd")?)
+    let id = std::random::uuid_v4()
+    let dir = sessions_dir()?
+    let path = dir.join(format("{id}.json")).to_string_lossy()
+    let base = settings_for(&cwd)?
+    let settings = session_config(&base, &cwd).map_err(CmdError::Internal)?
+    let opened = select::open(settings.clone(), &Resume::New).map_err(
+        fn(e) { CmdError::Internal(e) },
+    )?
+    let first = Command::NewSession { path, id: id.clone() }
+    ctx.agents.open(ctx, settings, opened.session, id.clone(), cwd, None, first).map_err(
+        fn(e) { CmdError::Internal(e) },
+    )?
+    Ok(Value::text(&id))
+}
+
+/// Queue a composed message. A dropped message would wedge the composer, so a
+/// failure is `Internal`.
+fn send_message(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "send_message"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let text = args::req_str(args, cmd, "text")?
+    let image = args::opt_str(args, "image")
+    if ctx.agents.send_input(&session_id, message_input(text, image)) {
+        return Ok(Value::Null)
+    }
+    Err(
+        CmdError::Internal(
+            "agent input queue is full or the session has shut down — message not delivered".to_string(),
+        ),
+    )
+}
+
+/// Answer the pending tool approval. Same wedge hazard as `send_message`.
+fn approve_tool(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "approve_tool"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let decision = args::req_str(args, cmd, "decision")?
+    let edited = args::opt_str(args, "edited")
+    let hunks = decisions::hunks_of(args)?
+    let d = decisions::approval_decision(&decision, edited, hunks)?
+    // The request the decision answers: a stale one (replaced, cancelled) is refused, not
+    // delivered to whatever is pending now.
+    let request_id = args::opt_str(args, "requestId")
+    match ctx.agents.approve_request(&session_id, d, request_id.as_deref()) {
+        ApproveOutcome::Delivered | ApproveOutcome::NothingPending => Ok(Value::Null)
+        ApproveOutcome::Stale => Err(
+            CmdError::BadArguments(
+                "that approval request is no longer pending — decision not delivered".to_string(),
+            ),
+        )
+        ApproveOutcome::Gone => Err(
+            CmdError::Internal(
+                "agent approval queue is full or the session has shut down — decision not delivered".to_string(),
+            ),
+        )
+    }
+}
+
+/// Cancel the running turn. Infallible: an unknown session is simply `false`.
+fn cancel_turn(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let session_id = args::req_str(args, "cancel_turn", "sessionId")?
+    Ok(Value::boolean(ctx.agents.cancel(&session_id)))
+}
+
+/// Front-end self-heal probe: true while a turn is really running. An unknown
+/// session is simply not busy.
+fn is_turn_active(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let session_id = args::req_str(args, "is_turn_active", "sessionId")?
+    Ok(Value::boolean(ctx.agents.is_turn_active(&session_id)))
+}
+
+/// Close a session. The front end calls this fire-and-forget, so the reply is
+/// `null` as soon as the close has landed (which includes the final flush).
+fn close_session(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let session_id = args::req_str(args, "close_session", "sessionId")?
+    ctx.agents.close(&session_id)
+    Ok(Value::Null)
+}

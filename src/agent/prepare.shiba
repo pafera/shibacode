@@ -1,0 +1,317 @@
+//! Agent: per-round prepare (outbound build, working-context and plan notes, request options).
+use std::sync::{Arc, LazyLock, Mutex}
+
+use pkg::agent::run::RunCtx
+use pkg::base::url
+use pkg::config::settings::Settings
+use pkg::llm::outbound::{Note, Outbound, RequestOpts, ToolForce}
+use pkg::model::message::{Message, Role}
+
+pub const PLAN_MODE_NOTE: &str = "[plan mode] You are in a READ-ONLY planning phase. Research the task using read/search tools (read-only bash is allowed); do NOT edit files or run mutating commands — such calls will be rejected. When your plan is complete, present it by calling exit_plan_mode with the full plan in markdown. If the user denies it, revise the plan from their feedback and present it again."
+
+/// Sampling and reasoning knobs of one request, from the settings snapshot.
+pub fn request_opts(s: &Settings, force: ToolForce) -> RequestOpts {
+    let mut o = RequestOpts::new(&s.model, &url::normalize(&s.server_url))
+    o.temperature = s.temperature
+    o.top_p = s.top_p
+    o.top_k = s.top_k
+    o.min_p = s.min_p
+    o.repeat_penalty = s.repeat_penalty
+    o.reasoning_effort = s.reasoning_effort.clone()
+    o.max_tokens = match s.max_output_tokens {
+        Some(n) => Some(u64::from(n))
+        None => None
+    }
+    o.enforce_tool_schema = s.enforce_tool_schema
+    o.tool_call_grammar = s.tool_call_grammar
+    o.force_tool = force
+    // Retention of completed turns' reasoning is decided per turn by `gate_glue::plan_round`.
+    o.retain_completed_reasoning = false
+    o
+}
+
+/// Where the working-context note goes (index into the system-less messages): the tail, or with
+/// `splice` right after the turn's user message unless that lands on a tool result.
+pub fn note_index(msgs: &[Arc<Message>], splice: Option<usize>) -> usize {
+    match splice {
+        Some(i) => {
+            if i <= msgs.len() {
+                if i < msgs.len() && msgs[i].role == Role::Tool {
+                    return msgs.len()
+                }
+                return i
+            }
+            msgs.len()
+        }
+        None => msgs.len()
+    }
+}
+
+/// The request for one round: system prompt = the root system message, history after it (a view of
+/// shared `Arc`s), ephemeral notes (never persisted) and the pre-encoded tool array.
+pub fn build_outbound(
+    hist: &[Arc<Message>],
+    working_context: &str,
+    splice: Option<usize>,
+    tools: &Arc<String>,
+    settings: &Settings,
+    plan_mode: bool,
+    force: ToolForce,
+) -> Outbound {
+    let (system, body) = match hist.first() {
+        Some(m) => {
+            if m.role == Role::System {
+                (Some(m.content.flatten_text()), &hist[1..])
+            } else {
+                (None, hist)
+            }
+        }
+        None => (None, hist)
+    }
+    let mut notes: Vec<Note> = Vec::new()
+    if !working_context.is_empty() {
+        notes.push(
+            Note {
+                at: note_index(body, splice),
+                message: Message::system(working_context),
+            },
+        )
+    }
+    if plan_mode {
+        notes.push(
+            Note {
+                at: body.len(),
+                message: Message::system(PLAN_MODE_NOTE),
+            },
+        )
+    }
+    notes.sort_by(fn(a, b) { a.at.cmp(&b.at) })
+    Outbound {
+        system,
+        messages: body.to_vec(),
+        notes,
+        tools: Some(tools.clone()),
+        opts: request_opts(settings, force),
+    }
+}
+
+// Agent-crate tools: advertised after `skill` (core), before `load_tools`.
+const S_SPAWN_SUBAGENT: &str = include_str("../../data/tools/spawn_subagent.json")
+
+const S_CREATE_PLAN: &str = include_str("../../data/tools/create_plan.json")
+
+const S_UPDATE_PLAN_TASK: &str = include_str("../../data/tools/update_plan_task.json")
+
+/// `delegate_edit`'s def, advertised only when the session has an editor pair.
+const S_DELEGATE_EDIT: &str = include_str("../../data/tools/delegate_edit.json")
+
+/// `run_goal`'s def, advertised only once the model promoted it (`RUNTIME_DEFERRED`).
+const S_RUN_GOAL: &str = include_str("../../data/tools/run_goal.json")
+
+/// `merge_goal`'s def: same tier, same cohort, so the same flag gates both.
+const S_MERGE_GOAL: &str = include_str("../../data/tools/merge_goal.json")
+
+// The supervision pair a background spawn promotes (`registry::cohort`).
+const S_SUBAGENT_STATUS: &str = include_str("../../data/tools/subagent_status.json")
+
+const S_MESSAGE_SUBAGENT: &str = include_str("../../data/tools/message_subagent.json")
+
+type MemoEntry = (Arc<String>, Option<Arc<String>>, bool, bool, bool, bool, Arc<String>)
+
+static AGENT_MEMO: LazyLock<Mutex<Vec<MemoEntry>>> = LazyLock::new(new_agent_memo)
+
+fn new_agent_memo() -> Mutex<Vec<MemoEntry>> {
+    Mutex::new(Vec::new())
+}
+
+fn same(a: &Option<Arc<String>>, b: Option<&Arc<String>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y)
+        (None, None) => true
+        _ => false
+    }
+}
+
+/// The `spawn_subagent` def for this session when configured subagent types or recent models change it
+/// (`spawn_subagent::advertised`); None = the static def. Built once per turn (it reads the global config).
+pub fn spawn_def(s: &Settings) -> Option<Arc<String>> {
+    pkg::tools::subagent::spawn_subagent::advertised(
+        S_SPAWN_SUBAGENT,
+        pkg::tools::subagent::spawn_subagent::types_from(s).as_slice(),
+        pkg::tools::subagent::spawn_subagent::recent_model_choices().as_slice(),
+    ).map(fn(d) { Arc::new(d) })
+}
+
+/// The registry array plus the agent-crate tool defs, memoised on the registry array's and spawn def's identity.
+///
+/// `delegate` advertises `delegate_edit`: the session has an editor pair. It is part of the
+/// memo key because the tool array is fixed for a session — enabling it mid-session would break the
+/// request prefix for no gain.
+pub fn with_agent_tools(
+    base: &Arc<String>,
+    disabled: &[String],
+    plan_mode: bool,
+    spawn: Option<&Arc<String>>,
+    plan_exec: bool,
+) -> Arc<String> {
+    with_agent_tools_full(base, disabled, plan_mode, spawn, plan_exec, false, false, false)
+}
+
+/// [`with_agent_tools`] with the `delegate_edit` advertisement made explicit.
+pub fn with_agent_tools_and_delegate(
+    base: &Arc<String>,
+    disabled: &[String],
+    plan_mode: bool,
+    spawn: Option<&Arc<String>>,
+    plan_exec: bool,
+    delegate: bool,
+) -> Arc<String> {
+    with_agent_tools_full(base, disabled, plan_mode, spawn, plan_exec, delegate, false, false)
+}
+
+/// [`with_agent_tools`] with both runtime-added tools explicit.
+///
+/// `run_goal` is `RUNTIME_DEFERRED`: it is withheld from the advertised array until the
+/// model promotes it through `load_tools`, so `promoted` carries the session's promotion state.
+///
+/// `supervision` is the same rule for `subagent_status`/`message_subagent`: a background
+/// spawn promotes the pair, and `load_tools` answering "already available" is only true if this
+/// array actually carries them.
+pub fn with_agent_tools_full(
+    base: &Arc<String>,
+    disabled: &[String],
+    plan_mode: bool,
+    spawn: Option<&Arc<String>>,
+    plan_exec: bool,
+    delegate: bool,
+    promoted: bool,
+    supervision: bool,
+) -> Arc<String> {
+    let hit: Option<Arc<String>> = AGENT_MEMO.force().with(
+        fn(m) {
+            match m.iter().find(
+                fn(e) {
+                    Arc::ptr_eq(&e.0, base) && same(&e.1, spawn) && e.2 == plan_exec &&
+                        e.3 == delegate &&
+                        e.4 == promoted &&
+                        e.5 == supervision
+                },
+            ) {
+                Some(e) => Some(e.6.clone())
+                None => None
+            }
+        },
+    )
+    if let Some(h) = hit {
+        return h
+    }
+    let mut extra = String::new()
+    let exec_def = if plan_exec {
+        pkg::agent::plan::executor_schema(S_CREATE_PLAN)
+    } else {
+        String::new()
+    }
+    for (name, schema) in [
+        (
+            "spawn_subagent",
+            match spawn {
+                Some(d) => d.as_str()
+                None => S_SPAWN_SUBAGENT
+            },
+        ),
+        (
+            "create_plan",
+            if plan_exec {
+                exec_def.as_str()
+            } else {
+                S_CREATE_PLAN
+            },
+        ),
+        ("update_plan_task", S_UPDATE_PLAN_TASK),
+        // The extra tools are appended in registration order: run_goal and its supervision pair
+        // merge_goal before the factory tools. One cohort, so one flag covers both.
+        (
+            "run_goal",
+            if promoted {
+                S_RUN_GOAL
+            } else {
+                ""
+            },
+        ),
+        (
+            "merge_goal",
+            if promoted {
+                S_MERGE_GOAL
+            } else {
+                ""
+            },
+        ),
+        (
+            "delegate_edit",
+            if delegate {
+                S_DELEGATE_EDIT
+            } else {
+                ""
+            },
+        ),
+        // The supervision pair, in their own cohort and `RUNTIME_DEFERRED`, so a background
+        // spawn's promotion has to reach this array or `load_tools` lies about "already available".
+        (
+            "subagent_status",
+            if supervision {
+                S_SUBAGENT_STATUS
+            } else {
+                ""
+            },
+        ),
+        (
+            "message_subagent",
+            if supervision {
+                S_MESSAGE_SUBAGENT
+            } else {
+                ""
+            },
+        ),
+    ] {
+        // Ask the registry whether this name belongs in the array rather than
+        // keeping a second copy of the rule here. The copy had drifted — it exempted
+        // `subagent_status` by name and dropped `bash`, which the registry marks plan-safe — so a
+        // plan-mode model was told "it is in your tool list now" about a tool this array withheld.
+        let wanted = match pkg::tools::registry::lookup(name) {
+            Some(spec) => pkg::tools::registry::is_advertised_spec(spec, plan_mode, disabled, None)
+            // A dynamic or unknown name is not plan-safe: plan mode is the conservative one.
+            None => !plan_mode
+        }
+        if wanted && !schema.is_empty() {
+            extra.push(',')
+            extra.push_str(schema)
+        }
+    }
+    let needle = "{\"type\":\"function\",\"function\":{\"name\":\"skill\","
+    let b: &str = base.as_str()
+    let out = match b.find(needle) {
+        Some(at) => {
+            let end = match b[at..].find("},{\"type\":\"function\"") {
+                Some(i) => at + i + 1
+                None => b.len() - 1
+            }
+            format("{}{extra}{}", &b[..end], &b[end..])
+        }
+        None => base.to_string()
+    }
+    let built = Arc::new(out)
+    let keep = built.clone()
+    let key = base.clone()
+    let sk = spawn.cloned()
+    AGENT_MEMO.force().with_mut(
+        fn(m) {
+            if m.len() >= 16 {
+                m.remove(0)
+            }
+            m.push(
+                (key.clone(), sk.clone(), plan_exec, delegate, promoted, supervision, keep.clone()),
+            )
+        },
+    )
+    built
+}

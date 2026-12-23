@@ -1,0 +1,581 @@
+//! Tests: install, verify, extract, promote and remove the local engine.
+//!
+//! The install is two sha256-pinned `.tar.bz2` artifacts. No test touches the network: every download comes from a
+//! loopback server serving a small archive the test made with the system `tar -cjf`.
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{Arc, Mutex}
+use std::thread
+use std::time::Duration
+
+use http::v2::Client
+
+use pkg::audio::voice::download::{ensure_with_sources, extract_tar_bz2, installed, promote_extracted, remove_local_engine, safe_relative_name, sherpa_lib_names, Source, PARAKEET_DIR, PARAKEET_FILES}
+use pkg::llm::transport::builder_for_url
+use pkg::model::event::VoiceModelDownload
+
+// ---- fixtures -----------------------------------------------------------------------------------
+fn temp(tag: &str) -> std::fs::TempDir {
+    std::fs::TempDir::with_prefix(&format("shibacode-voice-dl-{tag}")).unwrap()
+}
+
+/// `tar -cjf <out> -C <cwd> <entries…>`, the way the tests make every archive.
+fn make_tar_bz2(out: &str, cwd: &str, entries: &[&str], transform: Option<&str>) {
+    let mut cmd = std::process::Command::new("tar")
+    cmd.arg("-cjf")
+    cmd.arg(out)
+    if let Some(t) = transform {
+        cmd.arg("-s")
+        cmd.arg(t)
+    }
+    cmd.arg("-C")
+    cmd.arg(cwd)
+    for e in entries {
+        cmd.arg(e)
+    }
+    let st = cmd.status().unwrap()
+    assert(st.success(), &format("tar -cjf {out} failed"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    digest::to_hex(&digest::sha256::sha256(bytes))
+}
+
+/// The Parakeet layout a test archive holds: `<PARAKEET_DIR>/<the four files>`.
+fn write_model_tree(root: &str) {
+    let dir = format("{root}/{PARAKEET_DIR}")
+    std::fs::create_dir_all(dir.as_str()).unwrap()
+    for name in PARAKEET_FILES {
+        std::fs::write(format("{dir}/{name}").as_str(), format("model {name}").as_bytes()).unwrap()
+    }
+}
+
+/// The library layout a test archive holds: `<top>/lib/<the two dylibs>`.
+const LIB_TOP: &str = "sherpa-onnx-v2.0.4-osx-arm64-shared"
+
+fn write_lib_tree(root: &str) {
+    let dir = format("{root}/{LIB_TOP}/lib")
+    std::fs::create_dir_all(dir.as_str()).unwrap()
+    for name in sherpa_lib_names() {
+        std::fs::write(format("{dir}/{name}").as_str(), format("lib {name}").as_bytes()).unwrap()
+    }
+}
+
+/// One route of the fixture server.
+struct Route {
+    path: String
+    body: Vec<u8>
+    /// Milliseconds between the two halves of the body, so a `Progress` is due.
+    gap_ms: u64
+    /// Send no `Content-Length` and close: the body is then cut only by the byte cap.
+    omit_length: bool
+}
+
+/// A loopback server answering each request with the route whose path it names.
+struct Server {
+    base: String
+    hits: Arc<AtomicU64>
+}
+
+impl Server {
+    fn start(routes: Vec<Route>) -> Server {
+        Server::start_paced(routes, None)
+    }
+    /// With a sink, trickles each second half until the client reports a `Progress` (no timing race).
+    fn start_paced(routes: Vec<Route>, pace: Option<Sink>) -> Server {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap()
+        let port = l.local_addr().unwrap().port()
+        let hits = Arc::new(AtomicU64::new(0))
+        let counter = hits.clone()
+        thread::spawn(
+            move fn() {
+                loop {
+                    let Ok((mut s, _)) = l.accept() else {
+                        return
+                    }
+                    let path = read_path(&mut s)
+                    counter.fetch_add(1)
+                    let Some(route) = routes.iter().find(fn(r) { r.path == path }) else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        let _ = s.flush()
+                        continue
+                    }
+                    let mut head = format(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n",
+                    )
+                    if !route.omit_length {
+                        head.push_str(&format("content-length: {}\r\n", route.body.len()))
+                    }
+                    head.push_str("connection: close\r\n\r\n")
+                    let _ = s.write_all(head.as_bytes())
+                    let mut half = route.body.len() / 2
+                    let _ = s.write_all(&route.body[..half])
+                    let _ = s.flush()
+                    if route.gap_ms > 0 {
+                        thread::sleep(Duration::from_millis(route.gap_ms))
+                    }
+                    if let Some(sink) = &pace {
+                        let count = fn() {
+                            sink.kinds().iter().filter(fn(k) { *k == "progress" }).count()
+                        }
+                        let before = count()
+                        while count() == before && half + 1 < route.body.len() {
+                            let _ = s.write_all(&route.body[half..half + 1])
+                            let _ = s.flush()
+                            half += 1
+                            thread::sleep(Duration::from_millis(20))
+                        }
+                    }
+                    let _ = s.write_all(&route.body[half..])
+                    let _ = s.flush()
+                }
+            },
+        )
+        Server { base: format("http://127.0.0.1:{port}"), hits }
+    }
+    fn url(&self, path: &str) -> String {
+        format("{}{path}", self.base)
+    }
+    fn client(&self) -> Client {
+        builder_for_url(&self.base).unwrap().build()
+    }
+}
+
+fn read_path(s: &mut std::net::TcpStream) -> String {
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 2048]
+    loop {
+        let Ok(k) = s.read(&mut chunk) else {
+            break
+        }
+        if k == 0 {
+            break
+        }
+        buf.extend_from_slice(&chunk[..k])
+        if String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+            break
+        }
+    }
+    let text = String::from_utf8_lossy(&buf)
+    let first = text.lines().next().unwrap_or("").to_string()
+    first.split(' ').nth(1).unwrap_or("").to_string()
+}
+
+/// The events one install reported, in order.
+struct Sink { seen: Arc<Mutex<Vec<VoiceModelDownload>>> }
+
+impl Sink {
+    fn new() -> Sink {
+        Sink { seen: Arc::new(Mutex::new(Vec::new())) }
+    }
+    fn callback(&self) -> Arc<dyn Fn(VoiceModelDownload) + Send + Sync> {
+        let seen = self.seen.clone()
+        Arc::new(move fn(e: VoiceModelDownload) { seen.lock().push(e) })
+    }
+    fn events(&self) -> Vec<VoiceModelDownload> {
+        self.seen.lock().clone()
+    }
+    /// `started`/`progress`/`extracting`/`ready`/`failed`, in order.
+    fn kinds(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new()
+        for e in self.events() {
+            out.push(
+                match e {
+                    VoiceModelDownload::Started { .. } => "started"
+                    VoiceModelDownload::Progress { .. } => "progress"
+                    VoiceModelDownload::Extracting => "extracting"
+                    VoiceModelDownload::Ready => "ready"
+                    VoiceModelDownload::Failed { .. } => "failed"
+                    VoiceModelDownload::Unsupported { .. } => "unsupported"
+                    VoiceModelDownload::Offer { .. } => "offer"
+                }.to_string(),
+            )
+        }
+        out
+    }
+    fn failures(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new()
+        for e in self.events() {
+            if let VoiceModelDownload::Failed { error } = e {
+                out.push(error)
+            }
+        }
+        out
+    }
+}
+
+/// The two sources a test serves: the library archive and the model archive, both pinned by the
+/// test's own sha256 so nothing reaches github.
+fn sources(srv: &Server, lib_bytes: &[u8], model_bytes: &[u8]) -> (Source, Source) {
+    let libs = Source {
+        url: srv.url("/libs.tar.bz2"),
+        sha256: sha256_hex(lib_bytes),
+        size_cap: 4 * 1024 * 1024,
+    }
+    let model = Source {
+        url: srv.url("/model.tar.bz2"),
+        sha256: sha256_hex(model_bytes),
+        size_cap: 4 * 1024 * 1024,
+    }
+    (libs, model)
+}
+
+/// A fixture pair of archives plus the server that serves them.
+struct Fixture {
+    dir: std::fs::TempDir
+    lib_bytes: Vec<u8>
+    model_bytes: Vec<u8>
+}
+
+fn fixture(tag: &str, gap_ms: u64) -> Fixture {
+    let dir = temp(tag)
+    let root = dir.path().to_string_lossy()
+    write_lib_tree(&root)
+    write_model_tree(&root)
+    let lib = format("{root}/libs.tar.bz2")
+    let model = format("{root}/model.tar.bz2")
+    make_tar_bz2(&lib, &root, &[LIB_TOP], None)
+    make_tar_bz2(&model, &root, &[PARAKEET_DIR], None)
+    let _ = gap_ms
+    Fixture {
+        lib_bytes: std::fs::read(lib.as_str()).unwrap(),
+        model_bytes: std::fs::read(model.as_str()).unwrap(),
+        dir,
+    }
+}
+
+// ---- promotion ---------------------------------------------------------------------------------
+/// An archive without the expected files is refused, and nothing is promoted.
+#[test]
+fn promote_extracted_rejects_missing_model_files() {
+    let t = temp("promote-missing")
+    let root = t.path().to_string_lossy()
+    let staging = format("{root}/staging")
+    std::fs::create_dir_all(format("{staging}/{PARAKEET_DIR}").as_str()).unwrap()
+    let dest = format("{root}/{PARAKEET_DIR}")
+    let err = promote_extracted(
+        std::path::Path::new(staging.as_str()),
+        std::path::Path::new(dest.as_str()),
+        PARAKEET_FILES,
+    ).err().unwrap()
+    assert(err.contains("missing expected model files"), err.as_str())
+    assert(!std::path::Path::new(dest.as_str()).exists(), "the target was created anyway")
+}
+
+/// The archive's single top-level directory is renamed into place.
+#[test]
+fn promote_extracted_moves_nested_dir_into_place() {
+    let t = temp("promote-nested")
+    let root = t.path().to_string_lossy()
+    let staging = format("{root}/staging")
+    let nested = format("{staging}/{PARAKEET_DIR}")
+    std::fs::create_dir_all(nested.as_str()).unwrap()
+    for name in PARAKEET_FILES {
+        std::fs::write(format("{nested}/{name}").as_str(), b"x").unwrap()
+    }
+    let dest = format("{root}/{PARAKEET_DIR}")
+    promote_extracted(
+        std::path::Path::new(staging.as_str()),
+        std::path::Path::new(dest.as_str()),
+        PARAKEET_FILES,
+    ).unwrap()
+    for name in PARAKEET_FILES {
+        assert(std::path::Path::new(format("{dest}/{name}").as_str()).is_file(), *name)
+    }
+}
+
+// ---- extraction ---------------------------------------------------------------------------------
+/// The extraction happy path.
+#[test]
+fn extract_tar_bz2_happy_path_creates_files() {
+    let t = temp("extract")
+    let root = t.path().to_string_lossy()
+    write_model_tree(&root)
+    let archive = format("{root}/m.tar.bz2")
+    make_tar_bz2(&archive, &root, &[PARAKEET_DIR], None)
+    let staging = format("{root}/staging")
+    extract_tar_bz2(
+        std::path::Path::new(archive.as_str()),
+        std::path::Path::new(staging.as_str()),
+    ).unwrap()
+    let encoder = format("{staging}/{PARAKEET_DIR}/encoder.int8.onnx")
+    assert(std::path::Path::new(encoder.as_str()).is_file(), "encoder.int8.onnx")
+    let tokens = format("{staging}/{PARAKEET_DIR}/tokens.txt")
+    assert_eq(std::fs::read_to_string(tokens.as_str()).unwrap(), "model tokens.txt".to_string())
+}
+
+/// An archive whose entry climbs out of the staging directory refuses the whole archive, and
+/// nothing is written outside it.
+#[test]
+fn an_archive_with_a_parent_dir_entry_is_refused() {
+    let t = temp("escape")
+    let root = t.path().to_string_lossy()
+    let src = format("{root}/src")
+    std::fs::create_dir_all(src.as_str()).unwrap()
+    std::fs::write(format("{src}/f.txt").as_str(), b"evil").unwrap()
+    let archive = format("{root}/evil.tar.bz2")
+    // bsdtar and GNU tar spell the rename expression differently; the first that works wins.
+    let mut made = false
+    for expr in [",^f,../f,", "s,^f,../f,"] {
+        let st = std::process::Command::new("tar").arg("-cjf").arg(&archive).arg("-s").arg(
+            expr,
+        ).arg("-C").arg(&src).arg("f.txt").status().unwrap()
+        if st.success() {
+            made = true
+            break
+        }
+    }
+    assert(made, "tar could not build a parent-dir entry")
+    let staging = format("{root}/staging")
+    let err = extract_tar_bz2(
+        std::path::Path::new(archive.as_str()),
+        std::path::Path::new(staging.as_str()),
+    ).err().unwrap()
+    // Either our name check refuses it ("unsafe path") or tar itself refuses to even list the
+    // entry ("Path contains '..'") — both are the archive being refused, which is the requirement.
+    assert(err.contains("unsafe path") || err.contains("'..'"), err.as_str())
+    assert(
+        !std::path::Path::new(format("{root}/f.txt").as_str()).exists(),
+        "escaped the staging dir",
+    )
+    assert(!std::path::Path::new(format("{staging}/f.txt").as_str()).exists(), "unpacked anyway")
+}
+
+/// The name check itself: absolute, climbing and empty names are refused; ordinary ones are not.
+#[test]
+fn safe_relative_names_are_the_only_ones_accepted() {
+    assert(safe_relative_name(&format("{PARAKEET_DIR}/tokens.txt")), "a normal path")
+    assert(!safe_relative_name("a/b/../c"), "any `..` refuses the archive")
+    assert(!safe_relative_name("../evil"), "a climbing path")
+    assert(!safe_relative_name("/etc/passwd"), "an absolute path")
+    assert(!safe_relative_name(""), "an empty name")
+    assert(!safe_relative_name("C:/windows"), "a drive letter")
+}
+
+// ---- the download -------------------------------------------------------------------------------
+/// A body that does not match the pinned sha256 fails the install, and the `.partial` file is gone.
+#[test]
+fn a_checksum_mismatch_deletes_the_partial_and_fails() {
+    let f = fixture("checksum", 0)
+    let srv = Server::start(
+        vec![
+            Route {
+                path: "/libs.tar.bz2".to_string(),
+                body: f.lib_bytes.clone(),
+                gap_ms: 0,
+                omit_length: false,
+            },
+            Route {
+                path: "/model.tar.bz2".to_string(),
+                body: f.model_bytes.clone(),
+                gap_ms: 0,
+                omit_length: false,
+            },
+        ],
+    )
+    let (libs, model) = sources(&srv, &f.lib_bytes, &f.model_bytes)
+    let wrong = Source {
+        url: libs.url.clone(),
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        size_cap: libs.size_cap,
+    }
+    let voice = f.dir.path().to_string_lossy()
+    let sink = Sink::new()
+    let cb = sink.callback()
+    let err = ensure_with_sources(
+        &srv.client(),
+        std::path::Path::new(voice.as_str()),
+        wrong,
+        model,
+        &*cb,
+    ).err().unwrap()
+    assert(err.contains("checksum mismatch"), err.as_str())
+    assert_eq(sink.kinds(), vec!["started".to_string(), "failed".to_string()])
+    assert(
+        !std::path::Path::new(format("{voice}/.sherpa-onnx.tar.bz2.partial").as_str()).exists(),
+        "partial left behind",
+    )
+    assert(
+        !std::path::Path::new(format("{voice}/.staging-lib").as_str()).exists(),
+        "staging left behind",
+    )
+    assert(installed(std::path::Path::new(voice.as_str())).is_none(), "an install was claimed")
+}
+
+/// A body larger than the cap is cut at the cap, not written to disk.
+#[test]
+fn an_oversized_download_is_cut_at_the_cap() {
+    let body: Vec<u8> = vec![b'x'; 4096]
+    let srv = Server::start(
+        vec![Route { path: "/big.tar.bz2".to_string(), body, gap_ms: 0, omit_length: true }],
+    )
+    let big = Source {
+        url: srv.url("/big.tar.bz2"),
+        sha256: "00".to_string(),
+        size_cap: 1024,
+    }
+    let t = temp("oversized")
+    let voice = t.path().to_string_lossy()
+    let sink = Sink::new()
+    let cb = sink.callback()
+    let err = ensure_with_sources(
+        &srv.client(),
+        std::path::Path::new(voice.as_str()),
+        big.clone(),
+        big,
+        &*cb,
+    ).err().unwrap()
+    assert(err.contains("exceeded 1024 byte cap"), err.as_str())
+    assert_eq(sink.kinds(), vec!["started".to_string(), "failed".to_string()])
+    assert(
+        !std::path::Path::new(format("{voice}/.sherpa-onnx.tar.bz2.partial").as_str()).exists(),
+        "partial left behind",
+    )
+}
+
+/// The event order: `Started` → `Progress` → `Extracting` per
+/// artifact, then exactly one terminal `Ready` for the install.
+#[test]
+fn events_arrive_started_progress_extracting_ready() {
+    let f = fixture("events", 150)
+    let sink = Sink::new()
+    let srv = Server::start_paced(
+        vec![
+            Route {
+                path: "/libs.tar.bz2".to_string(),
+                body: f.lib_bytes.clone(),
+                gap_ms: 0,
+                omit_length: false,
+            },
+            Route {
+                path: "/model.tar.bz2".to_string(),
+                body: f.model_bytes.clone(),
+                gap_ms: 0,
+                omit_length: false,
+            },
+        ],
+        Some(Sink { seen: sink.seen.clone() }),
+    )
+    let (libs, model) = sources(&srv, &f.lib_bytes, &f.model_bytes)
+    let voice = f.dir.path().to_string_lossy()
+    let cb = sink.callback()
+    let paths = ensure_with_sources(
+        &srv.client(),
+        std::path::Path::new(voice.as_str()),
+        libs,
+        model,
+        &*cb,
+    ).unwrap()
+    assert_eq(paths.lib.to_string_lossy(), format("{voice}/lib"))
+    assert_eq(paths.model_dir.to_string_lossy(), format("{voice}/{PARAKEET_DIR}"))
+    let kinds = sink.kinds()
+    let mut compact: Vec<String> = Vec::new()
+    let mut progress = 0
+    for k in &kinds {
+        if k == "progress" {
+            progress += 1
+            continue
+        }
+        compact.push(k.clone())
+    }
+    assert_eq(
+        compact,
+        vec![
+            "started".to_string(),
+            "extracting".to_string(),
+            "started".to_string(),
+            "extracting".to_string(),
+            "ready".to_string(),
+        ],
+    )
+    assert(progress >= 2, &format("no Progress event: {kinds:?}"))
+    // A complete install is on disk: both dylibs in one directory, the four model files beside it.
+    for name in sherpa_lib_names() {
+        assert(std::path::Path::new(format("{voice}/lib/{name}").as_str()).is_file(), *name)
+    }
+    for name in PARAKEET_FILES {
+        assert(
+            std::path::Path::new(format("{voice}/{PARAKEET_DIR}/{name}").as_str()).is_file(),
+            *name,
+        )
+    }
+    assert(installed(std::path::Path::new(voice.as_str())).is_some(), "installed() disagrees")
+}
+
+/// A second caller waits on the process-wide guard, then finds the install the first one made:
+/// the archives are fetched once, not twice.
+#[test]
+fn a_second_caller_waits_and_finds_it_installed() {
+    let f = fixture("second", 0)
+    let srv = Server::start(
+        vec![
+            Route {
+                path: "/libs.tar.bz2".to_string(),
+                body: f.lib_bytes.clone(),
+                gap_ms: 200,
+                omit_length: false,
+            },
+            Route {
+                path: "/model.tar.bz2".to_string(),
+                body: f.model_bytes.clone(),
+                gap_ms: 200,
+                omit_length: false,
+            },
+        ],
+    )
+    let (libs, model) = sources(&srv, &f.lib_bytes, &f.model_bytes)
+    let voice = f.dir.path().to_string_lossy()
+    let sink = Sink::new()
+    let cb = sink.callback()
+    let client = Arc::new(srv.client())
+    let mut handles: Vec<std::thread::JoinHandle<Result<String, String>>> = Vec::new()
+    for _ in 0..2 {
+        let c = client.clone()
+        let v = voice.clone()
+        let s = cb.clone()
+        let l = libs.clone()
+        let m = model.clone()
+        handles.push(
+            std::thread::spawn(
+                move fn() {
+                    let call: &dyn Fn(VoiceModelDownload) = &*s
+                    match ensure_with_sources(&c, std::path::Path::new(v.as_str()), l, m, call) {
+                        Ok(p) => Ok(p.model_dir.to_string_lossy())
+                        Err(e) => Err(e)
+                    }
+                },
+            ),
+        )
+    }
+    for h in handles {
+        let got = h.join().unwrap()
+        assert_eq(got.unwrap(), format("{voice}/{PARAKEET_DIR}"))
+    }
+    assert(installed(std::path::Path::new(voice.as_str())).is_some(), "not installed")
+    // One install: two artifacts, so two `Started` events in total, never four.
+    let kinds = sink.kinds()
+    let started = kinds.iter().filter(fn(k) { *k == "started" }).count()
+    assert_eq(started, 2usize)
+    let ready = kinds.iter().filter(fn(k) { *k == "ready" }).count()
+    assert_eq(ready, 1usize)
+}
+
+/// `remove` deletes everything under the voice dir, and is a no-op when there is nothing there.
+#[test]
+fn remove_deletes_everything_under_the_voice_dir() {
+    let t = temp("remove")
+    let root = t.path().to_string_lossy()
+    let voice = format("{root}/voice")
+    std::fs::create_dir_all(format("{voice}/lib").as_str()).unwrap()
+    std::fs::create_dir_all(format("{voice}/{PARAKEET_DIR}").as_str()).unwrap()
+    std::fs::write(format("{voice}/lib/libsherpa-onnx-c-api.dylib").as_str(), b"x").unwrap()
+    std::fs::write(format("{voice}/{PARAKEET_DIR}/tokens.txt").as_str(), b"x").unwrap()
+    std::fs::write(format("{voice}/.installed").as_str(), b"").unwrap()
+    remove_local_engine(std::path::Path::new(voice.as_str())).unwrap()
+    assert(!std::path::Path::new(voice.as_str()).exists(), "the voice dir survived")
+    // Nothing to delete is not an error.
+    remove_local_engine(std::path::Path::new(voice.as_str())).unwrap()
+}

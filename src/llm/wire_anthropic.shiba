@@ -1,0 +1,674 @@
+//! Llm wire: Anthropic Messages request encoding (decode is `decode_anthropic`).
+//! Keys sorted at every level inside a fixed top-level order, written directly as bytes, with
+//! cache breakpoints placed by a pre-pass.
+use std::json::{Value, Writer}
+use std::sync::{Arc, LazyLock, Mutex}
+
+use pkg::llm::outbound::{Outbound, ToolForce}
+use pkg::llm::spec::{clamp_effort, explicit_prompt_cache, ProviderSpec}
+use pkg::llm::wire::WireOpts
+use pkg::model::message::{Content, ContentPart, Message, Role}
+
+/// Prefix of the Responses dialect's packed reasoning signature (never replayed to Anthropic).
+const RESPONSES_SIG_TAG: &str = "resp1:"
+
+fn text_of(c: &Content) -> String {
+    match c {
+        Content::Null => String::new()
+        Content::Text(s) => s.clone()
+        Content::Parts(parts) => {
+            let mut out = String::new()
+            for p in parts.iter() {
+                if let ContentPart::Text { text, .. } = p {
+                    out.push_str(text)
+                }
+            }
+            out
+        }
+    }
+}
+
+fn write_cc(w: &mut Writer) {
+    w.key("cache_control")
+    w.begin_object()
+    w.key("type")
+    w.string("ephemeral")
+    w.end_object()
+}
+
+fn write_text_block(w: &mut Writer, s: &str, mark: bool) {
+    w.begin_object()
+    if mark {
+        write_cc(w)
+    }
+    w.key("text")
+    w.string(s)
+    w.key("type")
+    w.string("text")
+    w.end_object()
+}
+
+/// `data:<media>;base64,<payload>` -> (true, media, payload); http(s) URL -> (false, "", url).
+fn image_of(url: &str) -> Option<(bool, &str, &str)> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?
+        if !meta.contains("base64") {
+            return None
+        }
+        let media = meta.split(';').next()?
+        if media.is_empty() {
+            return None
+        }
+        return Some((true, media, data))
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some((false, "", url))
+    }
+    None
+}
+
+fn write_image_block(w: &mut Writer, img: (bool, &str, &str), mark: bool) {
+    w.begin_object()
+    if mark {
+        write_cc(w)
+    }
+    w.key("source")
+    w.begin_object()
+    if img.0 {
+        w.key("data")
+        w.string(img.2)
+        w.key("media_type")
+        w.string(img.1)
+        w.key("type")
+        w.string("base64")
+    } else {
+        w.key("type")
+        w.string("url")
+        w.key("url")
+        w.string(img.2)
+    }
+    w.end_object()
+    w.key("type")
+    w.string("image")
+    w.end_object()
+}
+
+fn part_valid(p: &ContentPart) -> bool {
+    match p {
+        ContentPart::Text { text, .. } => !text.is_empty()
+        ContentPart::ImageUrl { url, .. } => image_of(url).is_some()
+    }
+}
+
+/// Blocks a system/user content yields (empty text and unusable images yield none).
+fn count_content(c: &Content) -> usize {
+    match c {
+        Content::Null => 0
+        Content::Text(s) => {
+            if s.is_empty() {
+                0
+            } else {
+                1
+            }
+        }
+        Content::Parts(parts) => parts.iter().filter(fn(p) { part_valid(p) }).count()
+    }
+}
+
+/// Write the blocks of `c`; `mark_at` is the block index (among them) carrying the breakpoint.
+fn write_content(w: &mut Writer, c: &Content, mark_at: Option<usize>) {
+    match c {
+        Content::Null => {}
+        Content::Text(s) => {
+            if !s.is_empty() {
+                write_text_block(w, s, mark_at == Some(0))
+            }
+        }
+        Content::Parts(parts) => {
+            let mut k = 0
+            for p in parts.iter() {
+                match p {
+                    ContentPart::Text { text, .. } => {
+                        if !text.is_empty() {
+                            write_text_block(w, text, mark_at == Some(k))
+                            k += 1
+                        }
+                    }
+                    ContentPart::ImageUrl { url, .. } => {
+                        if let Some(img) = image_of(url) {
+                            write_image_block(w, img, mark_at == Some(k))
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_thinking(m: &Message) -> bool {
+    match (&m.reasoning, &m.reasoning_signature) {
+        (Some(_), Some(sig)) => !sig.starts_with(RESPONSES_SIG_TAG)
+        _ => false
+    }
+}
+
+fn assistant_text(m: &Message) -> String {
+    match &m.content {
+        Content::Text(s) => s.clone()
+        other => text_of(other)
+    }
+}
+
+fn count_blocks(m: &Message) -> usize {
+    match m.role {
+        Role::System => count_content(&m.content)
+        Role::User => count_content(&m.content)
+        Role::Tool => 1
+        Role::Assistant => {
+            let mut n = m.tool_calls.len()
+            if has_thinking(m) {
+                n += 1
+            }
+            let nonempty = match &m.content {
+                Content::Text(s) => !s.is_empty()
+                Content::Null => false
+                other => !text_of(other).is_empty()
+            }
+            if nonempty {
+                n += 1
+            }
+            n
+        }
+    }
+}
+
+/// `tool_use.input`: an object (one level of double encoding unwrapped), else `{}`; keys sorted.
+fn tool_input(raw: &str) -> String {
+    let Ok(parsed) = std::json::parse(raw) else {
+        return "{}".to_string()
+    }
+    let mut obj = match parsed {
+        Value::Object(_) => parsed
+        Value::String(s) => {
+            let Ok(inner) = std::json::parse(&s) else {
+                return "{}".to_string()
+            }
+            if inner.is_object() {
+                inner
+            } else {
+                return "{}".to_string()
+            }
+        }
+        _ => return "{}".to_string()
+    }
+    obj.sort_keys()
+    std::json::to_string(&obj)
+}
+
+fn write_blocks(w: &mut Writer, m: &Message, mark_last: bool) {
+    match m.role {
+        Role::System => {
+            let n = count_content(&m.content)
+            write_content(w, &m.content, None)
+        }
+        Role::User => {
+            let n = count_content(&m.content)
+            let at = if mark_last && n > 0 {
+                Some(n - 1)
+            } else {
+                None
+            }
+            write_content(w, &m.content, at)
+        }
+        Role::Tool => {
+            w.begin_object()
+            if mark_last {
+                write_cc(w)
+            }
+            w.key("content")
+            let t = text_of(&m.content)
+            if t.is_empty() {
+                w.string("(no output)")
+            } else {
+                w.string(&t)
+            }
+            w.key("tool_use_id")
+            match &m.tool_call_id {
+                Some(id) => w.string(id)
+                None => w.string("")
+            }
+            w.key("type")
+            w.string("tool_result")
+            w.end_object()
+        }
+        Role::Assistant => {
+            if has_thinking(m) {
+                w.begin_object()
+                w.key("signature")
+                w.string(m.reasoning_signature.as_deref().unwrap_or(""))
+                w.key("thinking")
+                w.string(m.reasoning.as_deref().unwrap_or(""))
+                w.key("type")
+                w.string("thinking")
+                w.end_object()
+            }
+            let t = assistant_text(m)
+            if !t.is_empty() {
+                write_text_block(w, &t, false)
+            }
+            for tc in m.tool_calls.iter() {
+                w.begin_object()
+                w.key("id")
+                w.string(&tc.id)
+                w.key("input")
+                w.raw(tool_input(&tc.arguments).as_bytes())
+                w.key("name")
+                w.string(&tc.name)
+                w.key("type")
+                w.string("tool_use")
+                w.end_object()
+            }
+        }
+    }
+}
+
+/// History with the notes spliced in before `messages[note.at]`.
+fn final_seq(req: &Outbound) -> Vec<&Message> {
+    let mut seq: Vec<&Message> = Vec::with_capacity(req.messages.len() + req.notes.len())
+    let mut n = 0
+    for (i, message) in req.messages.iter().enumerate() {
+        while n < req.notes.len() && req.notes[n].at <= i {
+            seq.push(&req.notes[n].message)
+            n += 1
+        }
+        seq.push(&**message)
+    }
+    while n < req.notes.len() {
+        seq.push(&req.notes[n].message)
+        n += 1
+    }
+    seq
+}
+
+fn is_system(m: &Message) -> bool {
+    match m.role {
+        Role::System => true
+        _ => false
+    }
+}
+
+fn is_assistant(m: &Message) -> bool {
+    match m.role {
+        Role::Assistant => true
+        _ => false
+    }
+}
+
+/// Adjacent same-role messages merged into one wire message.
+struct Group {
+    assistant: bool
+    items: Vec<usize>
+    /// Last user/tool-origin source: the only place a rolling breakpoint may sit.
+    mark: Option<usize>
+}
+
+fn plan_groups(seq: &Vec<&Message>, start: usize) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new()
+    for i in start..seq.len() {
+        let m = seq[i]
+        if count_blocks(m) == 0 {
+            continue
+        }
+        let asst = is_assistant(m)
+        let markable = match m.role {
+            Role::User => true
+            Role::Tool => true
+            _ => false
+        }
+        let merge = match groups.last() {
+            Some(g) => g.assistant == asst
+            None => false
+        }
+        if merge {
+            let g = groups.last_mut().unwrap()
+            g.items.push(i)
+            if markable {
+                g.mark = Some(i)
+            }
+        } else {
+            groups.push(
+                Group {
+                    assistant: asst,
+                    items: vec![i],
+                    mark: if markable {
+                        Some(i)
+                    } else {
+                        None
+                    },
+                },
+            )
+        }
+    }
+    groups
+}
+
+fn write_system(
+    w: &mut Writer,
+    req: &Outbound,
+    seq: &Vec<&Message>,
+    sys_end: usize,
+    explicit: bool,
+) {
+    let head = match &req.system {
+        Some(s) => !s.is_empty()
+        None => false
+    }
+    let mut total = 0
+    if head {
+        total += 1
+    }
+    for i in 0..sys_end {
+        total += count_blocks(seq[i])
+    }
+    if total == 0 {
+        return
+    }
+    w.key("system")
+    w.begin_array()
+    let mut k = 0
+    if head {
+        if let Some(s) = &req.system {
+            write_text_block(w, s, explicit && total == 1)
+        }
+        k = 1
+    }
+    for i in 0..sys_end {
+        let n = count_blocks(seq[i])
+        let at = if explicit && n > 0 && k + n == total {
+            Some(n - 1)
+        } else {
+            None
+        }
+        write_content(w, &seq[i].content, at)
+        k += n
+    }
+    w.end_array()
+}
+
+fn write_messages(w: &mut Writer, seq: &Vec<&Message>, start: usize, explicit: bool) {
+    let groups = plan_groups(seq, start)
+    // Rolling pair: the last two user groups' last user/tool block.
+    let mut marks: Vec<usize> = Vec::new()
+    if explicit {
+        let mut gi = groups.len()
+        while gi > 0 && marks.len() < 2 {
+            gi -= 1
+            if !groups[gi].assistant {
+                if let Some(s) = groups[gi].mark {
+                    marks.push(s)
+                }
+            }
+        }
+    }
+    w.key("messages")
+    w.begin_array()
+    for g in groups.iter() {
+        w.begin_object()
+        w.key("content")
+        w.begin_array()
+        for &i in g.items.iter() {
+            write_blocks(w, seq[i], marks.contains(&i))
+        }
+        w.end_array()
+        w.key("role")
+        if g.assistant {
+            w.string("assistant")
+        } else {
+            w.string("user")
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn has_tools(req: &Outbound) -> bool {
+    match &req.tools {
+        Some(t) => t.trim() != "[]" && !t.is_empty()
+        None => false
+    }
+}
+
+/// The advertised OpenAI-shape array reshaped once per (array, gate): a few are remembered.
+static TOOLS_NATIVE: LazyLock<Mutex<Vec<(String, bool, Arc<String>)>>> = LazyLock::new(
+    new_tools_cache,
+)
+
+fn new_tools_cache() -> Mutex<Vec<(String, bool, Arc<String>)>> {
+    Mutex::new(Vec::new())
+}
+
+fn reshape_tools(raw: &str, mark_last: bool) -> Option<String> {
+    let v = std::json::parse(raw).ok()?
+    let arr = v.as_array()?
+    if arr.is_empty() {
+        return None
+    }
+    let mut w = Writer::with_capacity(raw.len() + 64)
+    w.begin_array()
+    let last = arr.len() - 1
+    for (i, t) in arr.iter().enumerate() {
+        // A thin definition keeps all three slots (never dropped).
+        let f = t.get("function")
+        w.begin_object()
+        if mark_last && i == last {
+            write_cc(&mut w)
+        }
+        w.key("description")
+        w.string(f.and_then(fn(f) { f.get_str("description") }).unwrap_or(""))
+        w.key("input_schema")
+        match f.and_then(fn(f) { f.get("parameters") }) {
+            Some(p) => {
+                let mut p = p.clone()
+                p.sort_keys()
+                w.raw(std::json::to_string(&p).as_bytes())
+            }
+            None => w.raw(b"null")
+        }
+        w.key("name")
+        w.string(f.and_then(fn(f) { f.get_str("name") }).unwrap_or(""))
+        w.end_object()
+    }
+    w.end_array()
+    Some(w.into_string())
+}
+
+fn tools_native(raw: &str, mark_last: bool) -> Option<Arc<String>> {
+    let hit = TOOLS_NATIVE.force().with(
+        fn(c) {
+            for e in c.iter() {
+                if e.1 == mark_last && e.0 == raw {
+                    return Some(e.2.clone())
+                }
+            }
+            None
+        },
+    )
+    if hit.is_some() {
+        return hit
+    }
+    let out = Arc::new(reshape_tools(raw, mark_last)?)
+    let key = raw.to_string()
+    let keep = out.clone()
+    TOOLS_NATIVE.force().with_mut(
+        fn(c) {
+            if c.len() >= 4 {
+                c.remove(0)
+            }
+            c.push((key.clone(), mark_last, keep.clone()))
+        },
+    )
+    Some(out)
+}
+
+/// `xhigh` exists on Claude 4.7 and later; older and non-Claude models get `high`.
+fn has_xhigh(model: &str) -> bool {
+    let m = model.to_ascii_lowercase()
+    let old = [
+        "claude-2",
+        "claude-3",
+        "claude-instant",
+        "-4-2025",
+        "-4-0",
+        "-4-1",
+        "-4-5",
+        "-4-6",
+        "mythos-preview",
+    ]
+    m.contains("claude-") && !old.iter().any(fn(o) { m.contains(o) })
+}
+
+fn write_body(req: &Outbound, spec: &ProviderSpec) -> Vec<u8> {
+    let o = &req.opts
+    let explicit = explicit_prompt_cache(spec, &o.model)
+    let seq = final_seq(req)
+    let mut sys_end = 0
+    while sys_end < seq.len() && is_system(seq[sys_end]) {
+        sys_end += 1
+    }
+    let mut w = Writer::with_capacity(4096 + req.messages.len() * 256)
+    w.begin_object()
+    w.key("model")
+    w.string(&o.model)
+    w.key("max_tokens")
+    w.value(&o.max_tokens.unwrap_or(pkg::base::limits::ANTHROPIC_MAX_OUTPUT_TOKENS_DEFAULT))
+    w.key("stream")
+    w.value(&true)
+    write_system(&mut w, req, &seq, sys_end, explicit)
+    write_messages(&mut w, &seq, sys_end, explicit)
+    if has_tools(req) {
+        if let Some(t) = &req.tools {
+            if let Some(b) = tools_native(t.as_str(), explicit) {
+                w.key("tools")
+                w.raw(b.as_bytes())
+            }
+        }
+    }
+    if o.force_tool == ToolForce::Required && !refuses_forced_tool(&o.model) {
+        w.key("tool_choice")
+        w.begin_object()
+        w.key("type")
+        w.string("any")
+        w.end_object()
+    }
+    // `off` has no rung on this scale and clamps to the floor; `disabled` is
+    // unreachable from the client.
+    let effort = match &o.reasoning_effort {
+        Some(e) => clamp_effort(e, spec.caps.effort_scale)
+        None => None
+    }
+    let manual = manual_thinking(&o.model)
+    if let (Some(e), true) = (effort, manual) {
+        write_manual_thinking(&mut w, o, e)
+    }
+    if let (Some(e), false) = (effort, manual) {
+        w.key("thinking")
+        w.begin_object()
+        w.key("display")
+        w.string("summarized")
+        w.key("type")
+        w.string("adaptive")
+        w.end_object()
+        let label = match e {
+            "minimal" => "low"
+            "high" if o.reasoning_effort.as_deref() == Some("xhigh") &&
+                has_xhigh(&o.model) => "xhigh"
+            other => other
+        }
+        w.key("output_config")
+        w.begin_object()
+        w.key("effort")
+        w.string(label)
+        w.end_object()
+    }
+    w.end_object()
+    w.into_bytes()
+}
+
+/// These models answer `tool_choice` `any`/`tool` with a 400; the nudge text still asks for the call.
+fn refuses_forced_tool(model: &str) -> bool {
+    let m = model.to_ascii_lowercase()
+    [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+    ].iter().any(fn(k) { m.contains(k) })
+}
+
+/// The reasoning-floor retry: rewrites the serialised body when it carries a `thinking` field
+/// (keys sorted by the `Value` round trip).
+fn floor_patch(body: Vec<u8>, spec: &ProviderSpec) -> Vec<u8> {
+    let Some(f) = spec.caps.effort_scale.first() else {
+        return body
+    }
+    let floor = *f
+    let Ok(mut v) = std::json::parse_slice(body.as_slice()) else {
+        return body
+    }
+    let Some(obj) = v.as_object_mut() else {
+        return body
+    }
+    if !obj.contains_key("thinking") {
+        return body
+    }
+    let mut t = std::json::Object::new()
+    let _ = t.insert("type".to_string(), Value::text("enabled"))
+    let _ = obj.insert("thinking".to_string(), Value::object(t))
+    let _ = obj.insert("reasoning_effort".to_string(), Value::text(floor))
+    v.sort_keys()
+    std::json::to_string(&v).into_bytes()
+}
+
+/// Claude 4.5 and earlier reject adaptive thinking; they take a token budget and (bar Opus 4.5) no effort.
+fn manual_thinking(model: &str) -> bool {
+    let m = model.to_ascii_lowercase()
+    m.contains("claude-") &&
+        ["claude-3", "-4-2025", "-4-0", "-4-1", "-4-5"].iter().any(fn(k) { m.contains(k) })
+}
+
+/// `budget_tokens` must be at least 1024 and below `max_tokens`; a forced tool call excludes it.
+fn write_manual_thinking(w: &mut Writer, o: &pkg::llm::outbound::RequestOpts, effort: &str) {
+    let max = o.max_tokens.unwrap_or(pkg::base::limits::ANTHROPIC_MAX_OUTPUT_TOKENS_DEFAULT) as u64
+    let want: u64 = match effort {
+        "minimal" | "low" => 4096
+        "medium" => 10_000
+        _ => 16_000
+    }
+    let budget = want.min(max / 2)
+    if budget < 1024 || o.force_tool == ToolForce::Required {
+        return
+    }
+    w.key("thinking")
+    w.begin_object()
+    w.key("budget_tokens")
+    w.value(&budget)
+    w.key("type")
+    w.string("enabled")
+    w.end_object()
+}
+
+/// Encode the Anthropic Messages request body into `out`. Of the retry latches
+/// only the reasoning floor changes this body.
+pub fn encode_messages(req: &Outbound, spec: &ProviderSpec, opts: &WireOpts, out: &mut Vec<u8>) {
+    let body = write_body(req, spec)
+    if opts.reasoning_floor {
+        out.extend_from_slice(floor_patch(body, spec).as_slice())
+        return
+    }
+    out.extend_from_slice(body.as_slice())
+}

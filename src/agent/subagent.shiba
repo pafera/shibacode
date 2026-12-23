@@ -1,0 +1,1271 @@
+//! Agent: the subagent run loop and its result shaping. A subagent
+//! owns its message tree (an in-memory `Session`), loop detector (`LoopRole::Subagent`), caches view
+//! and tool-call budget; its tools go through the shared dispatcher one call at a time with
+//! subagent seams. Every event goes to its own channel; `subagent_spawn` forwards them to the parent.
+use std::json::{Object, Value}
+use std::sync::{Arc, CancelToken, Mutex, Receiver}
+use std::time::Duration
+
+use pkg::agent::compact::sanitize_summary
+use pkg::agent::compact_run
+use pkg::agent::compact_run::CompactState
+use pkg::agent::dispatch::{dispatch_round, truncate_for_storage, TurnTools}
+use pkg::agent::dispatch_seams::{LoopHooks, LookupFn, Seams}
+use pkg::agent::loopdet::{DSML_MARK, LOOP_BREAK_HINT, LOOP_HINT, SALVAGE_TOOLS, SUBAGENT_DSML_RETRY_HINT, SUBAGENT_TOOL_CAP_STOP_HINT, TOOL_CAP_SALVAGE_HINT}
+use pkg::agent::loopdet::{loop_break_allows_retry, loop_retry_hint, LoopDetector, LoopRole}
+use pkg::agent::outcome::{reissue_cause, TurnCarry}
+use pkg::agent::prepare
+use pkg::agent::prune::{expected_remaining_round_trips, PruneBudget, PrunePolicy}
+use pkg::agent::run::{emit, RunCtx}
+use pkg::agent::subagent_status::{status_block, tool_fact, ToolFact}
+use pkg::agent::subagent_transcript as tr
+use pkg::agent::subagent_transcript::Transcript
+use pkg::agent::turn_io::{TurnIo, Woke}
+use pkg::base::limits::{DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS, MAX_MID_STREAM_RETRIES, MISS_TO_HIT_PRICE_RATIO, SALVAGE_LINE_CHARS, SALVAGE_MAX_LOG_ENTRIES, SALVAGE_TOOL_ALLOWANCE, STALL_REISSUE_DELAY_SECS, SUBAGENT_COMMIT_NUDGE_MIN_BUDGET_MS, SUBAGENT_COMMIT_NUDGE_PCT, SUBAGENT_NO_WRITE_NUDGE_CALLS, SUBAGENT_NO_WRITE_NUDGE_MAX, SUBAGENT_WRAPUP_PCT}
+use pkg::config::budget::BudgetStatus
+use pkg::llm::net::{is_context_overflow, LlmError, LlmErrorKind}
+use pkg::llm::outbound::{Outbound, ToolForce}
+use pkg::llm::stream::{Assembler, Completion, StreamItem}
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::model::message::{FinishReason, Message, SyntheticKind, ToolCall}
+use pkg::model::usage::Usage
+use pkg::session::Session
+
+pub const CROSS_TURN_HIT_PREFIX: &str = "(cached from an earlier turn)\n"
+
+/// Write tools of the subagent loop (a write ends the loop-break retry).
+const WRITE_TOOLS: [&str; 4] = ["write_file", "edit_file", "edit_files", "edit_notebook"]
+
+/// Result of a tool call the parent's interrupt cut off or skipped.
+const INTERRUPTED_TOOL_RESULT: &str = "cancelled: the parent agent interrupted this step before it finished"
+
+/// Agent-crate tools a subagent never has: a worker's registry is built from the shared base set,
+/// so every tool the agent factory adds is absent. `run_goal`/`delegate_edit` matter most — a worker
+/// that could start a goal loop or a second editor would nest without bound.
+const NOT_FOR_SUBAGENTS: [&str; 7] = [
+    "spawn_subagent",
+    "create_plan",
+    "update_plan_task",
+    "run_goal",
+    "delegate_edit",
+    "subagent_status",
+    "message_subagent",
+]
+
+const SALVAGE_BOILERPLATE: [&str; 5] = [
+    "[External ",
+    "[showing lines ",
+    "(cached from ",
+    "cwd: ",
+    "Exit code: ",
+]
+
+#[derive(Clone, PartialEq)]
+pub struct SubagentSummary {
+    pub prompt_tokens: u64
+    pub cached_prompt_tokens: u64
+    pub completion_tokens: u64
+    pub tool_call_count: u64
+    pub findings_count: usize
+    pub cross_turn_hits: u64
+    pub cross_turn_bytes_saved: u64
+    pub reported_cost_usd: f64
+    pub reported_cost_requests: u64
+    pub reported_cost_byok_requests: u64
+    /// Priced cost of every delegated request in millicents; `None` when no route had a price.
+    pub cost_millicents: Option<u64>
+}
+
+impl SubagentSummary {
+    pub fn zero() -> SubagentSummary {
+        SubagentSummary {
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tool_call_count: 0,
+            findings_count: 0,
+            cross_turn_hits: 0,
+            cross_turn_bytes_saved: 0,
+            reported_cost_usd: 0.0,
+            reported_cost_requests: 0,
+            reported_cost_byok_requests: 0,
+            cost_millicents: None,
+        }
+    }
+    fn add_cost(&mut self, cost: Option<u64>) {
+        if let Some(c) = cost {
+            let prev = match self.cost_millicents {
+                Some(p) => p
+                None => 0
+            }
+            self.cost_millicents = Some(prev.saturating_add(c))
+        }
+    }
+    fn add_usage(&mut self, u: &Usage) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(u.prompt_tokens)
+        self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(
+            u.prompt_cache_hit_tokens.unwrap_or(0),
+        )
+        self.completion_tokens = self.completion_tokens.saturating_add(u.completion_tokens)
+    }
+}
+
+pub enum SubagentError {
+    Auth
+    Cancelled
+    Other(String)
+}
+
+// ---- result shaping -----------------------------------------------------------------------------------
+/// First informative line of `output` (boilerplate headers skipped), at most 120 chars + `…`.
+pub fn one_line(output: &str) -> String {
+    let informative = output.lines().map(fn(l) { l.trim() }).find(
+        fn(l) { !l.is_empty() && !SALVAGE_BOILERPLATE.iter().any(fn(b) { l.starts_with(*b) }) },
+    )
+    let first = match informative {
+        Some(l) => l
+        None => output.lines().map(fn(l) { l.trim() }).find(fn(l) { !l.is_empty() }).unwrap_or("")
+    }
+    let mut s: String = first.chars().take(SALVAGE_LINE_CHARS).collect()
+    if first.chars().count() > SALVAGE_LINE_CHARS {
+        s.push('…')
+    }
+    s
+}
+
+pub fn tool_log_entry(name: &str, ok: bool, output: &str) -> String {
+    format(
+        "{name}{}: {}",
+        if ok {
+            ""
+        } else {
+            " (error)"
+        },
+        one_line(output),
+    )
+}
+
+pub fn format_salvage(header: &str, last_assistant_text: &str, tool_log: &[String]) -> String {
+    format_salvage_with(header, last_assistant_text, tool_log, &[])
+}
+
+/// [`format_salvage`] plus a "Status:" block read off `facts` (what was edited, built, tested, committed).
+pub fn format_salvage_with(
+    header: &str,
+    last_assistant_text: &str,
+    tool_log: &[String],
+    facts: &[ToolFact],
+) -> String {
+    let mut out = format("{header}\n")
+    if last_assistant_text.trim().is_empty() {
+        out.push_str(
+            "NO ANSWER: the run was stopped before it concluded anything. The lines below are its raw lookups, not findings — treat them as leads to verify, and do the work inline or re-dispatch ONE narrower question.",
+        )
+    } else {
+        out.push_str(last_assistant_text.trim())
+    }
+    let status = status_block(facts)
+    if !status.is_empty() {
+        out.push_str("\n\n")
+        out.push_str(&status)
+    }
+    if !tool_log.is_empty() {
+        out.push_str(&format("\n\nTool calls made ({}):", tool_log.len()))
+        let skipped = tool_log.len().saturating_sub(SALVAGE_MAX_LOG_ENTRIES)
+        if skipped > 0 {
+            out.push_str(&format("\n… {skipped} earlier calls elided …"))
+        }
+        for e in tool_log[skipped..].iter() {
+            out.push_str("\n- ")
+            out.push_str(e)
+        }
+    }
+    out.push_str(
+        "\n[End of partial results. Any file edits the subagent made are preserved on disk; re-dispatch with a narrower scope if you need a complete answer.]",
+    )
+    out
+}
+
+/// A writable run has made another `SUBAGENT_NO_WRITE_NUDGE_CALLS` calls without a write since the
+/// last of its `sent` nudges.
+pub fn no_write_nudge_due(calls: u64, wrote_any: bool, sent: u64, can_write: bool) -> bool {
+    can_write && !wrote_any && sent < SUBAGENT_NO_WRITE_NUDGE_MAX &&
+        calls >= SUBAGENT_NO_WRITE_NUDGE_CALLS * (sent + 1)
+}
+
+/// The nudge text for a run with `calls` calls and no write.
+pub fn no_write_nudge_text(calls: u64) -> String {
+    format(
+        "You have made {calls} tool calls without changing a file. If this task calls for edits, stop exploring and write the smallest working version now; if it is read-only, carry on.",
+    )
+}
+
+/// Enough of a long budget (`budget_ms`) is gone that finished parts should be committed.
+pub fn commit_nudge_due(elapsed_ms: u64, budget_ms: u64) -> bool {
+    budget_ms >= SUBAGENT_COMMIT_NUDGE_MIN_BUDGET_MS &&
+        elapsed_ms >= budget_ms.saturating_mul(SUBAGENT_COMMIT_NUDGE_PCT) / 100
+}
+
+/// The commit nudge with `left` seconds of budget to go. 9 of 17 implementers
+/// spent their whole budget on baselines and diagnosis and ended without a commit.
+pub fn commit_nudge_text(left: u64, wrote_any: bool) -> String {
+    let none = if wrote_any {
+        ""
+    } else {
+        "No file has changed yet. "
+    }
+    format(
+        "{none}you have about {left}s of your time budget left. If this task calls for edits, stop widening the diagnosis: finish the parts you understand, check them, and commit them on your branch now if the task lets you commit. Then take the next part. A finished part of the task is worth more than a full diagnosis with no change. If the task is read-only, carry on.",
+    )
+}
+
+/// The tool-call cap is reached: only writes run from here.
+pub fn cap_reached(calls: u64, max: u64) -> bool {
+    calls >= max
+}
+
+/// The salvage allowance past the cap is used up: tools go off.
+pub fn salvage_spent(calls: u64, max: u64) -> bool {
+    calls >= max.saturating_add(SALVAGE_TOOL_ALLOWANCE)
+}
+
+/// `text` is a [`format_partial_result`] (the run hit its time budget).
+pub fn is_partial_result(text: &str) -> bool {
+    text.starts_with("[Subagent hit its ") &&
+        text.contains("s time budget; partial results follow]")
+}
+
+pub fn format_partial_result(budget_secs: u64, text: &str, log: &[String]) -> String {
+    format_partial_result_with(budget_secs, text, log, &[])
+}
+
+/// [`format_partial_result`] with the run's tool facts, for the "Status:" block.
+pub fn format_partial_result_with(
+    budget_secs: u64,
+    text: &str,
+    log: &[String],
+    facts: &[ToolFact],
+) -> String {
+    format_salvage_with(
+        &format("[Subagent hit its {budget_secs}s time budget; partial results follow]"),
+        text,
+        log,
+        facts,
+    )
+}
+
+pub fn format_spend_cap_result(reason: &str, text: &str, log: &[String]) -> String {
+    format_salvage(&format("[Subagent stopped: {reason}]"), text, log)
+}
+
+/// What the parent saw of a run, to salvage a timeout or crash from.
+#[derive(Clone)]
+pub struct SalvageBuffer {
+    current_text: String
+    last_assistant_text: String
+    tool_log: Vec<String>
+    facts: Vec<ToolFact>
+    /// (call id, arguments) of calls not yet answered.
+    pending: Vec<(String, String)>
+    summary: SubagentSummary
+}
+
+impl SalvageBuffer {
+    pub fn new() -> SalvageBuffer {
+        SalvageBuffer {
+            current_text: String::new(),
+            last_assistant_text: String::new(),
+            tool_log: Vec::new(),
+            facts: Vec::new(),
+            pending: Vec::new(),
+            summary: SubagentSummary::zero(),
+        }
+    }
+    pub fn observe(&mut self, ev: &SubagentEvent) {
+        match ev {
+            SubagentEvent::Token(t) => self.current_text.push_str(t)
+            SubagentEvent::ToolCall { id, name: _, arguments } => {
+                self.pending.push((id.clone(), arguments.clone()))
+                if !self.current_text.trim().is_empty() {
+                    self.last_assistant_text = std::mem::take(&mut self.current_text)
+                } else {
+                    self.current_text.clear()
+                }
+                self.summary.tool_call_count = self.summary.tool_call_count.saturating_add(1)
+            }
+            SubagentEvent::ToolResult { id, name, ok, output, error_kind: _ } => {
+                self.tool_log.push(tool_log_entry(name, *ok, output))
+                let args = match self.pending.iter().position(fn(p) { p.0 == *id }) {
+                    Some(i) => self.pending.remove(i).1
+                    None => String::new()
+                }
+                self.facts.push(tool_fact(name, *ok, &args))
+            }
+            SubagentEvent::TokenCount { prompt, completion, cached, cost_millicents } => {
+                self.summary.prompt_tokens = *prompt
+                self.summary.completion_tokens = *completion
+                self.summary.cached_prompt_tokens = *cached
+                self.summary.cost_millicents = *cost_millicents
+            }
+            _ => {}
+        }
+    }
+    fn newest_text(&self) -> &str {
+        if self.current_text.trim().is_empty() {
+            self.last_assistant_text.as_str()
+        } else {
+            self.current_text.as_str()
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.newest_text().trim().is_empty() && self.tool_log.is_empty()
+    }
+    pub fn format_hard_timeout(&self, secs: u64) -> String {
+        format_salvage_with(
+            &format("[Subagent hit the {secs}s hard timeout; partial results follow]"),
+            self.newest_text(),
+            self.tool_log.as_slice(),
+            self.facts.as_slice(),
+        )
+    }
+    pub fn format_crash(&self) -> String {
+        format_salvage_with(
+            "[Subagent crashed mid-run; partial results follow]",
+            self.newest_text(),
+            self.tool_log.as_slice(),
+            self.facts.as_slice(),
+        )
+    }
+    pub fn summary(&self) -> SubagentSummary {
+        self.summary.clone()
+    }
+}
+
+/// Prose and the parsed ```findings block, when one parses as a JSON array.
+pub fn split_findings(output: &str) -> (String, Option<Vec<Value>>) {
+    let Some(start) = output.find("```findings") else {
+        return (output.to_string(), None)
+    }
+    let after = &output[start..]
+    let Some(nl) = after.find('\n') else {
+        return (output.to_string(), None)
+    }
+    let rest = &after[nl + 1..]
+    let Some(end) = rest.find("\n```") else {
+        return (output.to_string(), None)
+    }
+    let body = &rest[..end]
+    match std::json::parse(body) {
+        Ok(Value::Array(arr)) => {
+            let suffix = start + nl + 1 + end + 4
+            let mut prose = output[..start].to_string()
+            prose.push_str(&output[suffix..])
+            (prose.trim().to_string(), Some(arr))
+        }
+        _ => (output.to_string(), None)
+    }
+}
+
+pub fn format_findings_section(findings: &[Value]) -> String {
+    let mut out = String::from("\n\n---\nStructured findings:")
+    for f in findings {
+        let path = f.get_str("path").unwrap_or("?")
+        let line = match f.get("line").and_then(fn(v) { v.as_u64() }) {
+            Some(n) => n.to_string()
+            None => "?"
+        }
+        let why = f.get_str("why_relevant").unwrap_or("")
+        let snippet = f.get_str("snippet").unwrap_or("")
+        out.push_str(&format("\n- {path}:{line} — {why}\n  {snippet}"))
+    }
+    out
+}
+
+// ---- the loop ----------------------------------------------------------------------------------------------
+/// Starts one LLM round (tests script the stream; the default is `stream::start_round_with`).
+pub type StartFn = Arc<Box<dyn Fn(&RunCtx, &mut Outbound, &CancelToken) -> Result<
+    Receiver<StreamItem>,
+    LlmError,
+> + Send + Sync>>
+
+/// The spend gate (the actor wires the session caps over the ledger).
+pub type SpendFn = Arc<Box<dyn Fn() -> BudgetStatus + Send + Sync>>
+
+pub fn default_start() -> StartFn {
+    let b: Box<dyn Fn(&RunCtx, &mut Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        LlmError,
+    > + Send + Sync> = Box::new(
+        fn(ctx: &RunCtx, out: &mut Outbound, cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            LlmError,
+        > { pkg::llm::stream::start_round_with(&ctx.llm, out, &ctx.llm_cfg, cancel, &ctx.clock) },
+    )
+    Arc::new(b)
+}
+
+/// One subagent run's inputs. `ctx` is the subagent's own view (events = its channel, cwd = its cwd,
+/// fresh read times / seen output / disclosure, `session_path` None).
+pub struct SubagentSpec {
+    pub id: u64
+    pub ctx: RunCtx
+    pub system_prompt: String
+    pub task: String
+    pub budget: Option<Duration>
+    /// Tool calls before salvage (`spawn_subagent.max_tool_calls`, already clamped).
+    pub max_tool_calls: u64
+    /// Parent's session file (transcript) and id, the project cwd (ledger attribution).
+    pub parent_session_path: Option<String>
+    pub parent_session_id: String
+    pub project_cwd: String
+    pub lookup: LookupFn
+    pub start: StartFn
+    pub spend: Option<SpendFn>
+    /// A background run's steering channel: queued parent messages plus an interrupt that
+    /// cuts the in-flight round trip or tool call. `None` for a foreground run, which nobody steers.
+    pub steer: Option<Arc<pkg::agent::inbox::Inbox>>
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToolsOff {
+    LoopBreak
+    ToolCap
+}
+
+/// The subagent's loop-detector seam: no blocking (a subagent never blocks a pair); remembers
+/// this call's tier-1 warning and the round's first break.
+struct SubLoops { st: Arc<Mutex<LoopState>> }
+
+struct LoopState {
+    det: LoopDetector
+    warned: bool
+    broke: Option<(String, String)>
+}
+
+impl LoopHooks for SubLoops {
+    fn observe(&mut self, name: &str, args: &str) -> Option<u32> {
+        let w = self.st.with_mut(fn(s) { s.det.observe(name, args) })
+        let warns = match w {
+            Some(c) => c >= u32::saturating_from(pkg::base::limits::LOOP_THRESHOLD)
+            None => false
+        }
+        self.st.with_mut(fn(s) { s.warned = warns })
+        None
+    }
+    fn is_blocked(&self, _name: &str, _args: &str) -> bool {
+        false
+    }
+    fn blocked_message(&self, name: &str, args: &str) -> String {
+        LoopDetector::blocked_message(name, args)
+    }
+    fn observe_result(&mut self, name: &str, args: &str, output: &str, ok: bool) -> bool {
+        self.st.with_mut(
+            fn(s) {
+                if s.det.observe_result(name, args, output, ok) && s.broke.is_none() {
+                    s.broke = Some((name.to_string(), output.to_string()))
+                }
+            },
+        )
+        false
+    }
+    fn block(&mut self, _name: &str, _args: &str) {}
+}
+
+fn no_spill(_name: &str, _text: &str, _ctx: &RunCtx) -> Option<String> {
+    None
+}
+
+/// Seams for a subagent: the session caches, its loop seam, no spill, its tool table.
+fn seams_for(spec: &SubagentSpec, loops: Arc<Mutex<LoopState>>) -> Seams {
+    let mut s = pkg::agent::turn_seams::for_turn(&spec.ctx)
+    s.lookup = spec.lookup
+    s.spill = no_spill
+    s.loops = Box::new(SubLoops { st: loops })
+    s
+}
+
+/// `registry::lookup` without the agent-crate tools a subagent never has.
+pub fn subagent_lookup(name: &str) -> Option<&'static pkg::tools::registry::ToolSpec> {
+    if NOT_FOR_SUBAGENTS.contains(&name) {
+        return None
+    }
+    pkg::tools::registry::lookup(name)
+}
+
+fn tools_for(ctx: &RunCtx) -> Arc<String> {
+    let s = &ctx.settings
+    // `Registry::from_shared`: the session's base set (`mcp_resource` included), no MCP extra tools.
+    let promoted = ctx.disclosure.promoted_in_order()
+    pkg::tools::registry::advertise_for(
+        s.plan_mode,
+        s.disabled_tools.as_slice(),
+        if s.defer_tools {
+            Some(promoted.as_slice())
+        } else {
+            None
+        },
+        pkg::tools::registry::Flavor::Session { mcp: false },
+    )
+}
+
+fn sub_event(ctx: &RunCtx, id: u64, ev: SubagentEvent) {
+    emit(ctx, Event::SubagentProgress { subagent_id: id, event: ev })
+}
+
+fn token(ctx: &RunCtx, id: u64, text: String) {
+    sub_event(ctx, id, SubagentEvent::Token(text))
+}
+
+fn push(session: &mut Session, hist: &mut Vec<Arc<Message>>, m: Message) {
+    let _ = session.append(m, None)
+    let n = session.tree.nodes.len()
+    hist.push(session.tree.nodes[n - 1].message.clone())
+}
+
+enum Round {
+    Done(Completion)
+    Failed(LlmError)
+    Cancelled
+}
+
+/// One round trip with mid-stream re-issues; abandoned attempts' usage goes to `abandoned`.
+fn run_round(
+    spec: &SubagentSpec,
+    out: &mut Outbound,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+    abandoned: &mut Vec<Usage>,
+) -> Round {
+    let ctx = &spec.ctx
+    let mut attempt = 0u32
+    loop {
+        let mut req = Outbound {
+            system: out.system.clone(),
+            messages: out.messages.clone(),
+            notes: Vec::new(),
+            tools: out.tools.clone(),
+            opts: out.opts.clone(),
+        }
+        for n in out.notes.iter() {
+            req.notes.push(pkg::llm::outbound::Note { at: n.at, message: n.message.clone() })
+        }
+        let start: &dyn Fn(&RunCtx, &mut Outbound, &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            LlmError,
+        > = &**spec.start
+        let rx = match start(ctx, &mut req, cancel) {
+            Ok(rx) => rx
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Round::Cancelled
+                }
+                return Round::Failed(e)
+            }
+        }
+        let mut asm = Assembler::new()
+        let got: Result<Completion, (LlmError, Option<Usage>)> = loop {
+            match pkg::agent::turn_io::wait(&rx, io, cancel, None) {
+                Woke::Item(StreamItem::Event(ev)) => {
+                    for e in asm.push(ev) {
+                        emit(ctx, e)
+                    }
+                }
+                Woke::Item(StreamItem::End(Ok(()))) => {
+                    let mut c = std::mem::replace(&mut asm, Assembler::new()).finish()
+                    for e in c.tail.drain(..) {
+                        emit(ctx, e)
+                    }
+                    break match c.failure.take() {
+                        Some(f) => Err((f, c.usage.clone()))
+                        None => Ok(c)
+                    }
+                }
+                Woke::Item(StreamItem::End(Err(e))) => {
+                    let LlmErrorKind::Cancelled = e.kind else {
+                        break Err((e, None))
+                    }
+                    return Round::Cancelled
+                }
+                Woke::Cancelled => return Round::Cancelled
+                Woke::TimedOut => {}
+                Woke::Closed => {
+                    if cancel.is_cancelled() {
+                        return Round::Cancelled
+                    }
+                    break Err(
+                        (
+                            LlmError {
+                                kind: LlmErrorKind::Interrupted,
+                                retryable: false,
+                                trail: Vec::new(),
+                                message: "stream ended without a terminator",
+                            },
+                            None,
+                        ),
+                    )
+                }
+            }
+        }
+        drop(rx)
+        match got {
+            Ok(c) => return Round::Done(c)
+            Err((e, u)) => {
+                if let Some(u) = u {
+                    abandoned.push(u)
+                }
+                if attempt < MAX_MID_STREAM_RETRIES {
+                    if let Some(cause) = reissue_cause(&e) {
+                        attempt += 1
+                        token(
+                            ctx,
+                            spec.id,
+                            format(
+                                "\n[{cause} — re-issuing the round trip (attempt {attempt}/{MAX_MID_STREAM_RETRIES})]\n",
+                            ),
+                        )
+                        // The client already replayed at once; a stall waits before the re-issue.
+                        if e.kind == LlmErrorKind::Stalled {
+                            let secs = STALL_REISSUE_DELAY_SECS * u64::from(attempt)
+                            let d = Duration::from_secs(secs)
+                            if cancel.sleep(d) {
+                                return Round::Cancelled
+                            }
+                        }
+                        continue
+                    }
+                }
+                return Round::Failed(e)
+            }
+        }
+    }
+}
+
+/// Delegated usage: blank session id, the parent's as `subagent_session_id`, this run's id.
+/// Returns the request's price in millicents, `None` when the route has no price table.
+fn persist_delegated(spec: &SubagentSpec, u: &Usage, round_index: u32) -> Option<u64> {
+    let ctx = &spec.ctx
+    let url = pkg::base::url::normalize(&ctx.settings.server_url)
+    let model = ctx.settings.model.clone()
+    let origin = pkg::llm::ledger::Origin {
+        session_id: String::new(),
+        turn_index: ctx.turn_index,
+        round_index,
+        project_cwd: spec.project_cwd.clone(),
+        subagent_session_id: spec.parent_session_id.clone(),
+        subagent_id: spec.id,
+        upstream: pkg::llm::stream::upstreams_for(
+            &ctx.llm,
+            &ctx.llm_cfg,
+            &model,
+        ).serving_upstream().unwrap_or_default(),
+    }
+    let cached = u.prompt_cache_hit_tokens.unwrap_or(0)
+    let kind = pkg::llm::pricing::kind_for(&ctx.settings.server_url, &ctx.llm_cfg.provider_kinds)
+    let cost = pkg::llm::pricing::request_cost_millicents(
+        kind,
+        &model,
+        u,
+        &origin.upstream,
+        &ctx.clock,
+    )
+    pkg::llm::ledger::enqueue(&url, &model, u, cached, cost, &origin)
+    // The counter too, not just the ledger: a worker's tokens are spend like any other, and
+    // delegated and parent rows go through the same sink.
+    pkg::agent::usage_sink::accumulate(&url, &model, u, cached, cost)
+    cost
+}
+
+fn shrink(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    tools: &Arc<String>,
+    cancel: &CancelToken,
+) -> Result<(), SubagentError> {
+    let units = pkg::agent::estimate::tools_units(tools.as_str())
+    match compact_run::shrink_to_fit(ctx, st, session, hist, units, cancel) {
+        Ok(_) => Ok(())
+        Err(m) => {
+            if cancel.is_cancelled() {
+                Err(SubagentError::Cancelled)
+            } else if compact_run::is_auth_stop(&m) {
+                Err(SubagentError::Auth)
+            } else {
+                Err(SubagentError::Other(m))
+            }
+        }
+    }
+}
+
+/// Transcript start/end around the loop.
+pub fn run_subagent(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo) -> Result<
+    (String, SubagentSummary),
+    SubagentError,
+> {
+    let t = Transcript::open(spec.parent_session_path.as_deref(), spec.id)
+    let mut o = tr::ev("start")
+    tr::put_u64(&mut o, "turn", u64::from(spec.ctx.turn_index))
+    tr::put_str(&mut o, "model", &spec.ctx.settings.model)
+    tr::put_str(&mut o, "prompt", &spec.task)
+    t.log(o, spec.ctx.clock.now_unix_ms())
+    let out = run_inner(spec, cancel, io, &t)
+    // Later steers are refused, not lost.
+    if let Some(i) = &spec.steer {
+        i.close()
+    }
+    let mut e = tr::ev("end")
+    match &out {
+        Ok((text, s)) => {
+            tr::put_bool(&mut e, "ok", true)
+            tr::put_u64(&mut e, "tool_calls", s.tool_call_count)
+            tr::put_str(&mut e, "output", text)
+        }
+        Err(SubagentError::Auth) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", "auth")
+        }
+        Err(SubagentError::Cancelled) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", "cancelled")
+        }
+        Err(SubagentError::Other(m)) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", m)
+        }
+    }
+    t.log(e, spec.ctx.clock.now_unix_ms())
+    out
+}
+
+fn log_ev(t: &Transcript, ctx: &RunCtx, name: &str) {
+    t.log(tr::ev(name), ctx.clock.now_unix_ms())
+}
+
+/// The token one step runs under when the parent can steer: a child of the inbox's interrupt,
+/// also cut by the run's own `cancel`. Drop the registration once the step ends.
+fn step_token(spec: &SubagentSpec, cancel: &CancelToken) -> (
+    Option<CancelToken>,
+    Option<std::sync::Registration>,
+) {
+    match &spec.steer {
+        Some(i) => {
+            let st = i.step()
+            let st2 = st.clone()
+            let link = cancel.on_cancel(move fn() { st2.cancel() })
+            (Some(st), Some(link))
+        }
+        None => (None, None)
+    }
+}
+
+/// Push any pending steer into history as one user message.
+fn deliver(
+    i: &pkg::agent::inbox::Inbox,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+    id: u64,
+    t: &Transcript,
+    interrupted: bool,
+) {
+    let msgs = i.take()
+    if !interrupted && msgs.is_empty() {
+        return
+    }
+    let text = pkg::agent::inbox::render(interrupted, msgs.as_slice())
+    let mut e = tr::ev("steer")
+    tr::put_str(&mut e, "text", &text)
+    t.log(e, ctx.clock.now_unix_ms())
+    token(ctx, id, format("\n{text}\n"))
+    push(session, hist, Message::user(&text))
+}
+
+fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Transcript) -> Result<
+    (String, SubagentSummary),
+    SubagentError,
+> {
+    let ctx = &spec.ctx
+    let id = spec.id
+    let mut session = Session::new(ctx.settings.clone(), None)
+    let mut hist: Vec<Arc<Message>> = Vec::new()
+    push(&mut session, &mut hist, Message::system(&spec.system_prompt))
+    push(&mut session, &mut hist, Message::user(&spec.task))
+    let mut summary = SubagentSummary::zero()
+    let loops = Arc::new(
+        Mutex::new(
+            LoopState { det: LoopDetector::new(LoopRole::Subagent), warned: false, broke: None },
+        ),
+    )
+    let mut st = TurnTools::with_seams(seams_for(spec, loops.clone()))
+    // The same wiring `run_attempt` does (`run.shiba`). Without it a nested run's file tools have
+    // no undo sink at all, so a subagent's edits are not undoable — and `delegate_edit` has nothing to
+    // read its net change from.
+    st.undo = Some(ctx.undo.sink.clone())
+    let mut carry = TurnCarry::new()
+    let mut cst = CompactState::new(&ctx.cwd)
+    let mut tools_off: Option<ToolsOff> = None
+    let mut snap = pkg::tools::disclosure::ToolSnapshot::new()
+    let mut loop_retry_used = false
+    let mut wrote_any = false
+    let mut break_cause: Option<(String, String)> = None
+    let mut salvaging = false
+    let mut dsml_retry_used = false
+    let started = ctx.clock.mono_ms()
+    let mut last_text = String::new()
+    let mut tool_log: Vec<String> = Vec::new()
+    let mut facts: Vec<ToolFact> = Vec::new()
+    let mut rounds: u64 = 0
+    let mut wrapup_sent = false
+    let mut nudges_sent = 0u64
+    let mut commit_nudge_sent = false
+    let can_write = !ctx.settings.plan_mode &&
+        WRITE_TOOLS.iter().any(
+            fn(w) { !ctx.settings.disabled_tools.iter().any(fn(d) { d.as_str() == *w }) },
+        )
+    let mut overflow_recovered = false
+    let mut last_usage_total: Option<u64> = None
+    // Parent interrupt: cancels the in-flight round trip or tool call.
+    let mut interrupted = false
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SubagentError::Cancelled)
+        }
+        let elapsed = ctx.clock.mono_ms().saturating_sub(started)
+        if let Some(b) = spec.budget {
+            let bms = u64::saturating_from(b.as_millis())
+            if elapsed >= bms {
+                return Ok(
+                    (
+                        format_partial_result_with(
+                            b.as_secs(),
+                            &last_text,
+                            tool_log.as_slice(),
+                            facts.as_slice(),
+                        ),
+                        summary,
+                    ),
+                )
+            }
+        }
+        // Parent steering lands at the round boundary, before the soft deadline.
+        if let Some(i) = &spec.steer {
+            let cut = i.drain()
+            deliver(i, &mut session, &mut hist, ctx, id, t, interrupted || cut)
+            interrupted = false
+        }
+        if let Some(b) = spec.budget {
+            let bms = u64::saturating_from(b.as_millis())
+            if !wrapup_sent && elapsed >= bms.saturating_mul(SUBAGENT_WRAPUP_PCT) / 100 {
+                wrapup_sent = true
+                let left = bms.saturating_sub(elapsed) / 1000
+                push(
+                    &mut session,
+                    &mut hist,
+                    Message::synthetic_user(
+                        SyntheticKind::BudgetWrapup,
+                        &format(
+                            "you have about {left}s of your time budget left. Stop investigating and write your final answer NOW, from what you already know. State what you verified and what you did not — an honest partial answer is the goal; there is no credit for being cut off mid-search.",
+                        ),
+                    ),
+                )
+                token(ctx, id, format("\n[budget] {left}s left; wrapping up\n"))
+            }
+        }
+        if let Some(b) = spec.budget {
+            let bms = u64::saturating_from(b.as_millis())
+            if !wrapup_sent && !commit_nudge_sent && can_write && commit_nudge_due(elapsed, bms) &&
+                !pkg::tools::gate::review_verdict::is_reviewer(&spec.task) {
+                commit_nudge_sent = true
+                push(
+                    &mut session,
+                    &mut hist,
+                    Message::synthetic_user(
+                        SyntheticKind::CommitNudge,
+                        &commit_nudge_text(bms.saturating_sub(elapsed) / 1000, wrote_any),
+                    ),
+                )
+            }
+        }
+        if no_write_nudge_due(summary.tool_call_count, wrote_any, nudges_sent, can_write) {
+            nudges_sent += 1
+            push(
+                &mut session,
+                &mut hist,
+                Message::synthetic_user(
+                    SyntheticKind::NoWriteNudge,
+                    &no_write_nudge_text(summary.tool_call_count),
+                ),
+            )
+        }
+        if let Some(f) = &spec.spend {
+            let g: &dyn Fn() -> BudgetStatus = &***f
+            match g() {
+                BudgetStatus::Exceeded(m) => return Ok(
+                    (format_spend_cap_result(&m, &last_text, tool_log.as_slice()), summary),
+                )
+                BudgetStatus::Warning(m) => token(ctx, id, format("\n[budget] {m}\n"))
+                BudgetStatus::Ok => {}
+            }
+        }
+        loops.with_mut(fn(s) { s.det.begin_round_trip(u32::saturating_from(rounds)) })
+        let tools = snap.get(tools_for(ctx))
+        // Stale-result prune: unconditional at the autocompact threshold, else when it pays for itself.
+        let at_threshold = pkg::llm::tokens::should_autocompact(
+            last_usage_total,
+            ctx.settings.context_length,
+            Some(ctx.settings.autocompact_threshold),
+        )
+        let policy = if at_threshold {
+            PrunePolicy::Unconditional
+        } else {
+            PrunePolicy::PaysForItself(
+                PruneBudget::horizon(
+                    MISS_TO_HIT_PRICE_RATIO,
+                    expected_remaining_round_trips(rounds),
+                    last_usage_total,
+                    ctx.settings.context_length,
+                    Some(ctx.settings.autocompact_threshold),
+                    DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS,
+                ),
+            )
+        }
+        cst.index.sync(hist.as_slice())
+        let pr = cst.index.prune(&mut hist, &policy)
+        compact_run::sync_tree(
+            &mut session,
+            hist.as_slice(),
+            pr.changed.as_slice(),
+            pr.replaced.as_slice(),
+        )
+        rounds += 1
+        if at_threshold {
+            shrink(ctx, &mut cst, &mut session, &mut hist, &tools, cancel)?
+            last_usage_total = None
+        }
+        if !overflow_recovered &&
+            compact_run::request_exceeds_window(
+                ctx,
+                hist.as_slice(),
+                pkg::agent::estimate::tools_units(tools.as_str()),
+            ) {
+            overflow_recovered = true
+            shrink(ctx, &mut cst, &mut session, &mut hist, &tools, cancel)?
+            last_usage_total = None
+        }
+        let round_off = tools_off.take()
+        let mut tools_on = true
+        match round_off {
+            Some(ToolsOff::LoopBreak) => {
+                if loop_break_allows_retry(loop_retry_used, wrote_any) {
+                    loop_retry_used = true
+                    loops.with_mut(fn(s) { s.det.reset() })
+                    log_ev(t, ctx, "loop_break_retry")
+                    let (tool, output) = break_cause.take().unwrap_or(
+                        (String::new(), String::new()),
+                    )
+                    push(&mut session, &mut hist, Message::system(&loop_retry_hint(&tool, &output)))
+                } else {
+                    loops.with_mut(fn(s) { s.det.reset() })
+                    log_ev(t, ctx, "loop_break")
+                    push(&mut session, &mut hist, Message::system(LOOP_BREAK_HINT))
+                    tools_on = false
+                }
+            }
+            Some(ToolsOff::ToolCap) => {
+                log_ev(t, ctx, "tool_cap_stop")
+                push(&mut session, &mut hist, Message::system(SUBAGENT_TOOL_CAP_STOP_HINT))
+                tools_on = false
+            }
+            None => {}
+        }
+        let send = match pkg::model::history::reconcile_tool_pairs(hist.as_slice()) {
+            Some(f) => f
+            None => hist.clone()
+        }
+        let mut out = prepare::build_outbound(
+            send.as_slice(),
+            "",
+            None,
+            &tools,
+            &ctx.settings,
+            false,
+            ToolForce::Unforced,
+        )
+        if !tools_on {
+            out.tools = None
+        }
+        let mut abandoned: Vec<Usage> = Vec::new()
+        // The round trip runs under a token the parent can cut; a real cancel still reaches it.
+        let (step, link) = step_token(spec, cancel)
+        let round_cancel = match &step {
+            Some(st) => st
+            None => cancel
+        }
+        let round = run_round(spec, &mut out, round_cancel, io, &mut abandoned)
+        drop(link)
+        for u in abandoned.iter() {
+            summary.add_usage(u)
+            summary.add_cost(persist_delegated(spec, u, u32::saturating_from(rounds - 1)))
+        }
+        let comp = match round {
+            Round::Done(c) => c
+            Round::Cancelled => {
+                if step.is_some() && !cancel.is_cancelled() {
+                    // The parent cut this step: drop the partial reply, steer next round.
+                    interrupted = true
+                    continue
+                }
+                return Err(SubagentError::Cancelled)
+            }
+            Round::Failed(e) => {
+                if !overflow_recovered && is_context_overflow(&e.message) {
+                    overflow_recovered = true
+                    token(ctx, id, "\n[context overflow — shrinking history and retrying]\n")
+                    shrink(ctx, &mut cst, &mut session, &mut hist, &tools, cancel)?
+                    last_usage_total = None
+                    continue
+                }
+                if e.needs_api_key() {
+                    return Err(SubagentError::Auth)
+                }
+                if let LlmErrorKind::Auth { status: _, key_sent: _ } = &e.kind {
+                    return Err(SubagentError::Auth)
+                }
+                return Err(SubagentError::Other(e.message.clone()))
+            }
+        }
+        if let Some(u) = &comp.usage {
+            last_usage_total = Some(u.total_tokens)
+            summary.add_usage(u)
+            if let Some(c) = u.cost_usd {
+                summary.reported_cost_usd += c
+                summary.reported_cost_requests += 1
+                if u.is_byok {
+                    summary.reported_cost_byok_requests += 1
+                }
+            }
+            summary.add_cost(persist_delegated(spec, u, u32::saturating_from(rounds - 1)))
+            let mut r = tr::ev("round")
+            tr::put_u64(&mut r, "round", rounds - 1)
+            tr::put_u64(&mut r, "prompt", u.prompt_tokens)
+            tr::put_u64(&mut r, "cached", u.prompt_cache_hit_tokens.unwrap_or(0))
+            tr::put_u64(&mut r, "completion", u.completion_tokens)
+            let _ = r.insert(
+                "reasoning".to_string(),
+                match u.reasoning_tokens {
+                    Some(n) => n.to_json()
+                    None => Value::Null
+                },
+            )
+            t.log(r, ctx.clock.now_unix_ms())
+            sub_event(
+                ctx,
+                id,
+                SubagentEvent::TokenCount {
+                    prompt: summary.prompt_tokens,
+                    completion: summary.completion_tokens,
+                    cached: summary.cached_prompt_tokens,
+                    cost_millicents: summary.cost_millicents,
+                },
+            )
+        }
+        if comp.finish == FinishReason::Length {
+            return Err(
+                SubagentError::Other("model stopped because it hit the output or context limit"),
+            )
+        }
+        let msg = comp.message
+        let calls: Vec<ToolCall> = msg.tool_calls.clone()
+        let content: Option<String> = msg.content_text().map(fn(s) { s.to_string() })
+        push(&mut session, &mut hist, msg)
+        let mut a = tr::ev("assistant")
+        let _ = a.insert(
+            "content".to_string(),
+            match &content {
+                Some(c) => Value::String(c.clone())
+                None => Value::Null
+            },
+        )
+        let tc: Vec<Value> = calls.iter().map(
+            fn(c) {
+                let mut x = Object::new()
+                tr::put_str(&mut x, "name", &c.name)
+                tr::put_str(&mut x, "arguments", &c.arguments)
+                Value::object(x)
+            },
+        ).collect()
+        let _ = a.insert("tool_calls".to_string(), Value::Array(tc))
+        t.log(a, ctx.clock.now_unix_ms())
+        if let Some(text) = &content {
+            if !text.trim().is_empty() {
+                last_text = text.clone()
+            }
+        }
+        if calls.is_empty() {
+            let raw = content.unwrap_or_default()
+            let raw = if raw.contains(DSML_MARK) {
+                if !dsml_retry_used && round_off != Some(ToolsOff::ToolCap) {
+                    dsml_retry_used = true
+                    log_ev(t, ctx, "dsml_retry")
+                    push(&mut session, &mut hist, Message::system(SUBAGENT_DSML_RETRY_HINT))
+                    continue
+                }
+                sanitize_summary(&raw)
+            } else {
+                raw
+            }
+            let (prose, findings) = split_findings(&raw)
+            let fin = match findings {
+                Some(arr) => {
+                    summary.findings_count = arr.len()
+                    format("{prose}{}", format_findings_section(arr.as_slice()))
+                }
+                None => prose
+            }
+            // A fact for the parent, not advice to this run.
+            let fin = match &ctx.signals {
+                Some(sig) => sig.with_unresolved_red(fin)
+                None => fin
+            }
+            // A steer that arrived during the final reply gets a round.
+            if let Some(i) = &spec.steer {
+                if !i.close_if_empty() {
+                    continue
+                }
+            }
+            return Ok((fin, summary))
+        }
+        summary.tool_call_count = summary.tool_call_count.saturating_add(
+            u64::saturating_from(calls.len()),
+        )
+        let mut hint_pending = false
+        for call in calls.iter() {
+            if cancel.is_cancelled() {
+                return Err(SubagentError::Cancelled)
+            }
+            // Rest of the batch after an interrupt: answered, not run.
+            if interrupted {
+                push(
+                    &mut session,
+                    &mut hist,
+                    Message::tool_result(&call.id, INTERRUPTED_TOOL_RESULT),
+                )
+                continue
+            }
+            let refused = salvaging && !SALVAGE_TOOLS.contains(&call.name.as_str())
+            let (ok, output) = if refused {
+                let w = loops.with_mut(fn(s) { s.det.observe(&call.name, &call.arguments) })
+                if let Some(c) = w {
+                    if c >= u32::saturating_from(pkg::base::limits::LOOP_THRESHOLD) {
+                        hint_pending = true
+                    }
+                }
+                emit(
+                    ctx,
+                    Event::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                )
+                let out = format(
+                    "error: the subagent's tool-call budget is spent — '{}' is refused. Only write_file and edit_file run now: write down the work in progress, then report what you established and the exact next step.",
+                    call.name,
+                )
+                emit(
+                    ctx,
+                    Event::ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: out.clone(),
+                        error_kind: Some("rejected"),
+                    },
+                )
+                let mut sl = SubLoops { st: loops.clone() }
+                let _ = sl.observe_result(&call.name, &call.arguments, &out, false)
+                (false, out)
+            } else {
+                let one = vec![call.clone()]
+                // A parent interrupt cuts this call.
+                let (step, link) = step_token(spec, cancel)
+                let call_cancel = match &step {
+                    Some(c) => c
+                    None => cancel
+                }
+                let r = dispatch_round(
+                    one.as_slice(),
+                    ctx,
+                    &mut st,
+                    &mut carry,
+                    &ctx.cwd,
+                    call_cancel,
+                    io,
+                )
+                drop(link)
+                let cut = step.is_some() && call_cancel.is_cancelled() && !cancel.is_cancelled()
+                summary.cross_turn_hits = summary.cross_turn_hits.saturating_add(
+                    u64::from(r.tally.cross_turn_hits),
+                )
+                summary.cross_turn_bytes_saved = summary.cross_turn_bytes_saved.saturating_add(
+                    r.tally.cross_turn_bytes,
+                )
+                if loops.with(fn(s) { s.warned }) {
+                    hint_pending = true
+                }
+                if cut {
+                    interrupted = true
+                    (false, format("error: {INTERRUPTED_TOOL_RESULT}"))
+                } else {
+                    match r.results.into_iter().next() {
+                        Some(d) => (d.ok, d.output)
+                        None => (false, "error: tool call never dispatched")
+                    }
+                }
+            }
+            if ok {
+                hint_pending = false
+            }
+            tool_log.push(tool_log_entry(&call.name, ok, &output))
+            facts.push(tool_fact(&call.name, ok, &call.arguments))
+            let mut tl = tr::ev("tool")
+            tr::put_str(&mut tl, "name", &call.name)
+            tr::put_bool(&mut tl, "ok", ok)
+            tr::put_u64(&mut tl, "bytes", u64::saturating_from(output.len()))
+            tr::put_str(&mut tl, "output", tr::head(&output))
+            t.log(tl, ctx.clock.now_unix_ms())
+            if let Some(c) = loops.with_mut(fn(s) { s.broke.take() }) {
+                if tools_off.is_none() {
+                    tools_off = Some(ToolsOff::LoopBreak)
+                }
+                if break_cause.is_none() {
+                    break_cause = Some(c)
+                }
+            }
+            if ok && WRITE_TOOLS.contains(&call.name.as_str()) {
+                wrote_any = true
+            }
+            push(
+                &mut session,
+                &mut hist,
+                Message::tool_result(&call.id, &truncate_for_storage(&output)),
+            )
+            if cancel.is_cancelled() {
+                return Err(SubagentError::Cancelled)
+            }
+        }
+        if hint_pending {
+            push(&mut session, &mut hist, Message::system(LOOP_HINT))
+        }
+        if salvaging {
+            if salvage_spent(summary.tool_call_count, spec.max_tool_calls) {
+                tools_off = Some(ToolsOff::ToolCap)
+            }
+        } else if cap_reached(summary.tool_call_count, spec.max_tool_calls) {
+            salvaging = true
+            log_ev(t, ctx, "tool_cap_salvage")
+            push(&mut session, &mut hist, Message::system(TOOL_CAP_SALVAGE_HINT))
+        }
+    }
+}

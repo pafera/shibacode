@@ -1,0 +1,294 @@
+//! Git: the working-tree change set `/diff`, `/commit`, `/pr` and both review surfaces read.
+use pkg::base::limits::UNDO_GIT_CONCURRENCY
+use pkg::git::hardened::git_hardened
+use pkg::git::query::is_repo
+
+/// What happened to one path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeKind {
+    Added
+    Modified
+    Deleted
+}
+
+impl ChangeKind {
+    /// The one-letter marker `/diff` prints.
+    pub fn marker(self) -> char {
+        match self {
+            ChangeKind::Added => 'A'
+            ChangeKind::Modified => 'M'
+            ChangeKind::Deleted => 'D'
+        }
+    }
+}
+
+/// One changed file with before/after content for side-by-side diff rendering.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FileChange {
+    pub path: String
+    pub kind: ChangeKind
+    pub before: String
+    pub after: String
+    /// Either side was not UTF-8: there is no text to diff.
+    pub binary: bool
+}
+
+impl FileChange {
+    /// Added/removed line counts; `(0, 0)` for a binary file, whose sides are not
+    /// text at all.
+    pub fn line_counts(&self) -> (usize, usize) {
+        if self.binary {
+            return (0, 0)
+        }
+        diff::counts_with(&self.before, &self.after, None)
+    }
+}
+
+/// All changes in the working tree relative to HEAD (staged, unstaged, and untracked).
+/// `None` outside a repository; `Err` only for a git failure inside one.
+pub fn working_tree_changes(cwd: &str) -> Result<Option<Vec<FileChange>>, String> {
+    // `-z` so a path with spaces, quotes or newlines is unambiguous.
+    let Some(raw) = run_git_nul(
+        cwd,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )? else {
+        return Ok(None)
+    }
+    // The toplevel is the same for every path, so it is resolved once rather than per file.
+    let top = toplevel(cwd)
+    // EF-9: one `git show` per changed path, awaited in sequence, is the shape that makes a review
+    // of a large autonomous diff stall. Concurrent, the cost is the slowest read rather than their
+    // sum; the sort below makes the result order independent of completion order.
+    let mut work: Vec<(String, ChangeKind)> = Vec::new()
+    for (status, path) in parse_porcelain_z(&raw) {
+        if let Some(kind) = classify(&status) {
+            work.push((path, kind))
+        }
+    }
+    let changes = build_all(cwd, &top, &work)?
+    let mut changes = changes
+    changes.sort_by(fn(a, b) { a.path.cmp(&b.path) })
+    Ok(Some(changes))
+}
+
+/// Map a porcelain status to a change kind; `None` means "not a change to show".
+///
+/// X (index) and Y (worktree) are collapsed intentionally: the review shows one before/after pair
+/// per path, so a path that is both staged and modified is one `M`.
+pub fn classify(status: &str) -> Option<ChangeKind> {
+    let b = status.as_bytes()
+    if b.len() < 2 {
+        return None
+    }
+    let x = b[0] as char
+    let y = b[1] as char
+    if x == '?' && y == '?' {
+        return Some(ChangeKind::Added)
+    }
+    if (x == '!' && y == '!') || (x == ' ' && y == ' ') {
+        return None
+    }
+    if x == 'D' || y == 'D' {
+        return Some(ChangeKind::Deleted)
+    }
+    if x == 'A' {
+        return Some(ChangeKind::Added)
+    }
+    Some(ChangeKind::Modified)
+}
+
+/// Parse `git status -z` into (status, path) pairs, skipping a rename/copy's source field.
+pub fn parse_porcelain_z(raw: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    let fields: Vec<&str> = raw.split('\u{0}').filter(fn(f) { !f.is_empty() }).collect()
+    let mut i = 0
+    while i < fields.len() {
+        let entry = fields[i]
+        i += 1
+        if entry.len() < 4 {
+            continue
+        }
+        let status = &entry[..2]
+        let path = entry[2..].trim_start_matches(' ')
+        if status.starts_with('R') || status.starts_with('C') {
+            // The source field follows; consume it so it is not read as its own entry.
+            i += 1
+        }
+        out.push((status.to_string(), path.to_string()))
+    }
+    out
+}
+
+/// `git <args>` in `cwd` keeping NUL bytes; `None` when the cwd is not a repository, `Err` for any
+/// other failure.
+fn run_git_nul(cwd: &str, args: &[&str]) -> Result<Option<String>, String> {
+    if !is_repo(cwd) {
+        return Ok(None)
+    }
+    let out = git_hardened(cwd, args)?
+    if out.status != 0 {
+        if out.stderr.contains("not a git repository") {
+            return Ok(None)
+        }
+        return Err(format("git {} failed: {}", args.join(" "), out.stderr.trim()))
+    }
+    Ok(Some(out.stdout))
+}
+
+/// `git rev-parse --show-toplevel`, falling back to `cwd`.
+fn toplevel(cwd: &str) -> String {
+    match git_hardened(cwd, &["rev-parse", "--show-toplevel"]) {
+        Ok(o) => {
+            if o.status == 0 {
+                let t = o.stdout.trim().to_string()
+                if t.is_empty() {
+                    cwd.to_string()
+                } else {
+                    t
+                }
+            } else {
+                cwd.to_string()
+            }
+        }
+        Err(_) => cwd.to_string()
+    }
+}
+
+/// Read HEAD and working-tree versions of every path, a few at a time.
+fn build_all(cwd: &str, top: &str, work: &Vec<(String, ChangeKind)>) -> Result<
+    Vec<FileChange>,
+    String,
+> {
+    let n = work.len()
+    let workers = n.min(UNDO_GIT_CONCURRENCY)
+    let mut slots: Vec<Option<Result<FileChange, String>>> = Vec::new()
+    for _ in 0..n {
+        slots.push(None)
+    }
+    if workers <= 1 {
+        for (i, w) in work.iter().enumerate() {
+            slots[i] = Some(build_change(cwd, top, &w.0, w.1))
+        }
+    } else {
+        std::thread::scope(
+            fn(s) {
+                let mut hs = Vec::new()
+                for w in 0..workers {
+                    hs.push(
+                        s.spawn(
+                            move fn() {
+                                let mut mine: Vec<(usize, Result<FileChange, String>)> = Vec::new()
+                                let mut i = w
+                                while i < work.len() {
+                                    mine.push((i, build_change(cwd, top, &work[i].0, work[i].1)))
+                                    i += workers
+                                }
+                                mine
+                            },
+                        ),
+                    )
+                }
+                for h in hs {
+                    if let Ok(mine) = h.join() {
+                        for (i, r) in mine {
+                            slots[i] = Some(r)
+                        }
+                    }
+                }
+            },
+        )
+    }
+    let mut out: Vec<FileChange> = Vec::new()
+    for s in slots {
+        match s {
+            Some(Ok(v)) => out.push(v)
+            Some(Err(e)) => return Err(e)
+            None => return Err("git show worker did not finish")
+        }
+    }
+    Ok(out)
+}
+
+/// One path's before/after.
+fn build_change(cwd: &str, top: &str, rel: &str, kind: ChangeKind) -> Result<FileChange, String> {
+    let before = if kind == ChangeKind::Added {
+        Some(String::new())
+    } else {
+        show_head(cwd, rel)?
+    }
+    let after = if kind == ChangeKind::Deleted {
+        Some(String::new())
+    } else {
+        read_worktree(top, rel)
+    }
+    let binary = before.is_none() || after.is_none()
+    Ok(
+        FileChange {
+            path: rel.to_string(),
+            kind,
+            before: before.unwrap_or_default(),
+            after: after.unwrap_or_default(),
+            binary,
+        },
+    )
+}
+
+/// The HEAD version of `rel`: `Some("")` when it did not exist at HEAD (newly added), `None` when
+/// it is not UTF-8.
+fn show_head(cwd: &str, rel: &str) -> Result<Option<String>, String> {
+    let spec = format("HEAD:{rel}")
+    // Blob show does not textconv by default, but guard anyway.
+    let out = git_hardened(cwd, &["show", "--no-ext-diff", "--no-textconv", spec.as_str()])?
+    if out.status != 0 {
+        return Ok(Some(String::new()))
+    }
+    // The hardened runner decodes lossily, so a non-UTF-8 blob reaches here as U+FFFD where the
+    // invalid bytes were. That is a faithful proxy for a strict UTF-8 decode: a blob
+    // is `None` (binary) exactly when it has bytes that are not UTF-8, and lossy decoding marks
+    // precisely those. A blob that literally contains U+FFFD reads as binary too — conservative,
+    // since the only consequences are "(binary)" in `/diff` and a refusal to revert one hunk.
+    if out.stdout.contains('\u{FFFD}') {
+        return Ok(None)
+    }
+    Ok(Some(out.stdout))
+}
+
+/// The working-tree version of `rel`: `Some("")` when the file is gone, `None` when it is not
+/// UTF-8.
+fn read_worktree(top: &str, rel: &str) -> Option<String> {
+    let path = format("{top}/{rel}")
+    match std::fs::read(path.as_str()) {
+        Ok(bytes) => match std::str::from_utf8(bytes.as_slice()) {
+            Ok(s) => Some(s.to_string())
+            Err(_) => None
+        }
+        Err(_) => Some(String::new())
+    }
+}
+
+/// One line per file for `/diff` and `/commit`'s confirmation.
+pub fn summarize(changes: &Vec<FileChange>) -> String {
+    if changes.is_empty() {
+        return "no changes against HEAD"
+    }
+    let mut out = String::new()
+    let mut total_add: usize = 0
+    let mut total_del: usize = 0
+    for c in changes {
+        let (add, del) = c.line_counts()
+        total_add = total_add.saturating_add(add)
+        total_del = total_del.saturating_add(del)
+        if c.binary {
+            out.push_str(&format("  {} {} (binary)\n", c.kind.marker(), c.path))
+        } else {
+            out.push_str(&format("  {} {} (+{add} -{del})\n", c.kind.marker(), c.path))
+        }
+    }
+    let plural = if changes.len() == 1 {
+        ""
+    } else {
+        "s"
+    }
+    out.push_str(&format("{} file{plural} changed, +{total_add} -{total_del}", changes.len()))
+    out
+}

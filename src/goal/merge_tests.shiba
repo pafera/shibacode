@@ -1,0 +1,771 @@
+//! Tests: goal merge mechanics and the remote acceptance marker.
+//!
+//! Host-conditional: `git`. Every test builds its own temp repo, so nothing touches a real checkout.
+//! No test sets an environment variable: the settings readers take an explicit
+//! `Store`/global path through their `_in` seams.
+use std::json::Value
+
+use pkg::config::persist::Model
+use pkg::config::project::Store
+use pkg::git::git_test_util_tests::{git_ok, have_git, init_test_repo}
+use pkg::goal::merge::{auto_merge_enabled_in, branch_ref, bounded_list, cleanup_goal, head_branch, is_merged_into_head, is_reclaimable, merge_into_head, merge_into_head_keeping_conflicts, open_pr_enabled_in, preflight, stranded_note, stranded_task_branches, MergeOutcome, MergeRefusal}
+use pkg::goal::remote::gate::{load, marker_dir, merge_verdict_in, record, AcceptanceMarker}
+
+fn skip_no_git() -> bool {
+    if have_git() {
+        return false
+    }
+    eprintln("skip: needs git on PATH")
+    true
+}
+
+fn canon(t: &std::fs::TempDir) -> String {
+    std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+}
+
+/// A minimal repo with one commit on the current branch.
+fn repo() -> (std::fs::TempDir, String) {
+    let (t, p) = init_test_repo()
+    std::fs::write(format("{p}/a.txt"), "one\n").unwrap()
+    git_ok(&p, &["add", "-A"])
+    git_ok(&p, &["commit", "-qm", "init"])
+    (t, p)
+}
+
+fn current_branch(p: &str) -> String {
+    let o = pkg::git::hardened::git_hardened(p, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
+    o.stdout.trim().to_string()
+}
+
+/// Commit `contents` to `file` on a new branch off HEAD, then return to the original branch
+/// . Mirrors what a goal run leaves behind: commits reachable from the main
+/// tree, on a branch that is not an ancestor of HEAD.
+fn branch_with(p: &str, branch: &str, file: &str, contents: &str) {
+    let start = current_branch(p)
+    git_ok(p, &["checkout", "-q", "-b", branch])
+    std::fs::write(format("{p}/{file}"), contents).unwrap()
+    git_ok(p, &["add", "-A"])
+    git_ok(p, &["commit", "-qm", "work"])
+    git_ok(p, &["checkout", "-q", start.as_str()])
+}
+
+fn exists(p: &str) -> bool {
+    std::fs::exists(p)
+}
+
+fn git_out(p: &str, args: &[&str]) -> String {
+    match pkg::git::hardened::git_hardened(p, args) {
+        Ok(o) => o.stdout.trim().to_string()
+        Err(e) => panic(&format("git {args:?} could not run: {e}"))
+    }
+}
+
+fn branch_exists(p: &str, branch: &str) -> bool {
+    match pkg::git::hardened::git_hardened(p, &["rev-parse", "--verify", branch]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+// ---- the merge ---------------------------------------------------------------------------------
+#[test]
+fn merge_into_head_lands_the_branch_and_reports_a_stat() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x-1", "b.txt", "two\n")
+    let report = merge_into_head(&p, "goal-x-1").unwrap()
+    assert(exists(&format("{p}/b.txt")), "merged file must be in the tree")
+    assert(
+        report.stat.contains("b.txt"),
+        &format("diffstat should name the file, got {:?}", report.stat),
+    )
+    assert(
+        is_merged_into_head(&p, "goal-x-1").unwrap(),
+        "branch must be an ancestor of HEAD after merging",
+    )
+}
+
+/// Git resolves a bare refname through `refs/tags/` before
+/// `refs/heads/`, so a tag named like the goal branch would let the merge land the tag's commit
+/// instead of the branch's. Every revision site must use `refs/heads/<branch>`.
+#[test]
+fn merge_lands_the_branch_not_a_same_named_tag() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    let start = current_branch(&p)
+    branch_with(&p, "goal-x", "branch.txt", "from-branch\n")
+    // A tag with the SAME name points at a different commit HEAD does not have. Build it on a
+    // throwaway branch, tag it, then drop the branch so the commit is reachable only from the tag.
+    git_ok(&p, &["checkout", "-q", "-b", "tag-src"])
+    std::fs::write(format("{p}/tag.txt"), "from-tag\n").unwrap()
+    git_ok(&p, &["add", "-A"])
+    git_ok(&p, &["commit", "-qm", "tag side"])
+    git_ok(&p, &["tag", "goal-x"])
+    git_ok(&p, &["checkout", "-q", start.as_str()])
+    git_ok(&p, &["branch", "-q", "-D", "tag-src"])
+    merge_into_head(&p, "goal-x").unwrap()
+    assert(
+        exists(&format("{p}/branch.txt")),
+        "the goal BRANCH's commit must land, not the same-named tag's",
+    )
+    assert(!exists(&format("{p}/tag.txt")), "the tag's commit landed instead of the branch's")
+}
+
+#[test]
+fn merge_into_head_refuses_a_dirty_tree_without_touching_it() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x-1", "b.txt", "two\n")
+    // Uncommitted change to a TRACKED file — the case that makes a conflicted merge unrecoverable,
+    // so it must block before anything runs.
+    std::fs::write(format("{p}/a.txt"), "dirty\n").unwrap()
+    match merge_into_head(&p, "goal-x-1") {
+        Err(MergeRefusal::Blocked(blockers)) => {
+            assert_eq(blockers.len(), 1, &format("one blocker expected, got {blockers:?}"))
+            assert(
+                blockers[0].contains("a.txt"),
+                &format("blocker must name the path: {}", blockers[0]),
+            )
+        }
+        other => panic(&format("expected Blocked, got {other:?}"))
+    }
+    assert(!exists(&format("{p}/b.txt")), "a blocked merge must not touch the tree")
+    assert_eq(std::fs::read_to_string(format("{p}/a.txt").as_str()).unwrap(), "dirty\n")
+}
+
+/// Regression guard for the gate that a real session could not satisfy by its
+/// own prescribed remedy (`git stash` does not remove untracked files), and escalated to
+/// `git clean -fd` to escape. Untracked files cannot conflict, so they must not be blockers.
+#[test]
+fn untracked_files_do_not_block_a_merge() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x-1", "b.txt", "two\n")
+    std::fs::write(format("{p}/scratch.txt"), "mine\n").unwrap()
+    merge_into_head(&p, "goal-x-1").unwrap()
+    assert_eq(
+        std::fs::read_to_string(format("{p}/scratch.txt").as_str()).unwrap(),
+        "mine\n",
+        "the untracked file must survive the merge untouched",
+    )
+}
+
+/// An aborted merge leaves NO conflict markers and the exact pre-merge
+/// content. Every caller — the tool and the goal loop's auto-merge — relies on this to fail safely.
+#[test]
+fn a_conflicting_merge_aborts_and_restores_the_tree() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    // Both sides edit a.txt differently -> guaranteed conflict.
+    branch_with(&p, "goal-x-1", "a.txt", "branch side\n")
+    std::fs::write(format("{p}/a.txt"), "head side\n").unwrap()
+    git_ok(&p, &["commit", "-qam", "head edit"])
+    match merge_into_head(&p, "goal-x-1") {
+        Err(MergeRefusal::Conflict { files, .. }) => {
+            assert(files.contains("a.txt"), &format("conflict must name the file, got {files:?}"))
+        }
+        other => panic(&format("expected Conflict, got {other:?}"))
+    }
+    assert_eq(
+        std::fs::read_to_string(format("{p}/a.txt").as_str()).unwrap(),
+        "head side\n",
+        "an aborted merge must restore the exact pre-merge content",
+    )
+    let status = git_out(&p, &["status", "--porcelain"])
+    assert(status.is_empty(), "tree must be clean after the abort")
+}
+
+/// The counterpart — the resolvable path must leave the conflict in place,
+/// with markers, so there is something for the model to fix. An aborted merge with no prescribed
+/// remedy is what two sessions escaped destructively.
+#[test]
+fn a_resolvable_merge_keeps_the_conflict_in_the_tree() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x", "a.txt", "branch side\n")
+    std::fs::write(format("{p}/a.txt"), "head side\n").unwrap()
+    git_ok(&p, &["commit", "-qam", "head edit"])
+    let outcome = match merge_into_head_keeping_conflicts(&p, "goal-x") {
+        Ok(o) => o
+        Err(e) => panic(&format("a conflict is an Ok outcome here, not a refusal, got {e:?}"))
+    }
+    let files = match outcome {
+        MergeOutcome::Conflicted { files } => files
+        MergeOutcome::Clean(_) => panic("expected a conflicted outcome")
+    }
+    assert(files.contains("a.txt"), &format("conflict must name the file: {files}"))
+    let body = std::fs::read_to_string(format("{p}/a.txt").as_str()).unwrap()
+    assert(body.contains("<<<<<<<"), &format("markers must be left for the caller: {body}"))
+}
+
+/// A merge with nothing to reconcile behaves exactly like mode "merge".
+#[test]
+fn a_resolvable_merge_with_no_conflict_reports_clean() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x", "b.txt", "two\n")
+    let outcome = merge_into_head_keeping_conflicts(&p, "goal-x").unwrap()
+    let clean = match outcome {
+        MergeOutcome::Clean(_) => true
+        MergeOutcome::Conflicted { .. } => false
+    }
+    assert(clean, "expected a clean outcome")
+}
+
+/// Preconditions are not weakened by the new mode — a dirty tree is still
+/// refused before any merge runs.
+#[test]
+fn a_resolvable_merge_still_refuses_a_dirty_tree() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x", "b.txt", "two\n")
+    std::fs::write(format("{p}/a.txt"), "dirty\n").unwrap()
+    let blocked = match merge_into_head_keeping_conflicts(&p, "goal-x") {
+        Err(MergeRefusal::Blocked(_)) => true
+        _ => false
+    }
+    assert(blocked, "a dirty tree must still be refused")
+}
+
+/// A merge that fails for a NON-conflict reason — a branch that does not exist
+/// — must be a git error, not an "IN PROGRESS with conflicts" outcome with an empty file list.
+#[test]
+fn a_resolvable_merge_of_a_missing_branch_is_a_git_error() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    let is_git_err = match merge_into_head_keeping_conflicts(&p, "goal-nonexistent") {
+        Err(MergeRefusal::Git(_)) => true
+        _ => false
+    }
+    assert(is_git_err, "a missing branch must be a Git refusal, not a Conflicted outcome")
+}
+
+/// Every completed goal used to leak one branch per implementation layer.
+#[test]
+fn cleanup_sweeps_the_runs_task_branches() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    // A goal branch merged into HEAD, plus `goal-x-task-0` and `goal-x-task-1` pointing at commits
+    // already in the goal branch, plus an unrelated `goal-y-task-0` that must SURVIVE (the sweep is
+    // per-run).
+    branch_with(&p, "goal-x", "b.txt", "two\n")
+    merge_into_head(&p, "goal-x").unwrap()
+    git_ok(&p, &["branch", "goal-x-task-0", "goal-x"])
+    git_ok(&p, &["branch", "goal-x-task-1", "goal-x"])
+    git_ok(&p, &["branch", "goal-y-task-0", "HEAD"])
+    let report = cleanup_goal(&p, "goal-x", None).unwrap()
+    assert(report.contains("task branch"), &format("report must say so: {report}"))
+    let left = git_out(&p, &["branch", "--list", "goal-*"])
+    assert(!left.contains("goal-x-task-0"), &format("leaked: {left}"))
+    assert(!left.contains("goal-x-task-1"), &format("leaked: {left}"))
+    assert(left.contains("goal-y-task-0"), &format("swept another run's branch: {left}"))
+}
+
+/// The built-in default is on, and an explicit per-project false disables it.
+#[test]
+fn auto_merge_defaults_to_enabled_and_honors_an_opt_out() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    let (dt, data) = (std::fs::TempDir::new().unwrap(), canon_self())
+    let store = Store::new(&data)
+    let global = format("{data}/config.toml")
+    assert(auto_merge_enabled_in(&store, &global, &p), "the built-in default is on")
+    // Per-project settings win over the built-in default.
+    let mut m = Model::empty(false)
+    m.set("goal_auto_merge", Value::boolean(false)).unwrap()
+    store.save(&p, &m).unwrap()
+    assert(
+        !auto_merge_enabled_in(&store, &global, &p),
+        "an explicit per-project false must disable it",
+    )
+    let _ = dt
+}
+
+/// The built-in default is off, and an explicit per-project true enables it.
+#[test]
+fn open_pr_defaults_to_disabled_and_honors_an_opt_in() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    let (dt, data) = (std::fs::TempDir::new().unwrap(), canon_self())
+    let store = Store::new(&data)
+    let global = format("{data}/config.toml")
+    assert(!open_pr_enabled_in(&store, &global, &p), "the built-in default is off")
+    let mut m = Model::empty(false)
+    m.set("goal_open_pr", Value::boolean(true)).unwrap()
+    store.save(&p, &m).unwrap()
+    assert(open_pr_enabled_in(&store, &global, &p), "an explicit per-project true must enable it")
+    let _ = dt
+}
+
+fn canon_self() -> String {
+    let t = std::fs::TempDir::new().unwrap()
+    let p = std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+    // Leak the guard: the caller only needs a stable path, and every test that uses it creates its
+    // own Store, so a stale directory is harmless.
+    std::mem::forget(t)
+    p
+}
+
+/// Never merge into a checkout paused mid-rebase.
+#[test]
+fn merge_into_head_refuses_a_checkout_mid_rebase() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    std::fs::write(format("{p}/c.txt"), "c\n").unwrap()
+    git_ok(&p, &["add", "-A"])
+    git_ok(&p, &["commit", "-qm", "second"])
+    branch_with(&p, "goal-x-1", "b.txt", "two\n")
+    // Pause a rebase at an `edit` stop: tree clean, HEAD detached.
+    let mut cmd = std::process::Command::new("git")
+    cmd.args(&["rebase", "-i", "HEAD~1"]).env(
+        "GIT_SEQUENCE_EDITOR",
+        "sed -i.bak s/^pick/edit/",
+    ).current_dir(p.as_str())
+    let ok = cmd.output().is_ok()
+    assert(
+        std::path::Path::new(format("{p}/.git/rebase-merge").as_str()).is_dir(),
+        &format("precondition: the rebase must be paused (spawned={ok})"),
+    )
+    let r = merge_into_head(&p, "goal-x-1")
+    assert(r.is_err(), "auto-merge landed a goal branch inside an in-progress rebase")
+}
+
+/// Cleanup must not `-D` a task branch holding the only copy of work.
+#[test]
+fn cleanup_refuses_a_task_branch_holding_unmerged_work() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    git_ok(&p, &["branch", "goal-x", "HEAD"])
+    branch_with(&p, "goal-x-task-0", "work.txt", "precious\n")
+    assert(is_reclaimable(&p, "goal-x").unwrap(), "the goal branch is at HEAD")
+    let err = match cleanup_goal(&p, "goal-x", None) {
+        Err(e) => e
+        Ok(r) => panic(&format("cleanup must refuse, got {r}"))
+    }
+    assert(err.contains("goal-x-task-0"), err.as_str())
+    assert(branch_exists(&p, "goal-x-task-0"), &format("task branch deleted: {err}"))
+    assert(branch_exists(&p, "goal-x"), "the goal branch must survive")
+}
+
+/// ...and a task branch already consolidated into the goal branch is swept.
+#[test]
+fn cleanup_sweeps_task_branches_contained_in_the_goal_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-y-task-0", "work.txt", "w\n")
+    git_ok(&p, &["branch", "goal-y", "goal-y-task-0"])
+    merge_into_head(&p, "goal-y").unwrap()
+    cleanup_goal(&p, "goal-y", None).unwrap()
+    assert(!branch_exists(&p, "goal-y-task-0"), "the consolidated task branch must be swept")
+}
+
+/// Merging a goal branch that lacks a task's work is refused, not a
+/// silent "already up to date" success.
+#[test]
+fn merge_refuses_a_goal_whose_task_work_never_reached_it() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    git_ok(&p, &["branch", "goal-x", "HEAD"])
+    branch_with(&p, "goal-x-task-0", "work.txt", "precious\n")
+    match merge_into_head(&p, "goal-x") {
+        Err(MergeRefusal::Blocked(b)) => {
+            let joined = join(&b, " ")
+            assert(joined.contains("goal-x-task-0"), &format("{b:?}"))
+        }
+        other => panic(&format("expected a stranded-task blocker, got {other:?}"))
+    }
+}
+
+fn join(v: &Vec<String>, sep: &str) -> String {
+    let mut out = String::new()
+    for s in v {
+        if !out.is_empty() {
+            out.push_str(sep)
+        }
+        out.push_str(s)
+    }
+    out
+}
+
+/// `git merge` onto a detached HEAD succeeds, but the merge
+/// lands on no branch — and the cleanup then `-D`s the goal branch, so the commits survive only in
+/// HEAD's reflog.
+#[test]
+fn merge_onto_a_detached_head_is_refused() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x", "b.txt", "two\n")
+    assert(head_branch(&p).is_some(), "precondition: on a branch")
+    git_ok(&p, &["checkout", "-q", "--detach", "HEAD"])
+    assert(head_branch(&p).is_none(), "precondition: detached")
+    match merge_into_head(&p, "goal-x") {
+        Err(MergeRefusal::Blocked(b)) => {
+            assert(
+                join(&b, " ").contains("detached HEAD"),
+                &format("blocker must name the detached HEAD: {b:?}"),
+            )
+        }
+        other => panic(&format("expected a detached-HEAD blocker, got {other:?}"))
+    }
+    // The load-bearing part: the branch still exists, so no work is stranded.
+    assert(branch_exists(&p, "refs/heads/goal-x"), "the goal branch must survive the refusal")
+    assert(!exists(&format("{p}/b.txt")), "a refused merge must not touch the tree")
+}
+
+/// The same refusal for mode "resolve".
+#[test]
+fn resolvable_merge_onto_a_detached_head_is_refused() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-x", "b.txt", "two\n")
+    git_ok(&p, &["checkout", "-q", "--detach", "HEAD"])
+    let refused = match merge_into_head_keeping_conflicts(&p, "goal-x") {
+        Err(MergeRefusal::Blocked(b)) => join(&b, " ").contains("detached HEAD")
+        _ => false
+    }
+    assert(refused, "a detached HEAD must be refused, not merged")
+    assert(!exists(&format("{p}/b.txt")), "a refused merge must not touch the tree")
+}
+
+/// From a session cwd below the repo root, the ignored-collision
+/// guard joins toplevel-relative paths onto the subdir and misses the clobber.
+#[test]
+fn ignored_collision_is_caught_from_a_subdirectory() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    std::fs::write(format("{p}/.gitignore"), "secret.env\n").unwrap()
+    std::fs::create_dir(format("{p}/sub").as_str()).unwrap()
+    std::fs::write(format("{p}/sub/k.txt"), "k\n").unwrap()
+    git_ok(&p, &["add", "-A"])
+    git_ok(&p, &["commit", "-qm", "ignore"])
+    git_ok(&p, &["checkout", "-q", "-b", "goal-ign"])
+    std::fs::write(format("{p}/secret.env"), "branch blob\n").unwrap()
+    git_ok(&p, &["add", "-f", "secret.env"])
+    git_ok(&p, &["commit", "-qm", "adds secret"])
+    git_ok(&p, &["checkout", "-q", "-"])
+    std::fs::write(format("{p}/secret.env"), "USER KEY\n").unwrap()
+    let from_root = preflight(&p, "goal-ign")
+    assert(from_root.iter().any(fn(b) { b.contains("git-ignored") }), &format("{from_root:?}"))
+    let sub = format("{p}/sub")
+    let r = merge_into_head(&sub, "goal-ign")
+    assert_eq(
+        std::fs::read_to_string(format("{p}/secret.env").as_str()).unwrap(),
+        "USER KEY\n",
+        &format("ignored file clobbered via subdir cwd; merge result: {r:?}"),
+    )
+}
+
+/// An already-up-to-date merge reports `HEAD@{1}..HEAD`, i.e. the
+/// previous HEAD move's diff, as "what landed".
+#[test]
+fn up_to_date_merge_reports_no_stat() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    git_ok(&p, &["branch", "goal-old", "HEAD"])
+    std::fs::write(format("{p}/later.txt"), "x\n").unwrap()
+    git_ok(&p, &["add", "-A"])
+    git_ok(&p, &["commit", "-qm", "later"])
+    let report = merge_into_head(&p, "goal-old").unwrap()
+    assert(
+        !report.stat.contains("later.txt"),
+        &format("stat names a file the merge did not bring: {:?}", report.stat),
+    )
+}
+
+/// `cleanup_goal` checks the worktree for uncommitted changes and
+/// the task branches for stranded commits, but not the worktree's own HEAD. A run whose worktree
+/// went detached and committed there holds commits on no branch; `worktree remove --force` deletes
+/// the worktree's reflog with it, so they become unreachable.
+#[test]
+fn cleanup_refuses_a_detached_worktree_head_holding_commits() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    let wt = pkg::base::paths::worktree_path_for(&p, "goal-d").to_string_lossy()
+    if let Some(parent) = std::path::Path::new(wt.as_str()).parent() {
+        let _ = std::fs::create_dir_all(parent)
+    }
+    git_ok(&p, &["worktree", "add", "-q", "-b", "goal-d", wt.as_str(), "HEAD"])
+    git_ok(&wt, &["checkout", "-q", "--detach"])
+    std::fs::write(format("{wt}/precious.txt"), "only copy\n").unwrap()
+    git_ok(&wt, &["add", "-A"])
+    git_ok(&wt, &["commit", "-qm", "detached work"])
+    let sha = git_out(&wt, &["rev-parse", "HEAD"])
+    // The goal branch itself is trivially integrated (no commits of its own).
+    assert(is_reclaimable(&p, "goal-d").unwrap(), "goal-d is reclaimable")
+    let r = cleanup_goal(&p, "goal-d", None)
+    assert(r.is_err(), &format("cleanup must refuse, got {r:?}"))
+    assert(r.clone().unwrap_err().contains("detached HEAD"), format("{r:?}").as_str())
+    let reachable = git_out(&p, &["branch", "--contains", sha.as_str(), "--all"])
+    let held = !reachable.is_empty() || exists(&wt)
+    assert(held, &format("cleanup destroyed the only ref to {sha}: {r:?}"))
+}
+
+// ---- new: the small pure helpers and the texts they own ----------------------------------------
+/// A bare name becomes `refs/heads/…`; an already-qualified ref is kept.
+#[test]
+fn branch_ref_qualifies_only_a_bare_name() {
+    assert_eq(branch_ref("goal-x-1"), "refs/heads/goal-x-1")
+    assert_eq(branch_ref("refs/heads/goal-x-1"), "refs/heads/goal-x-1")
+    assert_eq(branch_ref("refs/tags/v1"), "refs/tags/v1", "a qualified non-branch ref is kept")
+}
+
+/// At most `max` entries, one per line under `indent`, then `+N more`.
+#[test]
+fn bounded_list_shows_the_cap_then_summarizes() {
+    let few: Vec<String> = vec!["a", "b"]
+    assert_eq(bounded_list(&few, 10, "  "), "  - a\n  - b")
+    let many: Vec<String> = (0..13).map(fn(i: u64) -> String { format("p{i}") }).collect()
+    let out = bounded_list(&many, 10, "      ")
+    assert_eq(out.split("\n").count(), 11, &format("ten entries and the summary line: {out}"))
+    assert(out.ends_with("      +3 more"), out.as_str())
+    assert(!out.contains("p10"), "an entry past the cap leaked into the list")
+}
+
+/// The stranded-task note names each branch in backticks and explains both
+/// remedies; `None` when nothing is stranded.
+#[test]
+fn stranded_note_names_every_branch_and_both_remedies() {
+    assert_eq(stranded_note("goal-x", &Vec::new()), None)
+    let stranded: Vec<String> = vec!["goal-x-task-0", "goal-x-task-1"]
+    let note = stranded_note("goal-x", &stranded).unwrap()
+    assert(note.contains("`goal-x-task-0`, `goal-x-task-1`"), note.as_str())
+    assert(note.contains("hold commits in neither HEAD nor `goal-x`"), note.as_str())
+    assert(note.contains("merge them into `goal-x` first"), note.as_str())
+    assert(note.contains("git branch -D"), note.as_str())
+}
+
+/// A worktree that is not on disk is `worktree … was already absent`, not an
+/// error — cleanup proceeds to the branch delete.
+#[test]
+fn cleanup_of_an_absent_worktree_still_deletes_the_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    branch_with(&p, "goal-abs", "b.txt", "two\n")
+    merge_into_head(&p, "goal-abs").unwrap()
+    let report = cleanup_goal(&p, "goal-abs", None).unwrap()
+    assert(report.contains("was already absent"), report.as_str())
+    assert(report.contains("deleted branch `goal-abs`"), report.as_str())
+    assert(!branch_exists(&p, "goal-abs"), "the branch must be gone")
+}
+
+/// "merged" speaks for the branch's commits, not for edits never
+/// committed, so a dirty worktree refuses cleanup.
+#[test]
+fn cleanup_refuses_a_dirty_worktree() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    // A worktree is only dirty if it exists, and `cleanup_goal` finds it by `worktree_path_for`, so
+    // create the linked worktree at exactly that path.
+    branch_with(&p, "goal-dirty", "b.txt", "two\n")
+    merge_into_head(&p, "goal-dirty").unwrap()
+    let wt = pkg::base::paths::worktree_path_for(&p, "goal-dirty").to_string_lossy()
+    if let Some(parent) = std::path::Path::new(wt.as_str()).parent() {
+        let _ = std::fs::create_dir_all(parent)
+    }
+    git_ok(&p, &["worktree", "add", wt.as_str(), "goal-dirty"])
+    std::fs::write(format("{wt}/untracked.txt"), "u\n").unwrap()
+    let err = match cleanup_goal(&p, "goal-dirty", None) {
+        Err(e) => e
+        Ok(r) => panic(&format("a dirty worktree must refuse cleanup, got {r}"))
+    }
+    assert(err.contains("uncommitted or untracked changes"), err.as_str())
+    assert(err.contains("then run cleanup again"), err.as_str())
+    assert(branch_exists(&p, "goal-dirty"), "the branch must survive the refusal")
+    let _ = pkg::git::worktree::worktree_remove(&wt)
+}
+
+/// A probe that cannot answer names the operation and the repo rather than
+/// reading as "nothing in progress".
+#[test]
+fn operation_in_progress_is_none_in_a_clean_checkout() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    assert_eq(pkg::goal::merge::operation_in_progress(&p).unwrap(), None)
+}
+
+// ---- the remote acceptance marker ---------------------------------------------------------------
+fn marker() -> AcceptanceMarker {
+    AcceptanceMarker {
+        tip: "0123456789abcdef0123456789abcdef01234567",
+        passed: true,
+        detail: "ok",
+    }
+}
+
+/// The marker round-trips through its own file, in a fixed field order.
+#[test]
+fn the_marker_round_trips() {
+    let t = std::fs::TempDir::new().unwrap()
+    let dir = canon(&t)
+    let m = marker()
+    record(&dir, "goal-remote-1", &m).unwrap()
+    let back = load(&dir, "goal-remote-1").unwrap()
+    assert_eq(back, m)
+    // Field order as declared: `tip`, `passed`, `detail`.
+    let text = std::fs::read_to_string(
+        format("{dir}/goal-remote-1.acceptance.json").as_str(),
+    ).unwrap()
+    let it = text.find("\"tip\"").unwrap()
+    let ip = text.find("\"passed\"").unwrap()
+    let id = text.find("\"detail\"").unwrap()
+    assert(it < ip && ip < id, &format("field order moved: {text}"))
+}
+
+/// `detail` is a captured command-output tail, so it is redacted BEFORE it is
+/// serialised — a planted credential must not reach the file.
+#[test]
+fn record_redacts_a_secret_in_detail() {
+    let t = std::fs::TempDir::new().unwrap()
+    let dir = canon(&t)
+    let m = AcceptanceMarker {
+        tip: "abc",
+        passed: false,
+        detail: "failed with sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+    }
+    record(&dir, "goal-canary", &m).unwrap()
+    let on_disk = std::fs::read_to_string(
+        format("{dir}/goal-canary.acceptance.json").as_str(),
+    ).unwrap()
+    assert(
+        !on_disk.contains("sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"),
+        "the secret reached the marker file",
+    )
+    assert(on_disk.contains("failed with"), "the rest of the detail was lost")
+}
+
+/// The three verdict arms plus the absent-marker case.
+#[test]
+fn the_three_verdict_arms() {
+    let t = std::fs::TempDir::new().unwrap()
+    let dir = canon(&t)
+    // Absent marker: no verdict at all.
+    assert_eq(merge_verdict_in(&dir, "goal-none", Some("abc")).unwrap(), None)
+    // Failed on exactly this tip: a refusal naming the commit and the detail.
+    let failed = AcceptanceMarker {
+        tip: "abc123",
+        passed: false,
+        detail: "cargo test exited 101",
+    }
+    record(&dir, "goal-fail", &failed).unwrap()
+    match merge_verdict_in(&dir, "goal-fail", Some("abc123")) {
+        Err(r) => {
+            assert(r.contains("FAILED its local acceptance gate on this exact commit"), r.as_str())
+            assert(r.contains("cargo test exited 101"), r.as_str())
+            assert(r.contains("a new commit re-opens it"), r.as_str())
+        }
+        Ok(v) => panic(&format("expected a refusal, got {v:?}"))
+    }
+    // Passed on exactly this tip: a note naming the short sha.
+    let passed = marker()
+    record(&dir, "goal-pass", &passed).unwrap()
+    let note = merge_verdict_in(
+        &dir,
+        "goal-pass",
+        Some("0123456789abcdef0123456789abcdef01234567"),
+    ).unwrap().unwrap()
+    assert_eq(note, "remote goal acceptance: passed on 0123456789ab")
+    // Moved since: a WARNING that says the current tip is unverified, both ways round.
+    let stale = merge_verdict_in(&dir, "goal-pass", Some("ffff")).unwrap().unwrap()
+    assert(stale.contains("but the branch has moved since"), stale.as_str())
+    assert(stale.contains("the current tip is UNVERIFIED"), stale.as_str())
+    assert(stale.contains("passed on 0123456789ab"), stale.as_str())
+    let stale_fail = merge_verdict_in(&dir, "goal-fail", Some("ffff")).unwrap().unwrap()
+    assert(stale_fail.contains("acceptance FAILED on abc123"), stale_fail.as_str())
+    assert(stale_fail.contains("the current tip is UNVERIFIED"), stale_fail.as_str())
+}
+
+/// The marker dir is never the REAL data dir. Under the harness `data_dir()` resolves to the run's
+/// `SHIBACODE_DATA_DIR` temp dir, which is already isolated, so nothing is written to the user's
+/// real data dir from a test and `Some` under the harness is the correct answer.
+#[test]
+fn marker_dir_is_never_the_real_data_dir_under_test() {
+    let dir = marker_dir()
+    if std::env::var("SHIBACODE_DATA_DIR").is_ok() {
+        assert(dir.is_some(), "an explicit data dir must be honoured")
+        return
+    }
+    // No override: the harness's own temp dir, never the platform app-data dir.
+    let Some(got) = dir else {
+        return
+    }
+    let tmp = std::env::temp_dir().to_string_lossy()
+    assert(
+        got.starts_with(tmp.as_str()),
+        &format("the marker dir must be isolated under the harness, got {got}"),
+    )
+    assert(got.ends_with("/remote-goals"), &format("got {got}"))
+}
+
+/// `short` is the first 12 bytes, and a shorter sha is returned whole.
+#[test]
+fn short_shas_are_twelve_bytes() {
+    let t = std::fs::TempDir::new().unwrap()
+    let dir = canon(&t)
+    let m = AcceptanceMarker { tip: "abcdef", passed: true, detail: String::new() }
+    record(&dir, "goal-short", &m).unwrap()
+    let note = merge_verdict_in(&dir, "goal-short", Some("abcdef")).unwrap().unwrap()
+    assert_eq(note, "remote goal acceptance: passed on abcdef")
+}
+
+/// A failed `for-each-ref` yields no task branches, so a repo with none reads as
+/// empty rather than as an error.
+#[test]
+fn a_repo_with_no_task_branches_strands_nothing() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, p) = repo()
+    assert_eq(stranded_task_branches(&p, "goal-x"), Vec::<String>::new())
+    assert(
+        !is_reclaimable(&p, "goal-does-not-exist").unwrap_or(true),
+        "an unknown branch is not reclaimable",
+    )
+}

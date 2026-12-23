@@ -1,0 +1,761 @@
+//! Goal: the integration half of the goal loop — merging a finished `goal-*` branch back into
+//! the checkout the user actually builds from.
+//!
+//! The *mechanics* — git plumbing, preconditions, conflict recovery, worktree reclamation — with no
+//! dependency on a tool context, so both consumers share one implementation: the `merge_goal` tool,
+//! driven by the model, and `GoalSession::advance`'s `Committing` arm, which
+//! auto-merges a run whose mechanical acceptance gate passed.
+//!
+//! Keeping the logic here rather than in the tool is deliberate: a merge that ran only via the tool
+//! would be absent from the loop's own terminal path, and a merge duplicated across both would drift.
+//! The invariant every entry point relies on is that a **failed merge leaves the working tree exactly
+//! as it was** — the clean-tree precondition makes `git merge --abort` an exact restore.
+use pkg::base::paths::worktree_path_for
+use pkg::git::branch::{delete_branch, is_ancestor}
+use pkg::git::commit::commit_lock
+use pkg::git::hardened::{git_hardened, GitOutput}
+use pkg::git::query::{rev_parse, worktree_is_dirty}
+use pkg::git::worktree::worktree_remove
+
+/// Why an attempted merge did not happen. Every variant leaves the working tree
+/// byte-identical to what it was before the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeRefusal {
+    /// Preconditions were not met; each string is one human-readable blocker. Reported together
+    /// rather than one per round trip — see the comment in [`preflight`].
+    Blocked(Vec<String>)
+    /// The merge itself conflicted and was aborted.
+    Conflict {
+        files: String
+        stderr: String
+    }
+    /// A git invocation could not be run at all.
+    Git(String)
+}
+
+/// A successful merge: the diffstat of what landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeReport { pub stat: String }
+
+/// What a resolvable merge did: it either went through, or it is sitting in the working tree waiting
+/// to be resolved. Deliberately not a `Result` — a conflict left in place on
+/// purpose is a success, not a refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Clean(MergeReport)
+    Conflicted { files: String }
+}
+
+/// How many entries a precondition message lists before summarizing the rest.
+const GOAL_MERGE_LIST_SHOWN: usize = pkg::base::limits::GOAL_MERGE_LIST_SHOWN
+
+/// `git <args>` in `repo`, capturing stdout/stderr.
+///
+/// The merge runs in the user's own main checkout, which honours `.gitattributes`
+/// merge drivers and any other repo-config execution hook. `git_hardened` disables hooks/fsmonitor and
+/// overrides repo-set `merge.*.driver` and `filter.*` keys; a driver in *global* config still runs.
+fn git(repo: &str, args: &[&str]) -> Result<GitOutput, String> {
+    git_hardened(repo, args)
+}
+
+/// The fully qualified ref for a goal branch, for any argument git reads as a revision.
+///
+/// Git resolves a bare refname through `refs/tags/` first, so a tag named like the branch wins — and
+/// `confirm_gated_tip` validates `refs/heads/<branch>`, so gate and merge could disagree about what
+/// "the branch" is.
+pub fn branch_ref(branch: &str) -> String {
+    if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format("refs/heads/{branch}")
+    }
+}
+
+/// The branch HEAD is on, `None` when HEAD is detached (or the probe fails).
+///
+/// `git merge` onto a detached HEAD succeeds, but the merge lands on no branch — and
+/// the cleanup that follows then deletes the goal branch, leaving its commits reachable only from the
+/// detached HEAD and its reflog.
+pub fn head_branch(repo: &str) -> Option<String> {
+    let Ok(o) = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+        return None
+    }
+    if o.status != 0 {
+        return None
+    }
+    let s = o.stdout.trim().to_string()
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// The blocker text for a merge attempted while HEAD is detached, shared by every mutating entry
+/// point so they cannot drift apart.
+fn detached_head_blocker(repo: &str, branch: &str) -> String {
+    format(
+        "{repo} is on a detached HEAD; check out a branch first (`git switch -`). A merge here would land on no branch, and the cleanup that follows would delete `{branch}`, leaving its commits reachable only from the detached HEAD's reflog",
+    )
+}
+
+/// Render `items` one per line under `indent`, showing at most `max` and summarizing the rest as
+/// `+N more`.
+///
+/// Bounded on purpose: a precondition message is re-read by the model on every retry, and an
+/// unbounded `git status` dump from a thousand-file tree would bury the instruction that follows it.
+pub fn bounded_list(items: &Vec<String>, max: usize, indent: &str) -> String {
+    let mut out: Vec<String> = Vec::new()
+    let mut i = 0
+    while i < items.len() && i < max {
+        out.push(format("{indent}- {}", items[i]))
+        i += 1
+    }
+    if items.len() > max {
+        out.push(format("{indent}+{} more", items.len() - max))
+    }
+    let mut joined = String::new()
+    for s in &out {
+        if !joined.is_empty() {
+            joined.push_str("\n")
+        }
+        joined.push_str(s)
+    }
+    joined
+}
+
+/// Whether `branch` is fully merged into HEAD.
+///
+/// Ancestry is only ONE of the two ways a branch can be safely reclaimable — see [`is_reclaimable`].
+pub fn is_merged_into_head(cwd: &str, branch: &str) -> Result<bool, String> {
+    is_ancestor(cwd, &branch_ref(branch), "HEAD")
+}
+
+/// Whether HEAD's tree is byte-identical to `branch`'s tree.
+///
+/// This is exactly the state a `git merge --squash` leaves once the caller commits the staged
+/// result: a squash commit has a single parent and so BY CONSTRUCTION never puts the goal branch into
+/// HEAD's ancestry, which made the ancestry-only gate permanently unsatisfiable after a squash.
+///
+/// `git diff --quiet` reports through its exit code: 0 = no differences, 1 = differences, anything
+/// else (128 = unknown ref / not a repo) = the probe itself failed. Only exit code 0 counts as
+/// integrated, so a failed probe degrades to refusing cleanup rather than deleting a branch.
+fn is_content_integrated(cwd: &str, branch: &str) -> Result<bool, String> {
+    // Two commit-ish args: this compares the two committed trees and ignores the working tree and
+    // index — so a fresh (staged, uncommitted) squash correctly reads as NOT yet integrated. The
+    // trailing `--` pins them as revisions, so a branch name that also matches a path cannot be
+    // reinterpreted as a pathspec.
+    let bref = branch_ref(branch)
+    let o = git(
+        cwd,
+        &["diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", bref.as_str(), "--"],
+    )?
+    Ok(o.status == 0)
+}
+
+/// The safety gate shared by mode "cleanup" and post-merge auto-cleanup.
+///
+/// A goal branch may be reclaimed when its work cannot be lost, either because its commits are
+/// already in HEAD's history or because its content is already in HEAD's tree. The diff probe only
+/// runs when ancestry says no — ancestry is the cheaper, more common answer.
+pub fn is_reclaimable(cwd: &str, branch: &str) -> Result<bool, String> {
+    if is_merged_into_head(cwd, branch)? {
+        return Ok(true)
+    }
+    is_content_integrated(cwd, branch)
+}
+
+/// The `<goal>-task-N` branches a run cut inside its worktree.
+///
+/// Enumerated from git rather than from `GoalSession::task_branches` on purpose: `merge_goal` is
+/// routinely called after the loop has finished or from a fresh session, when no `GoalSession` exists
+/// to ask.
+fn task_branches_of(repo: &str, branch: &str) -> Vec<String> {
+    let pattern = format("refs/heads/{branch}-task-*")
+    let Ok(o) = git(repo, &["for-each-ref", "--format=%(refname:short)", pattern.as_str()]) else {
+        return Vec::new()
+    }
+    if o.status != 0 {
+        return Vec::new()
+    }
+    let mut out: Vec<String> = Vec::new()
+    for l in o.stdout.split("\n") {
+        let t = l.trim()
+        if !t.is_empty() {
+            out.push(t.to_string())
+        }
+    }
+    out
+}
+
+/// `<goal>-task-*` branches holding commits in neither HEAD nor the goal branch
+/// A failed probe counts as stranded (fail closed).
+pub fn stranded_task_branches(repo: &str, branch: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for task in task_branches_of(repo, branch) {
+        let held = is_ancestor(repo, &task, "HEAD").unwrap_or(false) ||
+            is_ancestor(repo, &task, &branch_ref(branch)).unwrap_or(false)
+        if !held {
+            out.push(task)
+        }
+    }
+    out
+}
+
+/// The blocker text for [`stranded_task_branches`], `None` when there are none.
+pub fn stranded_note(branch: &str, stranded: &Vec<String>) -> Option<String> {
+    if stranded.is_empty() {
+        return None
+    }
+    let mut list = String::new()
+    for t in stranded {
+        if !list.is_empty() {
+            list.push_str(", ")
+        }
+        list.push_str(&format("`{t}`"))
+    }
+    Some(
+        format(
+            "task branch(es) {list} hold commits in neither HEAD nor `{branch}` (a task merge likely conflicted); merge them into `{branch}` first, or delete them with `git branch -D` if that work is meant to be discarded",
+        ),
+    )
+}
+
+/// `Some(why)` when `wt` sits on a detached HEAD holding commits that are in neither `repo`'s HEAD
+/// nor `branch`. Fails closed.
+fn detached_head_loss(repo: &str, wt: &str, branch: &str) -> Option<String> {
+    let Ok(o) = git(wt, &["symbolic-ref", "-q", "HEAD"]) else {
+        return None
+    }
+    let on_branch = o.status == 0
+    if on_branch {
+        return None
+    }
+    let Ok(Some(sha)) = rev_parse(wt, "HEAD") else {
+        return Some(format("could not read the HEAD of worktree {wt}"))
+    }
+    let held = is_ancestor(repo, &sha, "HEAD").unwrap_or(false) ||
+        is_ancestor(repo, &sha, &branch_ref(branch)).unwrap_or(false)
+    if held {
+        return None
+    }
+    let short = if sha.len() > 12 {
+        &sha[..12]
+    } else {
+        sha.as_str()
+    }
+    Some(
+        format(
+            "worktree {wt} is on a detached HEAD ({short}) holding commits on no branch; `git branch <name> {short}` there to keep them, then run cleanup again",
+        ),
+    )
+}
+
+/// Reclaim a fully-merged goal's leftovers: remove its worktree, force-delete its branch, and drop
+/// the resume sidecar.
+///
+/// The caller must already have verified the branch is safe to reclaim ([`is_reclaimable`]).
+///
+/// `session_cwd` is the caller's *session* working directory, passed to the janitor as an extra
+/// "never delete this" guard — it can differ from the process cwd, and deleting a live session's cwd
+/// bricks the session.
+pub fn cleanup_goal(repo: &str, branch: &str, session_cwd: Option<&str>) -> Result<String, String> {
+    // The `-D` sweep below would drop the only ref to this work.
+    if let Some(note) = stranded_note(branch, &stranded_task_branches(repo, branch)) {
+        return Err(note)
+    }
+    let wt = worktree_path_for(repo, branch).to_string_lossy()
+    // A detached worktree HEAD's commits are on no branch; `--force` removal deletes the only
+    // reflog naming them.
+    if std::fs::exists(wt.as_str()) {
+        if let Some(note) = detached_head_loss(repo, &wt, branch) {
+            return Err(note)
+        }
+    }
+    let wt_note: String
+    if !std::fs::exists(wt.as_str()) {
+        // An already-gone worktree is fine; proceed to delete the branch.
+        wt_note = format("worktree {wt} was already absent")
+    } else {
+        if worktree_is_dirty(&wt) != Some(false) {
+            // "merged" speaks for the branch's commits, not for edits never
+            // committed; `worktree_remove` is `--force`.
+            return Err(
+                format(
+                    "worktree {wt} has uncommitted or untracked changes — commit or discard them there, then run cleanup again",
+                ),
+            )
+        }
+        let stopped = match pkg::exec::pgroups::kill_under_all(&wt) {
+            0 => String::new()
+            n => format(" (stopped {n} process group(s) still running in it)")
+        }
+        match worktree_remove(&wt) {
+            Ok(_) => {
+                wt_note = format("removed worktree {wt}{stopped}")
+            }
+            // Primary removal failed — commonly because a manual `git worktree prune` already
+            // deregistered the dir, which makes `git worktree remove` refuse it while the directory
+            // itself lingers on disk. Fall back to the janitor sweep.
+            Err(e) => {
+                match pkg::goal::janitor::remove_worktree_dir_if_safe(repo, &wt, session_cwd) {
+                    Ok(reason) => {
+                        wt_note = format(
+                            "removed orphaned worktree {wt} via janitor sweep ({reason})",
+                        )
+                    }
+                    Err(sweep_err) => {
+                        return Err(
+                            format(
+                                "could not remove worktree {wt} ({e}); the orphan sweep also refused it ({sweep_err}); branch `{branch}` was left intact. Remove the worktree manually (e.g. `git worktree remove --force {wt}`) before retrying cleanup.",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    delete_branch(repo, branch).map_err(
+        fn(e) { format("failed to delete branch `{branch}`: {e}") },
+    )?
+    // Sweep the run's task branches too. Non-fatal by design: the goal branch is already gone at this
+    // point, so failing here would report an error for a cleanup that materially succeeded. `-D` is
+    // safe only because `stranded_task_branches` refused above for any task holding work.
+    let mut swept: Vec<String> = Vec::new()
+    for task in task_branches_of(repo, branch) {
+        match delete_branch(repo, &task) {
+            Ok(_) => swept.push(task)
+            Err(e) => {
+                pkg::base::log::warn(
+                    "goal::merge",
+                    &format("could not delete goal task branch {task}: {e}"),
+                )
+            }
+        }
+    }
+    let task_note = if swept.is_empty() {
+        String::new()
+    } else {
+        if swept.len() == 1 {
+            format("; deleted task branch `{}`", swept[0])
+        } else {
+            format("; deleted {} task branches", swept.len())
+        }
+    }
+    pkg::goal::persist::remove_goal_run_state(repo, branch)
+    Ok(format("{wt_note}; deleted branch `{branch}`{task_note}"))
+}
+
+/// Preconditions every mutating mode shares. Empty means the merge may
+/// proceed; each string is one blocker.
+///
+/// Every precondition COLLECTS into the result rather than early-returning. Sequential `return Err`s
+/// made the model discover one blocker per round trip — fix A, retry, only then learn about B — so a
+/// two-blocker tree cost two failed calls before any work happened.
+///
+/// Read-only by design: nothing here touches the tree.
+pub fn preflight(repo: &str, branch: &str) -> Vec<String> {
+    let mut blockers: Vec<String> = Vec::new()
+    // A merge on top of a paused rebase/cherry-pick/… lands the branch in the middle
+    // of someone else's history surgery.
+    match operation_in_progress(repo) {
+        Ok(Some(op)) => {
+            blockers.push(
+                format("a {op} is in progress in {repo}; finish or abort it before merging"),
+            )
+        }
+        Ok(None) => {}
+        Err(e) => blockers.push(e)
+    }
+    for b in ignored_path_collisions(repo, branch) {
+        blockers.push(b)
+    }
+    // Merging a goal branch that lacks a task's work reports success for work that never
+    // landed.
+    if let Some(n) = stranded_note(branch, &stranded_task_branches(repo, branch)) {
+        blockers.push(n)
+    }
+    // `--untracked-files=no` is load-bearing. Plain `--porcelain` also reports `??` untracked
+    // entries, but the remedy this very error prescribes — `git stash` — does NOT remove untracked
+    // files without `-u`, so an untracked-only tree made the gate unsatisfiable by its own advice. A
+    // real session stashed, retried, and failed four times, then escalated to `git clean -fd`,
+    // permanently destroying four untracked source files belonging to unrelated work. Untracked files
+    // also cannot conflict with a merge.
+    match git(repo, &["status", "--porcelain", "--untracked-files=no"]) {
+        Ok(status) => {
+            if !status.stdout.is_empty() {
+                // Name the offending paths inline: otherwise the model burns an extra tool call on
+                // `git status` just to learn what is blocking.
+                let mut dirty: Vec<String> = Vec::new()
+                for l in status.stdout.split("\n") {
+                    let t = l.trim_end()
+                    if !t.is_empty() {
+                        dirty.push(t.to_string())
+                    }
+                }
+                blockers.push(
+                    format(
+                        "your working tree has uncommitted changes to tracked files; commit or stash them before merging. This keeps the merge reversible if it conflicts. Offending paths:\n{}",
+                        bounded_list(&dirty, GOAL_MERGE_LIST_SHOWN, "      "),
+                    ),
+                )
+            }
+        }
+        Err(e) => {
+            blockers.push(format("could not read `git status` in {repo}: {e}"))
+        }
+    }
+    blockers
+}
+
+/// The history operation paused in `repo`'s checkout, if any.
+pub fn operation_in_progress(repo: &str) -> Result<Option<&'static str>, String> {
+    const MARKERS: [(&str, &str); 6] = [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    for m in MARKERS {
+        let o = match git(repo, &["rev-parse", "--path-format=absolute", "--git-path", m.0]) {
+            Ok(o) => o
+            Err(e) => return Err(format("could not probe {repo} for a {} in progress: {e}", m.1))
+        }
+        if o.status != 0 {
+            return Err(
+                format("could not probe {repo} for a {} in progress: {}", m.1, o.stderr.trim()),
+            )
+        }
+        let p = o.stdout.trim().to_string()
+        if std::fs::symlink_metadata(p.as_str()).is_ok() {
+            return Ok(Some(m.1))
+        }
+    }
+    Ok(None)
+}
+
+/// Paths `branch` adds that already exist as IGNORED entries in the checkout.
+///
+/// Git treats ignored files as expendable, so the merge would silently replace e.g. the user's real
+/// `node_modules/` with the branch's blob.
+fn ignored_path_collisions(repo: &str, branch: &str) -> Vec<String> {
+    let bref = branch_ref(branch)
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=A",
+        "-z",
+        "HEAD",
+        bref.as_str(),
+        "--",
+    ]
+    let Ok(o) = git(repo, &args) else {
+        return Vec::new()
+    }
+    let added = if o.status == 0 {
+        o.stdout
+    } else {
+        // Unknown branch/unborn HEAD: the merge itself reports that.
+        return Vec::new()
+    }
+    // `git diff --name-only` returns TOPLEVEL-relative paths, and `repo` may be a subdirectory:
+    // joining them onto it found nothing there, so the guard missed the collision and the merge
+    // replaced the user's ignored file.
+    let Ok(o) = git(repo, &["rev-parse", "--show-toplevel"]) else {
+        return Vec::new()
+    }
+    let top = if o.status == 0 {
+        o.stdout.trim().to_string()
+    } else {
+        return Vec::new()
+    }
+    let mut hits: Vec<String> = Vec::new()
+    for rel in added.split("\u{0}") {
+        if rel.is_empty() {
+            continue
+        }
+        // The path itself, or an ancestor that is not a real directory (a symlink or file the merge
+        // would have to replace).
+        let mut prefix = String::new()
+        for comp in std::path::Path::new(rel).component_list() {
+            let c = comp.as_str()
+            if c == "/" || c == "." {
+                continue
+            }
+            if !prefix.is_empty() {
+                prefix.push_str("/")
+            }
+            prefix.push_str(c)
+            let Ok(meta) = std::fs::symlink_metadata(format("{top}/{prefix}").as_str()) else {
+                break
+            }
+            let is_leaf = prefix.len() == rel.len()
+            if !is_leaf && meta.is_dir() {
+                continue
+            }
+            let ignored = match git(&top, &["check-ignore", "-q", "--", prefix.as_str()]) {
+                Ok(o) => o.status == 0
+                Err(_) => true
+            }
+            if ignored {
+                hits.push(prefix)
+            }
+            break
+        }
+    }
+    if hits.is_empty() {
+        return Vec::new()
+    }
+    hits.sort()
+    // dedup
+    let mut uniq: Vec<String> = Vec::new()
+    for h in hits {
+        if !uniq.iter().any(fn(u) { *u == h }) {
+            uniq.push(h)
+        }
+    }
+    vec![
+        format(
+            "`{branch}` adds path(s) that exist as git-ignored files in your checkout; the merge would silently replace them (a goal worktree's seeded symlink committed by mistake is the usual cause — remove it from the branch):\n{}",
+            bounded_list(&uniq, GOAL_MERGE_LIST_SHOWN, "      "),
+        ),
+    ]
+}
+
+/// Paths with unresolved conflict markers in `repo`'s index, newline-separated and empty when there
+/// are none.
+///
+/// Shared by the aborting and the resolvable merge paths so the two can never report a conflict
+/// differently.
+fn conflicted_files(repo: &str) -> String {
+    match git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U"]) {
+        Ok(o) => o.stdout.trim().to_string()
+        Err(_) => String::new()
+    }
+}
+
+/// Merge `branch` into `repo`'s HEAD with `git merge --no-edit`, after running [`preflight`].
+///
+/// On conflict the merge is aborted, so the working tree is left exactly as it was; the conflicting
+/// paths come back in the refusal.
+pub fn merge_into_head(repo: &str, branch: &str) -> Result<MergeReport, MergeRefusal> {
+    merge_onto(repo, branch, None)
+}
+
+/// [`merge_into_head`], refused unless `repo` is checked out on `target`.
+///
+/// The auto-merge must land where the run started, not on whatever branch the user
+/// switched to meanwhile.
+pub fn merge_onto(repo: &str, branch: &str, target: Option<&str>) -> Result<
+    MergeReport,
+    MergeRefusal,
+> {
+    // Taken before the checks: a concurrent commit between `preflight` and the merge could dirty the
+    // tree. Never call `add_and_commit*` while holding it — the lock is not reentrant.
+    let guard = commit_lock()
+    let mut blockers = preflight(repo, branch)
+    let head = head_branch(repo)
+    match target {
+        Some(t) => {
+            if head.as_deref() != Some(t) {
+                blockers.push(
+                    format(
+                        "{repo} is on {} but this run started from `{t}`; switch back to `{t}` first",
+                        match &head {
+                            Some(h) => format("`{h}`")
+                            None => "a detached HEAD"
+                        },
+                    ),
+                )
+            }
+        }
+        None => {
+            if head.is_none() {
+                // The tool's modes pass no target, so nothing above noticed a
+                // detached HEAD. The merge itself would succeed — landing the branch on no branch —
+                // and the cleanup would then `-D` it.
+                blockers.push(detached_head_blocker(repo, branch))
+            }
+        }
+    }
+    if !blockers.is_empty() {
+        drop(guard)
+        return Err(MergeRefusal::Blocked(blockers))
+    }
+    let result = merge_body(repo, branch)
+    drop(guard)
+    result
+}
+
+/// The merge itself, once the preconditions passed.
+fn merge_body(repo: &str, branch: &str) -> Result<MergeReport, MergeRefusal> {
+    let pre = rev_parse(repo, "HEAD").unwrap_or(None).unwrap_or_default()
+    let range = format("{pre}..HEAD")
+    let merge_out = git(repo, &["merge", "--no-edit", branch_ref(branch).as_str()]).map_err(
+        fn(e) { MergeRefusal::Git(format("could not run `git merge`: {e}")) },
+    )?
+    if merge_out.status == 0 {
+        let stat = match git(
+            repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--stat", range.as_str()],
+        ) {
+            Ok(o) => o.stdout.trim().to_string()
+            Err(_) => String::new()
+        }
+        return Ok(MergeReport { stat })
+    }
+    let files = conflicted_files(repo)
+    let _ = git(repo, &["merge", "--abort"])
+    Err(
+        MergeRefusal::Conflict {
+            files,
+            stderr: merge_out.stderr.trim().to_string(),
+        },
+    )
+}
+
+/// Like [`merge_into_head`], but leaves a conflicted merge IN the working tree for the caller to
+/// resolve instead of aborting it.
+///
+/// Aborting is the right default and stays the default: it is reversible and leaves no markers
+/// behind. What it did not leave was a next move — the bash gate hard-refuses a hand-rolled
+/// `git merge` of a goal branch and points at `merge_goal`, while `merge_goal` reported the
+/// conflicting files and stopped. Two sessions each walked into that loop and each escaped the same
+/// destructive way: overwrite one side's file wholesale so the merge would be trivial. A gate whose
+/// prescribed remedy cannot clear it is a trap, so this is the remedy the refusal may now name.
+///
+/// Preconditions are identical — [`preflight`] runs first, so a dirty tree is still refused. Only the
+/// abort differs.
+pub fn merge_into_head_keeping_conflicts(repo: &str, branch: &str) -> Result<
+    MergeOutcome,
+    MergeRefusal,
+> {
+    // Same lock-before-checks order as `merge_onto`.
+    let guard = commit_lock()
+    let mut blockers = preflight(repo, branch)
+    // Same detached-HEAD refusal as `merge_onto`'s tool path.
+    if head_branch(repo).is_none() {
+        blockers.push(detached_head_blocker(repo, branch))
+    }
+    if !blockers.is_empty() {
+        drop(guard)
+        return Err(MergeRefusal::Blocked(blockers))
+    }
+    let result = merge_keeping_conflicts_body(repo, branch)
+    drop(guard)
+    result
+}
+
+fn merge_keeping_conflicts_body(repo: &str, branch: &str) -> Result<MergeOutcome, MergeRefusal> {
+    let pre = rev_parse(repo, "HEAD").unwrap_or(None).unwrap_or_default()
+    let range = format("{pre}..HEAD")
+    let merge_out = git(repo, &["merge", "--no-edit", branch_ref(branch).as_str()]).map_err(
+        fn(e) { MergeRefusal::Git(format("could not run `git merge`: {e}")) },
+    )?
+    if merge_out.status == 0 {
+        let stat = match git(
+            repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--stat", range.as_str()],
+        ) {
+            Ok(o) => o.stdout.trim().to_string()
+            Err(_) => String::new()
+        }
+        return Ok(MergeOutcome::Clean(MergeReport { stat }))
+    }
+    let files = conflicted_files(repo)
+    if files.trim().is_empty() {
+        // The merge failed without leaving conflict markers, so there is nothing for the caller to
+        // resolve — this is a git error, not a conflicted merge. A goal branch already cleaned up by
+        // a concurrent session, or a stale name from `merge_goal list`, lands here; the tree was left
+        // untouched. Reporting it as "IN PROGRESS with conflicts" with an empty file list would send
+        // the model to edit files that do not exist.
+        return Err(
+            MergeRefusal::Git(
+                format(
+                    "the merge failed without leaving conflicts; the tree was left untouched. git stderr: {}\nThis usually means the branch no longer exists — it was already merged or cleaned up (possibly by a concurrent session). Run merge_goal with mode \"list\" to see which goal branches remain.",
+                    merge_out.stderr.trim(),
+                ),
+            ),
+        )
+    }
+    Ok(MergeOutcome::Conflicted { files })
+}
+
+/// Whether the goal loop may integrate a finished goal branch by itself.
+///
+/// Resolved per call (per-project > global > built-in default `true`) rather than plumbed through
+/// `GoalSession::start`: the loop has three drivers, and threading one bool through all three is
+/// exactly the shape that produces a setting honoured by one front-end and silently ignored by
+/// another.
+pub fn auto_merge_enabled(repo: &str) -> bool {
+    match pkg::config::project::Store::from_env() {
+        Ok(s) => match pkg::config::persist::global_path() {
+            Ok(g) => auto_merge_enabled_in(&s, &g, repo)
+            Err(_) => auto_merge_enabled_in(&s, "", repo)
+        }
+        Err(_) => match pkg::config::persist::global_path() {
+            Ok(g) => auto_merge_enabled_in(&pkg::config::project::Store::new(""), &g, repo)
+            Err(_) => true
+        }
+    }
+}
+
+/// [`auto_merge_enabled`] over an explicit store and global path, so a test needs no env override.
+pub fn auto_merge_enabled_in(
+    store: &pkg::config::project::Store,
+    global_path: &str,
+    repo: &str,
+) -> bool {
+    if let Some(m) = store.load(repo) {
+        if let Some(v) = m.get("goal_auto_merge").and_then(fn(v) { v.as_bool() }) {
+            return v
+        }
+    }
+    match pkg::config::service::load_global_at(global_path) {
+        Some(m) => {
+            m.get("goal_auto_merge").and_then(fn(v) { v.as_bool() }).unwrap_or(true)
+        }
+        None => true
+    }
+}
+
+/// Whether a finished `/goal` run should open a pull request instead of auto-merging.
+///
+/// Same resolution shape as [`auto_merge_enabled`] and for the same reason — read fresh, at the run's
+/// terminal transition, by the one place that consumes it.
+pub fn open_pr_enabled(repo: &str) -> bool {
+    match pkg::config::project::Store::from_env() {
+        Ok(s) => match pkg::config::persist::global_path() {
+            Ok(g) => open_pr_enabled_in(&s, &g, repo)
+            Err(_) => open_pr_enabled_in(&s, "", repo)
+        }
+        Err(_) => match pkg::config::persist::global_path() {
+            Ok(g) => open_pr_enabled_in(&pkg::config::project::Store::new(""), &g, repo)
+            Err(_) => false
+        }
+    }
+}
+
+/// [`open_pr_enabled`] over an explicit store and global path.
+pub fn open_pr_enabled_in(
+    store: &pkg::config::project::Store,
+    global_path: &str,
+    repo: &str,
+) -> bool {
+    if let Some(m) = store.load(repo) {
+        if let Some(v) = m.get("goal_open_pr").and_then(fn(v) { v.as_bool() }) {
+            return v
+        }
+    }
+    match pkg::config::service::load_global_at(global_path) {
+        Some(m) => {
+            m.get("goal_open_pr").and_then(fn(v) { v.as_bool() }).unwrap_or(false)
+        }
+        None => false
+    }
+}

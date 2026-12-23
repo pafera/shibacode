@@ -1,0 +1,1 @@
+Treat this as a hard finding: the commands NOT marked `# base` are this goal's to fix — fix the code until they exit 0; do not rationalize their failure away, and do not weaken or delete the acceptance script.

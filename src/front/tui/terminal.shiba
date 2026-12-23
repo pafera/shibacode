@@ -1,0 +1,527 @@
+//! The TUI's terminal: raw mode, the inline viewport, and the backend that
+//! pins the cursor.
+//!
+//! Two things here are load-bearing and neither is obvious:
+//!
+//! - **The cursor is pinned rather than queried.** `Terminal::with_options`
+//!   with an `Inline` viewport asks the backend where the cursor is, and on a
+//!   real terminal that is a `DSR` (`ESC[6n`) write followed by a read. The
+//!   input reader holds the same tty, so the query deadlocks behind it and the
+//!   TUI crashes on the first resize. A pinned position
+//!   bypasses the query entirely for the callers that know where the cursor is.
+//! - **Raw mode is a guard, not a flag.** A `RawGuard` holds it, so a
+//!   dropped guard restores the tty even on an early return. Leaving a user's
+//!   terminal in raw mode is the one bug they cannot work around.
+use std::option::Option
+use std::string::String
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::vec::Vec
+
+use term::Backend
+use term::BufferCell
+use term::ClearType
+use term::Color
+use term::Position
+use term::Size
+use term::StdoutBackend
+use term::Terminal
+use term::TerminalOptions
+use term::Viewport
+use term::WindowSize
+use term::no_color_from
+
+use pkg::base::limits::TUI_INPUT_MAX_ROWS
+use pkg::base::limits::TUI_MIN_VIEWPORT_ROWS
+use pkg::base::limits::TUI_MODAL_VIEWPORT_FALLBACK
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::input::visual_row_count
+use pkg::front::tui::render::jobs::PANEL_TAIL_BYTES
+use pkg::front::tui::render::jobs::panel_height
+use pkg::front::tui::render::jobs::snapshot_for
+use pkg::front::tui::render::plan::plan_panel_height
+use pkg::front::tui::render::wrap_cache::wrapped_lines
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::log_entry::LogEntry
+
+/// The stdout descriptor every escape sequence goes to.
+const STDOUT: i32 = 1
+
+/// The raw-mode guard, held for the life of the TUI.
+///
+/// `LazyLock` rather than a plain `static` because `RawGuard` has no const
+/// constructor; `Option` because `restore_terminal` takes the guard to put the
+/// tty back, and a second restore must not panic.
+static RAW: LazyLock<Mutex<Option<std::io::tty::RawGuard>>> = LazyLock::new(
+    fn() { Mutex::new(None) },
+)
+
+/// `NO_COLOR`, resolved once per process.
+///
+/// The convention (no-color.org) is presence-with-content, not truth:
+/// `NO_COLOR=0` still means "no colour". Read here and nowhere else — the TUI
+/// sets `NO_COLOR=1` on every *child* process, and that is a `Command` env, not
+/// this process's, so the two cannot feed back into each other.
+static NO_COLOR: LazyLock<bool> = LazyLock::new(
+    fn() { no_color_from(std::env::var("NO_COLOR").ok().as_deref()) },
+)
+
+/// Whether this process must paint without colour.
+pub fn no_color() -> bool {
+    *NO_COLOR
+}
+
+/// Write `bytes` to stdout, ignoring a failure: an escape sequence is
+/// best-effort, and a broken pipe must not take the session down mid-frame.
+fn write_esc(bytes: &[u8]) {
+    let _ = std::io::write_bytes(STDOUT, bytes)
+}
+
+fn write_str(text: &str) {
+    write_esc(text.as_bytes())
+}
+
+/// The backend over stdout that answers `get_cursor_position` from a pin.
+///
+/// `viewport_height` caches the `Inline(N)` height of the last
+/// `Terminal::with_options`, so `resize_viewport` can detect "no change"
+/// without querying the terminal: `Terminal::size()` reports full terminal
+/// rows, not viewport rows, so it can never match the desired height directly.
+pub struct PinnedCursorBackend {
+    inner: StdoutBackend
+    pinned: Option<Position>
+    viewport_height: u16
+}
+
+impl PinnedCursorBackend {
+    /// A backend pinned to `pinned` with an `Inline(viewport_height)`
+    /// viewport. `viewport_height` 0 means "fullscreen".
+    ///
+    /// Deliberately takes no terminal size: a test constructs one with no tty
+    /// at all, and a `tty::size` call in the constructor would make every test
+    /// that builds a `Terminal` need one.
+    pub fn new(pinned: Option<Position>, viewport_height: u16) -> PinnedCursorBackend {
+        PinnedCursorBackend {
+            inner: StdoutBackend::with_no_color(STDOUT, std::env::var("NO_COLOR").ok().as_deref()),
+            pinned,
+            viewport_height,
+        }
+    }
+    /// The cached viewport height.
+    pub fn viewport_height(&self) -> u16 {
+        self.viewport_height
+    }
+}
+
+impl Backend for PinnedCursorBackend {
+    fn draw(&mut self, cells: Vec<(u16, u16, BufferCell)>) -> Result<(), String> {
+        // Honour `NO_COLOR` here rather than at each site that names a colour.
+        // The palette in `render::theme` is only one of them — roughly a
+        // hundred more `Color::…` literals live across the render modules, and
+        // a rule enforced in a hundred places is a rule the next addition will
+        // break. Every cell the TUI paints passes through this method, so
+        // stripping here is total by construction.
+        //
+        // `Reset` rather than a fixed black/white pair: the point is to hand the
+        // terminal back its own default foreground and background, whatever the
+        // user configured them to be. Modifiers (bold, underline, reverse) are
+        // kept — they are not colour, and they carry the emphasis the stripped
+        // hues were also carrying.
+        if no_color() {
+            let mut mono: Vec<(u16, u16, BufferCell)> = Vec::with_capacity(cells.len())
+            for (x, y, cell) in cells {
+                let mut plain = cell.clone()
+                plain.set_fg(Color::Reset)
+                plain.set_bg(Color::Reset)
+                mono.push((x, y, plain))
+            }
+            return self.inner.draw(mono)
+        }
+        self.inner.draw(cells)
+    }
+    fn append_lines(&mut self, count: u16) -> Result<(), String> {
+        self.inner.append_lines(count)
+    }
+    fn hide_cursor(&mut self) -> Result<(), String> {
+        self.inner.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> Result<(), String> {
+        self.inner.show_cursor()
+    }
+    fn get_cursor_position(&self) -> Result<Position, String> {
+        match self.pinned {
+            Some(pos) => Ok(pos)
+            // No pin: the origin. A real query needs the `CSI 6n` read loop the
+            // backend does not own, and `Terminal` treats an origin answer as
+            // "ask again after the next draw", which is the safe reading.
+            None => Ok(Position::new(0, 0))
+        }
+    }
+    fn set_cursor_position(&mut self, position: Position) -> Result<(), String> {
+        self.inner.set_cursor_position(position)
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        self.inner.clear()
+    }
+    fn clear_region(&mut self, kind: ClearType) -> Result<(), String> {
+        self.inner.clear_region(kind)
+    }
+    fn size(&self) -> Result<Size, String> {
+        self.inner.size()
+    }
+    fn window_size(&mut self) -> Result<WindowSize, String> {
+        self.inner.window_size()
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        self.inner.flush()
+    }
+}
+
+/// The terminal the TUI paints on.
+pub type AppTerminal = Terminal<PinnedCursorBackend>
+
+/// Put the terminal back as the process found it, from inside a panic hook.
+///
+/// Deliberately does not go through `restore_terminal`: that takes a
+/// `&mut AppTerminal`, and a panic can happen while the terminal is borrowed —
+/// or before one exists at all. Everything here is best-effort, because an
+/// error inside a panic hook has nowhere to go and a second panic would replace
+/// the real one.
+pub fn emergency_restore() {
+    write_str(term::POP_KEYBOARD_ENHANCEMENT_FLAGS)
+    write_str(term::DISABLE_FOCUS_CHANGE)
+    write_str(term::DISABLE_BRACKETED_PASTE)
+    // No-op when the alternate screen was never entered, which is the common
+    // case: the TUI only uses it for a modal.
+    write_str(term::ALT_SCREEN_LEAVE)
+    write_str(term::SHOW_CURSOR)
+    // `try_lock`, not `lock`: a panic inside the two instructions that hold
+    // this lock would deadlock the hook, and a hung panic is worse than a
+    // terminal left in raw mode. The runtime restores termios on exit anyway.
+    if let Some(mut slot) = RAW.try_lock() {
+        if let Some(guard) = slot.take() {
+            guard.restore()
+        }
+    }
+}
+
+/// Install the hook that puts the terminal back when the TUI panics.
+///
+/// Without it a panic leaves the user's
+/// shell in raw mode, with bracketed paste on and possibly on the alternate
+/// screen — the one bug they cannot work around, because their shell is
+/// unusable until they run `stty sane` blind.
+fn install_panic_hook() {
+    std::panic::set_hook(
+        Box::new(
+            fn(info: &std::panic::PanicHookInfo) {
+                emergency_restore()
+                let where_ = match info.location() {
+                    Some(l) => format("{}:{}", l.file(), l.line())
+                    None => "<unknown>"
+                }
+                pkg::base::log::record_panic(&where_, info.message())
+            },
+        ),
+    )
+}
+
+/// Put the tty in raw mode, enable bracketed paste and focus reporting, and
+/// build the inline viewport.
+pub fn setup_terminal() -> Result<AppTerminal, String> {
+    // Before raw mode, so a panic during setup is covered too.
+    install_panic_hook()
+    match std::io::tty::RawGuard::enable(0) {
+        Ok(guard) => {
+            let mut slot = RAW.lock()
+            *slot = Some(guard)
+        }
+        Err(e) => return Err(format("could not put the terminal in raw mode: {e}"))
+    }
+    let (rows, _cols) = std::io::tty::size(STDOUT).ok_or_else(fn() { "stdout is not a terminal" })?
+    write_str(term::ENABLE_BRACKETED_PASTE)
+    // Focus reporting (DEC mode 1004). Best-effort: a terminal that does not
+    // support it simply never sends `FocusLost`/`FocusGained`, and
+    // `App::terminal_focused` stays at its optimistic default, which suppresses
+    // the unfocused-approval notification rather than firing it spuriously.
+    write_str(term::ENABLE_FOCUS_CHANGE)
+    // Scroll the screen up by `rows` so the inline viewport has scrollback above
+    // it to push finished output into.
+    for n in 0..rows {
+        write_str("\n")
+    }
+    let height = if TUI_MIN_VIEWPORT_ROWS < rows.saturating_sub(1) {
+        TUI_MIN_VIEWPORT_ROWS
+    } else {
+        rows.saturating_sub(1)
+    }
+    // The cursor is at (0, rows - 1) after the newline burst; the inline
+    // viewport is pulled up by `height - 1` rows from there.
+    let pinned = Position::new(0, rows.saturating_sub(1))
+    let terminal = Terminal::with_options(
+        PinnedCursorBackend::new(Some(pinned), height),
+        TerminalOptions { viewport: Viewport::Inline(height) },
+    )
+    let flags = term::push_keyboard_enhancement_flags(term::DISAMBIGUATE_ESCAPE_CODES)
+    write_str(&flags)
+    Ok(terminal)
+}
+
+/// Put the terminal back the way it was found.
+pub fn restore_terminal(terminal: &mut AppTerminal) -> Result<(), String> {
+    write_str(term::POP_KEYBOARD_ENHANCEMENT_FLAGS)
+    write_str(term::DISABLE_FOCUS_CHANGE)
+    write_str(term::DISABLE_BRACKETED_PASTE)
+    terminal.show_cursor()?
+    write_str("\n")
+    // Taken, not merely read: dropping the guard is what restores the tty, and
+    // a second restore must be a no-op rather than a double restore.
+    let guard = {
+        let mut slot = RAW.lock()
+        slot.take()
+    }
+    match guard {
+        Some(g) => {
+            g.restore()
+            Ok(())
+        }
+        None => Ok(())
+    }
+}
+
+/// The viewport height the current app state wants, in
+/// `[TUI_MIN_VIEWPORT_ROWS, rows - 1]`.
+///
+/// Clamped at the top so `insert_before` always has at least one row above the
+/// viewport to write into: an inline viewport that took the whole screen would
+/// have nowhere to put finished output.
+pub fn compute_viewport_height(app: &App, rows: u16, cols: u16) -> u16 {
+    let width = usize::saturating_from(cols)
+    let status_height: u16 = 1
+    // When a shiba design is active the input area must be at least as tall as
+    // the head, so the bottom rows are not clipped on a short or empty prompt.
+    // Matches the same rule in `render::frame`.
+    let shiba_min_rows = match app.shiba_design {
+        Some(d) => {
+            let h = d.dimensions().1
+            if h > 1 {
+                h
+            } else {
+                1
+            }
+        }
+        None => 1
+    }
+    let input_rows = u16::try_from(visual_row_count(&app.input, width)).unwrap_or(
+        TUI_INPUT_MAX_ROWS,
+    )
+    let input_rows = if input_rows < TUI_INPUT_MAX_ROWS {
+        input_rows
+    } else {
+        TUI_INPUT_MAX_ROWS
+    }
+    let input_inner = if input_rows > shiba_min_rows {
+        input_rows
+    } else {
+        shiba_min_rows
+    }
+    let error_height = u16::try_from(app.error_tracker.errors.len()).unwrap_or(u16::MAX)
+    let popup_height = match app.completions.as_ref() {
+        Some(c) => c.popup_height()
+        None => 0
+    }
+    let subagent_height = u16::try_from(app.subagent_tracker.subagents.len()).unwrap_or(u16::MAX)
+    let jobs = snapshot_for(app, PANEL_TAIL_BYTES)
+    let jobs_height = panel_height(&jobs, width)
+    let plan_height = if app.has_active_plans() {
+        u16::try_from(plan_panel_height(&app.plan_tracker.plan_panel)).unwrap_or(u16::MAX)
+    } else {
+        0
+    }
+    let fixed_bottom = status_height +
+        input_inner +
+        error_height +
+        popup_height +
+        subagent_height +
+        plan_height +
+        jobs_height
+    // Wrapped line count of the pending entry, if any. The same `is_first` and
+    // cache key `draw_scrollback` uses, so this and the draw share one
+    // incrementally-wrapped result instead of each re-wrapping the whole
+    // streamed message every frame.
+    let pending_lines = match app.pending.as_ref() {
+        Some(entry) => {
+            let is_first = !app.assistant_continuation
+            u16::try_from(
+                wrapped_lines(&app.wrap_cache, entry, is_first, true, width).len(),
+            ).unwrap_or(u16::MAX)
+        }
+        None => 0
+    }
+    let desired = fixed_bottom + pending_lines
+    let floor = if TUI_MIN_VIEWPORT_ROWS > desired {
+        TUI_MIN_VIEWPORT_ROWS
+    } else {
+        desired
+    }
+    if floor < rows.saturating_sub(1) {
+        floor
+    } else {
+        rows.saturating_sub(1)
+    }
+}
+
+/// Rebuild the terminal at the height the current state wants.
+///
+/// No-op when the height already matches or a fullscreen modal is open (its
+/// viewport is the whole screen and has no height to recompute).
+pub fn resize_viewport(app: &App, terminal: &mut AppTerminal) -> Result<(), String> {
+    if app.fullscreen_modal {
+        return Ok(())
+    }
+    let Some((rows, cols)) = std::io::tty::size(STDOUT) else {
+        return Ok(())
+    }
+    let desired = compute_viewport_height(app, rows, cols)
+    let prev_height = terminal.backend().viewport_height()
+    if prev_height == desired {
+        return Ok(())
+    }
+    let viewport_top = rows.saturating_sub(desired)
+    // A resized inline viewport leaves stale cells wherever the old one painted
+    // but the new one's fresh buffer diffs to nothing (empty widgets,
+    // early-returns). Only an explicit clear wipes those rows — both shrinking
+    // (rows above the new top, a leftover popup border) and growing (submitted
+    // input text surviving under an empty paragraph) leak without it. Clearing
+    // the input and status rows too is redundant but invisible: the next draw
+    // repaints them.
+    let old_top = rows.saturating_sub(prev_height)
+    let clear_top = if old_top < viewport_top {
+        old_top
+    } else {
+        viewport_top
+    }
+    for y in clear_top..rows {
+        clear_line(y)
+    }
+    move_to(0, viewport_top)
+    *terminal = Terminal::with_options(
+        PinnedCursorBackend::new(Some(Position::new(0, viewport_top)), desired),
+        TerminalOptions { viewport: Viewport::Inline(desired) },
+    )
+    Ok(())
+}
+
+/// Move the cursor to `(x, y)` and erase the rest of that row.
+fn clear_line(y: u16) {
+    move_to(0, y)
+    write_str(term::clear(ClearType::CurrentLine))
+}
+
+fn move_to(x: u16, y: u16) {
+    let seq = format("\u{1b}[{};{}H", y + 1, x + 1)
+    write_str(&seq)
+}
+
+/// Flush whatever the scrollback queued while a modal was open, then switch to
+/// the alternate screen.
+pub fn enter_fullscreen_modal(app: &mut App, terminal: &mut AppTerminal) -> Result<(), String> {
+    let pending = std::mem::take(&mut app.deferred_logs)
+    for entry in &pending {
+        flush_entry(app, terminal, entry)?
+    }
+    write_str(term::ALT_SCREEN_ENTER)
+    write_str(term::clear(ClearType::All))
+    move_to(0, 0)
+    *terminal = Terminal::with_options(
+        PinnedCursorBackend::new(Some(Position::new(0, 0)), 0),
+        TerminalOptions { viewport: Viewport::Fullscreen },
+    )
+    Ok(())
+}
+
+/// Leave the alternate screen, clear the stale rows, and rebuild the inline
+/// viewport — then flush what the modal deferred.
+pub fn exit_fullscreen_modal(app: &mut App, terminal: &mut AppTerminal) -> Result<(), String> {
+    let (rows, cols) = std::io::tty::size(STDOUT).unwrap_or_else(fn() { (0, 0) })
+    let viewport_height = compute_viewport_height(app, rows, cols)
+    let viewport_top = rows.saturating_sub(viewport_height)
+    write_str(term::ALT_SCREEN_LEAVE)
+    // Clear the area the old inline viewport occupied, up to the new viewport
+    // top: the height may have changed while the modal was open, and the
+    // restored main-screen buffer still holds stale panel rows from before it.
+    let old_top = rows.saturating_sub(app.fullscreen_modal_old_viewport_height)
+    let clear_top = if old_top < viewport_top {
+        old_top
+    } else {
+        viewport_top
+    }
+    for y in clear_top..rows {
+        clear_line(y)
+    }
+    move_to(0, viewport_top)
+    *terminal = Terminal::with_options(
+        PinnedCursorBackend::new(Some(Position::new(0, viewport_top)), viewport_height),
+        TerminalOptions { viewport: Viewport::Inline(viewport_height) },
+    )
+    let pending = std::mem::take(&mut app.deferred_logs)
+    for entry in &pending {
+        flush_entry(app, terminal, entry)?
+    }
+    Ok(())
+}
+
+/// Switch the viewport when a modal opens or closes.
+///
+/// Mouse capture is scoped to modals on purpose: scrollback lives in the
+/// terminal's native buffer where the wheel already works, and capturing
+/// globally would break terminal-native text selection everywhere. A modal is
+/// app-drawn, so it is exactly where the wheel is missing.
+pub fn sync_modal_mode(app: &mut App, terminal: &mut AppTerminal) -> Result<(), String> {
+    let modal_open = app.modal.is_some()
+    if modal_open && !app.fullscreen_modal {
+        app.fullscreen_modal_old_viewport_height = terminal.backend().viewport_height()
+        enter_fullscreen_modal(app, terminal)?
+        app.fullscreen_modal = true
+        write_str(term::ENABLE_MOUSE_CAPTURE)
+    } else if !modal_open && app.fullscreen_modal {
+        write_str(term::DISABLE_MOUSE_CAPTURE)
+        exit_fullscreen_modal(app, terminal)?
+        app.fullscreen_modal = false
+    }
+    Ok(())
+}
+
+/// The rows a modal may use: everything but the status bar.
+pub fn pending_area_height_when_modal(terminal: &AppTerminal) -> u16 {
+    let viewport = terminal.size().height
+    if viewport > TUI_MODAL_VIEWPORT_FALLBACK {
+        viewport.saturating_sub(1)
+    } else {
+        TUI_MODAL_VIEWPORT_FALLBACK.saturating_sub(1)
+    }
+}
+
+/// Prepare the terminal for a foreground child process (typically `$EDITOR`):
+/// leave raw mode, disable bracketed paste, pop the keyboard flags, show the
+/// cursor, and emit a newline so the child paints below the viewport rather
+/// than over it.
+pub fn suspend_for_external_editor(terminal: &mut AppTerminal) -> Result<(), String> {
+    write_str(term::POP_KEYBOARD_ENHANCEMENT_FLAGS)
+    write_str(term::DISABLE_BRACKETED_PASTE)
+    terminal.show_cursor()?
+    write_str("\n")
+    // Taken, not merely read: the child needs a cooked terminal, and holding the
+    // guard would leave it in raw mode.
+    let guard = {
+        let mut slot = RAW.lock()
+        slot.take()
+    }
+    match guard {
+        Some(g) => {
+            g.restore()
+            Ok(())
+        }
+        None => Ok(())
+    }
+}

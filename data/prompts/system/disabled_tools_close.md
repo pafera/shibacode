@@ -1,0 +1,1 @@
+If the request cannot be done without a disabled tool, say so plainly in your first reply and stop. Do not search for a substitute.

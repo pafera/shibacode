@@ -1,0 +1,1469 @@
+//! Loop detector: a pure state machine, one observation per call/result.
+// Tier 1: same (tool, args) repeats -> `LOOP_HINT`. Tier 2: no-progress results -> break. Tier 3: repeated text.
+// Cost: a call's signature (canonical args hash + classification) is computed once from one JSON parse;
+// every window is fixed-size, every map entry is one u64 key; no argument is re-serialised.
+use std::collections::{Map, Set}
+use std::hash::{Hasher, KeyedHasher}
+use std::json::Value
+
+use pkg::agent::loopdet_noop::{is_no_op_command, NO_OP_SHELL_HINT}
+use pkg::agent::prune_keys as keys
+use pkg::base::limits::{DEFAULT_LIMIT, CONTENT_MIN_LEAD_PARAGRAPH_CHARS, CONTENT_MIN_PARAGRAPHS, CONTENT_MIN_PARAGRAPH_CHARS, CONTENT_MIN_PARAGRAPH_REPEATS, ERROR_CLASS_BREAK, ERROR_CLASS_CHARS, IDENTICAL_ERROR_BREAK, IDENTICAL_RESULT_BREAK, LIFETIME_RESULT_BREAK, LOOP_EXCERPT_CHARS, LOOP_THRESHOLD, LOOP_THRESHOLD_LOAD_TOOLS, LOOP_WINDOW, REPEAT_NOTE_WINDOW, MAX_CANON_DEPTH, NO_OP_SHELL_BREAK, POST_NUDGE_ERROR_BREAK, REFUSAL_CLASS_CHARS, RESULT_MIN_DISTINCT, RESULT_WINDOW, VERIFY_IDENTICAL_RESULT_NOTICE}
+
+// No hardcoded count — `load_tools` hints on its 2nd occurrence and every other tool on its
+// 3rd (`limits::LOOP_THRESHOLD_LOAD_TOOLS`), so a number here would be wrong for one of them.
+pub const LOOP_HINT: &str = "Notice: the same tool call has repeated. Try a different approach, or stop and ask the user."
+
+/// Injected on the forced tools-off response of a subagent whose loop broke.
+pub const LOOP_BREAK_HINT: &str = "You've repeated tool calls that keep returning the same result — running them again will not change the outcome. Tool use is disabled for this response. Do not retry the same approach: summarize what you found, state plainly where you're stuck, and ask the user how to proceed or propose a different strategy."
+
+pub const CONTENT_LOOP_HINT: &str = "Notice: your response repeats the same text blocks — you appear to be stuck in a reasoning loop. Try a completely different approach rather than restating the same analysis. If you are unsure what to do, summarize what you found so far and ask the user for guidance."
+
+/// `LoopBroken.reason` of a content loop caught in a round.
+pub const CONTENT_LOOP_REASON: &str = "repetitive text blocks detected — disabling tools for next response"
+
+/// Retry nudge of a break with no recorded cause (window break, content loop).
+/// Main: the model kept hitting the failure it was already nudged about. Tools go off for one round.
+pub const LOOP_BLOCKED_HINT: &str = "You were told to stop retrying a failing tool call, and it failed with the same error again. Tool use is disabled for this response. Do not try another variation. End your turn with a short blocked report for the user: quote the error below, say plainly what is blocked, and say what you need from them (a decision, a permission, a different path, or a change on their side) to continue."
+
+const BLOCKED_UNTIL_EDIT: &str = "is blocked until a file changes"
+
+pub const GENERIC_RETRY_NUDGE: &str = "try another approach"
+
+/// Which loop drives the detector; the two differ in Tier-1 hint timing and in what a break does.
+#[derive(Clone, PartialEq)]
+pub enum LoopRole {
+    /// Round loop: hint only for a repeat that still fails; a break retries the attempt.
+    Main
+    /// Subagent loop: hint for any repeat; a break disables tools for the next round.
+    Subagent
+}
+
+/// What the runtime must do next, in order.
+#[derive(Clone, PartialEq)]
+pub enum LoopAction {
+    None
+    /// Push as a `system` message, after the round's tool results.
+    Inject(String)
+    /// Emit `Event::LoopBroken { reason }`.
+    Broken(String)
+    /// Subagent: the next round runs with tools off (and `LOOP_BREAK_HINT`, or a retry hint: see `loop_break_allows_retry`).
+    DisableToolsNextRound
+    /// Main: re-run the attempt after pushing this as a `[loop-retry]` synthetic user message. The detector is already reset.
+    Retry(String)
+}
+
+/// Tier-3 verdict for one assistant message.
+#[derive(Clone)]
+pub struct ContentSignal {
+    /// Repetition seen (every time).
+    pub detected: bool
+    /// Detected and the hint has not been injected this turn.
+    pub hint_pending: bool
+}
+
+impl ContentSignal {
+    pub fn none() -> ContentSignal {
+        ContentSignal { detected: false, hint_pending: false }
+    }
+}
+
+/// A call's identity, computed once.
+#[derive(Clone)]
+pub struct CallSig {
+    pub tool: String
+    tool_h: u64
+    /// Hash of the canonical arguments (key order and whitespace do not matter).
+    args_h: u64
+    /// `(tool, args)`.
+    key: u64
+    /// `check`/`test`: identical arguments carry no signal, only identical results.
+    verify: bool
+    /// `bash_job` list/output/wait, `terminal` read/list: waiting is not looping.
+    poll: bool
+    /// `bash` command that can tell the model nothing.
+    no_op: bool
+    /// `bash` command that edits files.
+    shell_write: bool
+}
+
+fn mix(a: u64, b: u64) -> u64 {
+    let mut h = KeyedHasher::new()
+    h.write_u64(a)
+    h.write_u64(b)
+    h.finish()
+}
+
+/// Hash of `s` (length-prefixed).
+pub fn hash_text(s: &str) -> u64 {
+    let mut h = KeyedHasher::new()
+    h.write_usize(s.len())
+    h.write(s.as_bytes())
+    h.finish()
+}
+
+fn hash_value(h: &mut KeyedHasher, v: &Value, depth: usize) {
+    if depth >= MAX_CANON_DEPTH {
+        h.write_u8(0)
+        return
+    }
+    match v {
+        Value::Null => h.write_u8(0)
+        Value::Bool(b) => {
+            h.write_u8(1)
+            h.write_u8(
+                if *b {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                h.write_u8(2)
+                h.write_i64(i)
+            } else if let Some(u) = n.as_u64() {
+                h.write_u8(3)
+                h.write_u64(u)
+            } else {
+                h.write_u8(4)
+                let t = format("{}", n.as_f64())
+                h.write_usize(t.len())
+                h.write(t.as_bytes())
+            }
+        }
+        Value::String(s) => {
+            h.write_u8(5)
+            h.write_usize(s.len())
+            h.write(s.as_bytes())
+        }
+        Value::Array(a) => {
+            h.write_u8(6)
+            h.write_usize(a.len())
+            for x in a.iter() {
+                hash_value(h, x, depth + 1)
+            }
+        }
+        Value::Object(o) => {
+            h.write_u8(7)
+            h.write_usize(o.len())
+            let mut items: Vec<(&String, &Value)> = o.iter().collect()
+            items.sort_by(fn(a, b) { a.0.as_str().cmp(b.0) })
+            for (k, x) in items {
+                h.write_usize(k.len())
+                h.write(k.as_bytes())
+                hash_value(h, x, depth + 1)
+            }
+        }
+    }
+}
+
+/// The file a `read_text_file` call names: `path`, else the first `paths` entry.
+fn read_target(args: &str) -> Option<String> {
+    let v = std::json::parse(args).ok()?
+    let entry = match v.get("path") {
+        Some(p) => p
+        None => v.get("paths")?.at(0)?
+    }
+    match entry.as_str() {
+        Some(s) => Some(s.to_string())
+        None => Some(entry.get("path")?.as_str()?.to_string())
+    }
+}
+
+/// The windowed call a blocked `read_text_file` can make; empty for other tools.
+fn read_hint(tool: &str, args: &str) -> String {
+    if tool != "read_text_file" {
+        return String::new()
+    }
+    match read_target(args) {
+        Some(p) => format(
+            " Next: `{{\"path\": \"{p}\", \"offset\": <line>, \"limit\": 400}}`, <line> from the `[showing lines …]` header or a `grep -n` hit; `bash` `sed -n 'A,Bp' {p}` is also allowed for this file.",
+        )
+        None => String::new()
+    }
+}
+
+/// Lexical path cleanup: drops `.` and empty components, no filesystem access.
+fn lex_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new()
+    for c in p.split("/") {
+        if !c.is_empty() && c != "." {
+            parts.push(c)
+        }
+    }
+    let body = parts.join("/")
+    if p.starts_with("/") {
+        format("/{body}")
+    } else {
+        body
+    }
+}
+
+fn canon_entry(
+    path: &str,
+    o: Option<Value>,
+    l: Option<Value>,
+    top_o: &Option<Value>,
+    top_l: &Option<Value>,
+) -> Value {
+    let mut m = std::json::Object::new()
+    let _ = m.insert("path".to_string(), Value::text(&lex_path(path)))
+    match o {
+        Some(x) => {
+            let _ = m.insert("offset".to_string(), x)
+        }
+        None => if let Some(x) = top_o {
+            let _ = m.insert("offset".to_string(), x.clone())
+        }
+    }
+    match l {
+        Some(x) => {
+            let _ = m.insert("limit".to_string(), x)
+        }
+        None => if let Some(x) = top_l {
+            let _ = m.insert("limit".to_string(), x.clone())
+        }
+    }
+    Value::object(m)
+}
+
+fn non_null(o: &std::json::Object, k: &str) -> Option<Value> {
+    match o.get(k) {
+        Some(x) => if x.is_null() {
+            None
+        } else {
+            Some(x.clone())
+        }
+        None => None
+    }
+}
+
+/// `read_text_file` args in one canonical shape: `paths` wins over
+/// `path`, duplicate entries collapse, a lone entry equals the `path` form.
+fn canon_read_args(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?
+    let top_o = non_null(obj, "offset")
+    let top_l = non_null(obj, "limit")
+    let mut out: Vec<Value> = Vec::new()
+    let arr = match obj.get("paths") {
+        Some(p) => match p.as_array() {
+            Some(a) => if a.is_empty() {
+                None
+            } else {
+                Some(a)
+            }
+            None => None
+        }
+        None => None
+    }
+    match arr {
+        Some(items) => {
+            for e in items {
+                let c = match e {
+                    Value::String(p) => canon_entry(p, None, None, &top_o, &top_l)
+                    Value::Object(m) => {
+                        let p = m.get("path")?.as_str()?
+                        canon_entry(p, non_null(m, "offset"), non_null(m, "limit"), &top_o, &top_l)
+                    }
+                    _ => return None
+                }
+                let cs = std::json::to_string(&c)
+                if !out.iter().any(fn(x) { std::json::to_string(x) == cs }) {
+                    out.push(c)
+                }
+            }
+        }
+        None => out.push(canon_entry(obj.get("path")?.as_str()?, None, None, &top_o, &top_l))
+    }
+    if out.len() == 1 {
+        Some(out.remove(0))
+    } else {
+        let mut m = std::json::Object::new()
+        let _ = m.insert("paths".to_string(), Value::array(out))
+        Some(Value::object(m))
+    }
+}
+
+/// `edit_file` args without the read window.
+fn canon_edit_args(v: &Value) -> Value {
+    let mut out = v.clone()
+    if let Some(o) = out.as_object_mut() {
+        let _ = o.remove("read_offset")
+        let _ = o.remove("read_limit")
+    }
+    out
+}
+
+/// Hash of a parsed call: `read_text_file` by its canonical shape, everything else by content.
+fn hash_tool_parsed(tool: &str, v: &Value) -> u64 {
+    if tool == "edit_file" {
+        return hash_parsed(&canon_edit_args(v))
+    }
+    if tool == "read_text_file" {
+        if let Some(c) = canon_read_args(v) {
+            return hash_parsed(&c)
+        }
+    }
+    hash_parsed(v)
+}
+
+/// `hash_args` with per-tool canonicalization (`read_text_file` only).
+pub fn hash_tool_args(tool: &str, args: &str) -> u64 {
+    match std::json::parse(args) {
+        Ok(v) => hash_tool_parsed(tool, &v)
+        Err(_) => hash_unparsed(args)
+    }
+}
+
+/// Canonical args hash: parsed JSON hashes by content, anything else by its trimmed text.
+pub fn hash_args(args: &str) -> u64 {
+    match std::json::parse(args) {
+        Ok(v) => hash_parsed(&v)
+        Err(_) => hash_unparsed(args)
+    }
+}
+
+fn hash_parsed(v: &Value) -> u64 {
+    let mut h = KeyedHasher::new()
+    h.write_u8(1)
+    hash_value(&mut h, v, 0)
+    h.finish()
+}
+
+fn hash_unparsed(args: &str) -> u64 {
+    let mut h = KeyedHasher::new()
+    h.write_u8(0)
+    let t = args.trim()
+    h.write_usize(t.len())
+    h.write(t.as_bytes())
+    h.finish()
+}
+
+impl CallSig {
+    pub fn new(tool: &str, args: &str) -> CallSig {
+        match std::json::parse(args) {
+            Ok(v) => CallSig::build(tool, hash_tool_parsed(tool, &v), Some(&v))
+            Err(_) => CallSig::build(tool, hash_unparsed(args), None)
+        }
+    }
+    fn build(tool: &str, args_h: u64, v: Option<&Value>) -> CallSig {
+        let tool_h = hash_text(tool)
+        let action = match v {
+            Some(x) => x.get_str("action")
+            None => None
+        }
+        let poll = match tool {
+            "bash_job" => action == Some("list") || action == Some("output") ||
+                action == Some("wait")
+            "terminal" => action == Some("read") || action == Some("list")
+            _ => false
+        }
+        let no_op = tool == "bash" &&
+            match v {
+                Some(x) => match x.get_str("command") {
+                    Some(c) => is_no_op_command(c)
+                    None => false
+                }
+                None => false
+            }
+        let shell_write = tool == "bash" &&
+            match v {
+                Some(x) => match x.get_str("command") {
+                    Some(c) => shell_writes(c)
+                    None => false
+                }
+                None => false
+            }
+        CallSig {
+            tool: tool.to_string(),
+            tool_h,
+            args_h,
+            key: mix(tool_h, args_h),
+            verify: tool == "check" || tool == "test",
+            poll,
+            no_op,
+            shell_write,
+        }
+    }
+}
+
+/// Fixed-size ring of u64s.
+struct Ring {
+    buf: Vec<u64>
+    head: usize
+    cap: usize
+}
+
+impl Ring {
+    fn new(cap: usize) -> Ring {
+        Ring { buf: Vec::with_capacity(cap), head: 0, cap }
+    }
+    fn push(&mut self, x: u64) {
+        if self.buf.len() < self.cap {
+            self.buf.push(x)
+        } else {
+            self.buf[self.head] = x
+            self.head = (self.head + 1) % self.cap
+        }
+    }
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+    fn count(&self, x: u64) -> usize {
+        self.buf.iter().filter(fn(y) { **y == x }).count()
+    }
+    fn distinct(&self) -> usize {
+        let mut seen: Vec<u64> = Vec::with_capacity(self.cap)
+        for x in self.buf.iter() {
+            if !seen.contains(x) {
+                seen.push(*x)
+            }
+        }
+        seen.len()
+    }
+    fn clear(&mut self) {
+        self.buf.clear()
+        self.head = 0
+    }
+    /// Keep only the entries in `keep`, oldest first.
+    fn retain_in(&mut self, keep: &Set<u64>) {
+        let n = self.buf.len()
+        let mut kept: Vec<u64> = Vec::with_capacity(self.cap)
+        for i in 0..n {
+            let x = self.buf[(self.head + i) % n]
+            if keep.contains(&x) {
+                kept.push(x)
+            }
+        }
+        self.buf = kept
+        self.head = 0
+    }
+}
+
+/// Whether a `bash` command edits files: a tree-moving git subcommand, an in-place edit, `patch`, or
+/// a heredoc. One parse serves every `runs_git`.
+fn shell_writes(command: &str) -> bool {
+    if command.contains("<<") {
+        return true
+    }
+    const GIT: [&str; 12] = [
+        "apply",
+        "am",
+        "commit",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "revert",
+        "reset",
+        "restore",
+        "checkout",
+        "switch",
+        "stash",
+    ]
+    for a in pkg::shell::api::extract_commands(command) {
+        if let Some(rest) = pkg::shell::staging::git_subcommand(&a) {
+            if !rest.is_empty() && GIT.contains(&rest[0].as_str()) {
+                return true
+            }
+        }
+        match a.first().map(fn(s) -> &str { s.as_str() }) {
+            Some("patch") => return true
+            Some("sed") | Some("perl") => {
+                if a[1..].iter().any(fn(t) { t.starts_with("-i") }) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Substring of `dispatch::expiry_message` (pinned by a test there).
+pub const OUTER_DEADLINE_MARKER: &str = "This is the dispatcher's outer deadline"
+
+/// A failure caused by the host or network, not the call: an outer-deadline expiry or an
+/// unreachable endpoint. Repeating one is not a model loop.
+fn is_environmental_failure(output: &str) -> bool {
+    output.contains(OUTER_DEADLINE_MARKER) ||
+        (output.contains("cannot reach ") && output.contains("is the server running?"))
+}
+
+/// Reads of one unchanged file in a turn before the note appears.
+const READ_NOTE_AT: u32 = 3
+
+/// The file and half-open line window a `read_text_file` or single-file bash read (`cat`/`head`/`sed -n`) targets.
+fn reread_target(tool: &str, args: &str) -> Option<(String, usize, usize)> {
+    let v = std::json::parse(args).ok()?
+    if tool == "read_text_file" {
+        let start = match v.get("offset").and_then(fn(x) { x.as_u64() }) {
+            Some(n) => usize::saturating_from(n).max(1)
+            None => 1
+        }
+        let limit = match v.get("limit").and_then(fn(x) { x.as_u64() }) {
+            Some(n) => usize::saturating_from(n)
+            None => DEFAULT_LIMIT
+        }
+        Some((v.get_str("path")?.to_string(), start, start.saturating_add(limit)))
+    } else if tool == "bash" {
+        keys::bash_read_window(v.get_str("command")?)
+    } else {
+        None
+    }
+}
+
+/// `p` under `cwd`, lexically normalised (`.`/`..`/doubled slashes), so `a.rs`, `./a.rs` and the absolute
+/// form agree. Empty for an empty path.
+fn norm_path(cwd: &str, p: &str) -> String {
+    if p.is_empty() {
+        return String::new()
+    }
+    let joined = keys::join_path(cwd, p)
+    let mut parts: Vec<&str> = Vec::new()
+    for seg in joined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let _ = parts.pop()
+        } else {
+            parts.push(seg)
+        }
+    }
+    let body = parts.join("/")
+    if joined.starts_with('/') {
+        format("/{body}")
+    } else {
+        body
+    }
+}
+
+/// Tools whose success changes workspace state.
+fn is_state_mutation(tool: &str) -> bool {
+    tool == "git_commit" || pkg::goal::driver::is_mutating_tool(tool)
+}
+
+/// The break being reported: what to stop doing.
+struct Stuck {
+    tool: String
+    tool_h: u64
+    /// `refusal_class` of the output: `Some` only for an error where the call did not run.
+    refusal: Option<u64>
+    was_error: bool
+    excerpt: String
+}
+
+/// What `begin_call` saw, handed back to `finish_call`.
+pub struct CallProbe {
+    pub sig: CallSig
+    /// Tier-1: `Some(count)` = emit `LoopDetected { tool, count }`.
+    pub warn: Option<u32>
+    /// The exact pair already earned a break this turn: refuse it with `blocked_message`.
+    pub blocked: bool
+}
+
+pub struct LoopDetector {
+    role: LoopRole
+    recent: Ring
+    has_streak: bool
+    streak_key: u64
+    streak_count: u32
+    warned: Set<u64>
+    /// Keys of state-mutating calls seen (they survive `forget_reads`).
+    mutated: Set<u64>
+    /// Bash writes already credited by `is_new_shell_write`; survives `reset`.
+    shell_writes_seen: Set<u64>
+    result_win: Ring
+    last_call_result: Option<u64>
+    consecutive: u32
+    /// call-result key -> (round trip last counted, distinct round trips carrying it).
+    lifetime: Map<u64, (u32, u32)>
+    round_trip: u32
+    /// call key -> (last result hash, repeat count), verification tools only.
+    verify_streaks: Map<u64, (u64, u32)>
+    /// tool -> (error class, round trips, last round trip counted).
+    error_streaks: Map<u64, (u64, u32, u32)>
+    stuck: Option<Stuck>
+    /// (tool, error class) of the last error nudge this turn; survives `reset`, cleared by `clear_blocked`.
+    nudged: Option<(u64, u64)>
+    /// Distinct round trips that failed with the nudged error again: (count, last round trip).
+    post_nudge: (u32, u32)
+    /// Main: (tool, excerpt) once the nudged error came back; `end_round` turns it into the blocked report.
+    escalate: Option<(String, String)>
+    /// Pairs that earned a break this user turn; survives `reset`, cleared by `clear_blocked`; a file
+    /// write drops the non-mutating ones.
+    blocked: Set<u64>
+    last_lead: Option<u64>
+    content_warned: bool
+    no_op_calls: u32
+    no_op_stuck: bool
+    // Per round (cleared by `end_round`).
+    hint_pending: bool
+    broke: bool
+    /// Subagent: (tool, output) of the first break of the round.
+    cause: Option<(String, String)>
+    /// Tool calls seen / file-changing calls seen (never reset by a round).
+    call_no: u32
+    epoch: u32
+    /// bash call key -> (call number, epoch) of its last run.
+    bash_seen: Map<u64, (u32, u32)>
+    /// Normalised path -> (shell epoch, reads, windows read) since it last changed; a read counts only
+    /// when an earlier window of the file contains it.
+    reads: Map<String, (u32, u32, Vec<(usize, usize)>)>
+    cwd: String
+    /// Bumped by any state mutation other than `edit_file`/`write_file`.
+    shell_epoch: u32
+    /// Last few signatures keyed by raw text, for the `(name, args)` entry points.
+    memo: Vec<(u64, usize, CallSig)>
+}
+
+const MEMO_SLOTS: usize = 16
+
+impl LoopDetector {
+    pub fn new(role: LoopRole) -> LoopDetector {
+        LoopDetector {
+            role,
+            recent: Ring::new(LOOP_WINDOW),
+            has_streak: false,
+            streak_key: 0,
+            streak_count: 0,
+            warned: Set::new(),
+            mutated: Set::new(),
+            shell_writes_seen: Set::new(),
+            result_win: Ring::new(RESULT_WINDOW),
+            last_call_result: None,
+            consecutive: 0,
+            lifetime: Map::new(),
+            round_trip: 0,
+            verify_streaks: Map::new(),
+            error_streaks: Map::new(),
+            stuck: None,
+            nudged: None,
+            post_nudge: (0, 0),
+            escalate: None,
+            blocked: Set::new(),
+            last_lead: None,
+            content_warned: false,
+            no_op_calls: 0,
+            no_op_stuck: false,
+            hint_pending: false,
+            broke: false,
+            cause: None,
+            call_no: 0,
+            epoch: 0,
+            bash_seen: Map::new(),
+            reads: Map::new(),
+            cwd: String::new(),
+            shell_epoch: 0,
+            memo: Vec::new(),
+        }
+    }
+    pub fn main() -> LoopDetector {
+        LoopDetector::new(LoopRole::Main)
+    }
+    // ---- per-call API: one signature, no re-parsing ----
+    /// Tier-1 observation and the blocked check of one call (`observe` + `is_blocked`).
+    pub fn begin_call(&mut self, tool: &str, args: &str) -> CallProbe {
+        let sig = CallSig::new(tool, args)
+        self.begin_sig(sig)
+    }
+    pub fn begin_sig(&mut self, sig: CallSig) -> CallProbe {
+        let warn = self.observe_sig(&sig)
+        let blocked = self.blocked.contains(&sig.key)
+        CallProbe { sig, warn, blocked }
+    }
+    /// Tier 2 + the Tier-1 notice decision for a finished call; blocks the pair on a break (main loop).
+    pub fn finish_call(&mut self, p: &CallProbe, output: &str, ok: bool) -> bool {
+        // A repeat that just succeeded is not a loop (main); the subagent hints regardless.
+        if p.warn.is_some() && (self.role == LoopRole::Subagent || !ok) {
+            self.hint_pending = true
+        }
+        let broke = self.observe_result_sig(&p.sig, output, ok)
+        if broke {
+            self.broke = true
+            if self.role == LoopRole::Main {
+                let _ = self.blocked.insert(p.sig.key)
+            } else if self.cause.is_none() {
+                self.cause = Some((p.sig.tool.clone(), output.to_string()))
+            }
+        }
+        broke
+    }
+    /// The dispatch seam's round verdicts (`RoundTally.loop_hint_pending`, `.loop_detected`).
+    pub fn note_dispatch(&mut self, hint_pending: bool, broke: bool) {
+        self.hint_pending = self.hint_pending || hint_pending
+        self.broke = self.broke || broke
+    }
+    /// Actions after a tool round's results: the Tier-1 notice, then the break.
+    /// Pass the round's [`ContentSignal`] (main loop; `ContentSignal::none()` for a subagent).
+    pub fn end_round(&mut self, content: &ContentSignal) -> Vec<LoopAction> {
+        let mut out: Vec<LoopAction> = Vec::new()
+        if self.hint_pending {
+            self.hint_pending = false
+            out.push(LoopAction::Inject(LOOP_HINT.to_string()))
+        }
+        if self.role == LoopRole::Subagent {
+            if self.broke {
+                out.push(LoopAction::DisableToolsNextRound)
+            }
+            self.broke = false
+            return out
+        }
+        // A second break on the very error already nudged about is the same escalation.
+        if self.broke && self.escalate.is_none() {
+            let again = match (&self.stuck, &self.nudged) {
+                (Some(s), Some(n)) => s.was_error && s.tool_h == n.0 && s.refusal == Some(n.1)
+                _ => false
+            }
+            if again {
+                if let Some(s) = &self.stuck {
+                    self.escalate = Some((s.tool.clone(), s.excerpt.clone()))
+                }
+            }
+        }
+        if let Some((tool, excerpt)) = self.escalate.take() {
+            // The nudge did not work: end the turn with a blocked report instead of another retry.
+            self.broke = false
+            self.nudged = None
+            self.post_nudge = (0, 0)
+            self.stuck = None
+            out.push(LoopAction::Inject(blocked_report_hint(&tool, &excerpt)))
+            out.push(LoopAction::Broken(BLOCKED_REASON.to_string()))
+            out.push(LoopAction::DisableToolsNextRound)
+            return out
+        }
+        if content.hint_pending {
+            self.content_warned = true
+            out.push(LoopAction::Inject(CONTENT_LOOP_HINT.to_string()))
+            out.push(LoopAction::Broken(CONTENT_LOOP_REASON.to_string()))
+        }
+        let broke = self.broke || content.detected
+        self.broke = false
+        if broke {
+            out.push(LoopAction::Retry(self.retry_nudge()))
+        }
+        out
+    }
+    /// Actions for a reply with no tool calls: a content loop discards it and retries.
+    pub fn no_tool_round(&mut self, content: &ContentSignal) -> Vec<LoopAction> {
+        let mut out: Vec<LoopAction> = Vec::new()
+        if content.hint_pending {
+            self.content_warned = true
+            out.push(LoopAction::Inject(CONTENT_LOOP_HINT.to_string()))
+            out.push(LoopAction::Broken(CONTENT_LOOP_REASON.to_string()))
+            out.push(LoopAction::Retry(self.retry_nudge()))
+        }
+        out
+    }
+    /// Tier 3 for one assistant message (`None`/blank: nothing).
+    pub fn content_signal(&mut self, content: Option<&str>) -> ContentSignal {
+        let detected = match content {
+            Some(c) => self.observe_content(c)
+            None => false
+        }
+        ContentSignal { detected, hint_pending: detected && !self.content_warned }
+    }
+    /// The nudge for a retry, read before the reset that clears it.
+    pub fn retry_nudge(&mut self) -> String {
+        // Only a refusal (the call did not run) can escalate; a content-loop retry keeps the old one.
+        let nudged = match &self.stuck {
+            Some(s) if s.was_error => match s.refusal {
+                Some(c) => Some((s.tool_h, c))
+                None => None
+            }
+            _ => None
+        }
+        if nudged.is_some() {
+            self.nudged = nudged
+        }
+        self.post_nudge = (0, 0)
+        let n = self.stuck_hint().unwrap_or_else(fn() { GENERIC_RETRY_NUDGE.to_string() })
+        self.reset()
+        n
+    }
+    /// Subagent: `(tool, output)` of this round's first break, for `loop_retry_hint`.
+    pub fn take_break_cause(&mut self) -> Option<(String, String)> {
+        self.cause.take()
+    }
+    // ---- entry points ----
+    pub fn observe(&mut self, tool: &str, args: &str) -> Option<u32> {
+        let sig = self.memo_sig(tool, args, true)
+        self.observe_sig(&sig)
+    }
+    pub fn observe_result(&mut self, tool: &str, args: &str, output: &str, ok: bool) -> bool {
+        let sig = self.memo_sig(tool, args, false)
+        self.observe_result_sig(&sig, output, ok)
+    }
+    pub fn is_blocked(&self, tool: &str, args: &str) -> bool {
+        let k = self.memo_find(tool, args)
+        match k {
+            Some(i) => self.blocked.contains(&self.memo[i].2.key)
+            None => self.blocked.contains(&CallSig::new(tool, args).key)
+        }
+    }
+    pub fn block(&mut self, tool: &str, args: &str) {
+        let sig = self.memo_sig(tool, args, false)
+        let _ = self.blocked.insert(sig.key)
+    }
+    /// Note for a `bash` command byte-identical to a recent one with no file-changing call between them.
+    /// Records every call; the caller appends the note to the result (never a refusal: polling is legit).
+    // An identical repeat bash carries a trailing note, never a refusal.
+    pub fn repeat_note(&mut self, tool: &str, args: &str, ok: bool) -> Option<String> {
+        let sig = self.memo_sig(tool, args, false)
+        self.call_no = self.call_no.saturating_add(1)
+        if ok && (is_state_mutation(tool) || sig.shell_write) {
+            self.epoch = self.epoch.saturating_add(1)
+        }
+        if ok {
+            self.track_edit(tool, args, sig.shell_write)
+        }
+        let rn = if ok {
+            self.read_note(tool, args)
+        } else {
+            None
+        }
+        if tool != "bash" || sig.shell_write {
+            return rn
+        }
+        if self.bash_seen.len() >= REPEAT_NOTE_WINDOW {
+            self.bash_seen.clear()
+        }
+        let prev = self.bash_seen.insert(sig.key, (self.call_no, self.epoch))
+        let bn = match prev {
+            Some((n, e)) => if e == self.epoch {
+                Some(
+                    format(
+                        "[note] byte-identical to your `bash` call {} tool calls ago, with no file-changing call since: its inputs are unchanged. Re-running it cannot give a different answer unless something outside the repo changed.",
+                        self.call_no - n,
+                    ),
+                )
+            } else {
+                None
+            }
+            None => None
+        }
+        match (bn, rn) {
+            (Some(a), Some(b)) => Some(format("{a}\n{b}"))
+            (Some(a), None) => Some(a)
+            (None, b) => b
+        }
+    }
+    /// An edit/write drops the read counts of the files it names; any other mutation drops all.
+    fn track_edit(&mut self, tool: &str, args: &str, shell_write: bool) {
+        if tool == "edit_file" || tool == "write_file" {
+            for p in keys::raw_arg_paths(args) {
+                let np = norm_path(&self.cwd, &p)
+                if !np.is_empty() {
+                    let _ = self.reads.remove(&np)
+                }
+            }
+        } else if is_state_mutation(tool) || shell_write {
+            self.shell_epoch = self.shell_epoch.saturating_add(1)
+        }
+    }
+    /// Counts reads of an unchanged file this turn; a note from the `READ_NOTE_AT`th on.
+    fn read_note(&mut self, tool: &str, args: &str) -> Option<String> {
+        let (raw, s, e) = reread_target(tool, args)?
+        let path = norm_path(&self.cwd, &raw)
+        if path.is_empty() {
+            return None
+        }
+        let (mut n, mut wins) = match self.reads.get(&path) {
+            Some(r) => if r.0 == self.shell_epoch {
+                (r.1, r.2.clone())
+            } else {
+                (0, Vec::new())
+            }
+            None => (0, Vec::new())
+        }
+        if n == 0 || wins.iter().any(fn(w) { w.0 <= s && e <= w.1 }) {
+            n += 1
+        }
+        wins.push((s, e))
+        let _ = self.reads.insert(path.clone(), (self.shell_epoch, n, wins))
+        if n >= READ_NOTE_AT {
+            Some(format("[note] {path} was read {n} times this turn and is unchanged."))
+        } else {
+            None
+        }
+    }
+    pub fn blocked_message(tool: &str, args: &str) -> String {
+        let mut msg = format(
+            "`{tool}` with these exact arguments {BLOCKED_UNTIL_EDIT}: it already returned the same result enough times to prove it makes no progress. Calling it again now cannot help. Use a different tool, different arguments, or state what is blocked and stop.",
+        )
+        msg.push_str(&read_hint(tool, args))
+        msg
+    }
+    fn memo_find(&self, tool: &str, args: &str) -> Option<usize> {
+        let rh = hash_text(args)
+        let n = args.len()
+        for (i, e) in self.memo.iter().enumerate() {
+            if e.0 == rh && e.1 == n && e.2.tool == tool {
+                return Some(i)
+            }
+        }
+        None
+    }
+    /// The signature of `(tool, args)`: a hit on the raw text skips the parse (four lookups per call).
+    fn memo_sig(&mut self, tool: &str, args: &str, remember: bool) -> CallSig {
+        if let Some(i) = self.memo_find(tool, args) {
+            return self.memo[i].2.clone()
+        }
+        let sig = CallSig::new(tool, args)
+        if remember {
+            if self.memo.len() >= MEMO_SLOTS {
+                self.memo.remove(0)
+            }
+            self.memo.push((hash_text(args), args.len(), sig.clone()))
+        }
+        sig
+    }
+    pub fn set_cwd(&mut self, cwd: &str) {
+        if self.cwd != cwd {
+            self.cwd = cwd.to_string()
+            self.reads.clear()
+        }
+    }
+    pub fn begin_round_trip(&mut self, round_trip: u32) {
+        self.round_trip = round_trip
+    }
+    pub fn clear_blocked(&mut self) {
+        self.nudged = None
+        self.post_nudge = (0, 0)
+        self.escalate = None
+        self.blocked.clear()
+    }
+    pub fn content_warning_fired(&self) -> bool {
+        self.content_warned
+    }
+    pub fn mark_content_warning(&mut self) {
+        self.content_warned = true
+    }
+    /// Everything but `blocked` (per attempt/turn state).
+    pub fn reset(&mut self) {
+        self.recent.clear()
+        self.has_streak = false
+        self.streak_key = 0
+        self.streak_count = 0
+        self.warned.clear()
+        self.mutated.clear()
+        self.result_win.clear()
+        self.last_call_result = None
+        self.consecutive = 0
+        self.lifetime.clear()
+        self.round_trip = 0
+        self.verify_streaks.clear()
+        self.error_streaks.clear()
+        self.no_op_calls = 0
+        self.stuck = None
+        self.no_op_stuck = false
+        self.last_lead = None
+        self.content_warned = false
+        self.hint_pending = false
+        self.broke = false
+        self.cause = None
+        self.bash_seen.clear()
+        self.reads.clear()
+        self.memo.clear()
+    }
+    // ---- Tier 1 ----
+    /// Fires on the Nth call (N = `LOOP_THRESHOLD`), once per (tool, args) until reset.
+    pub fn observe_sig(&mut self, sig: &CallSig) -> Option<u32> {
+        if is_state_mutation(&sig.tool) {
+            self.mutated.insert(sig.key)
+        }
+        self.recent.push(sig.key)
+        if self.has_streak && self.streak_key == sig.key {
+            self.streak_count = self.streak_count.saturating_add(1)
+        } else {
+            self.has_streak = true
+            self.streak_key = sig.key
+            self.streak_count = 1
+        }
+        let freq = u32::saturating_from(self.recent.count(sig.key))
+        let count = if freq > self.streak_count {
+            freq
+        } else {
+            self.streak_count
+        }
+        // A per-tool threshold. `load_tools` is the only entry: its reply to an unchanged
+        // request is itself "nothing will change", so repeating it once is already a dead end.
+        let threshold = if sig.tool.as_str() == "load_tools" {
+            LOOP_THRESHOLD_LOAD_TOOLS
+        } else {
+            LOOP_THRESHOLD
+        }
+        if (count as usize) < threshold {
+            return None
+        }
+        // Checked before `warned.insert`, so a suppressed round does not consume the one-shot.
+        if self.repeat_notice_suppressed(sig) {
+            return None
+        }
+        if self.warned.insert(sig.key) {
+            return Some(count)
+        }
+        None
+    }
+    /// Verification tools notice only after identical results (no result yet: stay quiet).
+    fn repeat_notice_suppressed(&self, sig: &CallSig) -> bool {
+        if !sig.verify {
+            return false
+        }
+        let streak = match self.verify_streaks.get(&sig.key) {
+            Some(e) => e.1
+            None => 0
+        }
+        (streak as usize) < VERIFY_IDENTICAL_RESULT_NOTICE
+    }
+    /// Drop repeat history and blocks of non-mutating calls after a successful write.
+    fn forget_reads(&mut self) {
+        let keep = self.mutated.clone()
+        self.recent.retain_in(&keep)
+        let mut warned: Set<u64> = Set::new()
+        for k in self.warned.iter() {
+            if keep.contains(k) {
+                warned.insert(*k)
+            }
+        }
+        self.warned = warned
+        // The files changed, so a blocked call may answer differently now; a refusal re-breaks at once.
+        self.blocked.retain(fn(k) { keep.contains(k) })
+        if self.has_streak && !keep.contains(&self.streak_key) {
+            self.has_streak = false
+            self.streak_count = 0
+        }
+        self.lifetime.clear()
+        self.verify_streaks.clear()
+        self.last_call_result = None
+        self.consecutive = 0
+        self.result_win.clear()
+    }
+    // ---- Tier 2 ----
+    /// Records a result; true = the recent results show no progress.
+    pub fn observe_result_sig(&mut self, sig: &CallSig, output: &str, ok: bool) -> bool {
+        // Polling a background job is not looping; nothing is recorded.
+        if ok && sig.poll {
+            return false
+        }
+        // Overload/outage is environmental: record nothing (backoff lives in `env_stall`).
+        if !ok && is_environmental_failure(output) {
+            return false
+        }
+        // (c) no-op shell: kept out of the hashing tiers and the diversity window.
+        if ok && sig.no_op {
+            self.no_op_calls = self.no_op_calls.saturating_add(1)
+            if self.no_op_calls as usize >= NO_OP_SHELL_BREAK {
+                self.no_op_stuck = true
+                return true
+            }
+            return false
+        }
+        // A successful write makes later identical reads/verifications legitimate: forget their repeat history.
+        // A bash write counts the first time only: a repeated one must still count as a loop.
+        if ok &&
+            (is_state_mutation(&sig.tool) ||
+                (sig.shell_write && self.shell_writes_seen.insert(sig.args_h))) {
+            self.forget_reads()
+        }
+        let hash = hash_text(output)
+        if sig.verify {
+            let e = self.verify_streaks.entry(sig.key).or_insert((hash, 0))
+            if e.0 == hash {
+                e.1 = e.1.saturating_add(1)
+            } else {
+                *e = (hash, 1)
+            }
+        }
+        // (a) consecutive identical (call, result).
+        let triple = mix(sig.key, hash)
+        if self.last_call_result == Some(triple) {
+            self.consecutive = self.consecutive.saturating_add(1)
+        } else {
+            self.last_call_result = Some(triple)
+            self.consecutive = 1
+        }
+        let threshold = if ok {
+            IDENTICAL_RESULT_BREAK
+        } else {
+            IDENTICAL_ERROR_BREAK
+        }
+        // (a2) the same triple in distinct round trips; a parallel batch is one.
+        let lifetime_break = if ok && !sig.verify {
+            let rt = self.round_trip
+            let seen = self.lifetime.entry(triple).or_insert((rt, 0))
+            if seen.1 == 0 || seen.0 != rt {
+                *seen = (rt, seen.1.saturating_add(1))
+            }
+            seen.1 as usize >= LIFETIME_RESULT_BREAK
+        } else {
+            false
+        }
+        let repeat_break = self.consecutive as usize >= threshold || lifetime_break
+        if repeat_break {
+            self.stuck = Some(
+                Stuck {
+                    tool: sig.tool.clone(),
+                    tool_h: sig.tool_h,
+                    refusal: if ok {
+                        None
+                    } else {
+                        refusal_class(output)
+                    },
+                    was_error: !ok,
+                    excerpt: excerpt_of(output),
+                },
+            )
+        }
+        // After an error nudge: the same tool failing the same way again, in distinct round trips.
+        if self.role == LoopRole::Main && !sig.poll && !sig.verify {
+            if ok && is_state_mutation(&sig.tool) {
+                self.post_nudge = (0, 0)
+            }
+            if let Some((th, cl)) = self.nudged {
+                if th == sig.tool_h {
+                    if ok || refusal_class(output) != Some(cl) {
+                        self.post_nudge = (0, 0)
+                    } else if self.post_nudge.0 == 0 || self.post_nudge.1 != self.round_trip {
+                        self.post_nudge = (self.post_nudge.0.saturating_add(1), self.round_trip)
+                        if self.post_nudge.0 as usize >= POST_NUDGE_ERROR_BREAK &&
+                            self.escalate.is_none() {
+                            self.escalate = Some((sig.tool.clone(), excerpt_of(output)))
+                        }
+                    }
+                }
+            }
+        }
+        // Per-tool error class: dodges (a) because the arguments keep changing. Polls and
+        // verification calls are exempt: their failures are expected between edits.
+        let class_break = if ok || sig.poll || sig.verify {
+            if ok {
+                self.error_streaks.remove(&sig.tool_h)
+            }
+            false
+        } else {
+            let class = error_class_hash(output)
+            let rt = self.round_trip
+            let e = self.error_streaks.entry(sig.tool_h).or_insert((class, 0, rt))
+            if e.0 != class {
+                *e = (class, 1, rt)
+            } else if e.1 == 0 || e.2 != rt {
+                *e = (class, e.1.saturating_add(1), rt)
+            }
+            e.1 as usize >= ERROR_CLASS_BREAK
+        }
+        if class_break && !repeat_break {
+            self.stuck = Some(
+                Stuck {
+                    tool: sig.tool.clone(),
+                    tool_h: sig.tool_h,
+                    refusal: refusal_class(output),
+                    was_error: true,
+                    excerpt: excerpt_of(output),
+                },
+            )
+        }
+        // (b) low-diversity window (A-B-A-B cycles); meaningful once full.
+        self.result_win.push(hash)
+        let window_break = self.result_win.len() >= RESULT_WINDOW &&
+            self.result_win.distinct() <= RESULT_MIN_DISTINCT
+        let fired = repeat_break || class_break || window_break || self.escalate.is_some()
+        if fired {
+            // The hint describes THIS break, never an older one.
+            self.no_op_stuck = false
+            if !repeat_break && !class_break {
+                self.stuck = None
+            }
+        }
+        fired
+    }
+    // ---- Tier 3 ----
+    /// A paragraph (>= 40 bytes) three times in one message, or this lead paragraph (>= 60) equal to the last message's.
+    pub fn observe_content(&mut self, content: &str) -> bool {
+        let mut paras: Vec<&str> = Vec::new()
+        for p in content.trim().split("\n\n") {
+            let t = p.trim()
+            if !t.is_empty() {
+                paras.push(t)
+            }
+        }
+        if paras.len() < CONTENT_MIN_PARAGRAPHS {
+            return false
+        }
+        let mut counts: Map<u64, usize> = Map::new()
+        for p in paras.iter() {
+            if p.len() < CONTENT_MIN_PARAGRAPH_CHARS {
+                continue
+            }
+            let n = counts.entry(hash_text(p)).or_insert(0)
+            *n += 1
+            if *n >= CONTENT_MIN_PARAGRAPH_REPEATS {
+                return true
+            }
+        }
+        let lead = paras.iter().find(fn(p) { p.len() >= CONTENT_MIN_LEAD_PARAGRAPH_CHARS })
+        if let Some(l) = lead {
+            let h = hash_text(l)
+            if self.last_lead == Some(h) {
+                return true
+            }
+            self.last_lead = Some(h)
+        }
+        false
+    }
+    // ---- hints ----
+    /// A retry instruction naming what just failed; read before `reset`, which clears it.
+    pub fn stuck_hint(&self) -> Option<String> {
+        if self.no_op_stuck {
+            return Some(NO_OP_SHELL_HINT.to_string())
+        }
+        let Some(s) = &self.stuck else {
+            return None
+        }
+        let tool = s.tool.as_str()
+        let excerpt = s.excerpt.as_str()
+        if s.was_error {
+            Some(
+                format(
+                    "Stop calling `{tool}` with those arguments — it failed identically every time, so repeating it cannot succeed: {excerpt}\nEither call it differently (different arguments or a different tool that can do the same job), or, if nothing else will work, say plainly what is blocked and ask how to proceed.",
+                ),
+            )
+        } else {
+            Some(
+                format(
+                    "Stop calling `{tool}` with those arguments — it returned the same result every time, so repeating it makes no progress. Use what you already have and move on, take a different approach, or say plainly where you are stuck and ask how to proceed.",
+                ),
+            )
+        }
+    }
+}
+
+/// Class of a refusal: the first line (digits folded) cut to `REFUSAL_CLASS_CHARS` chars, so a refusal that
+/// names a path or number later in the sentence still matches an identical-reason one. `None` when the
+/// call ran (an exit-code header or the external-output frame), since a command that ran and failed is
+/// ordinary build/test iteration, not a guard.
+fn refusal_class(output: &str) -> Option<u64> {
+    let t = output.trim()
+    // The detector's own refusal climbs the retry ladder (retries, then the fallback model).
+    if t.contains(BLOCKED_UNTIL_EDIT) {
+        return None
+    }
+    if t.starts_with("Exit code:") || t.starts_with("[External command output") ||
+        t.contains("\nExit code: ") {
+        return None
+    }
+    let mut h = KeyedHasher::new()
+    let line = t.lines().next().unwrap_or("")
+    let mut n = 0usize
+    for c in line.chars().take(REFUSAL_CLASS_CHARS) {
+        h.write_u32(
+            if c.is_ascii_digit() {
+                '#' as u32
+            } else {
+                c as u32
+            },
+        )
+        n += 1
+    }
+    h.write_usize(n)
+    Some(h.finish())
+}
+
+/// The blocked-report round's ending text: the model's own reply, or when it is blank a fixed report
+/// quoting the error (the second line of the hint). `true` = the fixed fallback was used.
+pub fn blocked_final_text(model_text: Option<&str>, hint: &str) -> (String, bool) {
+    if let Some(t) = model_text {
+        if !t.trim().is_empty() {
+            return (t.to_string(), false)
+        }
+    }
+    let detail = match hint.split_once("\n") {
+        Some((_, rest)) => rest.to_string()
+        None => String::new()
+    }
+    (
+        format(
+            "I am stopping: a tool call keeps failing the same way and I cannot work around it.\n{detail}\nTell me how you would like to proceed (a decision, a permission, or a different path).",
+        ),
+        true,
+    )
+}
+
+/// Why the turn's tools were cut after a nudge that did not take.
+pub const BLOCKED_REASON: &str = "the same error came back after a retry nudge — disabling tools so the model reports what is blocked"
+
+/// The system hint for the tools-off round, quoting the error.
+pub fn blocked_report_hint(tool: &str, excerpt: &str) -> String {
+    format("{LOOP_BLOCKED_HINT}\n`{tool}` error: {excerpt}")
+}
+
+fn excerpt_of(output: &str) -> String {
+    let s: String = output.trim().chars().take(LOOP_EXCERPT_CHARS).collect()
+    s
+}
+
+/// Hash of an error's class: first line, digits folded to `#`, capped at `ERROR_CLASS_CHARS` chars.
+fn error_class_hash(output: &str) -> u64 {
+    let mut h = KeyedHasher::new()
+    let line = output.trim().lines().next().unwrap_or("")
+    let mut n = 0usize
+    for c in line.chars().take(ERROR_CLASS_CHARS) {
+        h.write_u32(
+            if c.is_ascii_digit() {
+                '#' as u32
+            } else {
+                c as u32
+            },
+        )
+        n += 1
+    }
+    h.write_usize(n)
+    h.finish()
+}
+
+/// The dispatch seam over the same detector: one signature per call via the memo, so
+/// `observe`/`is_blocked`/`observe_result`/`block` cost one parse between them.
+impl pkg::agent::dispatch_seams::LoopHooks for LoopDetector {
+    fn observe(&mut self, name: &str, args: &str) -> Option<u32> {
+        LoopDetector::observe(self, name, args)
+    }
+    fn is_blocked(&self, name: &str, args: &str) -> bool {
+        LoopDetector::is_blocked(self, name, args)
+    }
+    fn blocked_message(&self, name: &str, args: &str) -> String {
+        LoopDetector::blocked_message(name, args)
+    }
+    fn observe_result(&mut self, name: &str, args: &str, output: &str, ok: bool) -> bool {
+        LoopDetector::observe_result(self, name, args, output, ok)
+    }
+    fn block(&mut self, name: &str, args: &str) {
+        LoopDetector::block(self, name, args)
+    }
+    fn repeat_note(&mut self, name: &str, args: &str, ok: bool) -> Option<String> {
+        LoopDetector::repeat_note(self, name, args, ok)
+    }
+    fn set_cwd(&mut self, cwd: &str) {
+        LoopDetector::set_cwd(self, cwd)
+    }
+}
+
+// ---- tool-call budget and subagent texts ----
+/// Injected for one final tools-off round when the tool-call ceiling is hit.
+pub const TOOL_CAP_SALVAGE_HINT: &str = "You've reached this turn's tool-call budget. Only file-writing tools remain available; everything else is refused. You are not looping and nothing you did was wrong — you have simply run out of budget mid-task. Commit what you have NOW so it is not lost: if you were producing a file, write it with its complete contents, even if partial or marked as a draft. Otherwise state concretely what you established and what the exact next step is. Do not describe what you would have done — produce the artifact."
+
+/// Tools still allowed during the salvage round.
+pub const SALVAGE_TOOLS: [&str; 2] = ["write_file", "edit_file"]
+
+/// A subagent whose budget and salvage allowance are spent: tools off, report.
+pub const SUBAGENT_TOOL_CAP_STOP_HINT: &str = "The tool-call budget is spent and tool use is disabled for this response. You are not looping and nothing you did was wrong. Report what you changed, what is verified, and the exact remaining steps."
+
+/// A subagent wrote tool calls as text, so none ran.
+pub const SUBAGENT_DSML_RETRY_HINT: &str = "Your reply wrote tool calls as text, so none of them ran. Tools are available again: issue the calls through the tool interface, or give your final report."
+
+/// DeepSeek's tool-call markup leaked into content.
+pub const DSML_MARK: &str = "DSML\u{FF5C}"
+
+/// The main turn's tool-call budget: none/0 = unlimited, else at least 10.
+pub fn resolve_tool_call_cap(configured: Option<u64>) -> u64 {
+    match configured {
+        None => u64::MAX
+        Some(0) => u64::MAX
+        Some(n) => if n > 10 {
+            n
+        } else {
+            10
+        }
+    }
+}
+
+/// Multiplier on the tool-call ceiling for a turn that has written nothing yet (pure reading).
+pub const RESEARCH_TOOL_CALL_HEADROOM: u64 = 3
+
+/// What the tool-call budget says at the end of a dispatch round.
+#[derive(Clone, PartialEq)]
+pub enum BudgetAction {
+    Continue
+    /// First crossing: push `TOOL_CAP_SALVAGE_HINT`, one more round with write tools only.
+    Salvage
+    /// The salvage allowance is spent too: end the turn `MaxToolCalls`.
+    Stop
+}
+
+pub struct BudgetVerdict {
+    /// `Some(raised_cap)` iff the research headroom was granted on this call.
+    pub headroom_granted: Option<u64>
+    pub action: BudgetAction
+}
+
+/// The main turn's tool-call budget latches: the cap rises once, never falls.
+pub struct ToolBudget {
+    base: u64
+    cap: u64
+    headroom_decided: bool
+    salvage_used: bool
+}
+
+impl ToolBudget {
+    /// `base` is `resolve_tool_call_cap(max_tool_calls_per_turn)`.
+    pub fn new(base: u64) -> ToolBudget {
+        ToolBudget { base, cap: base, headroom_decided: false, salvage_used: false }
+    }
+    pub fn tool_call_cap(&self) -> u64 {
+        self.cap
+    }
+    pub fn base_tool_call_cap(&self) -> u64 {
+        self.base
+    }
+    /// The turn is in its final write-tools-only round.
+    pub fn salvage_active(&self) -> bool {
+        self.salvage_used
+    }
+    /// Headroom first (so a raised cap is seen by the limit test in the same round), then the limit.
+    /// `mutated_anything` runs only at the single moment the cap is first crossed.
+    pub fn verdict<F>(
+        &mut self,
+        calls: u64,
+        mutated_anything: F,
+    ) -> BudgetVerdict where F: FnOnce() -> bool {
+        let mut headroom_granted: Option<u64> = None
+        if calls >= self.cap && !self.headroom_decided {
+            self.headroom_decided = true
+            if !mutated_anything() {
+                self.cap = self.base.saturating_mul(RESEARCH_TOOL_CALL_HEADROOM)
+                headroom_granted = Some(self.cap)
+            }
+        }
+        let hard = if self.salvage_used {
+            self.cap.saturating_add(pkg::base::limits::SALVAGE_TOOL_ALLOWANCE)
+        } else {
+            self.cap
+        }
+        let action = if calls < hard {
+            BudgetAction::Continue
+        } else if !self.salvage_used {
+            self.salvage_used = true
+            BudgetAction::Salvage
+        } else {
+            BudgetAction::Stop
+        }
+        BudgetVerdict { headroom_granted, action }
+    }
+}
+
+/// A subagent's one tools-on retry after a loop break, until its first write.
+pub fn loop_break_allows_retry(retry_used: bool, wrote_any: bool) -> bool {
+    !retry_used && !wrote_any
+}
+
+/// Corrective message for that retry; names the repeated result.
+pub fn loop_retry_hint(tool: &str, output: &str) -> String {
+    let line: String = match output.trim().lines().next() {
+        Some(l) => l.chars().take(pkg::base::limits::LOOP_RETRY_EXCERPT_CHARS).collect()
+        None => String::new()
+    }
+    format(
+        "Loop detected: `{tool}` returned the same result again: {line}\nRepeating it will not change the outcome. Tools stay enabled ONCE more: change approach (different tool, arguments, or file) instead of retrying. Another repeat disables tools and ends this run.",
+    )
+}

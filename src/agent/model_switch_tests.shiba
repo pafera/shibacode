@@ -1,0 +1,189 @@
+//! Compact-before-model-switch, driven through the
+//! actor's `Command::Settings` against a loopback scripted provider.
+use std::collections::Map
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::sync::{Arc, Mutex}
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::agent::actor
+use pkg::agent::actor::AgentConfig
+use pkg::base::limits::MODEL_SWITCH_COMPACT_FLOOR_TOKENS
+use pkg::config::settings::Settings
+use pkg::model::command::{Command, SettingsPatch}
+use pkg::model::event::Event
+use pkg::model::message::Message
+use pkg::session::Session
+
+fn summary(_i: usize, _b: &str) -> (u16, String) {
+    (
+        200,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )
+}
+
+/// Loopback provider: `respond(i, body)` -> (status, body) per chat request (200 = SSE); captures chat request
+/// bodies. Any other path is a 404.
+fn serve(respond: fn(usize, &str) -> (u16, String)) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                let first = text.split("\r\n").next().unwrap_or("").to_string()
+                let (code, out) = if first.starts_with("POST ") &&
+                    first.contains("/chat/completions") {
+                    let body = text[body_at..].to_string()
+                    b2.lock().push(body.clone())
+                    let r = respond(i, body.as_str())
+                    i += 1
+                    r
+                } else {
+                    (404, "{\"error\":{\"message\":\"not found\"}}")
+                }
+                let ctype = if code == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+                let reply = format(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len(),
+                )
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+/// Ledger / config writes go to a temp data dir, never the real one (same dir as `compact_overflow_tests`).
+fn isolate() {
+    // The data dir is the run's `SHIBACODE_DATA_DIR`, one dir shared by every test in the run
+    // (`tools/suite/commands.shiba`): no env mutation.
+    std::env::set_var("SHIBACODE_KEYRING_BACKEND", "memory")
+}
+
+/// History of `tokens` estimated tokens over four real turns.
+fn history(s: &mut Session, tokens: u64) {
+    let _ = s.append(Message::system("sys"), None)
+    let chunk = "word ".repeat(usize::saturating_from(tokens / 4))
+    for i in 0..4 {
+        let _ = s.append(Message::user(&format("q{i} {chunk}")), None)
+        let _ = s.append(Message::assistant_text(&format("a{i}")), None)
+    }
+}
+
+/// Runs one switch to `to` and returns (request models, events).
+fn switch(tokens: u64, enabled: bool, to: &str) -> (Vec<String>, Vec<Event>) {
+    isolate()
+    let t = std::fs::TempDir::new().unwrap()
+    let d = std::fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    let (port, bodies) = serve(summary)
+    let url = format("http://127.0.0.1:{port}/v1")
+    let g = format(
+        "server_url = \"{url}\"\nmodel = \"model-a\"\ncompact_on_model_switch = {enabled}\n",
+    )
+    let st = Arc::new(Settings::from_texts(&d, Some(g.as_str()), None, Map::new(), Map::new()))
+    assert(st.config_error.is_none(), "config parses")
+    let mut s = Session::new(st.clone(), None)
+    history(&mut s, tokens)
+    let h = actor::spawn(
+        AgentConfig {
+            settings: st,
+            session: s,
+            headless: true,
+            frontend: pkg::agent::actor::Frontend::Headless,
+            browser: None,
+        },
+    )
+    let mut p = SettingsPatch::empty()
+    p.server_url = Some(url)
+    p.model = Some(to.to_string())
+    h.send(Command::Settings(p)).unwrap()
+    // Barrier: the inbox is FIFO and the undo stack is empty, so this reply follows the switch.
+    h.send(Command::Undo).unwrap()
+    let deadline = Instant::now() + Duration::from_secs(20)
+    let mut events: Vec<Event> = Vec::new()
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now())
+        let e = h.events.recv_timeout(left).expect("event never came")
+        let end = match &e {
+            Event::Error(m) => m.contains("nothing to undo")
+            _ => false
+        }
+        events.push(e)
+        if end {
+            break
+        }
+    }
+    let _ = h.shutdown_turns(Duration::from_secs(20)).unwrap()
+    let models = bodies.lock().iter().map(
+        fn(b) { std::json::parse(b).unwrap().get_str("model").unwrap_or("").to_string() },
+    ).collect()
+    (models, events)
+}
+
+fn compacted(events: &[Event]) -> bool {
+    events.iter().any(
+        fn(e) {
+            match e {
+                Event::CompactDone { .. } => true
+                _ => false
+            }
+        },
+    )
+}
+
+#[test]
+fn large_history_is_summarized_by_the_outgoing_model() {
+    let (models, events) = switch(MODEL_SWITCH_COMPACT_FLOOR_TOKENS * 2, true, "model-b")
+    // One summary call, on the old model.
+    assert_eq(models, vec![String::from("model-a")])
+    assert(compacted(events.as_slice()), "compacted")
+}
+
+#[test]
+fn small_history_switches_without_compacting() {
+    let (models, events) = switch(MODEL_SWITCH_COMPACT_FLOOR_TOKENS / 4, true, "model-b")
+    assert(models.is_empty(), "no request")
+    assert(!compacted(events.as_slice()), "not compacted")
+}
+
+#[test]
+fn disabled_or_same_model_does_not_compact() {
+    let big = MODEL_SWITCH_COMPACT_FLOOR_TOKENS * 2
+    assert(switch(big, false, "model-b").0.is_empty(), "disabled")
+    assert(switch(big, true, "model-a").0.is_empty(), "same model")
+}

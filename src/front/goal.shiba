@@ -1,0 +1,311 @@
+//! The front-end-neutral `/goal` layer.
+//!
+//! Every interactive front end (TUI, GUI, ACP/slash) starts,
+//! steps, resumes and cancels a goal through this module, and the front end owns only its rendering
+//! and its queue.
+//!
+//! It imports `goal`, `model` and `exec` only — never `agent` internals — because the caller passes
+//! the cwd, the session id and the event.
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::sync::{Arc, Mutex, Receiver, Sender, TryRecvError}
+
+use pkg::goal::driver::{advance_turn, halt, step_for_event, GoalDriverConfig, GoalStep, HaltReason}
+use pkg::goal::persist::{load_state, remove_saved_state}
+use pkg::goal::remote::RemoteGoalHandle
+use pkg::goal::stale::stale_guard_for_session
+use pkg::goal::state::{GoalAction, GoalSession}
+use pkg::model::event::Event
+use pkg::std::sync::CancelToken
+
+/// A `/goal` advance running off the UI loop.
+///
+/// The session moves into the thread and comes back with the step, so the UI thread never blocks on
+/// the acceptance script or on `git`.
+pub struct GoalStepInFlight {
+    rx: Receiver<GoalStepDone>
+    /// The token handed to the running advance.
+    cancel: Option<CancelToken>
+    /// Kept too: a cancel that races the step's own finish must still halt.
+    halt: Option<HaltReason>
+    branch_before: Option<String>
+}
+
+/// The session handed back, plus what to do with it.
+pub struct GoalStepDone {
+    pub slot: Option<GoalSession>
+    pub step: Option<GoalStep>
+    /// Set when the step was stopped; the halt runs on landing.
+    pub halted: Option<HaltReason>
+}
+
+impl GoalStepInFlight {
+    /// Start the advance on its own thread.
+    pub fn spawn(
+        slot: Option<GoalSession>,
+        cwd: &str,
+        branch_before: Option<String>,
+        cfg: GoalDriverConfig,
+    ) -> GoalStepInFlight {
+        let (tx, rx) = std::sync::channel::<GoalStepDone>()
+        let tok = CancelToken::new()
+        let run_tok = tok.clone()
+        let cwd = cwd.to_string()
+        let _t = std::thread::spawn(
+            move fn() {
+                let _ = tx.send(run(slot, &cwd, cfg, &run_tok))
+            },
+        )
+        GoalStepInFlight { rx, cancel: Some(tok), halt: None, branch_before }
+    }
+    /// Ask the step to stop and halt for `reason`; false if already asked.
+    pub fn cancel(&mut self, reason: HaltReason) -> bool {
+        let Some(tok) = self.cancel.take() else {
+            return false
+        }
+        self.halt = Some(reason)
+        // The token is what the advance's `advance_turn` → gates → acceptance child observe, so the
+        // script's process group dies here.
+        tok.cancel()
+        true
+    }
+    /// The branch the run was on when this step began, for the "did it land?" report.
+    pub fn branch_before(&self) -> Option<String> {
+        self.branch_before.clone()
+    }
+    /// The step's result if it has landed, without blocking.
+    pub fn try_done(&mut self) -> Option<GoalStepDone> {
+        match self.rx.try_recv() {
+            Ok(d) => Some(d)
+            Err(TryRecvError::Empty) => None
+            // A dropped sender is the step failing internally.
+            Err(TryRecvError::Disconnected) => {
+                Some(
+                    GoalStepDone {
+                        slot: None,
+                        step: Some(
+                            GoalStep::System(vec!["goal halted — its step failed internally"]),
+                        ),
+                        halted: None,
+                    },
+                )
+            }
+        }
+    }
+    /// Block until the step lands (`wait_done`).
+    pub fn wait_done(&mut self) -> GoalStepDone {
+        let got: Result<GoalStepDone, std::sync::mpsc::RecvError> = self.rx.recv()
+        got.unwrap_or_else(
+            fn(_) {
+                GoalStepDone {
+                    slot: None,
+                    step: Some(GoalStep::System(vec!["goal halted — its step failed internally"])),
+                    halted: None,
+                }
+            },
+        )
+    }
+    /// The reason a cancel recorded, for `landing`.
+    pub fn remembered_halt(&self) -> Option<HaltReason> {
+        self.halt
+    }
+}
+
+/// One advance, with the cancel raced against it.
+///
+/// `advance_turn` takes the token itself and returns
+/// `None` once it is cancelled, so the race is inside the driver. A cancel that arrives before the
+/// step starts still yields `halted`, which is what makes `a_cancel_racing_the_finish_is_remembered`
+/// hold.
+fn run(
+    mut slot: Option<GoalSession>,
+    cwd: &str,
+    cfg: GoalDriverConfig,
+    cancel: &CancelToken,
+) -> GoalStepDone {
+    if cancel.is_cancelled() {
+        // Never started: the session is handed back untouched, with the cancel recorded.
+        return GoalStepDone { slot, step: None, halted: Some(HaltReason::Cancelled) }
+    }
+    let step = advance_turn(&mut slot, cwd, cfg, cancel)
+    let halted = if cancel.is_cancelled() {
+        Some(HaltReason::Cancelled)
+    } else {
+        None
+    }
+    GoalStepDone { slot, step, halted }
+}
+
+/// Whether landing a step should halt, and with which reason (the decision
+/// half only — the TUI's prompt queue is its own glue).
+pub fn landing(done: &GoalStepDone, in_flight_halt: Option<HaltReason>) -> Option<HaltReason> {
+    match done.halted {
+        Some(r) => Some(r)
+        None => in_flight_halt
+    }
+}
+
+/// Build the opening `/goal` or `/task` session.
+///
+/// Returns the session, the line to show, and the prompt to inject.
+pub fn begin(text: String, max_iter: u32, cwd: &str, task_mode: bool) -> Result<
+    (GoalSession, String, String),
+    String,
+> {
+    let started = if task_mode {
+        GoalSession::start_task(text, max_iter, cwd)
+    } else {
+        GoalSession::start(text, max_iter, cwd)
+    }
+    let (session, action) = started.map_err(fn(e) { format("goal failed to start: {e}") })?
+    let max_iter = session.max_iter
+    let (kind, first_words) = if session.task_mode {
+        ("task", "implementing directly in the worktree…")
+    } else {
+        ("goal", "assessing the goal; will ask if anything's unclear…")
+    }
+    match action {
+        GoalAction::Inject(prompt) => {
+            Ok(
+                (
+                    session,
+                    format("{kind} started (max {max_iter} iterations per loop) — {first_words}"),
+                    prompt,
+                ),
+            )
+        }
+        // `start` always returns `Inject`; stay total rather than panic.
+        GoalAction::Wait => Err("goal failed to start")
+        GoalAction::Finish(_) => Err("goal finished before it began")
+    }
+}
+
+/// Build the opening `/autoreview` session.
+pub fn begin_review(max_iter: u32, cwd: &str) -> Result<(GoalSession, String, String), String> {
+    let started = GoalSession::start_review(max_iter, cwd)
+    let (session, action) = started.map_err(fn(e) { format("autoreview failed to start: {e}") })?
+    let cap = session.review_max_iter
+    let parent = match &session.review_parent {
+        Some(p) => p.clone()
+        None => "its parent branch"
+    }
+    // Named in the started line so the surface the preflight measured is visible immediately: a
+    // misattributed parent shows up here rather than only in a larger branch's refusal.
+    let files = session.review_diff_files
+    let lines = session.review_diff_lines
+    match action {
+        GoalAction::Inject(prompt) => {
+            Ok(
+                (
+                    session,
+                    format(
+                        "autoreview started (max {cap} review passes) — reviewing this branch against `{parent}` ({files} files, {lines} changed lines); the fixes stay on the branch until you confirm the merge",
+                    ),
+                    prompt,
+                ),
+            )
+        }
+        // `start_review` always returns `Inject`; stay total rather than panic.
+        GoalAction::Wait => Err("autoreview failed to start")
+        GoalAction::Finish(_) => Err("autoreview finished before it began")
+    }
+}
+
+/// Advance the loop in response to one observed event.
+pub fn step(
+    ev: &Event,
+    slot: &mut Option<GoalSession>,
+    cwd: &str,
+    session_id: &str,
+    cfg: GoalDriverConfig,
+    cancel: &CancelToken,
+) -> Option<GoalStep> {
+    step_for_event(ev, slot, cwd, session_id, cfg, cancel)
+}
+
+/// A resumed goal, ready for the front end to apply.
+#[derive(Debug)]
+pub struct Resumed {
+    /// Stage label to show as a System line.
+    pub label: String
+    /// Prompt to inject as the next turn.
+    pub prompt: String
+    /// The worktree the run is isolated in, which the caller must redirect the tool-execution cwd
+    /// into. `None` only for a run that never had one.
+    pub worktree: Option<String>
+}
+
+/// Resume a paused goal from its saved state.
+///
+/// Errors if a goal is already running, no saved state exists, the goal's worktree *and* branch are
+/// both gone, or the worktree is stale and cannot be brought up to date without conflicts.
+pub fn resume(slot: &mut Option<GoalSession>, session_id: &str, main_repo_cwd: &str) -> Result<
+    Resumed,
+    String,
+> {
+    resume_in(slot, session_id, main_repo_cwd, None)
+}
+
+/// [`resume`] with the sessions dir supplied instead of resolved from the environment — the `_in`
+/// seam a test needs, since the real dir is the user's data dir.
+pub fn resume_in(
+    slot: &mut Option<GoalSession>,
+    session_id: &str,
+    main_repo_cwd: &str,
+    sessions_dir: Option<&str>,
+) -> Result<Resumed, String> {
+    if slot.is_some() {
+        return Err("a goal is already running")
+    }
+    let loaded = match sessions_dir {
+        Some(d) => pkg::goal::persist::load_state_in(d, session_id)
+        None => load_state(session_id)
+    }
+    let mut session = loaded.ok_or_else(fn() { "no paused goal found for this session" })?
+    // `main_repo_path` is skipped on save, so a reloaded session has it empty. Repopulate it as
+    // `run_goal`'s resume path does — without it an in-repo goal resumes with no tree to read.
+    session.main_repo_path = main_repo_cwd.to_string()
+    // Re-establish isolation before anything reads a tree. A failure of the CHECK itself
+    // refuses the resume: "we could not check" must never read as "isolation is fine".
+    let isolation = session.restore_isolation(main_repo_cwd).map_err(
+        fn(_) { "goal: could not verify the goal's worktree — resume refused" },
+    )?
+    session.worktree_path = isolation.worktree().map(fn(w) { w.to_string() })
+    // Staleness guard: a paused goal is typically resumed long after the main checkout moved on.
+    // A conflicted sync refuses the resume; an unavailable guard must never block one, so the
+    // failure direction is "no note".
+    let stale_note = stale_guard_for_session(&session).unwrap_or(None)
+    let mut action = session.resume()
+    if let Some(note) = &stale_note {
+        if let GoalAction::Inject(p) = &mut action {
+            p.push_str("\n\n")
+            p.push_str(note)
+        }
+    }
+    let label = session.progress_label()
+    // Remove the saved state before injecting: a crash-before-injection must not allow re-resuming
+    // a stale snapshot.
+    match sessions_dir {
+        Some(d) => pkg::goal::persist::remove_saved_state_in(d, session_id)
+        None => remove_saved_state(session_id)
+    }
+    let worktree = isolation.worktree().map(fn(w) { w.to_string() })
+    *slot = Some(session)
+    match action {
+        GoalAction::Inject(prompt) => Ok(Resumed { label, prompt, worktree })
+        _ => Err("resumed goal finished immediately")
+    }
+}
+
+/// The next line of a running remote goal, or `None` when there is none.
+///
+/// It returns `Option` so a front-end event loop
+/// selects on it without a runtime.
+pub fn remote_goal_line(slot: &mut Option<RemoteGoalHandle>) -> Option<String> {
+    match slot.as_mut() {
+        Some(h) => match h.rx.try_recv() {
+            Ok(l) => Some(l)
+            Err(_) => None
+        }
+        None => None
+    }
+}

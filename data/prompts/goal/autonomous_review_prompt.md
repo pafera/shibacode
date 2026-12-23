@@ -1,0 +1,3 @@
+Review the current code changes in git as a whole, yourself. Obtain the combined diff with {diff_scope}. {EMPTY_DIFF_RULE} Each task was already verified on its own during implementation, so focus on problems that only the combined diff reveals. Sweep every one of these lenses — a pass that checks one and stops is what turns a single review into three:
+{sweep}
+Fix what you find by editing the affected files, and make no changes if there is nothing to fix. You MUST end your reply with a fenced ```findings block: a JSON array with one object per integration issue you found and fixed (fields: path, line, snippet, why_relevant), or an empty array `[]` when the combined diff is clean. An accurate empty array is what lets the goal proceed to commit.

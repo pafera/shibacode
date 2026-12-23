@@ -1,0 +1,725 @@
+//! Exec: a session's pty terminals. A pty is foreground interactive
+//! (REPL, psql, ssh, dev server) and holds state across calls. One `TerminalTable` per session (no
+//! process-global registry; ids stay process-wide). A reader thread per terminal does the
+//! blocking `Pty::read` into a bounded ring and `notify_all`s; `read_new` parks on that condvar, so
+//! nothing polls. The reader also drains the master through the child's exit: on macOS an exiting
+//! pty child cannot finish until the master is read.
+//!
+//! The `terminal` tool itself lives above this layer, in `pkg::tools::exec::terminal`.
+use std::process::{Child, Command, Pty}
+use std::sync::atomic::AtomicU64
+use std::sync::{Arc, Condvar, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{CMD_PREVIEW_CHARS, DEFAULT_TERMINAL_TIMEOUT_SECS, MAX_TERMINALS, TERMINAL_DEFAULT_IDLE_MS, TERMINAL_READ_CHUNK_BYTES, TERMINAL_RING_BYTES}
+use pkg::base::text
+use pkg::exec::env
+use pkg::exec::pgroups
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::sandbox::wrap
+
+/// Upper bound on one `send`/`read` wait (`DEFAULT_TIMEOUT_MS`, `:25`): the existing 10 s default.
+pub fn default_wait_ms() -> u64 {
+    DEFAULT_TERMINAL_TIMEOUT_SECS.saturating_mul(1000)
+}
+
+const SIGKILL: i32 = 9
+
+static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1)
+
+/// Why a `send`/`read` returned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// The child process exited.
+    Exited(i32)
+    /// Output stopped arriving for `idle_ms`.
+    Idle
+    /// `timeout_ms` elapsed while output was still arriving.
+    Timeout
+}
+
+/// A signal that can be sent to a terminal's child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sig {
+    Int
+    Term
+    Hup
+}
+
+impl Sig {
+    pub fn parse(s: &str) -> Option<Sig> {
+        match s {
+            "INT" => Some(Sig::Int)
+            "TERM" => Some(Sig::Term)
+            "HUP" => Some(Sig::Hup)
+            _ => None
+        }
+    }
+    pub fn number(self) -> i32 {
+        match self {
+            Sig::Int => 2
+            Sig::Term => 15
+            Sig::Hup => 1
+        }
+    }
+    /// The variant name (`Int`, `Term`, `Hup`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Sig::Int => "Int"
+            Sig::Term => "Term"
+            Sig::Hup => "Hup"
+        }
+    }
+}
+
+/// Bounded byte ring with an incremental read cursor.
+pub struct Ring {
+    data: Vec<u8>
+    /// Bytes already handed to the model.
+    consumed: usize
+}
+
+impl Ring {
+    pub fn new() -> Ring {
+        Ring { data: Vec::new(), consumed: 0 }
+    }
+    /// Drop from the front to stay bounded, moving the cursor so a trim does not re-serve read output.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.data.extend(bytes.iter().cloned())
+        if self.data.len() > TERMINAL_RING_BYTES {
+            let cut = self.data.len() - TERMINAL_RING_BYTES
+            let _ = self.data.drain(..cut)
+            self.consumed = self.consumed.saturating_sub(cut)
+        }
+    }
+    /// Everything since the last read, advancing the cursor.
+    pub fn take_new(&mut self) -> String {
+        let from = self.consumed.min(self.data.len())
+        let s = String::from_utf8_lossy(&self.data[from..])
+        self.consumed = self.data.len()
+        s
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub fn has_new(&self) -> bool {
+        self.data.len() > self.consumed
+    }
+}
+
+struct Inner {
+    ring: Ring
+    /// Set when the child is reaped; a session stays readable after exit so its last output is kept.
+    exit: Option<i32>
+    /// Removed from the table: a waiting read ends with "no terminal".
+    closed: bool
+}
+
+struct Shared {
+    inner: Mutex<Inner>
+    changed: Condvar
+}
+
+/// A live pty session.
+pub struct Terminal {
+    pub id: u64
+    pub command: String
+    /// Owner fence. `None` = the main agent; `Some(subagent-id)` = that subagent only. A terminal is
+    /// addressable ONLY by its owner, so a leaked id in a transcript is not a capability.
+    pub owner: Option<String>
+    /// Owning session id (`None` = unowned), for `kill_session`.
+    pub session: Option<String>
+    /// Canonical spawn directory, for `kill_under`.
+    pub cwd: String
+    pid: u32
+    writer: Mutex<Pty>
+    shared: Arc<Shared>
+}
+
+impl Terminal {
+    pub fn exit_code(&self) -> Option<i32> {
+        self.shared.inner.with(fn(i) { i.exit })
+    }
+    /// SIGKILL the child (pid, not group: grandchildren may survive). Not once reaped.
+    fn kill(&self) {
+        if self.exit_code().is_none() {
+            let _ = std::process::kill(self.pid, SIGKILL)
+        }
+    }
+    fn mark_closed(&self) {
+        self.shared.inner.with_mut(fn(i) { i.closed = true })
+        self.shared.changed.notify_all()
+    }
+}
+
+fn same_owner(have: &Option<String>, want: Option<&str>) -> bool {
+    match (have, want) {
+        (None, None) => true
+        (Some(a), Some(b)) => a.as_str() == b
+        _ => false
+    }
+}
+
+fn no_terminal(id: u64) -> String {
+    format("no terminal with id {id}")
+}
+
+/// `now + ms`, clamped when the sum leaves the clock's range.
+fn after(now: Instant, ms: u64) -> Instant {
+    match now.checked_add(Duration::from_millis(ms)) {
+        Some(t) => t
+        None => now.checked_add(Duration::from_secs(10000000000)).unwrap_or(now)
+    }
+}
+
+/// `open`'s refusal when the confinement cannot ride an argv.
+pub fn sandbox_refusal(why: &str) -> String {
+    format(
+        "the terminal cannot be opened while sandbox mode is active: {why}. Run the command through `bash` (which is confined), or turn sandbox mode off with `/sandbox off`.",
+    )
+}
+
+pub struct TerminalTable {
+    terms: Mutex<Vec<Arc<Terminal>>>
+    /// Per terminal id, the input sent since the last line the shell would run (a line ending in
+    /// `\`, an open quote, an open heredoc ...), which the next `send` joins: the approval gate
+    /// checks that text and the new input as one line. Empty entries are dropped.
+    pending: Mutex<Vec<(u64, String)>>
+}
+
+impl TerminalTable {
+    pub fn new() -> TerminalTable {
+        TerminalTable { terms: Mutex::new(Vec::new()), pending: Mutex::new(Vec::new()) }
+    }
+    pub fn shared() -> Arc<TerminalTable> {
+        Arc::new(TerminalTable::new())
+    }
+    pub fn len(&self) -> usize {
+        self.terms.with(fn(v) { v.len() })
+    }
+    /// [`open_in_session`](TerminalTable::open_in_session) with no owning session.
+    pub fn open(
+        &self,
+        command: &str,
+        cwd: &str,
+        owner: Option<String>,
+        policy: Option<&Policy>,
+    ) -> Result<u64, String> {
+        self.open_in_session(command, cwd, owner, policy, None)
+    }
+    /// Spawn a pty running `sh -c command` in `cwd` under `policy`, register it, return its id. `Err`
+    /// when [`MAX_TERMINALS`] sessions already exist (exited ones count until closed), the confinement
+    /// cannot be expressed as an argv (refuse, never run an unconfined pty under a sandbox
+    /// indicator), or the spawn fails.
+    pub fn open_in_session(
+        &self,
+        command: &str,
+        cwd: &str,
+        owner: Option<String>,
+        policy: Option<&Policy>,
+        session: Option<&str>,
+    ) -> Result<u64, String> {
+        let live = self.ids()
+        if live.len() >= MAX_TERMINALS {
+            let mut listed = String::new()
+            for id in live.iter() {
+                if !listed.is_empty() {
+                    listed.push_str(", ")
+                }
+                listed.push_str(&id.to_string())
+            }
+            let cap = MAX_TERMINALS
+            return Err(
+                format("too many open terminals ({cap}); close one first — open ids: {listed}"),
+            )
+        }
+        let args = vec!["-c".to_string(), command.to_string()]
+        let (program, argv) = wrap::wrap_argv("sh", &args, policy).map_err(
+            fn(why) { sandbox_refusal(&why) },
+        )?
+        let mut cmd = Command::new(&program)
+        cmd.args(&argv)
+        cmd.current_dir(cwd)
+        // The allowlist `bash` runs under, minus the git pins: without it `terminal(open, "env")`
+        // reads every exported credential into context with nothing in the argv to approve on.
+        let mut vars: Vec<(String, String)> = Vec::new()
+        for pair in std::env::vars() {
+            vars.push(pair)
+        }
+        env::scrub_env_pty(&mut vars)
+        cmd.env_clear()
+        for (k, v) in vars.iter() {
+            let _ = cmd.env(k, v)
+        }
+        let pc = cmd.spawn_pty(24, 80).map_err(
+            fn(e) { format("failed to spawn in pty: {}", e.message()) },
+        )?
+        let mut child = pc.child
+        let master = pc.master
+        let reader = match master.try_clone() {
+            Ok(r) => r
+            Err(e) => {
+                let _ = child.kill()
+                drop(master)
+                let _ = child.wait()
+                return Err(format("no pty reader: {}", e.message()))
+            }
+        }
+        let pid = child.id()
+        let shared = Arc::new(
+            Shared {
+                inner: Mutex::new(Inner { ring: Ring::new(), exit: None, closed: false }),
+                changed: Condvar::new(),
+            },
+        )
+        let pumped = shared.clone()
+        let _ = std::thread::spawn(move fn() { pump(reader, child, pumped) })
+        let id = NEXT_TERMINAL_ID.fetch_add(1)
+        let t = Arc::new(
+            Terminal {
+                id,
+                command: command.to_string(),
+                owner,
+                session: session.map(fn(s) { s.to_string() }),
+                cwd: pgroups::canonical(cwd),
+                pid,
+                writer: Mutex::new(master),
+                shared,
+            },
+        )
+        self.terms.with_mut(fn(v) { v.push(t.clone()) })
+        Ok(id)
+    }
+    fn ids(&self) -> Vec<u64> {
+        self.terms.with(
+            fn(v) {
+                let mut ids: Vec<u64> = v.iter().map(fn(t) { t.id }).collect()
+                ids.sort()
+                ids
+            },
+        )
+    }
+    fn get(&self, id: u64, owner: Option<&str>) -> Result<Arc<Terminal>, String> {
+        let found: Option<Arc<Terminal>> = self.terms.with(
+            fn(v) {
+                match v.iter().find(fn(t) { t.id == id }) {
+                    Some(t) => Some(t.clone())
+                    None => None
+                }
+            },
+        )
+        let t = found.ok_or_else(fn() { no_terminal(id) })?
+        if !same_owner(&t.owner, owner) {
+            return Err(
+                format("terminal {id} is owned by another session and cannot be addressed here"),
+            )
+        }
+        Ok(t)
+    }
+    /// Write `input` to a session's stdin; a newline is appended unless `input` ends with one.
+    pub fn send(&self, id: u64, owner: Option<&str>, input: &str) -> Result<(), String> {
+        let t = self.get(id, owner)?
+        let mut data = input.to_string()
+        if !data.ends_with('\n') {
+            data.push('\n')
+        }
+        match t.writer.with_mut(fn(p) { p.write_all(data.as_bytes()) }) {
+            Ok(_) => {
+                self.note_sent(id, &data)
+                Ok(())
+            }
+            Err(e) => Err(format("write to terminal {id} failed: {}", e.message()))
+        }
+    }
+    /// The input sent to `id` that the shell has not run yet (see `pending`); empty when the last
+    /// `send` completed a line.
+    pub fn pending_line(&self, id: u64) -> String {
+        self.pending.with(
+            fn(v) {
+                match v.iter().find(fn(e) { e.0 == id }) {
+                    Some(e) => e.1.clone()
+                    None => String::new()
+                }
+            },
+        )
+    }
+    /// Record `input` (newline-terminated, as `send` writes it) as sent to `id`: kept while the joined
+    /// text still [`continues`], cleared once it is a complete line.
+    pub fn note_sent(&self, id: u64, input: &str) {
+        let mut joined = self.pending_line(id)
+        joined.push_str(input)
+        if !joined.ends_with('\n') {
+            joined.push('\n')
+        }
+        let keep = continues(&joined)
+        self.pending.with_mut(
+            fn(v) {
+                v.retain(fn(e) { e.0 != id })
+                if keep {
+                    v.push((id, joined.clone()))
+                }
+            },
+        )
+    }
+    /// New output from a session, waiting until output settles for `idle_ms` or `timeout_ms` passes.
+    /// Neither proves the command exited: a pty has no exit notification for a
+    /// foreground command, only the child's own exit is reported. The exit check precedes the
+    /// deadline check. Parks on the reader's condvar: no polling.
+    pub fn read_new(
+        &self,
+        id: u64,
+        owner: Option<&str>,
+        idle_ms: Option<u64>,
+        timeout_ms: Option<u64>,
+    ) -> Result<(String, Status), String> {
+        let t = self.get(id, owner)?
+        let idle = idle_ms.unwrap_or(TERMINAL_DEFAULT_IDLE_MS)
+        let deadline = after(Instant::now(), timeout_ms.unwrap_or(default_wait_ms()))
+        let mut acc = String::new()
+        let mut g = t.shared.inner.lock()
+        loop {
+            if g.closed {
+                return Err(no_terminal(id))
+            }
+            acc.push_str(&g.ring.take_new())
+            if let Some(code) = g.exit {
+                return Ok((acc, Status::Exited(code)))
+            }
+            let now = Instant::now()
+            if now >= deadline {
+                return Ok((acc, Status::Timeout))
+            }
+            let quiet_end = after(now, idle)
+            loop {
+                if g.closed {
+                    return Err(no_terminal(id))
+                }
+                if g.ring.has_new() || g.exit.is_some() {
+                    break
+                }
+                let now = Instant::now()
+                if now >= deadline {
+                    return Ok((acc, Status::Timeout))
+                }
+                if now >= quiet_end {
+                    return Ok((acc, Status::Idle))
+                }
+                let wake = if quiet_end < deadline {
+                    quiet_end
+                } else {
+                    deadline
+                }
+                let _ = t.shared.changed.wait_timeout(&mut g, wake.duration_since(now))
+            }
+        }
+    }
+    /// Send a signal to a session's child (the pid, not its group).
+    pub fn signal(&self, id: u64, owner: Option<&str>, sig: Sig) -> Result<(), String> {
+        let t = self.get(id, owner)?
+        // A reaped pid may be reused: report ESRCH without sending.
+        let r = if t.exit_code().is_some() {
+            Err(std::io::Error::from_code(3))
+        } else {
+            std::process::kill(t.pid, sig.number())
+        }
+        match r {
+            Ok(_) => Ok(())
+            Err(e) => Err(format("signal to terminal {id} failed: {}", e.message()))
+        }
+    }
+    /// Close a session, killing its child. The record is removed.
+    pub fn close(&self, id: u64, owner: Option<&str>) -> Result<(), String> {
+        let t = self.get(id, owner)?
+        self.terms.with_mut(fn(v) { v.retain(fn(x) { x.id != id }) })
+        self.pending.with_mut(fn(v) { v.retain(fn(e) { e.0 != id }) })
+        t.mark_closed()
+        t.kill()
+        Ok(())
+    }
+    /// One line per session visible to `owner` (strictly equal), oldest id first.
+    pub fn list(&self, owner: Option<&str>) -> Vec<String> {
+        let mut mine: Vec<Arc<Terminal>> = self.terms.with(
+            fn(v) {
+                v.iter().filter(fn(t) { same_owner(&t.owner, owner) }).map(
+                    fn(t) { t.clone() },
+                ).collect()
+            },
+        )
+        mine.sort_by_key(fn(t) { t.id })
+        mine.iter().map(
+            fn(t) {
+                let code = match t.exit_code() {
+                    Some(c) => format(" exit={c}")
+                    None => String::new()
+                }
+                format(
+                    "[{}] {}{code}",
+                    t.id,
+                    text::collapse_and_truncate(&t.command, CMD_PREVIEW_CHARS),
+                )
+            },
+        ).collect()
+    }
+    /// Kill every live session (session end: nothing outlives it).
+    pub fn kill_all(&self) -> usize {
+        self.kill_where(fn(t) { true })
+    }
+    /// Terminals opened in `dir` or below (a removed worktree kept its ptys).
+    pub fn kill_under(&self, dir: &str) -> usize {
+        let root = pgroups::canonical(dir)
+        self.kill_where(fn(t) { under(&t.cwd, &root) })
+    }
+    /// Every terminal `session` opened.
+    pub fn kill_session(&self, session: &str) -> usize {
+        self.kill_where(
+            fn(t) {
+                match &t.session {
+                    Some(s) => s.as_str() == session
+                    None => false
+                }
+            },
+        )
+    }
+    fn kill_where<F>(&self, pred: F) -> usize where F: Fn(&Terminal) -> bool {
+        let gone: Vec<Arc<Terminal>> = self.terms.with_mut(
+            fn(v) {
+                let mut gone: Vec<Arc<Terminal>> = Vec::new()
+                let mut keep: Vec<Arc<Terminal>> = Vec::new()
+                for t in v.drain(..) {
+                    if pred(&*t) {
+                        gone.push(t)
+                    } else {
+                        keep.push(t)
+                    }
+                }
+                *v = keep
+                gone
+            },
+        )
+        for t in gone.iter() {
+            t.mark_closed()
+            t.kill()
+        }
+        gone.len()
+    }
+}
+
+fn under(path: &str, root: &str) -> bool {
+    let r = root.trim_end_matches('/')
+    // not a gate: kill scope
+    path == r || path.starts_with(format("{r}/").as_str())
+}
+
+/// The reader thread: drain the pty into the ring until EOF, then reap the child and record its exit
+/// (a signal death reports 1, as portable-pty's `ExitStatus`; a failed wait leaves `-1`).
+fn pump(mut reader: Pty, mut child: Child, shared: Arc<Shared>) {
+    let mut buf = vec![0u8; TERMINAL_READ_CHUNK_BYTES]
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                shared.inner.with_mut(fn(i) { i.ring.push(&buf[..n]) })
+                shared.changed.notify_all()
+            }
+            Err(_) => break
+        }
+    }
+    let code = match child.wait() {
+        Ok(st) => st.code().unwrap_or(1)
+        Err(_) => -1
+    }
+    shared.inner.with_mut(fn(i) { i.exit = Some(code) })
+    shared.changed.notify_all()
+}
+
+/// Whether a shell reading `text` (newline-terminated input) is still inside one command line, so
+/// the next input joins it: a trailing `\` (line continuation), an open quote, backtick, `(` or `{`,
+/// an unfinished heredoc, or a line ending in `|`, `&&` or `||`. Errs towards `true`: a longer
+/// joined text is only checked more.
+pub fn continues(text: &str) -> bool {
+    let b = text.as_bytes()
+    let n = b.len()
+    let mut i = 0usize
+    let mut single = false
+    let mut double = false
+    let mut tick = false
+    let mut depth = 0i64
+    // Heredoc delimiters opened on the current line, then the body being read.
+    let mut opened: Vec<(String, bool)> = Vec::new()
+    let mut body: Vec<(String, bool)> = Vec::new()
+    let mut at_word = true
+    while i < n {
+        let c = b[i]
+        if !body.is_empty() {
+            // One body line: up to the newline.
+            let mut j = i
+            while j < n && b[j] != b'\n' {
+                j += 1
+            }
+            let line = std::str::from_utf8(&b[i..j]).unwrap_or("")
+            let (delim, strip) = body[0].clone()
+            let l = if strip {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            }
+            if l == delim.as_str() {
+                body.remove(0)
+            }
+            i = j + 1
+            at_word = true
+            continue
+        }
+        if single {
+            if c == b'\'' {
+                single = false
+            }
+            i += 1
+            continue
+        }
+        if c == b'\\' {
+            // Escapes the next byte (a newline: a continuation, the line goes on).
+            i += 2
+            at_word = false
+            continue
+        }
+        if double {
+            if c == b'"' {
+                double = false
+            }
+            i += 1
+            continue
+        }
+        match c {
+            b'\'' => single = true
+            b'"' => double = true
+            b'`' => tick = !tick
+            b'(' | b'{' => depth += 1
+            b')' | b'}' => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            b'#' if at_word => {
+                while i < n && b[i] != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            b'<' if i + 2 < n && b[i + 1] == b'<' && b[i + 2] == b'<' => {
+                // A here-string: no body follows.
+                i += 3
+                at_word = false
+                continue
+            }
+            b'<' if i + 1 < n && b[i + 1] == b'<' => {
+                let mut j = i + 2
+                let strip = j < n && b[j] == b'-'
+                if strip {
+                    j += 1
+                }
+                while j < n && (b[j] == b' ' || b[j] == b'\t') {
+                    j += 1
+                }
+                let start = j
+                while j < n && !b"\n \t;&|<>()".contains(&b[j]) {
+                    j += 1
+                }
+                let word = text[start..j].replace("'", "").replace("\"", "").replace("\\", "")
+                if !word.is_empty() {
+                    opened.push((word, strip))
+                }
+                i = j
+                at_word = false
+                continue
+            }
+            b'\n' => {
+                if !opened.is_empty() && !tick && depth == 0 {
+                    body = opened.clone()
+                    opened.clear()
+                }
+            }
+            _ => {}
+        }
+        at_word = c == b' ' || c == b'\t' || c == b'\n' || c == b';' || c == b'&' || c == b'|' ||
+            c == b'('
+        i += 1
+    }
+    if single || double || tick || depth > 0 || !opened.is_empty() || !body.is_empty() {
+        return true
+    }
+    // A backslash-newline at the very end was consumed above: the last byte pair tells.
+    let mut k = n
+    while k > 0 && b[k - 1] == b'\n' {
+        k -= 1
+    }
+    let mut slashes = 0usize
+    while k > slashes && b[k - 1 - slashes] == b'\\' {
+        slashes += 1
+    }
+    if slashes % 2 == 1 && k < n {
+        return true
+    }
+    let last = text[..k].trim_end()
+    last.ends_with("|") || last.ends_with("&&")
+}
+
+/// `text` as the shell reads it after line continuation: each unquoted or double-quoted
+/// backslash-newline removed (`cat ~/.ss\` then `h/id_rsa` is `cat ~/.ssh/id_rsa`), an escaped
+/// backslash and single-quoted text kept as they are.
+pub fn join_continuations(text: &str) -> String {
+    let mut out = String::new()
+    let mut single = false
+    let mut it = text.chars().peekable()
+    while let Some(c) = it.next() {
+        if single {
+            if c == '\'' {
+                single = false
+            }
+            out.push(c)
+            continue
+        }
+        if c == '\\' {
+            match it.next() {
+                Some('\n') => {}
+                Some(d) => {
+                    out.push(c)
+                    out.push(d)
+                }
+                None => out.push(c)
+            }
+            continue
+        }
+        if c == '\'' && !in_double(&out) {
+            single = true
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Whether `prefix` (already joined) ends inside a double-quoted string.
+fn in_double(prefix: &str) -> bool {
+    let mut double = false
+    let mut single = false
+    let mut esc = false
+    for c in prefix.chars() {
+        if esc {
+            esc = false
+            continue
+        }
+        if single {
+            if c == '\'' {
+                single = false
+            }
+            continue
+        }
+        match c {
+            '\\' => esc = true
+            '"' => double = !double
+            '\'' if !double => single = true
+            _ => {}
+        }
+    }
+    double
+}

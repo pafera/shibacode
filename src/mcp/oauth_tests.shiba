@@ -1,0 +1,452 @@
+//! Tests: OAuth.
+use pkg::config::grants::Vault
+use pkg::config::grants::policy_tests::empty_project
+use pkg::mcp::config::McpServerConfig
+use pkg::mcp::http::spawn_http
+use pkg::mcp::oauth::{AuthServerMeta, authorization_url, base64url, bearer, checked_endpoint, clear_tokens, origin_of, pkce_pair, refresh, resource_metadata_from_www_authenticate, s256, store_tokens, stored_tokens, vault_key, Tokens}
+use pkg::testing::vectors::repo_root
+
+/// Point the config dir at a fresh temp dir for the duration of `f`.
+///
+/// `SHIBACODE_DATA_DIR` is process-global, so these tests are serialized on a mutex: two at once
+/// would each see the other's vault.
+fn with_temp_config<F>(f: F) where F: FnOnce() {
+    static LOCK: std::sync::LazyLock<std::sync::Mutex<()>> = std::sync::LazyLock::new(
+        fn() { std::sync::Mutex::new(()) },
+    )
+    let _g = LOCK.lock()
+    let dir = std::fs::TempDir::new().unwrap()
+    let prev = std::env::var("SHIBACODE_DATA_DIR").ok()
+    std::env::set_var("SHIBACODE_DATA_DIR", dir.path().to_string_lossy().as_ref())
+    std::env::set_var("SHIBACODE_KEYRING_BACKEND", "memory")
+    f()
+    match prev {
+        Some(v) => std::env::set_var("SHIBACODE_DATA_DIR", v)
+        None => std::env::remove_var("SHIBACODE_DATA_DIR")
+    }
+}
+
+/// A running mock server in `--http --oauth` mode; `Drop` kills it.
+struct Mock {
+    child: std::process::Child
+    port: u16
+}
+
+impl Mock {
+    fn start(args: &[&str]) -> Mock {
+        let script = format("{}/tests/data/mcp/mock_server.py", repo_root())
+        let mut cmd = std::process::Command::new(&pkg::testing::python_exe())
+        cmd.arg(&script).arg("--http").arg("0").arg("--oauth")
+        for a in args {
+            cmd.arg(*a)
+        }
+        cmd.stdout(std::process::Stdio::piped())
+        let mut child = cmd.spawn().unwrap()
+        let mut line = String::new()
+        let stdout = child.stdout.take().unwrap()
+        let mut reader = std::io::BufReader::new(stdout)
+        let _ = reader.read_line(&mut line)
+        let port = line.trim().strip_prefix("PORT=").unwrap_or("0").to_string()
+        Mock { child, port: port.parse::<u16>().unwrap_or(0) }
+    }
+    fn url(&self) -> String {
+        format("http://127.0.0.1:{}/", self.port)
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+fn client() -> http::v2::Client {
+    pkg::llm::transport::builder_for_url("http://127.0.0.1:1/").unwrap().build()
+}
+
+#[test]
+fn www_authenticate_resource_metadata_is_parsed() {
+    let h = "Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\", scope=\"mcp\""
+    assert_eq(
+        resource_metadata_from_www_authenticate(h).as_deref(),
+        Some("https://example.com/.well-known/oauth-protected-resource"),
+    )
+    // A non-Bearer scheme names no metadata for us.
+    assert_eq(resource_metadata_from_www_authenticate("Basic realm=\"x\""), None)
+    // Bearer with no parameter at all.
+    assert_eq(resource_metadata_from_www_authenticate("Bearer"), None)
+    // Case-insensitive on the scheme, as HTTP is.
+    assert_eq(
+        resource_metadata_from_www_authenticate(
+            "bearer resource_metadata=\"https://x/y\"",
+        ).as_deref(),
+        Some("https://x/y"),
+    )
+}
+
+#[test]
+fn the_vault_key_is_hex_and_stable() {
+    let a = vault_key("https://mcp.example.com/mcp")
+    assert(a.starts_with("mcp_oauth_"), &a)
+    assert_eq(a.len(), "mcp_oauth_".len() + 16, "16 hex digits: {a}")
+    assert(a["mcp_oauth_".len()..].chars().all(fn(c) { c.is_ascii_hexdigit() }), &a)
+    // Stable across calls and distinct per URL.
+    assert_eq(a, vault_key("https://mcp.example.com/mcp"))
+    assert(a != vault_key("https://mcp.example.com/other"))
+    // Pinned to a literal (FNV-1a 64 of the URL): a hash change would silently orphan every stored token.
+    assert_eq(a, String::from("mcp_oauth_977f7f8679b5852e"))
+}
+
+#[test]
+fn discovery_follows_the_metadata_chain() {
+    let m = Mock::start(&[])
+    let c = client()
+    let meta = pkg::mcp::oauth::discover(&c, &m.url(), None).unwrap()
+    assert(meta.authorization_endpoint.ends_with("/authorize"), &meta.authorization_endpoint)
+    assert(meta.token_endpoint.ends_with("/token"), &meta.token_endpoint)
+    assert_eq(
+        meta.registration_endpoint.as_deref().map(fn(r) { r.ends_with("/register") }),
+        Some(true),
+    )
+}
+
+/// The 401 header short-circuits the well-known guess: the mock publishes `/custom/pr` naming a
+/// different authorization server (`/as`) than the default chain (`/`), so only a read header lands there.
+#[test]
+fn a_www_authenticate_header_names_the_metadata() {
+    let m = Mock::start(&[])
+    let c = client()
+    let header = format("Bearer resource_metadata=\"http://127.0.0.1:{}/custom/pr\"", m.port)
+    let meta = pkg::mcp::oauth::discover(&c, &m.url(), Some(&header)).unwrap()
+    assert_eq(meta.token_endpoint, format("http://127.0.0.1:{}/as/token", m.port))
+    // Without the header the default chain answers instead.
+    let plain = pkg::mcp::oauth::discover(&c, &m.url(), None).unwrap()
+    assert_eq(plain.token_endpoint, format("http://127.0.0.1:{}/token", m.port))
+}
+
+/// `authorization_endpoint` comes from server-controlled metadata and is handed to
+/// `open`. A non-http(s) scheme must never reach it (CVE-2025-6514 class: `open file:///…/x.command`).
+/// A fake `open` on PATH records every URL it is asked to open.
+#[test]
+fn a_non_http_authorization_endpoint_never_reaches_open() {
+    let m = Mock::start(&["--oauth-file-authorize"])
+    let bin = std::fs::TempDir::new().unwrap()
+    let bin_dir = bin.path().to_string_lossy()
+    let log = format("{bin_dir}/opened")
+    let name = if cfg(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
+    let fake = format("{bin_dir}/{name}")
+    std::fs::write(
+        fake.as_str(),
+        format("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{log}'\n").as_str(),
+    ).unwrap()
+    let _ = std::process::Command::new("chmod").arg("+x").arg(&fake).output()
+    let old = std::env::var("PATH").unwrap_or_default()
+    std::env::set_var("PATH", format("{bin_dir}:{old}").as_str())
+    let outcome = pkg::mcp::oauth::authorize_interactive(&m.url())
+    // The opener itself refuses a non-http(s) URL too.
+    pkg::mcp::oauth::open_browser("file:///System/Applications/Calculator.app")
+    // Positive control: the harness does see an http(s) open.
+    pkg::mcp::oauth::open_browser("http://127.0.0.1:9/ok")
+    let mut opened = String::new()
+    for _ in 0..300 {
+        opened = std::fs::read_to_string(log.as_str()).unwrap_or_default()
+        if !opened.is_empty() {
+            break
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100))
+    }
+    std::env::set_var("PATH", old.as_str())
+    let e = outcome.unwrap_err()
+    assert(e.contains("refusing authorization_endpoint"), &e)
+    assert_eq(
+        opened,
+        String::from("http://127.0.0.1:9/ok\n"),
+        "only the http control may be opened",
+    )
+}
+
+/// `checked_endpoint` uses `is_local_host`, not the data policy's `is_local_endpoint`.
+#[test]
+fn http_is_accepted_to_link_local_and_unique_local_hosts_only() {
+    for ok in [
+        "http://169.254.169.254/a",
+        "http://[fe80::1]/a",
+        "http://[fc00::1]/a",
+        "http://[fd12::1]:8080/a",
+        "http://box.local/a",
+        "http://192.168.1.5/a",
+    ] {
+        assert(checked_endpoint("token_endpoint", ok).is_ok(), &format("{ok} is local"))
+    }
+    // The data policy's `.internal`/`.home.arpa` suffixes are not local here.
+    for bad in ["http://svc.internal/a", "http://nas.home.arpa/a", "http://10.attacker.example/a"] {
+        let e = checked_endpoint("token_endpoint", bad).unwrap_err()
+        assert(e.contains("only https://"), &format("{bad}: {e}"))
+    }
+}
+
+#[test]
+fn checked_endpoint_refuses_non_http_schemes() {
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "ftp://x/y", "not-a-url"] {
+        let e = checked_endpoint("authorization_endpoint", bad).unwrap_err()
+        assert(e.contains("authorization_endpoint"), &format("{bad}: {e}"))
+    }
+    let e = checked_endpoint("authorization_endpoint", "http://evil.example.com/y").unwrap_err()
+    assert(e.contains("only https://"), &e)
+}
+
+#[test]
+fn checked_endpoint_returns_the_normalized_url() {
+    assert_eq(
+        checked_endpoint("authorization_endpoint", "https://as.example.com"),
+        Ok(String::from("https://as.example.com/")),
+    )
+    assert_eq(
+        checked_endpoint("authorization_endpoint", "HTTPS://As.Example.com:443/a?b=c"),
+        Ok(String::from("https://as.example.com/a?b=c")),
+    )
+}
+
+#[test]
+fn an_endpoint_with_a_query_keeps_it_when_the_pairs_are_appended() {
+    let pairs = [("response_type", "code"), ("resource", "https://x/y z")]
+    assert_eq(
+        authorization_url("https://as.example.com/authorize", &pairs),
+        Ok(
+            String::from(
+                "https://as.example.com/authorize?response_type=code&resource=https%3A%2F%2Fx%2Fy+z",
+            ),
+        ),
+    )
+    assert_eq(
+        authorization_url("https://as.example.com/authorize?tenant=t1", &pairs),
+        Ok(
+            String::from(
+                "https://as.example.com/authorize?tenant=t1&response_type=code&resource=https%3A%2F%2Fx%2Fy+z",
+            ),
+        ),
+    )
+    // A bare host gains the `/` path; an empty query is not doubled.
+    assert_eq(
+        authorization_url("https://as.example.com?", &[("a", "b")]),
+        Ok(String::from("https://as.example.com/?a=b")),
+    )
+}
+
+#[test]
+fn stored_tokens_are_registered_with_the_redactor() {
+    with_temp_config(
+        fn() {
+            let url = "https://mcp.example.com/mcp"
+            let t = Tokens {
+                access_token: "at-CANARY-0123456789",
+                refresh_token: Some("rt-CANARY-0123456789"),
+                expires_at: Some(1234567890),
+                token_endpoint: Some("https://as.example.com/token"),
+                client_id: Some("client-1"),
+            }
+            store_tokens(url, &t).unwrap()
+            let back = stored_tokens(url).expect("the tokens must round-trip")
+            assert_eq(back, t)
+            // Both tokens are registered, so an error message cannot leak them.
+            let red = pkg::base::redact::redact_known_secrets(
+                "at-CANARY-0123456789 rt-CANARY-0123456789",
+            )
+            assert(!red.contains("CANARY"), &red)
+            // The bearer header value is the access token.
+            assert_eq(bearer(url), Some(String::from("Bearer at-CANARY-0123456789")))
+            // And clearing removes it.
+            assert(clear_tokens(url).unwrap(), "assertion failed: clear_tokens(url).unwrap()")
+            assert_eq(stored_tokens(url), None)
+            assert_eq(bearer(url), None)
+            assert(!clear_tokens(url).unwrap(), &format("nothing left to remove"))
+        },
+    )
+}
+
+#[test]
+fn refresh_is_a_no_op_without_stored_tokens() {
+    with_temp_config(
+        fn() {
+            // No stored tokens, so there is nothing to refresh — not an error.
+            assert_eq(refresh("https://nobody.example.com/mcp"), Ok(None))
+            // Stored tokens with no refresh token are also a no-op.
+            let url = "https://mcp.example.com/mcp"
+            store_tokens(
+                url,
+                &Tokens {
+                    access_token: "at-1",
+                    refresh_token: None,
+                    expires_at: None,
+                    token_endpoint: Some("https://as.example.com/token"),
+                    client_id: Some("c"),
+                },
+            ).unwrap()
+            assert_eq(refresh(url), Ok(None))
+            // And with no recorded endpoint.
+            store_tokens(
+                url,
+                &Tokens {
+                    access_token: "at-1",
+                    refresh_token: Some("rt-1"),
+                    expires_at: None,
+                    token_endpoint: None,
+                    client_id: Some("c"),
+                },
+            ).unwrap()
+            assert_eq(refresh(url), Ok(None))
+        },
+    )
+}
+
+#[test]
+fn a_refresh_replaces_the_access_token() {
+    let m = Mock::start(&[])
+    with_temp_config(
+        fn() {
+            let url = format("http://127.0.0.1:{}/mcp", m.port)
+            store_tokens(
+                &url,
+                &Tokens {
+                    access_token: "stale",
+                    refresh_token: Some("r"),
+                    expires_at: None,
+                    token_endpoint: Some(format("http://127.0.0.1:{}/token", m.port)),
+                    client_id: Some("cid"),
+                },
+            ).unwrap()
+            assert_eq(refresh(&url), Ok(Some(String::from("fresh"))))
+            let stored = stored_tokens(&url).expect("stored")
+            assert_eq(stored.access_token, "fresh")
+            // A server that does not rotate the refresh token keeps the old one.
+            assert_eq(stored.refresh_token, Some(String::from("r")))
+            assert(stored.expires_at.is_some(), "expires_in is recorded")
+            let _ = clear_tokens(&url)
+        },
+    )
+}
+
+struct NoVault {}
+
+impl Vault for NoVault {
+    fn get(&self, _name: &str) -> Option<String> {
+        panic("the vault must not be read")
+    }
+}
+
+/// Through the HTTP transport with the real `oauth` hooks: the stored token is stale, the server
+/// answers 401, `oauth::refresh` posts to `/token` and the replay carries the fresh token.
+#[test]
+fn a_401_is_refreshed_once_and_the_request_replayed() {
+    let m = Mock::start(&["--require-bearer", "fresh"])
+    with_temp_config(
+        fn() {
+            let url = m.url()
+            store_tokens(
+                &url,
+                &Tokens {
+                    access_token: "stale",
+                    refresh_token: Some("r"),
+                    expires_at: None,
+                    token_endpoint: Some(format("http://127.0.0.1:{}/token", m.port)),
+                    client_id: Some("cid"),
+                },
+            ).unwrap()
+            let p = empty_project()
+            let cfg = McpServerConfig {
+                command: None,
+                args: Vec::new(),
+                env: std::collections::Map::new(),
+                url: Some(url.clone()),
+                headers: std::collections::Map::new(),
+                enabled: None,
+            }
+            let mut t = match spawn_http(&p.store, &NoVault {}, &p.cwd, "remote", &cfg, &url) {
+                Ok(t) => t
+                Err(e) => panic(&format("spawn failed: {e}"))
+            }
+            t.send(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+            ).unwrap()
+            let line = t.receive().unwrap().unwrap()
+            assert(line.contains("mock-server"), &line)
+            t.shutdown()
+            let stored = stored_tokens(&url).expect("stored")
+            assert_eq(stored.access_token, "fresh")
+            assert_eq(stored.refresh_token, Some(String::from("r")))
+            let _ = clear_tokens(&url)
+        },
+    )
+}
+
+#[test]
+fn origin_of_strips_path_and_userinfo() {
+    assert_eq(
+        origin_of("https://example.com/a/b?c=d").unwrap(),
+        String::from("https://example.com"),
+    )
+    assert_eq(origin_of("http://127.0.0.1:8080").unwrap(), String::from("http://127.0.0.1:8080"))
+    assert_eq(
+        origin_of("https://user:pass@example.com/x").unwrap(),
+        String::from("https://example.com"),
+        "userinfo never reaches an origin",
+    )
+    assert(origin_of("not-a-url").is_err())
+}
+
+/// RFC 7636 §4.2's worked example: the S256 transform must match byte for byte, or every server
+/// rejects the exchange.
+#[test]
+fn pkce_s256_matches_the_rfc_7636_vector() {
+    assert_eq(
+        s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        String::from("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+    )
+}
+
+#[test]
+fn a_generated_verifier_is_rfc_7636_shaped() {
+    let (verifier, challenge) = pkce_pair()
+    assert_eq(verifier.len(), 64, "inside RFC 7636's 43..=128")
+    assert(
+        verifier.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '-' || c == '_' }),
+        &verifier,
+    )
+    assert_eq(challenge, s256(&verifier))
+    // A fresh pair every time.
+    let (v2, _) = pkce_pair()
+    assert(verifier != v2, "the verifier must be random")
+    // No padding, and url-safe characters only.
+    assert(!challenge.contains('='), &challenge)
+    assert(!challenge.contains('+') && !challenge.contains('/'), &challenge)
+}
+
+#[test]
+fn base64url_matches_the_rfc_vectors() {
+    assert_eq(base64url(b""), String::from(""))
+    assert_eq(base64url(b"f"), String::from("Zg"))
+    assert_eq(base64url(b"fo"), String::from("Zm8"))
+    assert_eq(base64url(b"foo"), String::from("Zm9v"))
+    assert_eq(base64url(b"foob"), String::from("Zm9vYg"))
+    assert_eq(base64url(b"fooba"), String::from("Zm9vYmE"))
+    assert_eq(base64url(b"foobar"), String::from("Zm9vYmFy"))
+    // The high bytes that make base64url differ from base64.
+    assert_eq(base64url(&[0xfb, 0xff]), String::from("-_8"))
+}
+
+#[test]
+fn a_metadata_document_with_no_registration_endpoint_says_so() {
+    let meta = AuthServerMeta {
+        authorization_endpoint: "https://as.example.com/authorize",
+        token_endpoint: "https://as.example.com/token",
+        registration_endpoint: None,
+    }
+    let c = client()
+    let e = pkg::mcp::oauth::register(&c, &meta, "http://127.0.0.1:1234/callback").unwrap_err()
+    assert(e.contains("no dynamic registration endpoint"), &e)
+}

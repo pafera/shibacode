@@ -1,0 +1,516 @@
+//! Goal: run lifecycle — how a run is created, resumed and torn down, as opposed to how it
+//! moves between stages.
+//!
+//! Separate from `state` (which owns the data the run carries) and from `advance` (which owns the
+//! stage machine) because everything here touches the world rather than the state: `start_inner`
+//! cuts a git worktree and resolves a base commit, `resume` re-derives a prompt after a process
+//! restart, `restore_isolation` puts the resumed run back in its own worktree (or refuses), and
+//! `remove_worktree` deletes the worktree and its branches. Those are the entry and exit points a
+//! front-end calls directly; the transitions in between it never names.
+//!
+//! The teardown/resume contract is one rule in two halves: `remove_worktree` is the
+//! *discard* path and a caller must not run it on a run it is also persisting for resume or whose
+//! branch carries commits (see `teardown_loss`); and every resume runs `restore_isolation` first, so
+//! a run can never silently resume into the user's real checkout.
+use pkg::base::paths::worktree_path_for
+use pkg::config::autoreview::AutoreviewConfig
+use pkg::git::branch::delete_branch
+use pkg::git::query::{current_branch, rev_parse, status}
+use pkg::git::seed::link_untracked
+use pkg::git::worktree::{worktree_add, worktree_attach, worktree_remove}
+use pkg::goal::plan::{plan_hash, plan_rel_path_for_branch, resolve_review_base, unique_goal_branch}
+use pkg::goal::prompts::{autonomous_plan_prompt, clarify_then_plan_prompt, named_in_goal, task_prompt, uncommitted_main_checkout_note}
+use pkg::goal::review_diff::{materialize, rel_of}
+use pkg::goal::state::{GoalAction, GoalSession, GoalStage, DEFAULT_REVIEW_MAX_ITER, DEFAULT_VERIFY_MAX_ITER}
+use pkg::goal::task_paths::{missing_path_note, prior_plans_note}
+use pkg::goal::teardown::{teardown_loss, RunRefs, TeardownLoss}
+
+/// What isolation a resumed run has, as re-established by `restore_isolation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// The recorded worktree is on disk; the run resumes into it unchanged.
+    Live(String)
+    /// The worktree directory was gone but its branch survived, so a worktree was re-cut onto the
+    /// branch at this path.
+    Recreated(String)
+    /// The run never had a worktree (`git worktree add` failed at `start`), so working in the main
+    /// checkout is what it always did.
+    MainCheckout
+}
+
+impl Isolation {
+    /// The directory the resumed run works in, or `None` for the main checkout.
+    pub fn worktree(&self) -> Option<&str> {
+        match self {
+            Isolation::Live(p) => Some(p)
+            Isolation::Recreated(p) => Some(p)
+            Isolation::MainCheckout => None
+        }
+    }
+}
+
+/// The `[autoreview]` table for `cwd`: the project file first, then the global one, then the
+/// built-in defaults.
+///
+/// Best-effort by design — an unreadable config costs the defaults, never the run.
+fn resolve_autoreview(cwd: &str) -> AutoreviewConfig {
+    if let Ok(store) = pkg::config::project::Store::from_env() {
+        if let Some(m) = store.load(cwd) {
+            if let Some(v) = m.get("autoreview") {
+                if let Ok(c) = std::json::from_value::<AutoreviewConfig>(v) {
+                    return c
+                }
+            }
+        }
+    }
+    if let Ok(p) = pkg::config::persist::global_path() {
+        if let Some(m) = pkg::config::service::load_global_at(&p) {
+            if let Some(v) = m.get("autoreview") {
+                if let Ok(c) = std::json::from_value::<AutoreviewConfig>(v) {
+                    return c
+                }
+            }
+        }
+    }
+    AutoreviewConfig::default()
+}
+
+/// Link the untracked files the goal names into the worktree, then note the main checkout's
+/// remaining uncommitted files.
+fn main_checkout_note(main: &str, wt: &str, text: &str) -> String {
+    let Some(mut st) = status(main) else {
+        return String::new()
+    }
+    let mut named: Vec<String> = Vec::new()
+    for p in st.untracked.iter() {
+        if named_in_goal(p, text) {
+            named.push(p.trim_end_matches('/').to_string())
+        }
+    }
+    let linked = link_untracked(main, wt, &named)
+    let mut kept: Vec<String> = Vec::new()
+    for p in st.untracked.iter() {
+        let t = p.trim_end_matches('/')
+        if !linked.iter().any(fn(l) { l.as_str() == t }) {
+            kept.push(p.clone())
+        }
+    }
+    st.untracked = kept
+    uncommitted_main_checkout_note(&st, text, main)
+}
+
+impl GoalSession {
+    /// Begin a run. Creates the worktree, returns the session (stage `Clarifying`) and the first
+    /// prompt. Worktree creation failure is non-fatal; the run continues in the main checkout.
+    pub fn start(text: String, max_iter: u32, main_repo_cwd: &str) -> Result<
+        (GoalSession, GoalAction),
+        String,
+    > {
+        GoalSession::start_inner(text, max_iter, main_repo_cwd, false)
+    }
+    /// Begin an autonomous run (no user clarification; prompts for nested workers).
+    pub fn start_autonomous(text: String, max_iter: u32, main_repo_cwd: &str) -> Result<
+        (GoalSession, GoalAction),
+        String,
+    > {
+        GoalSession::start_inner(text, max_iter, main_repo_cwd, true)
+    }
+    /// Begin a `/task` run: worktree isolation and merge-back like `/goal`, but the plan-verify and
+    /// review stages and the acceptance-gate machinery are skipped.
+    ///
+    /// No clarifying rounds — the whole task text is handed to the model at once.
+    pub fn start_task(text: String, max_iter: u32, main_repo_cwd: &str) -> Result<
+        (GoalSession, GoalAction),
+        String,
+    > {
+        let pair = GoalSession::start_inner(text, max_iter, main_repo_cwd, false)?
+        let mut session = pair.0
+        session.task_mode = true
+        let mut first = task_prompt(&session.text, &session.plan_path)
+        first.push_str(&missing_path_note(main_repo_cwd, &session.text))
+        let dir = match &session.worktree_path {
+            Some(w) => w.clone()
+            None => main_repo_cwd.to_string()
+        }
+        first.push_str(&prior_plans_note(&dir, &session.text, &session.plan_path))
+        if let Some(wt) = session.worktree_path.clone() {
+            first.push_str(&main_checkout_note(main_repo_cwd, &wt, &session.text))
+        }
+        Ok((session, GoalAction::Inject(first)))
+    }
+    /// The shared body of the three `start` entry points.
+    ///
+    /// Built from `GoalSession::default()` plus assignments rather than a single literal: the
+    /// struct has 47 fields and `Default` already carries every value the literal spells out
+    /// (`hash_algo: HASH_ALGO_FNV1A`, `stage: Clarifying`, the empty vectors), so a literal here
+    /// would be a second copy that drifts.
+    fn start_inner(text: String, max_iter: u32, main_repo_cwd: &str, autonomous: bool) -> Result<
+        (GoalSession, GoalAction),
+        String,
+    > {
+        let max_iter = if max_iter < 1 {
+            1
+        } else {
+            max_iter
+        }
+        let goal_branch = unique_goal_branch(&text)
+        let worktree_path = worktree_path_for(main_repo_cwd, &goal_branch).to_string_lossy()
+        // Create the worktree; failures are non-fatal — log and continue. Only set `worktree_path`
+        // on success so front-ends do not look for PLAN.md in a non-existent directory.
+        let created = worktree_add(
+            main_repo_cwd,
+            &worktree_path,
+            &goal_branch,
+            &resolve_goal_worktree_seed(main_repo_cwd),
+        )
+        let worktree: Option<String> = match created {
+            Ok(_) => Some(worktree_path.clone())
+            Err(e) => {
+                eprintln("goal: failed to create worktree at {worktree_path}: {e}")
+                None
+            }
+        }
+        // Resolved from the main repo *before* any implementation edit, so it names the tree this
+        // run started from. Read here rather than at review time because by then the goal branch has
+        // commits of its own and the origin branch may have moved under a concurrent run.
+        let base_commit = rev_parse(main_repo_cwd, "HEAD").unwrap_or(None)
+        let origin_branch = match current_branch(main_repo_cwd) {
+            Some(b) => {
+                if b == "HEAD" {
+                    None
+                } else {
+                    Some(b)
+                }
+            }
+            None => None
+        }
+        let effective_cwd = match &worktree {
+            Some(w) => w.clone()
+            None => main_repo_cwd.to_string()
+        }
+        // A fresh, unused path per run — `plan_rel_path_for_branch` bumps past any plan already on
+        // disk. This is what retired the stale-plan archive step: a run can no longer open on an
+        // unrelated goal's plan (and be gated on an `## Acceptance` script it was never meant to
+        // satisfy), because it never shares a path with one.
+        let plan_path = plan_rel_path_for_branch(&effective_cwd, &goal_branch)
+        // Baseline read from the effective dir so it matches later reads. Always `None` in practice
+        // — the path is free by construction — but read rather than assumed, so a racing writer
+        // cannot make a pre-existing file look like this run's own work.
+        let plan_baseline = plan_hash(&effective_cwd, &plan_path)
+        let mut session = GoalSession::default()
+        session.text = text.clone()
+        session.max_iter = max_iter
+        session.review_max_iter = min_u32(max_iter, DEFAULT_REVIEW_MAX_ITER)
+        session.verify_max_iter = min_u32(max_iter, DEFAULT_VERIFY_MAX_ITER)
+        session.plan_hash = plan_baseline
+        session.base_commit = base_commit
+        session.origin_branch = origin_branch
+        session.in_repo_fallback = worktree.is_none()
+        session.worktree_path = worktree.clone()
+        session.goal_branch = goal_branch
+        session.main_repo_path = main_repo_cwd.to_string()
+        session.autonomous = autonomous
+        session.plan_path = plan_path
+        let mut first = if autonomous {
+            autonomous_plan_prompt(&text, &session.plan_path)
+        } else {
+            clarify_then_plan_prompt(&text, &session.plan_path)
+        }
+        // A worktree is cut from HEAD, so the main checkout's uncommitted work is not in it.
+        // Appended as a SUFFIX (like the verify report and the churn section) so
+        // `strip_goal_template`'s prefix match keeps hiding the boilerplate, and only when the
+        // worktree actually exists — with no worktree the run works in the main checkout and sees
+        // those edits.
+        first.push_str(&missing_path_note(main_repo_cwd, &text))
+        if let Some(wt) = &session.worktree_path {
+            first.push_str(&main_checkout_note(main_repo_cwd, wt, &text))
+        }
+        Ok((session, GoalAction::Inject(first)))
+    }
+    /// Begin an `/autoreview` run: review the current branch's changes against its parent branch,
+    /// fix what the review finds, and leave the fixes committed on an isolated branch for the user to
+    /// merge by hand.
+    ///
+    /// Reuses the `/goal` machinery wholesale — worktree, branch, stage machine, shared event driver
+    /// — by cutting the worktree at `HEAD` (so the branch under review is what the reviewer sees) and
+    /// landing directly in `Reviewing`, with `base_commit` set to the merge base with the parent
+    /// branch so the diff under review is exactly this branch's own work.
+    pub fn start_review(max_iter: u32, main_repo_cwd: &str) -> Result<
+        (GoalSession, GoalAction),
+        String,
+    > {
+        // Resolved BEFORE the worktree is cut: with no parent branch there is no diff to review, and
+        // failing here leaves no orphan worktree behind.
+        let base = resolve_review_base(main_repo_cwd)?
+        let autoreview = resolve_autoreview(main_repo_cwd)
+        let stat = base.stat.clone()
+        // The single cheap protection on every later task's failure modes: a mis-resolved base, a
+        // runaway rebase surface, a huge WIP branch. A rebase rewrites the branch so its old
+        // upstream no longer shares history, and `resolve_review_base` then falls through to `main`
+        // — which is exactly when `commit..HEAD` is thousands of unrelated lines.
+        if let Some(cap) = autoreview.max_diff_lines {
+            if stat.touched() > cap {
+                let parent = base.branch.clone()
+                let files = stat.files
+                let ins = stat.insertions
+                let del = stat.deletions
+                let commit = base.commit.clone()
+                return Err(
+                    format(
+                        "/autoreview refused: {parent} \u{2192} HEAD is {files} files, +{ins}/-{del} lines (cap: {cap}). This is usually a misattributed parent branch \u{2014} verify with `git log --oneline {commit}..HEAD` and, if the base is wrong, set the branch upstream with `git branch --set-upstream-to=<parent>`.",
+                    ),
+                )
+            }
+        }
+        let pair = GoalSession::start_inner(
+            format("review against {}", base.branch),
+            max_iter,
+            main_repo_cwd,
+            false,
+        )?
+        let mut session = pair.0
+        session.review_mode = true
+        session.review_parent = Some(base.branch.clone())
+        session.autoreview = autoreview
+        // Persisted so a resumed pass still sizes its fan-out, and so the terminal summary can
+        // report the surface that was reviewed.
+        session.review_diff_files = stat.files
+        session.review_diff_lines = stat.touched()
+        // The user's argument IS the review cap. `/goal`'s `min(max_iter, DEFAULT_REVIEW_MAX_ITER)`
+        // would silently truncate `/autoreview 6` to three passes.
+        session.review_max_iter = session.max_iter
+        // No verify loop in a review run. Left at 0 so a resumed run falls back to `max_iter` rather
+        // than capping the (unused) loop at zero.
+        session.verify_max_iter = 0
+        session.base_commit = Some(base.commit.clone())
+        session.stage = GoalStage::Reviewing { iter: 0 }
+        session.mutating_calls = 0
+        session.review_findings = 0
+        session.review_edited_last_round = false
+        // Materialize the diff once, here, so the fan-out's critics each open one file instead of
+        // running `git diff` themselves. Best-effort: with no patch the prompt names the git command
+        // instead.
+        if let Some(wt) = session.worktree_path.clone() {
+            match materialize(&wt, &base.commit) {
+                Ok(p) => session.review_diff_path = Some(rel_of(&wt, &p))
+                Err(e) => eprintln("goal: could not pre-materialize the review diff: {e}")
+            }
+        }
+        let prompt = session.review_inject()
+        Ok((session, GoalAction::Inject(prompt)))
+    }
+    /// Re-establish this run's isolation before a resume, and say what was found.
+    ///
+    /// `main_repo_cwd` repopulates `main_repo_path`, which is skipped on save and so empty after a
+    /// reload.
+    ///
+    /// A resumed run used to keep whatever `worktree_path` the saved state carried —
+    /// including the `None` the old halt path left behind after deleting the worktree — and every
+    /// gate then fell back to the main checkout, so the loop edited the user's real tree unisolated.
+    /// The fallback is now reachable only for a run that never had a worktree (`in_repo_fallback`);
+    /// everything else is either restored or refused.
+    pub fn restore_isolation(&mut self, main_repo_cwd: &str) -> Result<Isolation, String> {
+        if self.main_repo_path.is_empty() {
+            self.main_repo_path = main_repo_cwd.to_string()
+        }
+        // Case 1: the recorded worktree is still on disk — resume into it.
+        if let Some(wt) = self.worktree_path.clone() {
+            if std::path::Path::new(wt.as_str()).is_dir() {
+                return Ok(Isolation::Live(wt))
+            }
+        }
+        if self.in_repo_fallback || self.goal_branch.is_empty() {
+            self.worktree_path = None
+            return Ok(Isolation::MainCheckout)
+        }
+        let branch_exists = match rev_parse(
+            main_repo_cwd,
+            &format("refs/heads/{}", self.goal_branch),
+        ) {
+            Ok(v) => v.is_some()
+            Err(e) => {
+                return Err(
+                    format(
+                        "goal: cannot resume \u{2014} checking branch `{}` in {main_repo_cwd} failed: {e}",
+                        self.goal_branch,
+                    ),
+                )
+            }
+        }
+        // Case 3: nothing left to resume into. Refusing is the whole point — the silent
+        // main-checkout fallback is what turned a lost branch into an unisolated run over the user's
+        // own files.
+        if !branch_exists {
+            return Err(
+                format(
+                    "goal: cannot resume \u{2014} branch `{}` and its worktree are both gone, so this goal's work no longer exists. Start the remaining work as a fresh goal with /goal.",
+                    self.goal_branch,
+                ),
+            )
+        }
+        // Case 2: the branch outlived its worktree — re-cut one onto it.
+        let path = match self.worktree_path.clone() {
+            Some(p) => p
+            None => {
+                worktree_path_for(main_repo_cwd, &self.goal_branch).to_string_lossy()
+            }
+        }
+        if let Err(e) = worktree_attach(
+            main_repo_cwd,
+            &path,
+            &self.goal_branch,
+            &resolve_goal_worktree_seed(main_repo_cwd),
+        ) {
+            return Err(
+                format(
+                    "goal: cannot resume \u{2014} branch `{}` exists but its worktree at {path} could not be re-created: {e}. The committed work is still on the branch; inspect it with `merge_goal` mode \"diff\".",
+                    self.goal_branch,
+                ),
+            )
+        }
+        self.worktree_path = Some(path.clone())
+        Ok(Isolation::Recreated(path))
+    }
+    /// Remove the worktree and delete the goal/task branches — the **discard** path.
+    ///
+    /// Swallows errors. Sets `worktree_path` to `None`. The worktree must go first, because git
+    /// refuses to delete a checked-out branch. Branches are force-deleted (`-D`) since an abort often
+    /// leaves them unmerged.
+    ///
+    /// This destroys committed history. Callers decide first: never run it on a run being persisted
+    /// for `/resumegoal`, nor on one whose `teardown_loss` is not lossless (— `halt` used to
+    /// call it unconditionally and then tell the user to resume).
+    pub fn remove_worktree(&mut self) {
+        let Some(wt) = self.worktree_path.take() else {
+            return
+        }
+        pkg::exec::pgroups::kill_under_all(&wt)
+        if let Err(e) = worktree_remove(&wt) {
+            eprintln("goal: failed to remove worktree at {wt}: {e}")
+            // Removal failed — the branches are still checked out there, so deleting them would
+            // fail too. Restore the path and bail.
+            self.worktree_path = Some(wt)
+            return
+        }
+        // Worktree gone. Delete the task branches, then the goal branch — but only if we still know
+        // the repo they live in. `main_repo_path` is skipped on save, so it is empty after a session
+        // was persisted and reloaded (`/resumegoal`); running `git branch -D` with an empty cwd would
+        // just fail with ENOENT, so skip cleanly and let the branches be (a leak is strictly better
+        // than misfiring in the wrong repo). In the normal same-process abort it is always populated.
+        if self.main_repo_path.is_empty() {
+            return
+        }
+        let tasks = std::mem::take(&mut self.task_branches)
+        for branch in tasks {
+            if let Err(e) = delete_branch(&self.main_repo_path, &branch) {
+                eprintln("goal: failed to delete task branch {branch}: {e}")
+            }
+        }
+        if !self.goal_branch.is_empty() {
+            if let Err(e) = delete_branch(&self.main_repo_path, &self.goal_branch) {
+                eprintln("goal: failed to delete goal branch {}: {e}", self.goal_branch)
+            }
+        }
+    }
+    /// Enter `Done` with `summary`, recording it so a resume re-emits the same verdict instead of
+    /// re-deriving one from an empty string.
+    ///
+    /// Every `stage = Done` transition goes through here.
+    pub fn finish(&mut self, summary: String) -> GoalAction {
+        self.stage = GoalStage::Done
+        self.terminal_summary = Some(summary.clone())
+        GoalAction::Finish(summary)
+    }
+    /// Resume a paused goal, resetting per-turn bookkeeping and re-injecting the prompt.
+    pub fn resume(&mut self) -> GoalAction {
+        self.mutating_calls = 0
+        self.code_mutations = 0
+        self.review_findings = 0
+        self.verify_findings = 0
+        // The interrupted round's edits are unknowable after a resume, so drop the churn *history
+        // bit* rather than let an assumed predecessor manufacture a churn increment. `review_churn`
+        // itself is kept: it is run-level and still describes what this run has done.
+        // `acceptance_hash` is kept for the same reason it must be — a resume that re-armed the
+        // freeze would adopt whatever the plan says now, which is the tamper path itself.
+        self.review_edited_last_round = false
+        // No need to change plan_hash — the plan on disk is the truth.
+        // `acceptance_failures`/`acceptance_report` are deliberately kept: a resume mid-acceptance-
+        // failure must re-inject the same hard finding and keep counting toward the bounded retry.
+        //
+        // Route through the per-stage `*_inject` helpers so an autonomous run (driven by `run_goal`,
+        // whose leaf worker has no `spawn_subagent`) resumes with the no-human prompt variant, while
+        // an interactive `/goal` resume keeps the exact prompts it used before. No `TurnOutcome` is
+        // available on resume, so there is no mechanical path report to append to the verify prompt.
+        match self.stage.clone() {
+            GoalStage::Clarifying => {
+                let p = if self.task_mode {
+                    task_prompt(&self.text, &self.plan_path)
+                } else {
+                    if self.autonomous {
+                        autonomous_plan_prompt(&self.text, &self.plan_path)
+                    } else {
+                        clarify_then_plan_prompt(&self.text, &self.plan_path)
+                    }
+                }
+                GoalAction::Inject(p)
+            }
+            GoalStage::Verifying { .. } => GoalAction::Inject(self.verify_inject(None))
+            GoalStage::Implementing => GoalAction::Inject(self.implement_inject())
+            GoalStage::Reviewing { .. } => GoalAction::Inject(self.review_inject())
+            GoalStage::Committing => GoalAction::Inject(self.commit_inject())
+            // Re-emit the verdict this run actually reached. An empty summary here read as
+            // success in `run_goal`'s marker check.
+            GoalStage::Done => {
+                let s = match &self.terminal_summary {
+                    Some(t) => t.clone()
+                    None => String::new()
+                }
+                GoalAction::Finish(s)
+            }
+        }
+    }
+    /// This run's refs and baseline, for the teardown probe.
+    pub fn run_refs(&self) -> RunRefs {
+        RunRefs {
+            repo: self.main_repo_path.clone(),
+            base: self.base_commit.clone(),
+            goal_branch: self.goal_branch.clone(),
+            task_branches: self.task_branches.clone(),
+            worktree: self.worktree_path.clone(),
+        }
+    }
+    /// What discarding this run would destroy. Fails closed.
+    pub fn teardown_loss(&self) -> TeardownLoss {
+        teardown_loss(&self.run_refs())
+    }
+}
+
+fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// `config::resolve_goal_worktree_seed`: the project's `goal_worktree_seed` wins outright, else the
+/// global one, else empty.
+///
+/// The key carries no `.layer()`, so `Scope::Both` resolves to `ProjectOverGlobal`: the project list
+/// replaces the global one rather than concatenating.
+pub fn resolve_goal_worktree_seed(cwd: &str) -> Vec<String> {
+    if let Ok(store) = pkg::config::project::Store::from_env() {
+        if let Some(m) = store.load(cwd) {
+            let v = pkg::config::project::list_of(&m, "goal_worktree_seed")
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    if let Ok(p) = pkg::config::persist::global_path() {
+        if let Some(m) = pkg::config::service::load_global_at(&p) {
+            return pkg::config::project::list_of(&m, "goal_worktree_seed")
+        }
+    }
+    Vec::new()
+}

@@ -1,0 +1,284 @@
+//! Front: startup probe (`GET /v1/models`, skipped by `--no-probe`) and the llama.cpp `/props` prewarm.
+use std::sync::{Arc, CancelToken}
+use std::time::Duration
+
+use pkg::base::limits::{CATALOG_BODY_MAX_BYTES, PREFLIGHT_PROBE_TIMEOUT_SECS}
+use pkg::config::settings::{Settings, api_key_for}
+use pkg::llm::aux_http
+use pkg::llm::aux_http::{Call}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::errtext
+use pkg::llm::spec
+use pkg::llm::spec::ProviderKind
+
+/// A blocking provider failure (doctor `Status::Fail` on the provider check).
+pub struct Failure {
+    pub detail: String
+    pub remedy: String
+    /// 401 with no key sent: exit 2 instead of 1.
+    pub needs_key: bool
+}
+
+/// The message `AuthFailure` displays.
+pub fn auth_text(status: u16, key_sent: bool) -> String {
+    match (status, key_sent) {
+        (401, false) => "provider requires an API key".to_string()
+        (
+            401,
+            true,
+        ) => "provider rejected the API key (401) \u{2014} it is wrong, revoked, or expired".to_string()
+        (
+            403,
+            true,
+        ) => "provider refused this request (403) \u{2014} the key is valid but not authorized for this model or endpoint".to_string()
+        (403, false) => "provider refused this request (403) and no API key was sent".to_string()
+        (s, true) => format("provider refused this request ({s}) with an API key")
+        (s, false) => format("provider refused this request ({s}) with no API key")
+    }
+}
+
+/// `[provider_kinds]` as (url, kind) pairs.
+pub fn provider_overrides(s: &Settings) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    if let Some(v) = s.get("provider_kinds") {
+        if let Some(o) = v.as_object() {
+            for (k, val) in o.iter() {
+                if let Some(t) = val.as_str() {
+                    out.push((k.to_string(), t.to_string()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `{base}{path}` with a trailing `/v1` on the base dropped (llama.cpp root endpoints).
+pub fn root_url(base: &str, path: &str) -> String {
+    let b = base.trim_end_matches('/')
+    let b = b.strip_suffix("/v1").unwrap_or_else(fn() { b })
+    format("{b}{path}")
+}
+
+fn models_url(base: &str) -> String {
+    let b = base.trim_end_matches('/')
+    if b.ends_with("/v1") {
+        format("{b}/models")
+    } else {
+        format("{b}/v1/models")
+    }
+}
+
+fn remedy_for(url: &str) -> String {
+    if spec::is_local_url(url) {
+        "start a model server (e.g. `llama-server -m <model>.gguf --jinja --port 8080`), or switch providers with `/provider <url>`".to_string()
+    } else {
+        "check the URL and your network; if this provider needs a key, set it with `/provider` in the TUI, or export SHIBACODE_API_KEY".to_string()
+    }
+}
+
+fn auth_headers(s: &Settings, key: &Option<String>) -> Vec<(String, String)> {
+    let sp = spec::detect(&s.server_url, &provider_overrides(s))
+    let mut out: Vec<(String, String)> = Vec::new()
+    for (k, v) in spec::headers(sp, key.as_ref().map(fn(k) { k.as_str() })).iter() {
+        if k != "content-type" && k != "accept" {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+/// One `/v1/models` round-trip; `None` = reachable (or anything non-blocking).
+fn probe(s: &Settings) -> Option<Failure> {
+    probe_with(pkg::llm::ctx::default_ctx(), s)
+}
+
+/// `probe` through `ctx`'s clients: cleartext refused before any byte, no redirects,
+/// the process proxy guard.
+pub fn probe_with(ctx: &LlmContext, s: &Settings) -> Option<Failure> {
+    let url = s.server_url.clone()
+    if let Some(why) = pkg::llm::transport::cleartext_refusal(&url) {
+        return Some(
+            Failure {
+                detail: format("{url} \u{2014} invalid URL: {why}"),
+                remedy: "fix `server_url` in config.toml, or pass --server-url".to_string(),
+                needs_key: false,
+            },
+        )
+    }
+    let key = api_key_for(s, &url)
+    let endpoint = models_url(&url)
+    let limit = Duration::from_secs(PREFLIGHT_PROBE_TIMEOUT_SECS)
+    let mut call = Call::get(&endpoint, auth_headers(s, &key), limit, CATALOG_BODY_MAX_BYTES)
+    call.connect = Some(limit)
+    match aux_http::once(ctx, &call, &CancelToken::new()) {
+        Ok(resp) => {
+            if resp.status == 401 || resp.status == 403 {
+                let sent = match &key {
+                    Some(k) => !k.is_empty()
+                    None => false
+                }
+                return Some(
+                    Failure {
+                        detail: format("{url} \u{2014} {}", auth_text(resp.status, sent)),
+                        remedy: remedy_for(&url),
+                        needs_key: resp.status == 401 && !sent,
+                    },
+                )
+            }
+            if resp.status >= 200 && resp.status < 300 {
+                return None
+            }
+            Some(
+                Failure {
+                    detail: format(
+                        "{url} \u{2014} {}",
+                        errtext::http_error("GET", &endpoint, resp.status, &resp.body),
+                    ),
+                    remedy: remedy_for(&url),
+                    needs_key: false,
+                },
+            )
+        }
+        Err(e) => {
+            if e.is_timeout() {
+                return Some(
+                    Failure {
+                        detail: format(
+                            "{url} \u{2014} no response within {PREFLIGHT_PROBE_TIMEOUT_SECS}s",
+                        ),
+                        remedy: remedy_for(&url),
+                        needs_key: false,
+                    },
+                )
+            }
+            let detail = match aux_http::transport_hint(&e, &url) {
+                Some(h) => format("{url} \u{2014} {h}")
+                None => format("{url} \u{2014} GET {endpoint}")
+            }
+            // The client's own hint already ends with a remedy (no second one).
+            let remedy = if detail.contains("/provider") {
+                String::new()
+            } else {
+                remedy_for(&url)
+            }
+            Some(Failure { detail, remedy, needs_key: false })
+        }
+    }
+}
+
+/// Blocking failures in the doctor's check order: an unparseable `config.toml`, then the provider
+/// (skipped under `--no-probe`). Empty = go ahead.
+pub fn blocking(s: &Settings, probe_provider: bool) -> Vec<Failure> {
+    let mut out: Vec<Failure> = Vec::new()
+    if let Some(e) = &s.config_error {
+        out.push(
+            Failure {
+                detail: e.clone(),
+                remedy: "fix the syntax, or move the file aside to start from defaults".to_string(),
+                needs_key: false,
+            },
+        )
+    }
+    if probe_provider {
+        if let Some(f) = probe(s) {
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// Exit 2 when a failure is "401 with no key", else 1.
+pub fn needs_key(fs: &[Failure]) -> bool {
+    fs.iter().any(fn(f) { f.needs_key })
+}
+
+/// One block per failure: `\u{2717} detail` and an indented remedy.
+pub fn summary(fs: &[Failure]) -> String {
+    let mut out = String::new()
+    for f in fs.iter() {
+        if !out.is_empty() {
+            out.push('\n')
+        }
+        out.push_str(&format("\u{2717} {}", f.detail))
+        if !f.remedy.is_empty() {
+            out.push_str(&format("\n  {}", f.remedy))
+        }
+    }
+    out
+}
+
+/// The stderr text for blocking failures.
+pub fn banner(fs: &[Failure]) -> String {
+    format(
+        "{}\n  (run `shibacode --doctor` for the full report, or --no-probe to skip this check)",
+        summary(fs),
+    )
+}
+
+/// At agent build: the window and price ratio not already known, from `/props` (local) or one
+/// `/v1/models` per pair (learned values are cached in config). Runs with `--no-probe` too.
+pub fn prewarm(s: &Arc<Settings>) -> Arc<Settings> {
+    if s.context_length.is_some() && s.cache_price_ratio.is_some() {
+        return s.clone()
+    }
+    let sp = spec::detect(&s.server_url, &provider_overrides(s))
+    let store = pkg::llm::probe::FactsStore {
+        cached_context: s.context_length,
+        cached_ratio: s.cache_price_ratio,
+        save_context: pkg::config::service::process_save_context_length,
+        save_ratio: pkg::config::service::process_save_cache_price_ratio,
+    }
+    let f = pkg::llm::probe::learn_model_facts(
+        pkg::llm::ctx::default_ctx(),
+        sp,
+        &s.server_url,
+        &s.model,
+        s.api_key.as_deref(),
+        &store,
+        pkg::llm::catalog::standard_tables(),
+        &CancelToken::new(),
+        &pkg::base::clock::Clock::real(),
+    )
+    if f.context_length == s.context_length && f.cache_price_ratio == s.cache_price_ratio {
+        return s.clone()
+    }
+    let mut n = (**s).clone()
+    n.context_length = f.context_length
+    n.cache_price_ratio = f.cache_price_ratio
+    Arc::new(n)
+}
+
+/// One doctor row: `status` is `ok`, `warn` or `fail`.
+pub struct Check {
+    pub status: &'static str
+    pub detail: String
+    pub remedy: Option<String>
+}
+
+fn check(status: &'static str, detail: String, remedy: Option<&str>) -> Check {
+    Check { status, detail, remedy: remedy.map(fn(r) { r.to_string() }) }
+}
+
+/// Doctor transport check (S-4): cleartext to a non-local provider is flagged, harder with a key attached
+/// (`transport::insecure_credential_warning`). Not blocking: `--doctor` lists it.
+///
+/// The rule itself lives in `agent::doctor`. `agent` is the lower layer, so this
+/// delegates rather than keeping a second copy that could drift over what counts as
+/// local — the one definition `http_util::is_local_host` exists to guarantee.
+pub fn transport_check(s: &Settings) -> Check {
+    let c = pkg::agent::doctor::transport_check(s)
+    Check {
+        status: match c.status {
+            pkg::agent::doctor::Status::Ok => "ok"
+            pkg::agent::doctor::Status::Info => "info"
+            pkg::agent::doctor::Status::Warn => "warn"
+            pkg::agent::doctor::Status::Fail => "fail"
+        },
+        detail: c.detail,
+        remedy: if c.remedy.is_empty() {
+            None
+        } else {
+            Some(c.remedy)
+        },
+    }
+}

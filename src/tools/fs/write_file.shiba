@@ -1,0 +1,511 @@
+//! Tools: write_file. Agreed `call` signature (write gate + finalize).
+// Still absent: the stash-refs record.
+use std::json::Value
+use std::time::Duration
+
+use pkg::base::limits::FS_WHOLE_FILE_READ_MAX_BYTES
+use pkg::base::limits::{PREVIEW_DIFF_TIMEOUT_MS, PREVIEW_MAX_BYTES}
+use pkg::tools::args::{Args, missing_field}
+use pkg::tools::ctx::{ToolCtx, resolve_path}
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard
+use pkg::tools::fs::guard::{check_toctou, is_file, is_read}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+const PREVIEW_CONTEXT_LINES: usize = 3
+
+struct Entry {
+    path: String
+    content: String
+}
+
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct EntryRaw {
+    path: Option<String>
+    content: Option<String>
+}
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+fn entries_of(args: &Args) -> Result<Vec<Entry>, ToolError> {
+    args.validate("write_file")?
+    if let Some(files) = args.get("files") {
+        let items = files.as_array().ok_or_else(
+            fn() {
+                ToolError::BadArguments(
+                    "invalid type for field `files`: expected a sequence".to_string(),
+                )
+            },
+        )?
+        if items.is_empty() {
+            return fail("write_file: `files` is empty — nothing to do".to_string())
+        }
+        let mut out: Vec<Entry> = Vec::new()
+        for it in items {
+            let r: EntryRaw = std::json::from_value(it).unwrap_or_default()
+            let Some(path) = r.path else {
+                return Err(ToolError::BadArguments(missing_field("path")))
+            }
+            let Some(content) = r.content else {
+                return Err(ToolError::BadArguments(missing_field("content")))
+            }
+            out.push(
+                Entry {
+                    path,
+                    content,
+                },
+            )
+        }
+        return Ok(out)
+    }
+    match (args.str("path"), args.str("content")) {
+        (Some(p), Some(c)) => Ok(
+            vec![
+                Entry {
+                    path: p.to_string(),
+                    content: c.to_string(),
+                },
+            ],
+        )
+        // Name the `files` form with the path filled in.
+        (Some(p), None) => fail(
+            format(
+                "write_file: `content` is missing — the call carried only `path`. Resend the whole file as {{\"files\": [{{\"path\": {}, \"content\": \"…\"}}]}}.",
+                std::json::to_string(&Value::text(p)),
+            ),
+        )
+        _ => fail(
+            "write_file takes EITHER {path, content} for one file OR {files: [{path, content}, ...]} for several — got neither, or half of one.".to_string(),
+        )
+    }
+}
+
+/// Paths the call will touch (registry `targets`).
+pub fn target_paths(args: &Args) -> Vec<String> {
+    match entries_of(args) {
+        Ok(es) => es.iter().map(fn(e) { e.path.clone() }).collect()
+        Err(_) => Vec::new()
+    }
+}
+
+/// The dispatcher gate for `write_file`: every path `call` will
+/// actually write, after the goal-worktree reroute — one flagged target keeps its own reason and
+/// cacheable scope key, several collapse into one uncacheable approval.
+pub fn write_approval(cwd: &str, args: &Args) -> Option<guard::Approval> {
+    let Ok(entries) = entries_of(args) else {
+        return None
+    }
+    let mut needing: Vec<String> = Vec::new()
+    for e in &entries {
+        let resolved = resolve_path(cwd, &e.path)
+        let target = match guard::reroute_origin_write(cwd, &resolved) {
+            Some((r, _)) => r
+            None => e.path.clone()
+        }
+        if file_ops::file_write_approval(cwd, &target).is_some() {
+            needing.push(target)
+        }
+    }
+    match needing.len() {
+        0 => None
+        1 => file_ops::file_write_approval(cwd, &needing[0])
+        n => Some(
+            guard::Approval {
+                reason: format(
+                    "writing {n} files that each require approval: {}",
+                    needing.join(", "),
+                ),
+                scope_key: None,
+            },
+        )
+    }
+}
+
+// ---- path helpers: thin re-exports of `guard` (agent/dispatch and edit_advisory use these) ----
+pub fn canon_for_access(path: &str) -> String {
+    guard::canon_for_access(path)
+}
+
+pub fn display_rel(cwd: &str, path: &str) -> String {
+    guard::display_rel(cwd, path)
+}
+
+pub fn mark_read(ctx: &ToolCtx, canon: &str) {
+    guard::mark_read(ctx, canon)
+}
+
+fn truncate_with_footer(s: String, max: usize) -> String {
+    if s.len() <= max {
+        return s
+    }
+    let cut = pkg::base::text::head(&s, max).len()
+    let hidden = s.len() - cut
+    format("{}\n…[truncated, {hidden} bytes hidden]", &s[..cut])
+}
+
+/// Unified diff as the unread refusal serves it.
+fn render_diff(rel: &str, before: &str, after: &str) -> String {
+    let ha = format("a/{rel}")
+    let hb = format("b/{rel}")
+    let text = diff::unified_with(
+        before,
+        after,
+        PREVIEW_CONTEXT_LINES,
+        Some((ha.as_str(), hb.as_str())),
+        Some(Duration::from_millis(PREVIEW_DIFF_TIMEOUT_MS)),
+    )
+    truncate_with_footer(text, PREVIEW_MAX_BYTES)
+}
+
+/// Unread-overwrite refusal for one existing target, or None when the write may proceed.
+/// Identical bytes cannot clobber anything unseen. `origin_src` is the origin-checkout path a goal
+/// worktree's write was rerouted away from, when there was one.
+fn unread_refusal(
+    path: &str,
+    origin_src: Option<&String>,
+    before: &str,
+    content: &str,
+    ctx: &ToolCtx,
+) -> Option<String> {
+    if before == content || !is_file(path) {
+        return None
+    }
+    let canon = guard::canon_for_access(path)
+    if is_read(ctx, &canon) {
+        return None
+    }
+    let label = display_rel(&ctx.cwd, path)
+    if let Some(origin) = origin_src {
+        return Some(
+            format(
+                "write_file: `{origin}` is in the origin checkout, not your goal worktree — the write was rerouted to the worktree copy `{label}`, which you have NOT read this turn. Read the worktree copy first using a repo-relative path (e.g. `{label}`), then write it. The origin and worktree copies can differ; writing blind would corrupt the tree that builds.",
+            ),
+        )
+    }
+    // Only where a read needs no approval: the diff carries the old content.
+    if guard::file_approval(&ctx.cwd, path).is_none() {
+        let d = render_diff(&label, before, content)
+        mark_read(ctx, &canon)
+        return Some(
+            format(
+                "write_file: {label} was not read this turn, so nothing was written — overwriting a stale view is how blind writes corrupt a file. What this write would change is below and it now counts as read — if that is the change you meant, re-issue the same call unchanged; no re-read is needed.\n\n{d}",
+            ),
+        )
+    }
+    Some(
+        format(
+            "write_file: {label} was not read this turn — read it with read_text_file before overwriting so you are not acting on a stale view. (This refusal prevents blind writes from corrupting a file you cannot see.)",
+        ),
+    )
+}
+
+// ---- write -------------------------------------------------------------------
+/// Current text of an existing target: a regular UTF-8 file within the size cap.
+fn existing_text(path: &str, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let bytes = match guard::read_regular(path, FS_WHOLE_FILE_READ_MAX_BYTES) {
+        Ok(b) => b
+        Err(guard::ReadFail::Io(e)) => return fail(e.message())
+        Err(guard::ReadFail::NotRegular) => return fail(
+            format("write_file: {} is not a regular file", display_rel(&ctx.cwd, path)),
+        )
+        Err(guard::ReadFail::TooLarge(n)) => return fail(
+            format(
+                "write_file: {} is too large to overwrite ({n} bytes)",
+                display_rel(&ctx.cwd, path),
+            ),
+        )
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s)
+        Err(_) => fail("stream did not contain valid UTF-8".to_string())
+    }
+}
+
+/// The first directory under `cwd` that this relative write creates, if it is new.
+fn new_top_dir_of(path: &str, cwd: &str) -> Option<String> {
+    // Forward-slashed both sides: `cwd` can arrive in Windows spelling while `path` is resolved.
+    let path = pkg::base::path_access::slashed(path)
+    let mut prefix = pkg::base::path_access::slashed(cwd)
+    if !prefix.ends_with("/") {
+        prefix.push_str("/")
+    }
+    if !path.starts_with(prefix.as_str()) {
+        return None
+    }
+    let rest = &path[prefix.len()..]
+    let Some(i) = rest.find('/') else {
+        return None
+    }
+    let first = &rest[..i]
+    if first.is_empty() {
+        return None
+    }
+    let d = format("{prefix}{first}")
+    if std::fs::exists(d.as_str()) {
+        None
+    } else {
+        Some(d)
+    }
+}
+
+/// The file changed on disk after the read that armed this write.
+fn changed_since_read(path: &str, ctx: &ToolCtx) -> Option<String> {
+    let canon = guard::canon_for_access(path)
+    let read_at = ctx.read_times.with(
+        fn(v) {
+            for e in v.iter() {
+                if e.0 == canon {
+                    return Some(e.1)
+                }
+            }
+            None
+        },
+    )
+    match read_at {
+        Some(t) if guard::mtime_ms(path) > t => Some(
+            format(
+                "write_file: {} changed on disk after you read it — nothing was written. Re-read it and carry those changes into your content.",
+                display_rel(&ctx.cwd, path),
+            ),
+        )
+        _ => None
+    }
+}
+
+fn write_one(index: usize, path_str: &str, mut content: String, ctx: &ToolCtx) -> Result<
+    String,
+    ToolError,
+> {
+    file_ops::reject_control_bytes(&content, "write_file: content")?
+    let mut path = ctx.resolve(path_str)
+    let mut reroute_banner = String::new()
+    let mut origin_src: Option<String> = None
+    if let Some((rerouted, banner)) = guard::reroute_origin_write(&ctx.cwd, &path) {
+        origin_src = Some(path.clone())
+        path = rerouted
+        reroute_banner = format("{banner}\n")
+    }
+    check_toctou(&path, &ctx.cwd, "write")?
+    // A relative path resolved against the wrong cwd silently created a new tree: report it.
+    let relative = !pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(path_str))
+    let new_top_dir = if relative {
+        new_top_dir_of(&path, &ctx.cwd)
+    } else {
+        None
+    }
+    if let Some(parent) = std::path::Path::new(path.as_str()).parent() {
+        if !parent.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent.as_str()) {
+                return fail(e.message())
+            }
+        }
+    }
+    // Snapshot existing content; a missing file is "".
+    let before = if std::fs::exists(path.as_str()) {
+        existing_text(&path, ctx)?
+    } else {
+        String::new()
+    }
+    // read_text_file hides an existing BOM; restore it so a round trip keeps it.
+    if before.starts_with("\u{feff}") && !content.starts_with("\u{feff}") {
+        content = format("\u{feff}{content}")
+    }
+    // Reads hide `\r` too: keep an all-CRLF file CRLF.
+    let lf = before.matches("\n").count()
+    let crlf = lf > 0 && before.matches("\r\n").count() == lf && content.contains("\n") &&
+        !content.contains("\r")
+    if crlf {
+        content = content.replace("\n", "\r\n")
+    }
+    let existed_before = is_file(&path)
+    if let Some(msg) = unread_refusal(&path, origin_src.as_ref(), &before, &content, ctx) {
+        return fail(msg)
+    }
+    if existed_before {
+        if let Some(msg) = changed_since_read(&path, ctx) {
+            return fail(msg)
+        }
+    }
+    // Approved per hunk: write only the accepted subset.
+    let mut hunk_report: Option<String> = None
+    if let Some(sel) = &ctx.hunks {
+        let label = display_rel(&ctx.cwd, &path)
+        let picked = sel.file(index, "write_file", &label)?.apply(
+            &before,
+            &content,
+            "write_file",
+            &label,
+        )?
+        let bom = if before.starts_with("\u{feff}") {
+            "\u{feff}"
+        } else {
+            ""
+        }
+        content = format("{bom}{}", picked.content)
+        hunk_report = picked.report
+    }
+    let _ = pkg::git::stash::auto_stash(&ctx.cwd, &path)
+    // Atomic replace on the symlink-resolved target, keeping its exact mode.
+    let _target = guard::guarded_write(ctx, &path, &content, "write")?
+    // The model supplied the whole content: counts as read for later edits this turn.
+    let canon = guard::canon_for_access(&path)
+    guard::mark_read(ctx, &canon)
+    pkg::tools::fs::edit_file::ro_edited(ctx, &canon)
+    // Our own edit, this turn — a later read of the file then carries a one-line note in
+    // place of the unstaged diff, whose hunks are re-derivable from the pre-edit text and this
+    // write's result.
+    pkg::tools::fs::read_window::note_self_edit(ctx.turn_number, &canon)
+    {
+        let mut g = ctx.files_changed.lock()
+        g.push(path.clone())
+    }
+    // The pre-write text, so `git_commit` can name lines nobody here wrote.
+    pkg::tools::git::baseline::record(
+        ctx,
+        &path,
+        if existed_before {
+            Some(before.as_str())
+        } else {
+            None
+        },
+    )
+    let shown = if relative {
+        path.clone()
+    } else {
+        display_rel(&ctx.cwd, &path)
+    }
+    let mut receipt = format("{reroute_banner}wrote {} bytes to {shown}", content.len())
+    if crlf {
+        receipt.push_str(" (kept the file's CRLF line endings)")
+    }
+    if let Some(d) = new_top_dir {
+        receipt.push_str(
+            &format("\n[note: created new directory {d} — check this is the intended repo]"),
+        )
+    }
+    if let Some(r) = hunk_report {
+        receipt = format("{r}\n{receipt}")
+    }
+    let mut text = file_ops::finalize_file_write(ctx, &path, &receipt, "write", existed_before)
+    // An overwrite that loses `#[test]` fns is usually accidental.
+    if let Some(w) = test_drop_warning(&shown, &before, &content) {
+        text.push_str(&w)
+    }
+    // Diagnostics from an already-running server.
+    pkg::tools::lsp::lsp_feedback::append(ctx, &path, &content, &mut text)
+    // Undo at mutation time; both texts move in (a failed later batch member keeps this one).
+    if let Some(u) = &ctx.undo {
+        if existed_before {
+            u.record(path, before, content)
+        } else {
+            u.record_created(path, before, content)
+        }
+    }
+    Ok(text)
+}
+
+fn count_tests(s: &str) -> usize {
+    s.split("#[test]").count() - 1
+}
+
+/// Warning when an overwrite has fewer `#[test]` attributes than the old text.
+pub fn test_drop_warning(shown: &str, before: &str, after: &str) -> Option<String> {
+    let (old, new) = (count_tests(before), count_tests(after))
+    if new >= old {
+        return None
+    }
+    Some(
+        format(
+            "\n[warning: {shown} had {old} #[test] before and has {new} now; run `git diff {shown}` to check no test was dropped]",
+        ),
+    )
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let mut entries = entries_of(args)?
+    if entries.len() == 1 {
+        let e = entries.remove(0)
+        let text = write_one(0, &e.path, e.content, ctx)?
+        return Ok(receipt(text))
+    }
+    // Batch validates every entry (control bytes + TOCTOU) before any write.
+    // Batch: reject everything rejectable before writing any of it.
+    for e in &entries {
+        file_ops::reject_control_bytes(&e.content, "write_file: content")?
+        check_toctou(&ctx.resolve(&e.path), &ctx.cwd, "write")?
+    }
+    let mut seen: Vec<String> = Vec::new()
+    for e in &entries {
+        let resolved = ctx.resolve(&e.path)
+        let target = match guard::reroute_origin_write(&ctx.cwd, &resolved) {
+            Some((r, _)) => r
+            None => resolved
+        }
+        let canon = canon_for_access(&target)
+        if seen.contains(&canon) {
+            return fail(
+                format(
+                    "write_file: {} appears twice in `files`. One entry per file — a file's whole content is already one write.",
+                    display_rel(&ctx.cwd, &canon),
+                ),
+            )
+        }
+        seen.push(canon)
+    }
+    // One refusal naming every unread file, before any write.
+    let mut existing: Vec<(String, Option<String>, String, String)> = Vec::new()
+    for e in &entries {
+        let resolved = ctx.resolve(&e.path)
+        let mut origin: Option<String> = None
+        let path = match guard::reroute_origin_write(&ctx.cwd, &resolved) {
+            Some((r, _)) => {
+                origin = Some(resolved)
+                r
+            }
+            None => resolved
+        }
+        let Ok(before) = existing_text(&path, ctx) else {
+            continue
+        }
+        let content = if before.starts_with("\u{feff}") && !e.content.starts_with("\u{feff}") {
+            format("\u{feff}{}", e.content)
+        } else {
+            e.content.clone()
+        }
+        existing.push((path, origin, before, content))
+    }
+    let mut refusals: Vec<String> = Vec::new()
+    for x in &existing {
+        if let Some(m) = unread_refusal(&x.0, x.1.as_ref(), &x.2, &x.3, ctx) {
+            refusals.push(m)
+        }
+    }
+    if !refusals.is_empty() {
+        return fail(
+            format(
+                "write_file: nothing in this batch was written — {} of {} file(s) were not read this turn:\n\n{}",
+                refusals.len(),
+                entries.len(),
+                refusals.join("\n\n"),
+            ),
+        )
+    }
+    let mut out: Vec<String> = Vec::new()
+    let mut i = 0usize
+    for e in entries {
+        out.push(write_one(i, &e.path, e.content, ctx)?)
+        i += 1
+    }
+    Ok(receipt(out.join("\n")))
+}
+
+fn receipt(text: String) -> ToolResult {
+    ToolResult {
+        text,
+        attachments: Vec::new(),
+        display: None,
+    }
+}

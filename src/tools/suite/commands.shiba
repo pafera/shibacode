@@ -1,0 +1,404 @@
+//! `test` commands and runs. A command is a `LangCommand` (argv as data) until a run builds it.
+use std::fs::TempDir
+use std::process::{Command, Stdio}
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::BUILD_PERMIT_WAIT_MAX_SECS
+use pkg::base::path_access::io_text
+use pkg::base::redact
+use pkg::exec::build::{BuildPhase, CARGO_LOCK_WAIT_MARKER, build_permit_bounded}
+use pkg::exec::env::isolate_data_dir
+use pkg::exec::spawn
+use pkg::git::tree_id::working_tree_id
+use pkg::lang::command::LangCommand
+use pkg::lang::{Backend, TestTarget, rust}
+use pkg::model::event::Event
+pub use pkg::tools::check::confine::confine_build
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::gate_credit::gate_probe
+use pkg::tools::gate::check_gate::CheckGate
+use pkg::tools::gate::check_gate_credit::RedRun
+use pkg::tools::registry::ToolError
+use pkg::tools::subagent::jobs
+use pkg::tools::subagent::jobs::{BuildCredit, CreditHandle}
+use pkg::tools::suite::filters::split_target_filter
+
+/// `isolate_data_dir`'s prefix.
+pub const DATA_DIR_PREFIX: &str = "shibacode-test-data-"
+
+/// The test invocation, with `--workspace` at a workspace root.
+pub fn build_test_command(backend: &Backend, filter: Option<&str>) -> LangCommand {
+    let mut cmd = backend.test_command(filter)
+    pkg::lang::command::allow_unsandboxed_on_host(&mut cmd)
+    if backend.name() == "rust" && rust::is_cargo_workspace_root(backend.workspace_root()) {
+        // Safe after the positional filter: cargo parses flags in any position.
+        cmd.args.push("--workspace".to_string())
+    }
+    cmd
+}
+
+/// A name filter narrowed to `files`: the runner loads only those files, the name filter still decides
+/// which tests inside them run.
+pub fn build_narrowed_command(backend: &Backend, filter: &str, files: &[String]) -> LangCommand {
+    let mut cmd = build_test_command(backend, Some(filter))
+    for f in files {
+        cmd.args.push(f.clone())
+    }
+    cmd
+}
+
+/// The filter read as a test TARGET (zero-match recovery namespace switch).
+pub fn build_retarget_command(
+    backend: &Backend,
+    target: TestTarget,
+    filters: &[String],
+) -> LangCommand {
+    let mut cmd = build_test_command(backend, None)
+    let root = backend.workspace_root()
+    // Name remainders: one for a single filter; for several, only when every filter has one and the
+    // runner is nextest (cargo test takes one name).
+    let splits: Vec<(String, Option<String>)> = filters.iter().map(
+        fn(f) { split_target_filter(root, f) },
+    ).collect()
+    let mut tails: Vec<String> = Vec::new()
+    if splits.len() == 1 || (backend.name() == "rust" && rust::nextest_available()) {
+        for (_, t) in &splits {
+            if let Some(t) = t {
+                tails.push(t.clone())
+            }
+        }
+    }
+    let name_tails = if tails.len() == splits.len() {
+        tails
+    } else {
+        Vec::new()
+    }
+    let mut seen_targets: Vec<String> = Vec::new()
+    for (i, filter) in filters.iter().enumerate() {
+        let target_name = splits[i].0.clone()
+        match target {
+            // Repeated rather than comma-joined, deduped: four modules of one root are one target.
+            TestTarget::Flag(flag) => {
+                if !seen_targets.contains(&target_name) {
+                    seen_targets.push(target_name.clone())
+                    cmd.args.push(flag.to_string())
+                    cmd.args.push(target_name)
+                }
+            }
+            // Positional backends take the file path itself, not stemmed.
+            TestTarget::Positional => cmd.args.push(filter.clone())
+        }
+    }
+    for t in name_tails {
+        cmd.args.push(t)
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal(cmd: &mut Command) {
+    let _ = cmd.parent_death_signal(9)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_parent_death_signal(_cmd: &mut Command) {}
+
+/// The process exited (success or failure) before the timeout, or the group was killed at it.
+pub struct Done {
+    /// `None`: killed by a signal.
+    pub code: Option<i32>
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+impl Done {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+pub enum Ran {
+    Completed(Done)
+    TimedOut
+}
+
+/// The data-dir error of every run.
+fn data_dir_error(e: &std::io::Error) -> ToolError {
+    ToolError::Other(format("failed to create isolated data dir for test run: {}", io_text(e)))
+}
+
+/// The process hardening `Runner::run_once` gives a test command on top of `confine_build`:
+/// its own process group, nulled stdin, the parent-death signal (Linux).
+pub fn harden_test_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null())
+    cmd.process_group(0)
+    arm_parent_death_signal(cmd)
+}
+
+/// The state every run of one `call` shares: budget, lock-wait marker and build phase.
+pub struct Runner {
+    pub timeout: Duration
+    pub is_rust: bool
+    pub saw_lock_wait: AtomicBool
+    /// A run carried `--allow-unsandboxed-build`: the result says so.
+    pub unsandboxed: AtomicBool
+    pub phase: BuildPhase
+}
+
+impl Runner {
+    pub fn new(timeout: Duration, is_rust: bool) -> Runner {
+        Runner {
+            timeout,
+            is_rust,
+            saw_lock_wait: AtomicBool::new(false),
+            unsandboxed: AtomicBool::new(false),
+            phase: BuildPhase::new(),
+        }
+    }
+    /// One run in its own isolated data dir, bounded by this runner's timeout. The build permit
+    /// wait (up to `BUILD_PERMIT_WAIT_MAX_SECS`) is outside the command's timeout, as before:
+    /// a run that had to queue for the permit still gets its full test budget.
+    pub fn run_once(&self, ctx: &ToolCtx, cmd: &LangCommand) -> Result<Ran, ToolError> {
+        self.run_hardened(
+            ctx,
+            cmd,
+            Duration::from_secs(BUILD_PERMIT_WAIT_MAX_SECS),
+            self.timeout,
+            false,
+        )
+    }
+    /// One run where `budget` bounds the WHOLE run, permit wait included: the HEAD rechecks use
+    /// this so a name cannot outlive the call's budget. The permit wait is subtracted from what
+    /// the command gets; a run whose permit wait spent the budget is `Ran::TimedOut`.
+    pub fn run_once_within(&self, ctx: &ToolCtx, cmd: &LangCommand, budget: Duration) -> Result<
+        Ran,
+        ToolError,
+    > {
+        self.run_hardened(ctx, cmd, budget, budget, true)
+    }
+    fn run_hardened(
+        &self,
+        ctx: &ToolCtx,
+        cmd: &LangCommand,
+        permit_bound: Duration,
+        timeout: Duration,
+        count_permit: bool,
+    ) -> Result<Ran, ToolError> {
+        let started = Instant::now()
+        self.mark_unsandboxed(cmd)
+        let mut c = confine_build(cmd, ctx)
+        let _data_dir: TempDir = isolate_data_dir(&mut c, DATA_DIR_PREFIX).map_err(
+            fn(e) { data_dir_error(&e) },
+        )?
+        harden_test_command(&mut c)
+        let tool_call_id = ctx.tool_call_id.clone()
+        let sink = ctx.events.clone()
+        let on_line = fn(is_stderr: bool, line: &str) {
+            if is_stderr && line.contains(CARGO_LOCK_WAIT_MARKER) {
+                self.saw_lock_wait.store(true)
+            }
+            self.phase.observe(line)
+            if let Some(tx) = &sink {
+                let id = if tool_call_id.is_empty() {
+                    None
+                } else {
+                    Some(tool_call_id.clone())
+                }
+                let _ = tx.try_send(
+                    Event::ToolProgress {
+                        id,
+                        name: "test".to_string(),
+                        line: redact::redact_known_secrets(line),
+                        is_stderr,
+                    },
+                )
+            }
+        }
+        let _permit = if self.is_rust {
+            build_permit_bounded(permit_bound)
+        } else {
+            None
+        }
+        let left = if count_permit {
+            let Some(rem) = timeout.checked_sub(started.elapsed()) else {
+                return Ok(Ran::TimedOut)
+            }
+            if rem.is_zero() {
+                return Ok(Ran::TimedOut)
+            }
+            rem
+        } else {
+            timeout
+        }
+        let out = spawn::run_command(c, &cmd.cwd, left, &ctx.cancel, Some(&on_line)).map_err(
+            ToolError::Other,
+        )?
+        if out.cancelled {
+            return Err(ToolError::Cancelled)
+        }
+        if out.timed_out {
+            return Ok(Ran::TimedOut)
+        }
+        Ok(Ran::Completed(Done { code: out.exit_code, stdout: out.stdout, stderr: out.stderr }))
+    }
+    /// Remember that `cmd` carries `--allow-unsandboxed-build`, so the result says so.
+    pub fn mark_unsandboxed(&self, cmd: &LangCommand) {
+        if pkg::lang::command::has_unsandboxed_flag(cmd) {
+            self.unsandboxed.store(true)
+        }
+    }
+    pub fn lock_waited(&self) -> bool {
+        self.saw_lock_wait.load()
+    }
+}
+
+/// A detached run with its own leaked-on-purpose data dir: the child reads it for its whole lifetime,
+/// which outlives this call. Returns the job id.
+pub fn spawn_background(cmd: &LangCommand, label: &str, ctx: &ToolCtx, whole_suite: bool) -> Result<
+    u64,
+    ToolError,
+> {
+    let Some(t) = &ctx.jobs else {
+        return Err(ToolError::Other("background jobs are not available in this build".to_string()))
+    }
+    let table = t.clone()
+    let mut c = confine_build(cmd, ctx)
+    match isolate_data_dir(&mut c, DATA_DIR_PREFIX) {
+        Ok(d) => {
+            // Deliberately leaked: the OS reclaims it with the temp dir.
+            let _ = d.keep()
+        }
+        Err(e) => return Err(data_dir_error(&e))
+    }
+    // Same credit a foreground green earns: the write count is sampled before the child can touch the tree.
+    let credit: Option<(CreditHandle, u64)> = match &ctx.check_gate {
+        Some(g) => {
+            let at = g.writes_total()
+            let red_at = if whole_suite {
+                working_tree_id(&ctx.cwd).map(fn(t) { (ctx.cwd.clone(), t) })
+            } else {
+                None
+            }
+            let h: CreditHandle = Arc::new(
+                Box::new(
+                    SuiteCredit {
+                        gate: g.clone(),
+                        whole_suite,
+                        red_at,
+                        root: cmd.cwd.clone(),
+                        start: if whole_suite {
+                            Some(pkg::tools::suite::head_baseline::suite_start(&cmd.cwd))
+                        } else {
+                            None
+                        },
+                    },
+                ),
+            )
+            Some((h, at))
+        }
+        None => None
+    }
+    let race = match (&credit, &ctx.check_gate) {
+        (Some(cr), Some(g)) => Some((cr.1, gate_probe(g, cr.1, &ctx.cwd)))
+        _ => None
+    }
+    match jobs::spawn_detached_credit(&table, c, label, &cmd.cwd, credit) {
+        Ok(id) => {
+            if let Some((at, probe)) = race {
+                table.note_write_probe(id, at, probe)
+            }
+            Ok(id)
+        }
+        Err(e) => Err(ToolError::Other(e))
+    }
+}
+
+/// The done-gate credit of a detached run.
+pub struct SuiteCredit {
+    pub gate: Arc<CheckGate>
+    pub whole_suite: bool
+    /// (dir, tree) of a whole-suite run, for its red run.
+    pub red_at: Option<(String, String)>
+    /// The suite's directory: its green credits writes under it only.
+    pub root: String
+    /// The tree a whole suite started on, sampled before the spawn.
+    pub start: Option<pkg::tools::suite::head_baseline::SuiteStart>
+}
+
+impl BuildCredit for SuiteCredit {
+    fn credit(&self, writes_at_start: u64, code: Option<i32>) {
+        background_credit(
+            &self.gate,
+            self.whole_suite,
+            &self.red_at,
+            &self.root,
+            writes_at_start,
+            code,
+        )
+    }
+    fn credit_with_output(&self, writes_at_start: u64, code: Option<i32>, output: &str) {
+        // A red whole suite whose failures all fail at HEAD too earns the green's credit.
+        if self.whole_suite && code.map(fn(c) { c > 0 }).unwrap_or(false) &&
+            self.gate.writes_total() == writes_at_start &&
+            pkg::tools::exec::unsuited_commit::judge_red_suite(
+                &self.gate,
+                &self.root,
+                output,
+                writes_at_start,
+                self.start.as_ref(),
+            ) {
+            return
+        }
+        self.credit(writes_at_start, code)
+    }
+}
+
+pub fn background_credit(
+    gate: &CheckGate,
+    whole_suite: bool,
+    red_at: &Option<(String, String)>,
+    root: &str,
+    writes_at_start: u64,
+    code: Option<i32>,
+) {
+    // A red whole suite on an unraced tree.
+    if let Some((dir, tree)) = red_at {
+        if code.map(fn(c) { c > 0 }).unwrap_or(false) && gate.writes_total() == writes_at_start {
+            gate.record_red_run(
+                RedRun {
+                    label: "test".to_string(),
+                    dir: dir.clone(),
+                    writes_at_end: writes_at_start,
+                    tree: Some(tree.clone()),
+                    failing: Vec::new(),
+                    nextest: false,
+                    rerun_refused: false,
+                    known: false,
+                    old: Vec::new(),
+                },
+            )
+        }
+    }
+    if code == Some(0) && gate.record_clean_build_if_unraced(writes_at_start) && whole_suite {
+        gate.record_background_suite_green(writes_at_start, root)
+    }
+}
+
+/// A run that is not a test run: no data dir, no build permit, no progress (e.g.
+/// `cargo metadata`). `None` on a spawn failure, a timeout or a cancel.
+pub fn run_plain(ctx: &ToolCtx, cmd: &LangCommand, timeout: Duration) -> Option<Done> {
+    let mut c = confine_build(cmd, ctx)
+    c.stdin(Stdio::null())
+    c.process_group(0)
+    arm_parent_death_signal(&mut c)
+    match spawn::run_command(c, &cmd.cwd, timeout, &ctx.cancel, None) {
+        Ok(o) => if o.cancelled || o.timed_out {
+            None
+        } else {
+            Some(Done { code: o.exit_code, stdout: o.stdout, stderr: o.stderr })
+        }
+        Err(_) => None
+    }
+}

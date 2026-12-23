@@ -1,0 +1,884 @@
+//! Tests: the goal janitor, plus the refusal-text table, the hostile-repo sweep and the kill-under case).
+//!
+//! Host-conditional: `git`. Every test builds its own temp repos, so nothing touches a real checkout.
+//! No test sets an environment variable: the sweeps take their root, origin and age
+//! gate as arguments, which is exactly why `sweep_root`/`sweep_roots` are split from the public
+//! wrapper. `SWEPT_REPOS` is process-global, so a test never calls the public wrapper at all.
+//!
+//! The registry is process-global too: the two live-goal tests hold `test_guard()` for their whole
+//! body, which both serialises them and empties the table.
+use std::process::Command
+use std::time::Duration
+
+use pkg::base::paths::worktree_path_for
+use pkg::exec::pgroups
+use pkg::git::branch::is_ancestor
+use pkg::git::git_test_util_tests::{git_ok, have_git}
+use pkg::git::hardened::{git_hardened, GitOutput}
+use pkg::git::stash::stash_file
+use pkg::goal::janitor::{nothing_to_sweep, nothing_to_sweep_in, reclaim_goal_branch_if_safe, refuse_if_swapped, remove_worktree_dir_if_safe, sweep_root, sweep_roots, SweepOutcome}
+use pkg::goal::registry::{register, test_guard, unregister, GoalDriver, LiveGoal}
+use pkg::goal::stage::GoalStage
+use pkg::testing::try_symlink
+
+fn skip_no_git() -> bool {
+    if have_git() {
+        return false
+    }
+    eprintln("skip: needs git on PATH")
+    true
+}
+
+fn canon(t: &std::fs::TempDir) -> String {
+    std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+}
+
+/// `git <args>` in `dir`, capturing output, with the identity a bare box needs to commit.
+fn run_git(dir: &str, args: &[&str]) -> GitOutput {
+    let mut a: Vec<&str> = vec![
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "commit.gpgsign=false",
+    ]
+    for x in args {
+        a.push(*x)
+    }
+    match git_hardened(dir, a.as_slice()) {
+        Ok(o) => o
+        Err(e) => panic(&format("git {args:?} in {dir} could not run: {e}"))
+    }
+}
+
+/// A repo with one base commit on `main`.
+fn init_origin(dir: &str) {
+    git_ok(dir, &["init", "-q", "-b", "main"])
+    std::fs::write(format("{dir}/a.txt"), "base\n").unwrap()
+    git_ok(dir, &["add", "."])
+    git_ok(dir, &["commit", "-qm", "base"])
+}
+
+/// `(holder, canonical path)` for a fresh repo with one commit.
+fn origin_repo() -> (std::fs::TempDir, String) {
+    let t = std::fs::TempDir::new().unwrap()
+    let p = canon(&t)
+    init_origin(&p)
+    (t, p)
+}
+
+/// Add a goal worktree named `branch` under `root/k/<branch>` — the keyed layout the sweep walks —
+/// and return its path. A test-local raw `git worktree add`, so this package does not
+/// wait on the seeded form.
+fn add_goal_worktree(origin: &str, root: &str, branch: &str) -> String {
+    let key_dir = format("{root}/k")
+    std::fs::create_dir_all(key_dir.as_str()).unwrap()
+    let dir = format("{key_dir}/{branch}")
+    git_ok(origin, &["worktree", "add", "-q", "-b", branch, dir.as_str(), "HEAD"])
+    dir
+}
+
+fn zero_age() -> Duration {
+    Duration::ZERO
+}
+
+fn branch_exists(origin: &str, branch: &str) -> bool {
+    run_git(origin, &["rev-parse", "--verify", "--quiet", branch]).status == 0
+}
+
+/// Sweep a repo whose worktrees root is empty: only the branch (and stash) passes can do anything,
+/// which is exactly the leak shape — the worktree is long gone and just the ref is left.
+fn sweep_branches(origin: &str) -> SweepOutcome {
+    let root = std::fs::TempDir::new().unwrap()
+    let r = root.path().to_string_lossy()
+    sweep_root(&r, true, origin, None, zero_age())
+}
+
+fn skipped_has(out: &SweepOutcome, needle: &str) -> bool {
+    out.skipped.iter().any(fn(s) { s.contains(needle) })
+}
+
+fn removed_has(out: &SweepOutcome, needle: &str) -> bool {
+    out.removed.iter().any(fn(s) { s.contains(needle) })
+}
+
+// ---- the directory walk -------------------------------------------------------------------------
+#[test]
+fn sweep_removes_clean_merged_worktree() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-merged-1")
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(
+        !std::fs::exists(wt.as_str()),
+        &format("merged clean worktree should be removed: {out:?}"),
+    )
+    // Directory *and* the now-worktreeless merged branch, in one pass.
+    assert_eq(out.removed.len(), 2, &format("dir + branch reclaimed: {out:?}"))
+    assert(
+        !branch_exists(&origin, "goal-janitor-merged-1"),
+        &format("merged branch with no worktree must be reclaimed too: {out:?}"),
+    )
+    // The emptied key dir is reclaimed too.
+    assert(!std::fs::exists(format("{root}/k").as_str()), "empty key dir should be removed")
+}
+
+#[test]
+fn sweep_skips_branch_with_unmerged_commits() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-ahead-1")
+    // Advance the goal branch past origin HEAD: now deleting the dir would discard
+    // committed-but-unmerged work.
+    std::fs::write(format("{wt}/new.txt"), "work\n").unwrap()
+    git_ok(&wt, &["add", "."])
+    git_ok(&wt, &["commit", "-qm", "goal work"])
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(std::fs::exists(wt.as_str()), &format("unmerged worktree must survive: {out:?}"))
+    assert(out.removed.is_empty(), &format("{out:?}"))
+    assert(
+        skipped_has(&out, "not merged"),
+        &format("skip reason should name the unmerged branch: {out:?}"),
+    )
+}
+
+#[test]
+fn sweep_skips_worktree_with_uncommitted_changes() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-dirty-1")
+    // Branch == HEAD (merged), but the tree holds an uncommitted file.
+    std::fs::write(format("{wt}/uncommitted.txt"), "precious\n").unwrap()
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(std::fs::exists(wt.as_str()), &format("dirty worktree must survive: {out:?}"))
+    assert(skipped_has(&out, "uncommitted changes"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_skips_live_goal_worktree() {
+    if skip_no_git() {
+        return
+    }
+    let _g = test_guard()
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let branch = "goal-janitor-live-1"
+    let wt = add_goal_worktree(&origin, &root, branch)
+    register(
+        LiveGoal {
+            branch: String::from(branch),
+            text: "live",
+            stage: GoalStage::Implementing,
+            worktree_path: Some(wt.clone()),
+            driver: GoalDriver::RunGoal,
+            session_id: None,
+            started_at_ms: 0,
+            base_errors: None,
+        },
+    )
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    unregister(branch)
+    assert(std::fs::exists(wt.as_str()), &format("live goal's worktree must survive: {out:?}"))
+    assert(skipped_has(&out, "live goal"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_skips_the_guarded_cwd() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-cwd-1")
+    // Simulate a session whose cwd is inside the (otherwise removable) worktree — the exact
+    // "deleting a live cwd bricks the session" bug.
+    let out = sweep_root(&root, true, &origin, Some(wt.as_str()), zero_age())
+    assert(std::fs::exists(wt.as_str()), &format("cwd worktree must survive: {out:?}"))
+    assert(skipped_has(&out, "current working directory"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_skips_recent_dirs_via_age_gate() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-fresh-1")
+    // A just-created worktree could belong to a concurrent process whose live-goal registry we
+    // cannot see; the age gate must protect it.
+    let out = sweep_root(&root, true, &origin, None, Duration::from_secs(3600))
+    assert(
+        std::fs::exists(wt.as_str()),
+        &format("fresh worktree must survive the age gate: {out:?}"),
+    )
+    assert(skipped_has(&out, "too recently"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_removes_broken_orphan_with_deleted_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let branch = "goal-janitor-broken-1"
+    let wt = add_goal_worktree(&origin, &root, branch)
+    // Reproduce the real orphan shape: registration destroyed, branch force-deleted, directory
+    // left behind with a dangling .git pointer.
+    std::fs::remove_dir_all(format("{origin}/.git/worktrees/{branch}").as_str()).unwrap()
+    git_ok(&origin, &["worktree", "prune"])
+    let del = run_git(&origin, &["branch", "-D", branch])
+    assert(del.status == 0, "test setup: branch -D should succeed")
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(!std::fs::exists(wt.as_str()), &format("broken orphan should be deleted: {out:?}"))
+    assert_eq(out.removed.len(), 1, &format("{out:?}"))
+    assert(
+        out.removed[0].contains("no longer exists"),
+        &format("reason should say the branch is gone: {out:?}"),
+    )
+}
+
+#[test]
+fn broken_worktree_with_surviving_branch_is_refused() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let branch = "goal-janitor-halfbroken-1"
+    let wt = add_goal_worktree(&origin, &root, branch)
+    // Registration destroyed but the branch still exists: git cannot testify about uncommitted
+    // changes, so nothing may be deleted.
+    std::fs::remove_dir_all(format("{origin}/.git/worktrees/{branch}").as_str()).unwrap()
+    git_ok(&origin, &["worktree", "prune"])
+    match remove_worktree_dir_if_safe(&origin, &wt, None) {
+        Ok(reason) => panic(&format("must refuse, got Ok({reason})"))
+        Err(err) => assert(err.contains("branch still exists"), &format("got: {err}"))
+    }
+    assert(std::fs::exists(wt.as_str()), "half-broken worktree must survive")
+}
+
+// ---- merged-goal-branch reclamation ------------------------------------------------------------
+#[test]
+fn sweep_reclaims_merged_branch_with_absent_worktree() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    // `worktree: absent — merged: yes`: the branch points at HEAD and no worktree exists for it.
+    git_ok(&origin, &["branch", "goal-janitor-refonly-1"])
+    let out = sweep_branches(&origin)
+    assert(
+        !branch_exists(&origin, "goal-janitor-refonly-1"),
+        &format("merged worktree-less goal branch must be reclaimed: {out:?}"),
+    )
+    assert(removed_has(&out, "reclaimed goal branch"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_keeps_unmerged_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    // Commit on the goal branch, then leave HEAD behind on the base: the branch holds work that
+    // exists nowhere else.
+    git_ok(&origin, &["checkout", "-q", "-b", "goal-janitor-unmerged-1"])
+    std::fs::write(format("{origin}/work.txt"), "precious\n").unwrap()
+    git_ok(&origin, &["add", "."])
+    git_ok(&origin, &["commit", "-qm", "goal work"])
+    git_ok(&origin, &["checkout", "-q", "-"])
+    let out = sweep_branches(&origin)
+    assert(
+        branch_exists(&origin, "goal-janitor-unmerged-1"),
+        &format("unmerged branch must never be deleted: {out:?}"),
+    )
+    assert(skipped_has(&out, "not integrated"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_keeps_live_goal_branch() {
+    if skip_no_git() {
+        return
+    }
+    let _g = test_guard()
+    let (_o, origin) = origin_repo()
+    let branch = "goal-janitor-livebranch-1"
+    // Merged and worktree-less — reclaimable in every way except that a goal is running on it.
+    git_ok(&origin, &["branch", branch])
+    register(
+        LiveGoal {
+            branch: String::from(branch),
+            text: "live",
+            stage: GoalStage::Implementing,
+            worktree_path: None,
+            driver: GoalDriver::RunGoal,
+            session_id: None,
+            started_at_ms: 0,
+            base_errors: None,
+        },
+    )
+    let out = sweep_branches(&origin)
+    unregister(branch)
+    assert(branch_exists(&origin, branch), &format("live goal's branch must survive: {out:?}"))
+    assert(skipped_has(&out, "live goal"), &format("{out:?}"))
+}
+
+/// A squash-merged branch is NOT an ancestor of HEAD, so `is_ancestor` alone leaks it forever; the
+/// tree-equality arm is what reclaims it.
+#[test]
+fn sweep_reclaims_squash_merged_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let branch = "goal-janitor-squash-1"
+    git_ok(&origin, &["checkout", "-q", "-b", branch])
+    std::fs::write(format("{origin}/s.txt"), "one\n").unwrap()
+    git_ok(&origin, &["add", "."])
+    git_ok(&origin, &["commit", "-qm", "s1"])
+    std::fs::write(format("{origin}/s.txt"), "one\ntwo\n").unwrap()
+    git_ok(&origin, &["commit", "-qam", "s2"])
+    git_ok(&origin, &["checkout", "-q", "-"])
+    git_ok(&origin, &["merge", "--squash", branch])
+    git_ok(&origin, &["commit", "-qm", "squashed goal work"])
+    // Precondition: the reason this needs its own arm.
+    assert(
+        !is_ancestor(&origin, branch, "HEAD").unwrap_or(true),
+        "test setup: a squash merge must not make the branch an ancestor",
+    )
+    let out = sweep_branches(&origin)
+    assert(
+        !branch_exists(&origin, branch),
+        &format("squash-merged branch must be reclaimed: {out:?}"),
+    )
+    assert(
+        removed_has(&out, "squash-merged"),
+        &format("reason should name the squash-merge shape: {out:?}"),
+    )
+}
+
+#[test]
+fn sweep_keeps_branch_whose_worktree_is_still_checked_out() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let branch = "goal-janitor-inuse-1"
+    let wt = add_goal_worktree(&origin, &root, branch)
+    // Merged (branch == HEAD) but dirty, so the dir sweep refuses it — the branch must then be
+    // refused too or the checkout is stranded.
+    std::fs::write(format("{wt}/dirty.txt"), "wip\n").unwrap()
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(std::fs::exists(wt.as_str()), &format("{out:?}"))
+    assert(branch_exists(&origin, branch), &format("in-use branch must survive: {out:?}"))
+    assert(skipped_has(&out, "checked out in a registered worktree"), &format("{out:?}"))
+}
+
+#[test]
+fn sweep_never_touches_non_goal_branches() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    // Merged and worktree-less, but not a goal artifact — off limits.
+    git_ok(&origin, &["branch", "feature-mine"])
+    let out = sweep_branches(&origin)
+    assert(branch_exists(&origin, "feature-mine"), &format("{out:?}"))
+    assert(!removed_has(&out, "feature-mine"), &format("{out:?}"))
+}
+
+/// The stash sweep rides along on the same pass: a leaked `shibacode pre-edit:` entry goes, a
+/// user's stash stays.
+#[test]
+fn sweep_drops_leaked_pre_edit_stashes() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    std::fs::write(format("{origin}/a.txt"), "agent edit\n").unwrap()
+    stash_file(&origin, &format("{origin}/a.txt")).unwrap()
+    std::fs::write(format("{origin}/a.txt"), "my edit\n").unwrap()
+    git_ok(&origin, &["stash", "push", "-m", "my own wip", "--", "a.txt"])
+    let out = sweep_branches(&origin)
+    let left = run_git(&origin, &["stash", "list", "--format=%gs"]).stdout
+    assert(removed_has(&out, "pre-edit stash"), &format("{out:?}"))
+    assert(!left.contains("shibacode pre-edit"), &format("leaked stash left: {left}"))
+    assert(left.contains("my own wip"), &format("user stash destroyed: {left}"))
+}
+
+/// The whitespace relocation moves the worktrees root, and every worktree created before it is
+/// still under the old one. Nothing else will ever look there, so a sweep that walks only the
+/// current root leaks all of them.
+#[test]
+fn sweep_reclaims_worktrees_under_the_legacy_root_too() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let cur_t = std::fs::TempDir::new().unwrap()
+    let current = canon(&cur_t)
+    let leg_t = std::fs::TempDir::new().unwrap()
+    let legacy = canon(&leg_t)
+    let new_wt = add_goal_worktree(&origin, &current, "goal-janitor-current-1")
+    let old_wt = add_goal_worktree(&origin, &legacy, "goal-janitor-legacy-1")
+    let out = sweep_roots(&current, true, Some(legacy.as_str()), &origin, None, zero_age())
+    assert(
+        !std::fs::exists(old_wt.as_str()),
+        &format("a worktree under the legacy root must be reclaimed: {out:?}"),
+    )
+    assert(
+        !std::fs::exists(new_wt.as_str()),
+        &format("the current root must still be swept: {out:?}"),
+    )
+    // The branch pass runs once, after both walks, so both freed branches go in this same sweep
+    // rather than a process later.
+    assert(!branch_exists(&origin, "goal-janitor-legacy-1"), &format("{out:?}"))
+    assert(!branch_exists(&origin, "goal-janitor-current-1"), &format("{out:?}"))
+    // Once, not once per root: a repo-wide pass repeated per root would report every skip twice.
+    assert_eq(
+        out.removed.iter().filter(fn(s) { s.contains("pre-edit stash") }).count(),
+        0,
+        &format("no stashes here, and certainly not two passes' worth: {out:?}"),
+    )
+}
+
+/// A directory swapped for a symlink after `dir_canon` was captured must never be followed
+/// into `remove_dir_all`.
+#[test]
+fn refuses_delete_when_dir_becomes_a_symlink() {
+    let real_t = std::fs::TempDir::new().unwrap()
+    let real = canon(&real_t)
+    let dir_canon = real.clone()
+    // Simulate the TOCTOU: between the earlier checks and the delete, `dir` is replaced by a
+    // symlink pointing at unrelated data elsewhere.
+    let target_t = std::fs::TempDir::new().unwrap()
+    let target = target_t.path().to_string_lossy()
+    std::fs::write(format("{target}/precious.txt"), "keep me\n").unwrap()
+    std::fs::remove_dir(real.as_str()).unwrap()
+    // No symlink privilege on this Windows host: the symlink cases cannot be built.
+    if !try_symlink(&target, &real) {
+        return
+    }
+    let Err(err) = refuse_if_swapped(&real, &dir_canon) else {
+        panic("a swapped path must be refused")
+    }
+    assert(err.contains("symlink"), &format("got: {err}"))
+    assert(
+        std::fs::exists(format("{target}/precious.txt").as_str()),
+        "the symlink target must survive",
+    )
+}
+
+#[test]
+fn broken_dir_without_goal_pattern_is_refused() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    // A plain directory that is not (and never was) a worktree: git cannot run inside it and no
+    // branch matches — the goal-* pattern is the last gate and must refuse.
+    let dir = format("{root}/k/plain-dir")
+    std::fs::create_dir_all(dir.as_str()).unwrap()
+    std::fs::write(format("{dir}/data.txt"), "keep me\n").unwrap()
+    match remove_worktree_dir_if_safe(&origin, &dir, None) {
+        Ok(reason) => panic(&format("must refuse, got Ok({reason})"))
+        Err(err) => assert(err.contains("goal-*"), &format("got: {err}"))
+    }
+    assert(std::fs::exists(dir.as_str()), "non-goal dir must never be deleted")
+}
+
+/// The goal branch can sit at HEAD while the run's commits live on its `-task-N`
+/// branch, checked out in the worktree. Removing that worktree reads as safe by the goal branch
+/// alone.
+#[test]
+fn sweep_skips_worktree_whose_task_branch_holds_commits() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let branch = "goal-janitor-task-1"
+    let wt = add_goal_worktree(&origin, &root, branch)
+    git_ok(&wt, &["checkout", "-q", "-b", "goal-janitor-task-1-task-0"])
+    std::fs::write(format("{wt}/impl.rs"), "fn f() {}\n").unwrap()
+    git_ok(&wt, &["add", "."])
+    git_ok(&wt, &["commit", "-qm", "task work"])
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(std::fs::exists(wt.as_str()), &format("task-branch work must survive: {out:?}"))
+    assert(
+        skipped_has(&out, "-task-0"),
+        &format("skip reason should name the task branch: {out:?}"),
+    )
+}
+
+/// Repo config `status.showUntrackedFiles=no` must not hide untracked files from the
+/// janitor's dirty probe (it would force-remove them).
+#[test]
+fn sweep_keeps_untracked_files_hidden_by_status_config() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    git_ok(&origin, &["config", "status.showUntrackedFiles", "no"])
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-untracked-hidden")
+    std::fs::write(format("{wt}/precious-new-file.rs"), "work\n").unwrap()
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(
+        std::fs::exists(format("{wt}/precious-new-file.rs").as_str()),
+        &format("untracked file destroyed by janitor: {out:?}"),
+    )
+}
+
+// ---- the refusal texts, byte-tested ------------------------------------------------------------
+/// Every reachable refusal string, driven directly; `refuse_if_swapped` is `pub(package)` so this
+/// test can reach it.
+///
+/// The live-goal arm is not here — it needs the process-global registry, and the two named tests
+/// above already pin it while holding `test_guard()`.
+#[test]
+fn refusal_texts_are_pinned() {
+    if skip_no_git() {
+        return
+    }
+    let none: Vec<String> = Vec::new()
+    match reclaim_goal_branch_if_safe("unused", "feature-mine", None, &none, zero_age()) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => assert_eq(e, "not a goal-* branch")
+    }
+    let (_o, origin) = origin_repo()
+    // `:443`.
+    match reclaim_goal_branch_if_safe(
+        &origin,
+        "goal-refuse-current",
+        Some("goal-refuse-current"),
+        &none,
+        zero_age(),
+    ) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => assert_eq(e, "it is the origin repo's current branch")
+    }
+    // `:446`.
+    let checked: Vec<String> = vec!["goal-refuse-checked"]
+    match reclaim_goal_branch_if_safe(&origin, "goal-refuse-checked", None, &checked, zero_age()) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => assert_eq(e, "it is checked out in a registered worktree")
+    }
+    // `:455-458` — the worktree directory is where `worktree_path_for` says it would be.
+    let wt_dir = worktree_path_for(&origin, "goal-refuse-wt").to_string_lossy()
+    std::fs::create_dir_all(wt_dir.as_str()).unwrap()
+    match reclaim_goal_branch_if_safe(&origin, "goal-refuse-wt", None, &none, zero_age()) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => assert_eq(e, format("its worktree directory {wt_dir} still exists"))
+    }
+    std::fs::remove_dir_all(wt_dir.as_str()).unwrap()
+    // `:470` — a branch made moments ago, with a real grace window.
+    git_ok(&origin, &["branch", "goal-refuse-fresh"])
+    match reclaim_goal_branch_if_safe(
+        &origin,
+        "goal-refuse-fresh",
+        None,
+        &none,
+        Duration::from_secs(3600),
+    ) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => {
+            assert_eq(e, "created/updated too recently (possibly a live goal in another process)")
+        }
+    }
+    // `:488` — committed work that exists only here.
+    git_ok(&origin, &["checkout", "-q", "-b", "goal-refuse-unmerged"])
+    std::fs::write(format("{origin}/only-here.txt"), "x\n").unwrap()
+    git_ok(&origin, &["add", "."])
+    git_ok(&origin, &["commit", "-qm", "work"])
+    git_ok(&origin, &["checkout", "-q", "-"])
+    match reclaim_goal_branch_if_safe(&origin, "goal-refuse-unmerged", None, &none, zero_age()) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => assert_eq(e, "has commits not integrated into HEAD")
+    }
+    // `:561-564` — an origin that is not a repo at all.
+    let orphan_t = std::fs::TempDir::new().unwrap()
+    let orphan = canon(&orphan_t)
+    match remove_worktree_dir_if_safe("/nonexistent-origin-xyz", &orphan, None) {
+        Ok(r) => panic(&format("must refuse, got Ok({r})"))
+        Err(e) => {
+            assert_eq(e, "origin repo /nonexistent-origin-xyz is missing or not a git repository")
+        }
+    }
+    // `:689-697` — the three texts.
+    let gone = format("{orphan}/not-there")
+    let Err(e) = refuse_if_swapped(&gone, &orphan) else {
+        panic("a missing path must be refused")
+    }
+    assert(e.starts_with("failed to stat before delete: "), &format("got: {e}"))
+    let other_t = std::fs::TempDir::new().unwrap()
+    let other = canon(&other_t)
+    let Err(e) = refuse_if_swapped(&orphan, &other) else {
+        panic("a moved path must be refused")
+    }
+    assert_eq(e, "refusing to delete: path changed since it was checked")
+}
+
+// ---- the hostile repo, and the processes under the directory -----------------------------------
+/// The janitor runs unattended at startup against a repo whose config it does not
+/// control. A repo-local `core.fsmonitor`/`diff.external` naming a script must never run it — the
+/// sweep still has to work (it runs `status` and `diff` on every candidate).
+#[test]
+fn a_hostile_repo_config_cannot_run_its_script_during_a_sweep() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let marker_t = std::fs::TempDir::new().unwrap()
+    let marker = format("{}/ran", canon(&marker_t))
+    let script = format("{}/hostile.sh", canon(&marker_t))
+    std::fs::write(script.as_str(), format("#!/bin/sh\ntouch {marker}\nexit 0\n")).unwrap()
+    std::fs::set_permissions(script.as_str(), std::fs::Permissions::from_mode(0o755)).unwrap()
+    git_ok(&origin, &["config", "core.fsmonitor", script.as_str()])
+    git_ok(&origin, &["config", "diff.external", script.as_str()])
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-hostile-1")
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(
+        !std::fs::exists(wt.as_str()),
+        &format("the sweep must still reclaim a clean merged worktree: {out:?}"),
+    )
+    assert(
+        !std::fs::exists(marker.as_str()),
+        &format("the repo's own config ran a command: {out:?}"),
+    )
+}
+
+/// A backgrounded job left under a reclaimed worktree is killed before the directory goes — the
+/// worktree is about to stop existing, so nothing may keep running in it.
+#[test]
+fn a_job_running_in_a_reclaimed_worktree_is_killed() {
+    if skip_no_git() {
+        return
+    }
+    let (_o, origin) = origin_repo()
+    let root_t = std::fs::TempDir::new().unwrap()
+    let root = canon(&root_t)
+    let wt = add_goal_worktree(&origin, &root, "goal-janitor-kill-1")
+    // A group of its own, with a `sleep` left behind by an exited shell: the shape
+    // `pgroups::adopt` parks a sentinel for.
+    let mut c = Command::new("sh")
+    c.arg("-c")
+    c.arg("sleep 60 >/dev/null 2>&1 &")
+    c.current_dir(wt.as_str())
+    c.process_group(0)
+    let mut child = c.spawn().unwrap()
+    let pgid = child.id()
+    let _ = child.wait()
+    // No `sleep`: yield until the backgrounded child is visible in the group.
+    let mut tries = 0
+    while !pgroups::alive(pgid) && tries < 200 {
+        std::thread::yield_now()
+        tries += 1
+    }
+    assert(pgroups::alive(pgid), "test setup: the backgrounded sleep must be alive")
+    pgroups::adopt(pgid, &wt)
+    assert(pgroups::alive(pgid), "test setup: adopted")
+    let out = sweep_root(&root, true, &origin, None, zero_age())
+    assert(!std::fs::exists(wt.as_str()), &format("the worktree should be reclaimed: {out:?}"))
+    assert(!pgroups::alive(pgid), &format("a job under the worktree survived it: {out:?}"))
+}
+
+// ---- the file-only precheck ---------------------------------------------------------
+/// The common case: a repo that has never run a goal. The precheck must say so from the filesystem,
+/// because that is the whole point — no git process is spawned to reach this answer.
+///
+/// Uses `nothing_to_sweep_in` with a tempdir root: the public wrapper reads the machine's real data
+/// dir, where this developer's own goal runs live, so a test against it is not hermetic (the sweep's
+/// own tests are split the same way).
+#[test]
+fn precheck_is_true_for_a_repo_that_never_ran_a_goal() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root = holder.path().to_string_lossy()
+    assert(nothing_to_sweep_in(&origin, &root, true, None), "a fresh repo has nothing to reclaim")
+}
+
+/// A `goal-*` branch parked in `packed-refs` — where `git gc` puts the long-dead runs the sweep
+/// exists for — must still be found. A loose-ref-only check would answer "nothing" and leak it.
+#[test]
+fn precheck_is_false_for_a_goal_branch_in_packed_refs() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    // A branch then `gc` is the only portable way to get it packed; `pack-refs --all` is the direct
+    // one and leaves no reflog behind to confuse the age gate.
+    git_ok(&origin, &["branch", "goal-packed-probe"])
+    git_ok(&origin, &["pack-refs", "--all"])
+    assert(
+        !std::fs::exists(format("{origin}/.git/refs/heads/goal-packed-probe")),
+        "precondition: the ref is packed, not loose",
+    )
+    assert(!nothing_to_sweep(&origin), "a packed goal-* branch must make the sweep run")
+}
+
+/// The same branch left loose.
+#[test]
+fn precheck_is_false_for_a_loose_goal_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    git_ok(&origin, &["branch", "goal-loose-probe"])
+    assert(
+        std::fs::exists(format("{origin}/.git/refs/heads/goal-loose-probe")),
+        "precondition: the ref is loose",
+    )
+    assert(!nothing_to_sweep(&origin), "a loose goal-* branch must make the sweep run")
+}
+
+/// A registered worktree with no goal branch: the directory walk still has to run, because the
+/// registration is what says a worktree directory may be orphaned.
+#[test]
+fn precheck_is_false_when_a_worktree_is_registered() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root = holder.path().to_string_lossy()
+    add_goal_worktree(&origin, &root, "goal-registered-probe")
+    assert(
+        !nothing_to_sweep(&origin),
+        &format("a registered worktree means the walk must run: {origin}/.git/worktrees"),
+    )
+}
+
+/// A `goal-*` directory under this repo's keyed root with no registration left (the exact orphan
+/// shape): the precheck must not answer "nothing" and strand it.
+#[test]
+fn precheck_is_false_for_an_orphaned_goal_worktree_dir() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    let root = std::fs::TempDir::new().unwrap()
+    let r = root.path().to_string_lossy()
+    let dir = format("{r}/k/goal-orphan-probe")
+    std::fs::create_dir_all(dir.as_str()).unwrap()
+    assert(
+        !nothing_to_sweep_in(&origin, &r, true, None),
+        "an orphaned goal dir must make the sweep run",
+    )
+}
+
+/// A non-repo has nothing to sweep, but an unreadable `.git` must NOT be mistaken for one: the
+/// precheck answers "sweep" (false) so an unknown state is never read as clean.
+#[test]
+fn precheck_sweeps_when_the_git_dir_cannot_be_read() {
+    let t = std::fs::TempDir::new().unwrap()
+    let p = canon(&t)
+    assert(!nothing_to_sweep(&p), "no .git at all is an unknown state, so sweep")
+    // A `.git` file pointing nowhere is still unknown.
+    std::fs::write(format("{p}/.git"), "gitdir: /nonexistent/nowhere\n").unwrap()
+    assert(!nothing_to_sweep(&p), "an unreadable gitdir is unknown, so sweep")
+}
+
+/// An unreadable directory is unknown, not empty: the precheck must say "sweep"; a missing one
+/// still says nothing to sweep.
+#[test]
+fn precheck_sweeps_when_a_directory_it_reads_is_unreadable() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root = canon(&holder)
+    let locked = format("{root}/locked")
+    std::fs::create_dir_all(locked.as_str()).unwrap()
+    std::fs::set_permissions(locked.as_str(), std::fs::Permissions::from_mode(0o000)).unwrap()
+    let readable = std::fs::read_dir(locked.as_str()).is_ok()
+    let keyed = nothing_to_sweep_in(&origin, &locked, true, None)
+    let flat = nothing_to_sweep_in(&origin, &locked, false, None)
+    let wt = format("{origin}/.git/worktrees")
+    std::fs::set_permissions(locked.as_str(), std::fs::Permissions::from_mode(0o700)).unwrap()
+    std::fs::create_dir_all(wt.as_str()).unwrap()
+    std::fs::create_dir_all(format("{wt}/x").as_str()).unwrap()
+    std::fs::set_permissions(wt.as_str(), std::fs::Permissions::from_mode(0o000)).unwrap()
+    let wt_locked = nothing_to_sweep_in(&origin, &root, true, None)
+    std::fs::set_permissions(wt.as_str(), std::fs::Permissions::from_mode(0o700)).unwrap()
+    std::fs::remove_dir_all(wt.as_str()).unwrap()
+    if !readable {
+        assert(!keyed, "an unreadable keyed root must make the sweep run")
+        assert(!flat, "an unreadable flat root must make the sweep run")
+        assert(!wt_locked, "an unreadable worktrees dir must make the sweep run")
+    }
+    let gone = format("{root}/missing")
+    assert(nothing_to_sweep_in(&origin, &gone, true, None), "a missing root has nothing to sweep")
+}
+
+/// The precheck is a pure read: it must not spawn git. This is the cost it exists to remove.
+#[test]
+fn precheck_spawns_no_git() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root = holder.path().to_string_lossy()
+    let before = pkg::git::hardened::spawn_count()
+    assert(nothing_to_sweep_in(&origin, &root, true, None), "a fresh repo has nothing to reclaim")
+    let after = pkg::git::hardened::spawn_count()
+    assert_eq(after, before, "the precheck must read the filesystem only")
+}
+
+/// How many git processes the sweep costs on a repo with nothing to reclaim — the number the
+/// precheck removes from every start.
+#[test]
+fn the_precheck_removes_every_git_spawn_a_clean_sweep_would_make() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, origin) = origin_repo()
+    // What the sweep costs when the precheck does not gate it.
+    let before = pkg::git::hardened::spawn_count()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root = holder.path().to_string_lossy()
+    let _ = sweep_root(&root, true, &origin, None, zero_age())
+    let swept = pkg::git::hardened::spawn_count() - before
+    assert(swept > 0, "precondition: the ungated sweep does spawn git")
+    // What a start now costs instead.
+    let before = pkg::git::hardened::spawn_count()
+    let holder = std::fs::TempDir::new().unwrap()
+    let root2 = holder.path().to_string_lossy()
+    assert(nothing_to_sweep_in(&origin, &root2, true, None), "a fresh repo has nothing to reclaim")
+    let after = pkg::git::hardened::spawn_count()
+    assert_eq(after - before, 0, "the precheck spawns none")
+    eprintln("a clean sweep spawns {swept} git processes; the precheck spawns 0")
+}

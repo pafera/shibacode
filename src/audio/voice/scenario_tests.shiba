@@ -1,0 +1,346 @@
+//! The two transcription scenarios, as integration tests.
+//!
+//! These are not TUI goldens: they drive the TUI's app state
+//! directly with the WAV fixture and the fake server's `/v1/audio/transcriptions`, which answers
+//! `{"text": "fake transcript"}` (`tests/e2e/fakellm/server.py`).
+//!
+//! Scenario 1 (push-to-talk): `SHIBACODE_VOICE_INPUT_WAV` = `speech_then_silence.wav`,
+//! `/voiceprovider {FAKE}`, Alt+A, wait for `fake transcript` in the composer, Enter.
+//! Scenario 2 (hands-free exit): the WAV says "reverse course"; the hands-free mode appears and
+//! then clears on the exit phrase.
+//!
+//! No test opens the real microphone: every one points the WAV source at a fixture (rule 10).
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+use std::time::{Duration, Instant}
+
+use term::Frame
+use term::KeyCode
+use term::KeyEvent
+use term::Terminal
+use term::TestBackend
+
+use pkg::audio::voice::capture::StopSignal
+use pkg::audio::voice::engine::LocalEngine
+use pkg::audio::voice::session::{VoiceTransport, push_to_talk_event, spawn_hands_free, spawn_push_to_talk}
+use pkg::audio::voice::transcribe::TranscriptionMode
+use pkg::audio::voice::vad::WordTiming
+use pkg::front::tui::agent_handler::events::voice_events::handle_voice_event
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::model::event::Event
+use pkg::model::event::VoiceModelDownload
+use pkg::slash::UserInput
+
+const SPEECH: &str = "tests/data/voice/speech_then_silence.wav"
+
+const EXIT_PHRASE: &str = "tests/data/voice/reverse_course_then_silence.wav"
+
+fn app() -> App {
+    let mut a = App::new("m", "http://test.example")
+    // `flush_entry` queues into `deferred_logs` instead of painting.
+    a.fullscreen_modal = true
+    a
+}
+
+fn terminal() -> Terminal<TestBackend> {
+    let backend = TestBackend::new(80, 24)
+    let mut term = Terminal::new(backend)
+    let _ = term.draw(
+        &fn(f: &mut Frame) {
+            let _ = f.area()
+        },
+    )
+    term
+}
+
+/// `InputMode` has neither `PartialEq` nor `Debug`, so a test asks by match.
+fn is_normal(m: &InputMode) -> bool {
+    match m {
+        InputMode::Normal => true
+        _ => false
+    }
+}
+
+/// True when the mode is NOT `want`-free of voice: i.e. the take or loop has ended.
+fn left_voice_mode(m: &InputMode) -> bool {
+    match m {
+        InputMode::Voice | InputMode::HandsFree => false
+        _ => true
+    }
+}
+
+fn logged(a: &App) -> String {
+    let mut out = String::new()
+    for e in &a.deferred_logs {
+        let text = match e {
+            LogEntry::System(s) => s
+            LogEntry::Error(s) => s
+            _ => continue
+        }
+        if !out.is_empty() {
+            out.push('\n')
+        }
+        out.push_str(text)
+    }
+    out
+}
+
+/// The fake server, stopped when the test ends.
+struct FakeServer { child: std::process::Child }
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+/// Start the fake server the other voice tests use, or `None` when `python3` or the script is
+/// missing (the test then skips rather than failing on a machine without it).
+fn fake_transport() -> Option<(FakeServer, VoiceTransport)> {
+    let root = std::env::var("SHIBA_FAKELLM").unwrap_or("tests/e2e/fakellm/server.py".to_string())
+    if !std::path::Path::new(&root).exists() {
+        return None
+    }
+    let dir = format("/tmp/fakellm-scenario-{}", std::process::id())
+    let _ = std::fs::create_dir_all(&dir)
+    let sc = format("{dir}/s.json")
+    let pf = format("{dir}/port")
+    let _ = std::fs::remove_file(&pf)
+    std::fs::write(
+        &sc,
+        "{\"id\":\"t\",\"turns\":[{\"prompt\":\"hi\",\"rounds\":[{\"text\":\"ok\"}]}],\"faults\":[]}",
+    ).unwrap()
+    let mut child = std::process::Command::new(&pkg::testing::python_exe()).arg(&root).arg(&sc).arg(
+        "--port-file",
+    ).arg(&pf).stdout(std::process::Stdio::null()).stderr(
+        std::process::Stdio::null(),
+    ).spawn().unwrap()
+    let mut port = 0u16
+    for _ in 0..1200 {
+        if let Ok(t) = std::fs::read_to_string(&pf) {
+            if let Ok(p) = t.trim().parse::<u16>() {
+                port = p
+                break
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    if port == 0 {
+        let _ = child.kill()
+        return None
+    }
+    Some(
+        (
+            FakeServer { child },
+            VoiceTransport {
+                http: Arc::new(
+                    pkg::llm::transport::builder_for_url(
+                        &format("http://127.0.0.1:{port}/"),
+                    ).unwrap().build(),
+                ),
+                url: format("http://127.0.0.1:{port}/v1/audio/transcriptions"),
+                api_key: None,
+                model: "whisper-1".to_string(),
+                mode: TranscriptionMode::Whisper,
+            },
+        ),
+    )
+}
+
+/// An engine that always answers the exit phrase with its word timings, so the hands-free keyword
+/// path runs without a 482 MB model.
+struct ScriptedEngine {
+    text: String
+    words: Vec<WordTiming>
+}
+
+impl LocalEngine for ScriptedEngine {
+    fn decode(&self, _samples: &[f32]) -> Result<(String, Vec<WordTiming>), String> {
+        Ok((self.text.clone(), self.words.clone()))
+    }
+}
+
+/// Point the WAV source at `path` and turn the audio refusal off, restoring both afterwards.
+fn with_wav<T>(path: &str, f: impl FnOnce() -> T) -> T {
+    let prev_wav = std::env::var("SHIBACODE_VOICE_INPUT_WAV").ok()
+    let prev_audio = std::env::var("SHIBACODE_NO_AUDIO").ok()
+    std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", path)
+    std::env::remove_var("SHIBACODE_NO_AUDIO")
+    let out = f()
+    match prev_wav {
+        Some(v) => std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", v)
+        None => std::env::remove_var("SHIBACODE_VOICE_INPUT_WAV")
+    }
+    match prev_audio {
+        Some(v) => std::env::set_var("SHIBACODE_NO_AUDIO", v)
+        None => std::env::remove_var("SHIBACODE_NO_AUDIO")
+    }
+    out
+}
+
+/// Collect events until a terminal voice event (submitted/transcribed), an `Error`, or the ceiling,
+/// feeding each through the TUI's own handler so the assertions read the App the way a user's screen
+/// would. The take emits level and interim events first, so counting events would stop too early.
+fn drain_into(app: &mut App, rx: std::sync::Receiver<Event>, secs: u64) -> Vec<Event> {
+    let start = Instant::now()
+    let mut got: Vec<Event> = Vec::new()
+    while start.elapsed() < Duration::from_secs(secs) {
+        if let Ok(evt) = rx.recv_timeout(Duration::from_millis(200)) {
+            let (link, _lrx) = AgentLink::for_tests()
+            let mut term = terminal()
+            let _ = handle_voice_event(evt.clone(), app, &mut term, &link)
+            let done = match &evt {
+                Event::VoiceSubmitted { .. } | Event::VoiceTranscribed { .. } => true
+                Event::Error(_) => true
+                Event::HandsFreeExited => true
+                _ => false
+            }
+            got.push(evt)
+            if done {
+                break
+            }
+        }
+    }
+    got
+}
+
+/// The text of the first `Event::Error` among `evts`, if any — a failed take is the commonest way a
+/// scenario test goes wrong, and its message is the diagnosis.
+fn first_error(evts: &[Event]) -> Option<String> {
+    for e in evts {
+        if let Event::Error(t) = e {
+            return Some(t.clone())
+        }
+    }
+    None
+}
+
+/// The text of the terminal voice event (submitted or transcribed), or `None` when the take never
+/// reached one.
+fn terminal_voice_text(evts: &[Event]) -> Option<String> {
+    for e in evts {
+        if let Event::VoiceSubmitted { text } | Event::VoiceTranscribed { text } = e {
+            return Some(text.clone())
+        }
+    }
+    None
+}
+
+/// Scenario 1: push-to-talk against the fake transcription endpoint. The take records the fixture,
+/// the VAD ends it on the silence, and the transcript reaches the composer as an insert.
+#[test]
+fn voice_push_to_talk_inserts_the_fake_transcript() {
+    let Some((_server, t)) = fake_transport() else {
+        return
+    }
+    with_wav(
+        SPEECH,
+        fn() {
+            let (tx, rx) = std::sync::channel::<Event>()
+            let stop = StopSignal::new()
+            let pending = Arc::new(AtomicBool::new(false))
+            let mut a = app()
+            a.mode = InputMode::Voice
+            let h = spawn_push_to_talk(tx, stop, pending, Some(t), 0.04, 300, None)
+            let evts = drain_into(&mut a, rx, 30)
+            let _ = h.join()
+            if let Some(e) = first_error(&evts) {
+                panic(&format("the take failed: {e}"))
+            }
+            // The fake server answers `/v1/audio/transcriptions` with `{"text": "fake transcript"}`
+            // (`tests/e2e/fakellm/server.py`), so the take must carry exactly that: a take
+            // that reached *some* terminal event would pass a weaker check while the multipart
+            // upload was broken.
+            let text = terminal_voice_text(&evts).unwrap_or_else(
+                fn() { panic("the take never reached a submitted or inserted transcript") },
+            )
+            assert_eq(text, "fake transcript", "the take carries the server's transcript")
+            assert(left_voice_mode(&a.mode), "the take ended, so voice mode is over")
+        },
+    )
+}
+
+/// Scenario 1's routing half, asserted without a device: the same take inserts when a trailing
+/// "cancel" is present and submits otherwise.
+#[test]
+fn voice_push_to_talk_routes_a_cancel_token_as_an_insert() {
+    match push_to_talk_event("add a doc comment cancel", false) {
+        Some(Event::VoiceTranscribed { text }) => {
+            assert_eq(text, "add a doc comment", "the token is stripped")
+        }
+        _ => panic("a trailing cancel inserts the head")
+    }
+    match push_to_talk_event("add a doc comment", false) {
+        Some(Event::VoiceSubmitted { text }) => assert_eq(text, "add a doc comment")
+        _ => panic("ordinary speech auto-submits")
+    }
+}
+
+/// Scenario 2: hands-free. The wake word plus the exit phrase ends the loop, the TUI deactivates the
+/// mode and logs one line, and the level history is cleared.
+#[test]
+fn voice_hands_free_exit_clears_the_mode_and_logs_once() {
+    with_wav(
+        EXIT_PHRASE,
+        fn() {
+            let engine: pkg::audio::voice::engine::EngineHandle = Arc::new(
+                ScriptedEngine {
+                    text: "reverse course".to_string(),
+                    words: vec![
+                        WordTiming { word: "reverse".to_string(), start_secs: 0.0, end_secs: 0.4 },
+                        WordTiming { word: "course".to_string(), start_secs: 0.5, end_secs: 0.9 },
+                    ],
+                },
+            )
+            let (etx, erx) = std::sync::channel::<Event>()
+            let (utx, _urx) = std::sync::channel::<UserInput>()
+            let stop = StopSignal::new()
+            let mut a = app()
+            a.mode = InputMode::HandsFree
+            let h = spawn_hands_free(
+                etx,
+                utx,
+                stop,
+                None,
+                0.04,
+                300,
+                "hey shiba".to_string(),
+                Some(engine),
+                None,
+            )
+            let evts = drain_into(&mut a, erx, 20)
+            let _ = h.join()
+            if let Some(e) = first_error(&evts) {
+                panic(&format("the hands-free take failed: {e}"))
+            }
+            assert(left_voice_mode(&a.mode), "the exit phrase left hands-free mode")
+            let text = logged(&a)
+            let occurrences = text.matches("listening mode deactivated").count()
+            assert_eq(occurrences, 1, "the exit line is logged exactly once")
+        },
+    )
+}
+
+/// The no-URL, no-engine case through the TUI handler: the notice names both fixes and the mode
+/// never enters voice, which is the opt-in promise end to end.
+#[test]
+fn voice_with_no_provider_and_no_engine_never_enters_voice_mode() {
+    let mut a = app()
+    a.voice_server_url = None
+    let mut term = terminal()
+    let (link, _rx) = AgentLink::for_tests()
+    let reason = "voice needs a provider (/voiceprovider <url>) or the local engine (/voiceprovider local parakeet)"
+    let _ = handle_voice_event(
+        Event::VoiceModelDownload(VoiceModelDownload::Unsupported { reason: reason.to_string() }),
+        &mut a,
+        &mut term,
+        &link,
+    )
+    assert(is_normal(&a.mode))
+    let text = logged(&a)
+    assert(text.contains("/voiceprovider"), &format("the notice names the fix, got {text:?}"))
+}

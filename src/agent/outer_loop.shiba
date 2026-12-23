@@ -1,0 +1,248 @@
+//! Agent: the outer loop around one user turn: loop-break retries with a
+//! nudge, the fallback / secondary-fallback model swap, and the abandon ladder.
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::outcome::{TurnOutcome, TurnStatus}
+use pkg::agent::run::{emit, run_attempt, Anchor, RunCtx, RunRole}
+use pkg::agent::turn_io::TurnIo
+use pkg::base::limits::LOOP_RETRIES
+use pkg::model::event::Event
+use pkg::model::message::{Message, SyntheticKind}
+use pkg::session::Session
+
+/// The text the actor reports when every retry and fallback looped.
+pub const ABANDONED: &str = "Task abandoned: agent repeatedly got stuck in a loop after 3 retries"
+
+/// Up to `LOOP_RETRIES` re-runs after a loop break, each after a nudge; then
+/// one attempt on the fallback model, then one on the secondary fallback. The caller already pushed the prompt.
+pub fn run_turn_with_retries(
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> TurnOutcome {
+    let out = run_turn_inner(session, prompt, ctx, cancel, io)
+    // Main turn end: reclaim this session's kept subagent worktrees.
+    pkg::agent::subagent_worktree::prune_kept(&ctx.session_id)
+    out
+}
+
+fn run_turn_inner(
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> TurnOutcome {
+    let mut left = LOOP_RETRIES
+    // A new user turn: nudges and blocks of earlier turns do not carry over (not in the retry path).
+    ctx.loops.with_mut(fn(d) { d.clear_blocked() })
+    let a = Anchor::begin(ctx, session)
+    let mut out = run_attempt(RunRole::Main, session, prompt, ctx, cancel, io, a)
+    loop {
+        let TurnStatus::LoopDetected(n) = &out.status else {
+            return out
+        }
+        let nudge = n.clone()
+        if left == 0 {
+            break
+        }
+        left -= 1
+        emit(
+            ctx,
+            Event::LoopBroken { reason: format(
+                "loop detected — retrying with new approach ({left} retries left)",
+            ) },
+        )
+        out = again(session, prompt, ctx, cancel, io, out, &nudge)
+    }
+    let (url1, model1) = pair(ctx, "fallback")
+    if url1.is_none() && model1.is_none() {
+        return out
+    }
+    let f = on_model(
+        session,
+        prompt,
+        ctx,
+        cancel,
+        io,
+        out,
+        url1,
+        model1,
+        "3 retries exhausted — trying fallback model",
+    )
+    let looped = match &f.status {
+        TurnStatus::LoopDetected(_) => true
+        _ => false
+    }
+    let (url2, model2) = pair(ctx, "secondary_fallback")
+    if looped && (url2.is_some() || model2.is_some()) {
+        return on_model(
+            session,
+            prompt,
+            ctx,
+            cancel,
+            io,
+            f,
+            url2,
+            model2,
+            "primary fallback also looped — trying secondary fallback model",
+        )
+    }
+    f
+}
+
+/// `<prefix>_server_url` / `<prefix>_model`, empty = unset.
+fn pair(ctx: &RunCtx, prefix: &str) -> (Option<String>, Option<String>) {
+    let get = fn(k: String) -> Option<String> {
+        match ctx.settings.get_str(&k) {
+            Some(v) => if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+            None => None
+        }
+    }
+    (get(format("{prefix}_server_url")), get(format("{prefix}_model")))
+}
+
+/// Re-run after `nudge` (a `[loop-retry]` synthetic user message), continuing `prev`'s counters. The
+/// failed attempt's edits wait in `pending`; the next attempt records from the same first anchor.
+fn again(
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+    prev: TurnOutcome,
+    nudge: &str,
+) -> TurnOutcome {
+    pkg::agent::undo::stash(&ctx.undo)
+    let _ = session.append(Message::synthetic_user(SyntheticKind::LoopRetry, nudge), None)
+    let a = Anchor { carry: prev.carry, started_at: prev.started_at, started_ms: prev.started_ms }
+    run_attempt(RunRole::Main, session, prompt, ctx, cancel, io, a)
+}
+
+/// One attempt on another provider/model: swap, reset the detector, nudge, run.
+/// The swap lives in a cloned context, so nothing needs restoring.
+fn on_model(
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+    prev: TurnOutcome,
+    url: Option<String>,
+    model: Option<String>,
+    reason: &str,
+) -> TurnOutcome {
+    let mut s = pkg::config::settings::Settings::clone(&ctx.settings)
+    if let Some(u) = url {
+        s.api_key = pkg::config::settings::api_key_for(&s, &u)
+        s.server_url = u
+    }
+    if let Some(m) = model {
+        s.model = m
+    }
+    // The fallback's own reasoning entry; none keeps the client's.
+    if let Ok(g) = pkg::config::persist::global_path() {
+        let r = pkg::config::model_options::reasoning_for_route(&g, &s.server_url, &s.model)
+        if r.is_some() {
+            s.reasoning_effort = r
+        }
+    }
+    let mut c = ctx.clone()
+    c.llm_cfg = pkg::agent::run::llm_cfg(&s)
+    ctx.llm.breaker_for(&pkg::base::url::normalize(&s.server_url)).reset()
+    c.settings = Arc::new(s)
+    c.loops.with_mut(fn(d) { d.reset() })
+    emit(ctx, Event::LoopBroken { reason: reason.to_string() })
+    let nudge = pkg::agent::loopdet::GENERIC_RETRY_NUDGE
+    again(session, prompt, &c, cancel, io, prev, nudge)
+}
+
+// ---- auth rollback ---------------------------------------------------------------------------------------
+/// Whether the trailing message is the user's own input, safe to pop and hand back after an auth failure:
+/// never a synthetic turn (nudges, re-prompts, summaries, `[read_image]`).
+pub fn trailing_user_is_restorable(msgs: &[Arc<Message>]) -> bool {
+    match msgs.last() {
+        Some(m) => m.role == pkg::model::message::Role::User && !m.is_synthetic_turn()
+        None => false
+    }
+}
+
+// ---- spend caps -------------------------------------------------------------------------------------------
+/// Today's and this month's ledger rows; recorded rows sum as stored, older rows
+/// are priced at today's rates. An unreadable ledger measures nothing.
+pub fn current_spend(s: &pkg::config::settings::Settings) -> pkg::config::budget::Spend {
+    let day = pkg::llm::ledger::spend_rows(false).unwrap_or(Vec::new())
+    let month = pkg::llm::ledger::spend_rows(true).unwrap_or(Vec::new())
+    let kinds = pkg::agent::run::llm_cfg(s).provider_kinds
+    let clock = pkg::base::clock::Clock::real()
+    let price = fn(url: &str, model: &str, p: u64, c: u64, n: u64, cached: u64) -> Option<u64> {
+        let kind = pkg::llm::pricing::kind_for(url, kinds.as_slice())
+        pkg::llm::pricing::calculate_cost_raw(kind, model, p, c, n, cached, &clock).millicents
+    }
+    pkg::config::budget::spend_from_rows(day.as_slice(), month.as_slice(), &price)
+}
+
+/// Checked before a turn starts, never mid-turn. (warning, stop message).
+pub fn budget_check(s: &pkg::config::settings::Settings) -> (Option<String>, Option<String>) {
+    let cfg = pkg::config::settings::budget_of(s)
+    let (warn, stop) = pkg::config::budget::check_before_turn(&cfg, fn() { current_spend(s) })
+    if stop.is_none() && (cfg.daily_cents.is_some() || cfg.monthly_cents.is_some()) {
+        if let Some(w) = unpriced_warning(s) {
+            return (
+                Some(
+                    match warn {
+                        Some(other) => format("{other}\n{w}")
+                        None => w
+                    },
+                ),
+                None,
+            )
+        }
+    }
+    (warn, stop)
+}
+
+/// A dollar cap cannot count a hosted model without a known price (config-reference, `budget`): say so.
+fn unpriced_warning(s: &pkg::config::settings::Settings) -> Option<String> {
+    if pkg::llm::spec::is_local_url(&s.server_url) {
+        return None
+    }
+    let kind = pkg::llm::pricing::kind_for(
+        &s.server_url,
+        pkg::agent::run::llm_cfg(s).provider_kinds.as_slice(),
+    )
+    let clock = pkg::base::clock::Clock::real()
+    let c = pkg::llm::pricing::calculate_cost_raw(kind, &s.model, 1000, 1000, 1, 0, &clock)
+    if c.millicents.is_some() {
+        return None
+    }
+    Some(
+        format(
+            "the spend cap cannot count {}: it has no known price. Set a token cap with `/budget tokens <n>`.",
+            s.model,
+        ),
+    )
+}
+
+// ---- model switch -----------------------------------------------------------------------------------------
+/// Summarize with the outgoing (cache-warm) model when a switch would resend a
+/// large history uncached to the new one.
+pub fn switch_needs_compact(
+    s: &pkg::config::settings::Settings,
+    url: Option<&str>,
+    model: Option<&str>,
+    hist: &[Arc<Message>],
+) -> bool {
+    let changes = url.map_or(false, fn(u) { u != s.server_url.as_str() }) ||
+        model.map_or(false, fn(m) { m != s.model.as_str() })
+    changes && s.compact_on_model_switch &&
+        pkg::llm::tokens::estimate_messages_tokens(
+            hist,
+        ) >= pkg::base::limits::MODEL_SWITCH_COMPACT_FLOOR_TOKENS
+}

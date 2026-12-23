@@ -1,0 +1,303 @@
+//! Voice transcription: the two HTTP shapes a voice provider speaks, one process-wide breaker and the transport retry.
+use std::encoding::base64::Engine
+use std::json::{Number, Object, Value}
+use std::sync::{CancelToken, OnceLock}
+
+use http::Request
+use http::v2::Client
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::breaker::CircuitBreaker
+use pkg::llm::errtext::status_line
+use pkg::tools::web::errtext::from_http_error
+use pkg::tools::web::retry::{retry_all_until, RetryConfig}
+
+/// The chat-audio instruction, verbatim.
+pub const CHAT_AUDIO_PROMPT: &str = "Transcribe the audio verbatim. Output only the transcribed text with no preamble or commentary."
+
+/// The model id a Whisper request falls back to when the caller passes none.
+pub const DEFAULT_WHISPER_MODEL: &str = "whisper-1"
+
+/// One breaker for every transcription, whatever the provider.
+static TRANSCRIBE_BREAKER: OnceLock<CircuitBreaker> = OnceLock::new()
+
+/// The one process-wide transcription breaker (tests drive it directly).
+pub fn transcribe_breaker() -> &'static CircuitBreaker {
+    TRANSCRIBE_BREAKER.get_or_init(
+        fn() {
+            CircuitBreaker::new(limits::VOICE_BREAKER_FAILURES, limits::VOICE_BREAKER_COOLDOWN_MS)
+        },
+    )
+}
+
+/// `RetryConfig::default()`: 8 attempts, 10 s doubling to a 10 min cap.
+fn retry_config() -> RetryConfig {
+    let mut c = RetryConfig::default()
+    c.max_attempts = 8
+    c.base_delay_ms = 10_000
+    c.max_delay_ms = 600_000
+    c
+}
+
+/// Which HTTP shape the configured voice provider/model speaks.
+///
+/// Two disjoint conventions exist in OpenAI-compatible ecosystems: Whisper's multipart POST to
+/// `/v1/audio/transcriptions` returning `{ "text": … }`, and chat-completions audio, which embeds
+/// the WAV bytes as a base64 `input_audio` part.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TranscriptionMode {
+    /// Multipart POST to `/v1/audio/transcriptions`.
+    Whisper
+    /// JSON POST to `/v1/chat/completions` with base64 audio in the message.
+    ChatAudio
+}
+
+/// Pick a transcription mode from the model id.
+///
+/// `whisper` wins even when `audio` appears too: Whisper-family ids occasionally contain the word
+/// `audio` (a fixture named `whisper-audio-1`), and the Whisper API is the safer default for them.
+pub fn detect_mode(model: &str) -> TranscriptionMode {
+    let m = model.to_ascii_lowercase()
+    if m.contains("whisper") {
+        TranscriptionMode::Whisper
+    } else if m.contains("voxtral") || m.contains("audio") {
+        TranscriptionMode::ChatAudio
+    } else {
+        TranscriptionMode::Whisper
+    }
+}
+
+/// The path `mode` posts to.
+pub fn endpoint_path(mode: TranscriptionMode) -> &'static str {
+    match mode {
+        TranscriptionMode::Whisper => "/v1/audio/transcriptions"
+        TranscriptionMode::ChatAudio => "/v1/chat/completions"
+    }
+}
+
+/// The Whisper multipart body: a `model` text part and the WAV as `file`, named `voice.wav`.
+/// An empty `model` becomes `whisper-1`.
+pub fn whisper_form(model: &str, wav: Vec<u8>) -> http::multipart::Form {
+    let model_id = if model.is_empty() {
+        DEFAULT_WHISPER_MODEL
+    } else {
+        model
+    }
+    http::multipart::Form::new().text("model", model_id).file("file", "voice.wav", "audio/wav", wav)
+}
+
+/// The chat-completions audio body: the WAV as a standard-alphabet
+/// base64 `input_audio` part, then the verbatim-transcription instruction. Keys are sorted, as
+/// serde_json's `json!` writes them.
+pub fn chat_audio_body(model: &str, wav: &[u8]) -> Value {
+    let mut audio = Object::new()
+    let _ = audio.insert("data".to_string(), Value::text(&Engine::Standard.encode(wav)))
+    let _ = audio.insert("format".to_string(), Value::text("wav"))
+    audio.sort_keys()
+    let mut part_audio = Object::new()
+    let _ = part_audio.insert("type".to_string(), Value::text("input_audio"))
+    let _ = part_audio.insert("input_audio".to_string(), Value::object(audio))
+    part_audio.sort_keys()
+    let mut part_text = Object::new()
+    let _ = part_text.insert("type".to_string(), Value::text("text"))
+    let _ = part_text.insert("text".to_string(), Value::text(CHAT_AUDIO_PROMPT))
+    part_text.sort_keys()
+    let mut message = Object::new()
+    let _ = message.insert("role".to_string(), Value::text("user"))
+    let _ = message.insert(
+        "content".to_string(),
+        Value::array(vec![Value::object(part_audio), Value::object(part_text)]),
+    )
+    message.sort_keys()
+    let mut body = Object::new()
+    let _ = body.insert("model".to_string(), Value::text(model))
+    let _ = body.insert("messages".to_string(), Value::array(vec![Value::object(message)]))
+    let _ = body.insert("stream".to_string(), Value::boolean(false))
+    let _ = body.insert("temperature".to_string(), Value::Number(Number::from_f64(0.0)))
+    body.sort_keys()
+    Value::object(body)
+}
+
+/// A non-2xx reply: `transcription API returned {status}: {body}`.
+fn status_error(status: u16, body: &str) -> String {
+    format("transcription API returned {}: {body}", status_line(status))
+}
+
+/// The reply's JSON, or the serde_json error text.
+fn reply_json(body: &str) -> Result<Value, String> {
+    std::json::parse(body).map_err(fn(e) { format("invalid JSON response: {e}") })
+}
+
+/// `text` out of a Whisper reply, as it arrived, never trimmed.
+fn whisper_text(v: &Value, body: &str) -> Result<String, String> {
+    match v.get("text").and_then(fn(t) { t.as_str() }) {
+        Some(s) => Ok(s.to_string())
+        None => Err(format("response missing \"text\" field: {body}"))
+    }
+}
+
+/// `choices[0].message.content` out of a chat-completions reply, trimmed.
+fn chat_text(v: &Value, body: &str) -> Result<String, String> {
+    let content = v.get("choices").and_then(fn(c) { c.at(0) }).and_then(
+        fn(c) { c.get("message") },
+    ).and_then(fn(m) { m.get("content") }).and_then(fn(c) { c.as_str() })
+    match content {
+        Some(s) => Ok(s.trim().to_string())
+        None => Err(format("response missing choices[0].message.content: {body}"))
+    }
+}
+
+/// The Whisper reply: `text` as it arrived, never trimmed.
+///
+/// The 404 text names the URL, so it is built by `transcribe_with`, which has one.
+pub fn parse_whisper(status: u16, body: &str) -> Result<String, String> {
+    if status < 200 || status >= 300 {
+        return Err(status_error(status, body))
+    }
+    whisper_text(&reply_json(body)?, body)
+}
+
+/// The chat-completions reply: `choices[0].message.content`, trimmed.
+pub fn parse_chat_audio(status: u16, body: &str) -> Result<String, String> {
+    if status < 200 || status >= 300 {
+        return Err(status_error(status, body))
+    }
+    chat_text(&reply_json(body)?, body)
+}
+
+/// The 404 text for `mode`.
+fn not_found(mode: TranscriptionMode, url: &str) -> String {
+    match mode {
+        TranscriptionMode::Whisper => format(
+            "transcription endpoint not found at {url} — the configured provider doesn't implement /v1/audio/transcriptions. Voice input needs a Whisper-compatible API (e.g. whisper.cpp server, faster-whisper, or OpenAI's audio API), or switch to a chat-completions audio model (voxtral, gpt-4o-audio-preview) via /voiceprovider.",
+        )
+        TranscriptionMode::ChatAudio => format(
+            "chat-completions endpoint not found at {url} — voice provider doesn't expose this path. For chat-audio models (voxtral, gpt-4o-audio-preview), the voice provider URL must point at a host that implements /v1/chat/completions.",
+        )
+    }
+}
+
+/// Transcribe `wav` with whichever HTTP shape `mode` selects.
+///
+/// `url` already points at the right endpoint for `mode` (`endpoint_path`); the caller builds it so
+/// provider quirks stay in one place. `api_key` is sent as a bearer token only when it is `Some`.
+pub fn transcribe_with(
+    http: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    wav: Vec<u8>,
+    mode: TranscriptionMode,
+    clock: &Clock,
+) -> Result<String, String> {
+    match mode {
+        TranscriptionMode::Whisper => transcribe_whisper(http, url, api_key, model, wav, clock)
+        TranscriptionMode::ChatAudio => transcribe_chat_audio(http, url, api_key, model, wav, clock)
+    }
+}
+
+/// One attempt's request, with the bearer token only when there is a key.
+fn with_key(req: Request, api_key: Option<&str>) -> Request {
+    match api_key {
+        Some(key) => req.bearer(key)
+        None => req
+    }
+}
+
+fn transcribe_whisper(
+    http: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    wav: Vec<u8>,
+    clock: &Clock,
+) -> Result<String, String> {
+    let model_id = if model.is_empty() {
+        DEFAULT_WHISPER_MODEL
+    } else {
+        model
+    }
+    if let Err(e) = transcribe_breaker().allow_request(clock) {
+        return Err(format("transcription circuit breaker open: {e}"))
+    }
+    let cancel = CancelToken::new()
+    let wav_ref = &wav
+    let sent = retry_all_until(
+        &retry_config(),
+        transcribe_breaker(),
+        "transcribe_whisper",
+        clock,
+        &cancel,
+        fn() {
+            let form = whisper_form(model_id, wav_ref.clone())
+            let req = with_key(Request::post(url).multipart(&form), api_key)
+            match http.send(&req, &cancel) {
+                Ok(r) => Ok(r)
+                Err(e) => Err(from_http_error(&e, url))
+            }
+        },
+    )
+    let mut resp = sent.map_err(fn(e) { format("transcription request failed: {}", e.text()) })?
+    let body = resp.body.read_text(limits::LLM_ERROR_BODY_MAX_BYTES).map_err(
+        fn(e) { format("failed to read response: {e}") },
+    )?
+    if resp.status == 404 {
+        return Err(not_found(TranscriptionMode::Whisper, url))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(status_error(resp.status, &body))
+    }
+    // Reset the breaker once the JSON parses, before the `text` check.
+    let v = reply_json(&body)?
+    transcribe_breaker().record_success()
+    whisper_text(&v, &body)
+}
+
+fn transcribe_chat_audio(
+    http: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    wav: Vec<u8>,
+    clock: &Clock,
+) -> Result<String, String> {
+    let payload = std::json::to_string(&chat_audio_body(model, &wav)).into_bytes()
+    if let Err(e) = transcribe_breaker().allow_request(clock) {
+        return Err(format("transcription circuit breaker open: {e}"))
+    }
+    let cancel = CancelToken::new()
+    let body_ref = &payload
+    let sent = retry_all_until(
+        &retry_config(),
+        transcribe_breaker(),
+        "transcribe_chat_audio",
+        clock,
+        &cancel,
+        fn() {
+            let req = with_key(
+                Request::post(url).header("content-type", "application/json").body(
+                    body_ref.clone(),
+                ),
+                api_key,
+            )
+            match http.send(&req, &cancel) {
+                Ok(r) => Ok(r)
+                Err(e) => Err(from_http_error(&e, url))
+            }
+        },
+    )
+    let mut resp = sent.map_err(fn(e) { format("transcription request failed: {}", e.text()) })?
+    let body = resp.body.read_text(limits::LLM_ERROR_BODY_MAX_BYTES).map_err(
+        fn(e) { format("failed to read response: {e}") },
+    )?
+    if resp.status == 404 {
+        return Err(not_found(TranscriptionMode::ChatAudio, url))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(status_error(resp.status, &body))
+    }
+    let v = reply_json(&body)?
+    transcribe_breaker().record_success()
+    chat_text(&v, &body)
+}

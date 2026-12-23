@@ -1,0 +1,395 @@
+//! Lane C: the VCS and goal commands (`/diff`, `/commit`, `/git`, `/goal`,
+//! `/task`, `/autoreview`).
+//!
+//! **`/commit` never commits.** It returns `SlashResult::Confirm` with the change
+//! set and the message, and the front-end calls `apply_confirmed` only after the
+//! user approves. That split matters: the command used to run a blind `git add -A`
+//! and commit with no diff shown at any point, so the one moment a review was
+//! mandatory was the one moment nothing was displayed. A front-end with no prompt
+//! must treat `Confirm` as a refusal — never as an approval.
+use pkg::git::commit
+use pkg::git::query
+use pkg::git::review
+use pkg::git::review::{FileChange}
+use pkg::goal::plan
+use pkg::goal::remote
+use pkg::llm::tokens
+use pkg::llm::tokens::{RoundTripEstimate}
+use pkg::slash::exec::results::SlashConfirm
+use pkg::slash::exec::{no_active_session, NO_ACTIVE_SESSION}
+use pkg::slash::reports::format_git_report
+use pkg::slash::{Ctx, SlashLevel, SlashResult}
+
+/// The lane's entry point: `None` when the command is another lane's.
+pub fn route<C>(ctx: &mut C, name: &str, rest: &str) -> Option<SlashResult> where C: Ctx {
+    match name {
+        "/diff" => Some(cmd_diff(ctx))
+        "/commit" => Some(cmd_commit(ctx, rest))
+        "/git" => Some(cmd_git(ctx))
+        "/goal" => Some(cmd_goal(ctx, rest))
+        "/task" => Some(cmd_task(ctx, rest))
+        "/autoreview" => Some(cmd_autoreview(ctx, rest))
+        _ => None
+    }
+}
+
+// ── Diff ───────────────────────────────────────────────────
+/// The cumulative review surface. `Ctrl+D` shows one file (the most recent)
+/// and `/git` prints counts; neither answers "what has the agent done to my
+/// tree", which is the question you have to answer before committing.
+pub fn cmd_diff<C>(ctx: &C) -> SlashResult where C: Ctx {
+    match review::working_tree_changes(&ctx.cwd()) {
+        Ok(Some(changes)) => {
+            if changes.is_empty() {
+                SlashResult::Text {
+                    text: "no changes against HEAD",
+                    level: SlashLevel::Info,
+                }
+            } else {
+                SlashResult::ReviewChanges { changes }
+            }
+        }
+        Ok(None) => {
+            SlashResult::Text {
+                text: "not a git repository — /diff reviews changes against HEAD",
+                level: SlashLevel::Info,
+            }
+        }
+        Err(e) => {
+            SlashResult::Text {
+                text: format("could not read changes: {e}"),
+                level: SlashLevel::Error,
+            }
+        }
+    }
+}
+
+// ── Git ────────────────────────────────────────────────────
+pub fn cmd_git<C>(ctx: &C) -> SlashResult where C: Ctx {
+    match query::status(&ctx.cwd()) {
+        Some(s) => {
+            SlashResult::Text { text: format_git_report(&s), level: SlashLevel::Info }
+        }
+        None => {
+            SlashResult::Text {
+                text: "not a git repository",
+                level: SlashLevel::Info,
+            }
+        }
+    }
+}
+
+// ── Commit ─────────────────────────────────────────────────
+/// Bare `/commit` used to stop at a preview, which made the
+/// command demand a summary of the very change set it was already holding. It now
+/// writes the message itself and presents it for approval — the same `Confirm`,
+/// so the review step is unchanged and nothing is committed without the user
+/// seeing both the message and the diff. `/commit preview` keeps the old
+/// text-only answer, and it is what every failure of the generator falls back to:
+/// a convenience that cannot be delivered must not become a commit under a
+/// provider error string.
+pub fn cmd_commit<C>(ctx: &C, rest: &str) -> SlashResult where C: Ctx {
+    let changes = match review::working_tree_changes(&ctx.cwd()) {
+        Ok(Some(c)) => c
+        Ok(None) => {
+            return SlashResult::Text {
+                text: "not a git repository",
+                level: SlashLevel::Info,
+            }
+        }
+        Err(e) => {
+            return SlashResult::Text {
+                text: format("git status failed: {e}"),
+                level: SlashLevel::Error,
+            }
+        }
+    }
+    if changes.is_empty() {
+        return SlashResult::Text {
+            text: "nothing to commit (clean working tree)",
+            level: SlashLevel::Info,
+        }
+    }
+    if rest.eq_ignore_ascii_case("preview") {
+        return commit_preview(&changes, None)
+    }
+    if !rest.is_empty() {
+        return commit_confirm(&changes, rest, false)
+    }
+    // Bare `/commit`: write the message from the diff already in hand. The model
+    // call goes through the one completion seam, so the caller decides which
+    // client answers; a failure falls back to the preview rather than committing
+    // under an error string.
+    let ask = fn(system: &str, user: &str) -> Result<String, String> { ctx.complete(system, user) }
+    match pkg::slash::exec::commit_msg::generate(&changes, &ask) {
+        Ok(message) => commit_confirm(&changes, &message, true)
+        Err(e) => commit_preview(&changes, Some(e.as_str()))
+    }
+}
+
+/// The "what would this do?" answer: the actual file list rather than three
+/// counts. `why` names the generator failure when this is a fallback, so the user
+/// can tell "no model reachable" from "this is what `/commit preview` always
+/// does".
+pub fn commit_preview(changes: &Vec<FileChange>, why: Option<&str>) -> SlashResult {
+    let head = match why {
+        Some(e) => format("could not write a commit message ({e})\n\n")
+        None => String::new()
+    }
+    SlashResult::Text {
+        text: format(
+            "{head}{}\n\nrun `/commit <message>` to commit, or /diff to review line by line",
+            review::summarize(changes),
+        ),
+        level: if why.is_some() {
+            SlashLevel::Error
+        } else {
+            SlashLevel::Info
+        },
+    }
+}
+
+pub fn commit_confirm(changes: &Vec<FileChange>, message: &str, generated: bool) -> SlashResult {
+    // The provenance is in the prompt on purpose: approving a message you wrote
+    // and approving one a model wrote are different decisions, and the second
+    // deserves the closer read.
+    let note = if generated {
+        "commit all of the above with this generated message (edit it by re-running `/commit <message>`):"
+    } else {
+        "commit all of the above with message:"
+    }
+    let mut paths: Vec<String> = Vec::new()
+    for c in changes.iter() {
+        paths.push(c.path.clone())
+    }
+    SlashResult::Confirm {
+        summary: format("{}\n\n{note}\n{message}", review::summarize(changes)),
+        action: SlashConfirm::Commit { message: String::from(message), paths },
+        changes: changes.clone(),
+    }
+}
+
+/// Perform a `SlashConfirm` the user approved. Front-ends call this after their
+/// own confirmation UI, so the "what happens on yes" logic lives in one place
+/// rather than once per front-end.
+pub fn apply_confirmed(cwd: &str, action: &SlashConfirm) -> SlashResult {
+    match action {
+        SlashConfirm::Commit { message, paths } => {
+            // `add_and_commit_paths` stages exactly `paths` under
+            // `GIT_LITERAL_PATHSPECS` and passes `-m <msg>`: a file that appeared
+            // after the review is never swept in, and no message is read from a
+            // file a hook could edit.
+            match commit::add_and_commit_paths(cwd, message, paths.as_slice()) {
+                Ok(sha) => {
+                    SlashResult::Text {
+                        text: format("committed: {sha}"),
+                        level: SlashLevel::Success,
+                    }
+                }
+                Err(e) => {
+                    SlashResult::Text {
+                        text: format("commit failed: {e}"),
+                        level: SlashLevel::Error,
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Autoreview ─────────────────────────────────────────────
+/// `/autoreview <n>` — review this branch's changes against its parent branch and
+/// repeat for up to `n` review passes. A pass that changes nothing ends the loop.
+///
+/// Shares the goal machinery: the run works in a dedicated worktree and never
+/// merges itself, so the fixes wait on a branch for the user to confirm.
+pub fn cmd_autoreview<C>(ctx: &C, rest: &str) -> SlashResult where C: Ctx {
+    let max_iter = match plan::parse_autoreview_args(rest) {
+        Ok(n) => n
+        Err(usage) => return SlashResult::Text { text: usage, level: SlashLevel::Error }
+    }
+    match ctx.host() {
+        Some(host) => {
+            let sid = ctx.session_id().unwrap_or_default()
+            match host.start_review(&sid, max_iter, &ctx.cwd()) {
+                Ok(_) => SlashResult::Silent
+                // Recoverable, exactly as in `cmd_goal`: a GUI opens sessions
+                // lazily, so there may be no agent yet.
+                Err(e) => {
+                    if e == NO_ACTIVE_SESSION {
+                        no_active_session()
+                    } else {
+                        SlashResult::Text { text: e, level: SlashLevel::Error }
+                    }
+                }
+            }
+        }
+        None => {
+            SlashResult::NotApplied { text: format(
+                "not applied — autoreview (max {max_iter} review passes) requires an active session with agent loop support",
+            ) }
+        }
+    }
+}
+
+// ── Goal ───────────────────────────────────────────────────
+pub fn cmd_goal<C>(ctx: &C, rest: &str) -> SlashResult where C: Ctx {
+    if let Some(parsed) = remote::parse_remote_args(rest) {
+        return cmd_goal_remote(ctx, parsed)
+    }
+    let (max_iter, text) = plan::parse_goal_args_in(rest, &ctx.cwd())
+    if text.is_empty() {
+        return SlashResult::Text {
+            text: "usage: /goal [--max-iter N] <what to build>",
+            level: SlashLevel::Error,
+        }
+    }
+    match ctx.host() {
+        Some(host) => {
+            let sid = ctx.session_id().unwrap_or_default()
+            let notice = goal_cost_notice(round_trip_estimate(ctx).as_ref(), max_iter)
+            match host.start_goal(&sid, text, max_iter, &ctx.cwd(), false) {
+                Ok(_) => {
+                    match notice {
+                        Some(text) => {
+                            SlashResult::Text { text, level: SlashLevel::Info }
+                        }
+                        None => SlashResult::Silent
+                    }
+                }
+                // Recoverable: a GUI opens sessions lazily, so there may be no
+                // agent yet. `NotApplied` is what makes the front-end open one and
+                // re-run the line; "a goal is already running" stays a plain
+                // error, so a retry cannot loop on it.
+                Err(e) => {
+                    if e == NO_ACTIVE_SESSION {
+                        no_active_session()
+                    } else {
+                        SlashResult::Text { text: e, level: SlashLevel::Error }
+                    }
+                }
+            }
+        }
+        None => {
+            SlashResult::NotApplied { text: format(
+                "not applied — goal (max {max_iter} iterations per loop) requires an active session with agent loop support",
+            ) }
+        }
+    }
+}
+
+/// `/goal --remote` for front-ends without a live stream (GUI,
+/// headless): progress goes to the log file and the goal registry.
+///
+/// The plan stage runs a read-only subagent turn, so the planner is built here —
+/// the layer that owns subagents — and injected: `goal` must not name `agent` or
+/// `pr_review`.
+fn cmd_goal_remote<C>(
+    ctx: &C,
+    parsed: Result<(String, String), String>,
+) -> SlashResult where C: Ctx {
+    let (target, text) = match parsed {
+        Ok(p) => p
+        Err(usage) => return SlashResult::Text { text: usage, level: SlashLevel::Error }
+    }
+    // The plan stage runs a read-only subagent turn. `pr_review` owns that turn
+    // (`local_plan::plan_locally`), and this is the layer that owns subagents, so the
+    // planner is built here and injected: `goal` must not name `agent` or `pr_review`.
+    let planner = remote::LocalPlanner(
+        std::sync::Arc::new(Box::new(pkg::pr_review::local_plan::plan_locally)),
+    )
+    match remote::start_remote_goal(&target, text, &ctx.cwd(), ctx.session_id(), planner) {
+        Ok(h) => {
+            SlashResult::Text {
+                text: format(
+                    "remote goal started on `{target}` → branch {}{}. Nothing merges automatically: review the branch when it finishes, then merge it by hand.",
+                    h.branch,
+                    match &h.log_path {
+                        Some(p) => format("; progress log: {p}")
+                        None => String::new()
+                    },
+                ),
+                level: SlashLevel::Info,
+            }
+        }
+        Err(e) => {
+            SlashResult::Text {
+                text: format("remote goal not started: {e}"),
+                level: SlashLevel::Error,
+            }
+        }
+    }
+}
+
+/// `/task` — the `/goal` pipeline with the plan-verify and review stages and the
+/// acceptance-gate machinery skipped, for simple tasks. Shares `cmd_goal`'s host
+/// plumbing; the mode flag is the only difference.
+pub fn cmd_task<C>(ctx: &C, rest: &str) -> SlashResult where C: Ctx {
+    let (max_iter, text) = plan::parse_goal_args_in(rest, &ctx.cwd())
+    if text.is_empty() {
+        return SlashResult::Text {
+            text: "usage: /task [--max-iter N] <what to do>",
+            level: SlashLevel::Error,
+        }
+    }
+    match ctx.host() {
+        Some(host) => {
+            let sid = ctx.session_id().unwrap_or_default()
+            let notice = goal_cost_notice(round_trip_estimate(ctx).as_ref(), max_iter)
+            match host.start_goal(&sid, text, max_iter, &ctx.cwd(), true) {
+                Ok(_) => {
+                    match notice {
+                        Some(text) => {
+                            SlashResult::Text { text, level: SlashLevel::Info }
+                        }
+                        None => SlashResult::Silent
+                    }
+                }
+                Err(e) => {
+                    if e == NO_ACTIVE_SESSION {
+                        no_active_session()
+                    } else {
+                        SlashResult::Text { text: e, level: SlashLevel::Error }
+                    }
+                }
+            }
+        }
+        None => {
+            SlashResult::NotApplied { text: format(
+                "not applied — task (max {max_iter} iterations per loop) requires an active session with agent loop support",
+            ) }
+        }
+    }
+}
+
+// ── the cost notice ────────────────────────────────────────
+/// One-line `/goal` pre-send notice: per-round-trip estimate, plus a rough run
+/// range over `max_iter` iterations using the repo's own measured
+/// round-trips/turn. Falls back to `None` — no notice at all — when no priced
+/// estimate exists.
+pub fn goal_cost_notice(est: Option<&RoundTripEstimate>, max_iter: u32) -> Option<String> {
+    let est = est?
+    let warm_cents = est.warm.cents? as f64
+    let cold_cents = est.cold.cents? as f64
+    let per_turn = tokens::MEAN_ROUND_TRIPS_PER_TURN as f64
+    let low = warm_cents * per_turn
+    let high = cold_cents * per_turn * f64::from(max_iter)
+    Some(
+        format(
+            "estimate: {} warm / {} cold per round trip — a run of up to {max_iter} iteration(s) at ~{per_turn:.0} round trips/turn is roughly ${:.2}–${:.2}",
+            est.warm.label,
+            est.cold.label,
+            low / 100.0,
+            high / 100.0,
+        ),
+    )
+}
+
+/// The priced estimate for one more round trip, or `None`.
+///
+/// It needs the live session's history and the active route's price table.
+/// `Ctx` reaches neither, so this returns `None`, which is exactly the case `goal_cost_notice`
+/// already handles by printing no notice.
+fn round_trip_estimate<C>(_ctx: &C) -> Option<RoundTripEstimate> where C: Ctx {
+    None
+}

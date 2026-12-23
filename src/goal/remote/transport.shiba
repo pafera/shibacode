@@ -1,0 +1,866 @@
+//! Transports for `/goal --remote` — one trait, three backends.
+//!
+//! The ssh and docker backends are pure argv builders over one shared executor. Nothing goes through
+//! a LOCAL shell: the only shell is the remote one (ssh joins argv into one line), and every word of
+//! it is quoted by [`shell_quote`]. Forwarded env values travel on stdin (ssh) or the docker CLI's
+//! own environment — never in any argv, local or remote.
+use std::process::ChildStdout
+use std::process::Command
+use std::process::Stdio
+use std::sync::Arc
+use std::sync::CancelToken
+use std::sync::Notify
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::time::Duration
+use std::time::Instant
+
+use pkg::base::limits::REMOTE_STDERR_TAIL_BYTES
+use pkg::exec::env::scrub_env
+use pkg::exec::pgroups::Foreground
+
+/// What a finished remote command reported.
+#[derive(Clone, Debug, Default)]
+pub struct RunOutput {
+    pub success: bool
+    pub code: Option<i32>
+    /// Stdout, when not streamed to a line callback.
+    pub stdout: String
+    /// Stderr tail, bounded.
+    pub stderr: String
+    /// `Some("timed out after Ns" | "cancelled")` when the run was stopped rather than finishing.
+    /// Reported here rather than as an `Err`, because the kill happens inside the executor.
+    pub stopped: Option<String>
+}
+
+/// Where a remote command's stdout goes.
+pub enum Sink<'a> {
+    Capture
+    Lines(&'a mut dyn FnMut(&str))
+    File(&'a str)
+}
+
+/// A place a remote goal can run. `argv` is always a fixed vector; remote paths
+/// are absolute strings in the remote's namespace.
+///
+/// `Send + Sync` because the whole run (transport included) moves to its own thread
+/// (`start_remote_goal`).
+pub trait RemoteTransport: Send + Sync {
+    /// Run `argv` remotely. `env` values reach the remote process without appearing in any argv.
+    ///
+    /// `timeout`/`cancel` are enforced by the executor: it owns the child, so only it can kill the group and say why. A stopped run comes back
+    /// `Ok` with `RunOutput.stopped` set.
+    fn run(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        out: &mut Sink,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> Result<RunOutput, String>
+    fn copy_to(&self, local: &str, remote: &str) -> Result<(), String>
+    fn copy_from(&self, remote: &str, local: &str) -> Result<(), String>
+}
+
+/// POSIX single-quote one word.
+pub fn shell_quote(a: &str) -> String {
+    if !a.is_empty() && a.bytes().all(safe_byte) {
+        return a.to_string()
+    }
+    let mut out = String::from("'")
+    for c in a.chars() {
+        if c == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('\'')
+    out
+}
+
+/// The unquoted set: `A-Za-z0-9-_./=:@%+,`.
+fn safe_byte(b: u8) -> bool {
+    if b.is_ascii_alphanumeric() {
+        return true
+    }
+    matches(b, "-_./=:@%+,")
+}
+
+fn matches(b: u8, set: &str) -> bool {
+    for c in set.bytes() {
+        if c == b {
+            return true
+        }
+    }
+    false
+}
+
+/// Quote an argv into one POSIX shell command line.
+pub fn quote_argv(argv: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    for a in argv {
+        parts.push(shell_quote(a))
+    }
+    parts.join(" ")
+}
+
+/// `[A-Za-z0-9_-]{1,64}` — a `[remote.<name>]` key.
+pub fn valid_target_name(n: &str) -> bool {
+    if n.is_empty() || n.len() > 64 {
+        return false
+    }
+    n.bytes().all(fn(b) { b.is_ascii_alphanumeric() || b == b'-' || b == b'_' })
+}
+
+fn valid_env_name(n: &str) -> bool {
+    if n.is_empty() {
+        return false
+    }
+    let bytes = n.bytes().collect::<Vec<u8>>()
+    if bytes[0].is_ascii_digit() {
+        return false
+    }
+    bytes.iter().all(fn(b) { b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_' })
+}
+
+/// Never option-like, never whitespace or a shell metachar.
+fn valid_token(v: &str, extra: &str) -> bool {
+    if v.is_empty() || v.starts_with('-') {
+        return false
+    }
+    v.bytes().all(fn(b) { b.is_ascii_alphanumeric() || matches(b, "._-") || matches(b, extra) })
+}
+
+/// Absolute, no `..`, no control chars or `:` (docker cp's separator).
+fn valid_remote_path(p: &str) -> bool {
+    if !p.starts_with("/") {
+        return false
+    }
+    for c in p.split('/') {
+        if c == ".." {
+            return false
+        }
+    }
+    !p.bytes().any(fn(b) { b.is_ascii_control() || b == b':' })
+}
+
+/// One remote execution target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteTarget {
+    pub kind: RemoteKind
+    /// ssh: `user@box` (or an ssh_config alias).
+    pub host: Option<String>
+    /// docker: `--host` value; unset = local daemon/context.
+    pub docker_host: Option<String>
+    /// docker: running container to `docker exec` into.
+    pub container: Option<String>
+    /// Absolute remote directory for bundles and per-goal checkouts.
+    pub workdir: String
+    /// shibacode on the remote; default `shibacode` from its PATH.
+    pub shibacode_bin: Option<String>
+    /// Wall-clock cap on the remote agent run; default 7200.
+    pub timeout_secs: Option<u64>
+    /// Keep the remote checkout after a successful fetch.
+    pub keep_checkout: Option<bool>
+    /// Local env var NAMES whose values are sent to the remote run (opt-in).
+    pub forward_env: Vec<String>
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteKind {
+    Ssh
+    Docker
+}
+
+#[derive(Default, Deserialize)]
+#[json(lenient)]
+struct RawTarget {
+    kind: Option<String>
+    host: Option<String>
+    docker_host: Option<String>
+    container: Option<String>
+    workdir: Option<String>
+    shibacode_bin: Option<String>
+    timeout_secs: Option<u64>
+    keep_checkout: Option<bool>
+    forward_env: Option<Vec<std::json::Value>>
+}
+
+impl RemoteTarget {
+    /// From one `[remote.<name>]` table (`kind` is required).
+    pub fn from_value(v: &std::json::Value) -> Result<RemoteTarget, String> {
+        let r = std::json::from_value::<RawTarget>(v).unwrap_or_default()
+        let kind = match r.kind.as_deref() {
+            Some("ssh") => RemoteKind::Ssh
+            Some("docker") => RemoteKind::Docker
+            Some(k) => return Err(format("remote kind {k:?} must be \"ssh\" or \"docker\""))
+            None => return Err("remote target needs `kind`")
+        }
+        let Some(workdir) = r.workdir else {
+            return Err("remote target needs `workdir`")
+        }
+        let mut forward_env: Vec<String> = Vec::new()
+        for e in r.forward_env.unwrap_or_default() {
+            if let Some(s) = e.as_str() {
+                forward_env.push(s.to_string())
+            }
+        }
+        Ok(
+            RemoteTarget {
+                kind,
+                host: r.host,
+                docker_host: r.docker_host,
+                container: r.container,
+                workdir,
+                shibacode_bin: r.shibacode_bin,
+                timeout_secs: r.timeout_secs,
+                keep_checkout: r.keep_checkout,
+                forward_env,
+            },
+        )
+    }
+}
+
+/// Validate a target before any process is spawned for it.
+pub fn validate_target(name: &str, t: &RemoteTarget) -> Result<(), String> {
+    if !valid_target_name(name) {
+        return Err(format("remote target name {name:?} must match [A-Za-z0-9_-]{{1,64}}"))
+    }
+    if !valid_remote_path(&t.workdir) {
+        return Err(format("remote.{name}.workdir must be an absolute path without `..` or `:`"))
+    }
+    if let Some(b) = &t.shibacode_bin {
+        if b.starts_with('-') || b.bytes().any(fn(c) { c.is_ascii_control() }) {
+            return Err(format("remote.{name}.shibacode_bin is not a valid program path"))
+        }
+    }
+    for e in &t.forward_env {
+        if !valid_env_name(e) {
+            return Err(format("remote.{name}.forward_env entry {e:?} must match [A-Z_][A-Z0-9_]*"))
+        }
+    }
+    match t.kind {
+        RemoteKind::Ssh => {
+            let Some(h) = &t.host else {
+                return Err(format("remote.{name}: kind = \"ssh\" needs `host`"))
+            }
+            let h = h.as_str()
+            if !valid_token(h, "@[]:") {
+                return Err(format("remote.{name}.host {h:?} is not a valid ssh destination"))
+            }
+        }
+        RemoteKind::Docker => {
+            let Some(c) = &t.container else {
+                return Err(format("remote.{name}: kind = \"docker\" needs `container`"))
+            }
+            let c = c.as_str()
+            if !valid_token(c, "") {
+                return Err(format("remote.{name}.container {c:?} is not a valid container name"))
+            }
+            if let Some(h) = &t.docker_host {
+                let ok = ["ssh://", "tcp://", "unix://"].iter().any(
+                    fn(p: &&str) { h.starts_with(p) },
+                ) &&
+                    !h.bytes().any(fn(b) { b.is_ascii_whitespace() || b.is_ascii_control() })
+                if !ok {
+                    return Err(
+                        format("remote.{name}.docker_host must be an ssh://, tcp:// or unix:// URL"),
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the transport a validated target names.
+pub fn transport_for(name: &str, t: &RemoteTarget) -> Result<Box<dyn RemoteTransport>, String> {
+    validate_target(name, t)?
+    Ok(
+        match t.kind {
+            RemoteKind::Ssh => {
+                Box::new(SshTransport { host: t.host.clone().unwrap_or_default() })
+            }
+            RemoteKind::Docker => {
+                Box::new(
+                    DockerTransport {
+                        docker_host: t.docker_host.clone(),
+                        container: t.container.clone().unwrap_or_default(),
+                    },
+                )
+            }
+        },
+    )
+}
+
+/// One local process to spawn: program, args, child env, stdin prefix.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spec {
+    pub program: String
+    pub args: Vec<String>
+    pub env: Vec<(String, String)>
+    /// Written to stdin before the caller's bytes (env values for ssh).
+    pub stdin_prefix: Vec<u8>
+}
+
+/// Locators the ssh/docker clients need; forwarded values ride `spec.env`.
+const REMOTE_CLIENT_ENV: [&str; 7] = [
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+]
+
+/// Run one local process for a transport.
+///
+/// Scrubbed: ssh/docker need their agent/daemon locators, not provider keys. Stdin is piped and
+/// written from its own thread (a child that never reads is fine); stderr is drained on a second
+/// thread into a bounded tail; stdout is consumed on this thread per `sink`. On a timeout or a
+/// cancel the whole group is killed.
+fn exec(
+    spec: &Spec,
+    stdin: Option<&[u8]>,
+    out: &mut Sink,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+) -> Result<RunOutput, String> {
+    let mut cmd = Command::new(&spec.program)
+    scrub_env(&mut cmd)
+    for k in REMOTE_CLIENT_ENV {
+        if let Ok(v) = std::env::var(k) {
+            let _ = cmd.env(k, &v)
+        }
+    }
+    for a in &spec.args {
+        cmd.arg(a)
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v)
+    }
+    cmd.stdin(Stdio::piped())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    let mut child = cmd.spawn().map_err(
+        fn(e) { format("spawn {}: {}", spec.program, e.message()) },
+    )?
+    let pid = child.id()
+    let fg = Foreground::register(pid)
+    // One writer thread: the child may exit without reading, and a large bundle would otherwise
+    // deadlock against it.
+    let mut input = spec.stdin_prefix.clone()
+    input.extend_from_slice(
+        match stdin {
+            Some(b) => b
+            None => &[]
+        },
+    )
+    if let Some(mut si) = child.stdin.take() {
+        let _w = std::thread::spawn(
+            move fn() {
+                let _ = si.write_all(input.as_slice())
+            },
+        )
+    }
+    let serr = child.stderr.take()
+    let sout = child.stdout.take()
+    let (serr, sout) = match (serr, sout) {
+        (Some(e), Some(o)) => (e, o)
+        _ => {
+            let _ = std::process::kill_group(pid, SIGKILL)
+            let _ = child.wait_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+            return Err(format("{}: pipe missing", spec.program))
+        }
+    }
+    let (etx, erx) = std::sync::channel::<Vec<u8>>()
+    let _r = std::thread::spawn(
+        move fn() {
+            let mut b: Vec<u8> = Vec::new()
+            let mut tmp = [0u8; 8192]
+            let mut r = serr
+            loop {
+                match r.read(&mut tmp) {
+                    Ok(0) => break
+                    Ok(n) => b.extend_from_slice(&tmp[..n])
+                    Err(_) => break
+                }
+            }
+            let _ = etx.send(b)
+        },
+    )
+    // Cancellation kills the group, so the stdout read below unblocks with EOF.
+    let reg = cancel.on_cancel(
+        move fn() {
+            let _ = std::process::kill_group(pid, SIGKILL)
+        },
+    )
+    // A deadline kills the group too, from its own thread: a blocked `read()` on the pipe cannot
+    // re-check a clock, so the only thing that unblocks it is the child going away.
+    let expired = Arc::new(AtomicBool::new(false))
+    let done = Arc::new(AtomicBool::new(false))
+    // The finishing side signals here instead of the watchdog polling a flag: a 20 ms sleep loop
+    // both burned a thread and made a fast run wait out its own join.
+    let fin = Arc::new(Notify::new())
+    let watchdog = match timeout {
+        Some(t) => {
+            let (e, fin_seen, wake) = (expired.clone(), done.clone(), fin.clone())
+            Some(
+                std::thread::spawn(
+                    move fn() {
+                        let started = Instant::now()
+                        loop {
+                            // `done` first: a run that finished in a second must not let the
+                            // watchdog fire on a pid the OS has since reused.
+                            if fin_seen.load() {
+                                return
+                            }
+                            let Some(left) = t.checked_sub(started.elapsed()) else {
+                                e.store(true)
+                                let _ = std::process::kill_group(pid, SIGKILL)
+                                return
+                            }
+                            if wake.notified_timeout(left) && fin_seen.load() {
+                                return
+                            }
+                        }
+                    },
+                ),
+            )
+        }
+        None => None
+    }
+    let mut captured = String::new()
+    let mut timed_out = false
+    let started = Instant::now()
+    let mut r = sout
+    match out {
+        Sink::Capture => {
+            let mut b: Vec<u8> = Vec::new()
+            let ok = read_until(&mut r, &mut b, started, timeout, cancel)
+            timed_out = !ok
+            captured = String::from_utf8_lossy(b.as_slice())
+        }
+        Sink::Lines(f) => {
+            // `match` on a `&mut Sink` binds `f` as `&mut &mut dyn FnMut`, so call through the
+            // inner reference rather than moving it out.
+            let f: &mut dyn FnMut(&str) = *f
+            let mut line: Vec<u8> = Vec::new()
+            let mut chunk = [0u8; 8192]
+            loop {
+                if cancel.is_cancelled() {
+                    timed_out = true
+                    break
+                }
+                if let Some(t) = timeout {
+                    if started.elapsed() >= t {
+                        timed_out = true
+                        break
+                    }
+                }
+                match r.read(&mut chunk) {
+                    Ok(0) => break
+                    Ok(n) => {
+                        for byte in &chunk[..n] {
+                            if *byte == b'\n' {
+                                f(String::from_utf8_lossy(line.as_slice()).as_str())
+                                line.clear()
+                            } else {
+                                line.push(*byte)
+                            }
+                        }
+                    }
+                    Err(_) => break
+                }
+            }
+            if !line.is_empty() {
+                f(String::from_utf8_lossy(line.as_slice()).as_str())
+            }
+        }
+        Sink::File(path) => {
+            let p: &str = *path
+            let mut f = match std::fs::OpenOptions::new().create(true).truncate(true).write(
+                true,
+            ).open(p) {
+                Ok(f) => f
+                Err(e) => {
+                    let _ = std::process::kill_group(pid, SIGKILL)
+                    return Err(format("creating {p}: {}", e.message()))
+                }
+            }
+            let mut chunk = [0u8; 8192]
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break
+                    Ok(n) => {
+                        if let Err(e) = f.write_all(&chunk[..n]) {
+                            return Err(format("writing {p}: {}", e.message()))
+                        }
+                    }
+                    Err(_) => break
+                }
+            }
+        }
+    }
+    drop(reg)
+    if expired.load() {
+        timed_out = true
+    }
+    if cancel.is_cancelled() {
+        timed_out = true
+    }
+    // Tell the watchdog the child is gone, then reap it. Without the signal this join would wait
+    // out the whole timeout on a run that finished immediately.
+    done.store(true)
+    fin.notify_one()
+    if let Some(w) = watchdog {
+        let _ = w.join()
+    }
+    let status = if timed_out {
+        let _ = std::process::kill_group(pid, SIGKILL)
+        let _ = child.wait_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+        None
+    } else {
+        child.wait_timeout(Duration::from_secs(WAIT_GRACE_SECS)).map_err(
+            fn(e) { format("waiting for {}: {}", spec.program, e.message()) },
+        )?
+    }
+    std::mem::drop(fg)
+    let stderr = match erx.recv_timeout(Duration::from_secs(WAIT_GRACE_SECS)) {
+        Ok(b) => tail_of(b.as_slice())
+        Err(_) => String::new()
+    }
+    if timed_out {
+        // A stopped run is `Ok` with `stopped` set: the caller salvages and reports.
+        // A hard failure (spawn, wait) stays an `Err`.
+        let why = if cancel.is_cancelled() {
+            String::from("cancelled")
+        } else {
+            format(
+                "timed out after {}s",
+                match timeout {
+                    Some(t) => t.as_secs().to_string()
+                    None => "?"
+                },
+            )
+        }
+        return Ok(
+            RunOutput { success: false, code: None, stdout: captured, stderr, stopped: Some(why) },
+        )
+    }
+    let code = match &status {
+        Some(s) => s.code()
+        None => None
+    }
+    Ok(
+        RunOutput {
+            success: match &status {
+                Some(s) => s.success()
+                None => false
+            },
+            code,
+            stdout: captured,
+            stderr,
+            stopped: None,
+        },
+    )
+}
+
+const SIGKILL: i32 = 9
+
+const EXEC_REAP_GRACE_MS: u64 = 500
+
+const WAIT_GRACE_SECS: u64 = 30
+
+/// Read `r` to EOF into `b`, honouring the deadline and the cancel token. False when it stopped
+/// early (timeout or cancel).
+fn read_until(
+    r: &mut ChildStdout,
+    b: &mut Vec<u8>,
+    started: Instant,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+) -> bool {
+    let mut chunk = [0u8; 8192]
+    loop {
+        if cancel.is_cancelled() {
+            return false
+        }
+        if let Some(t) = timeout {
+            if started.elapsed() >= t {
+                return false
+            }
+        }
+        match r.read(&mut chunk) {
+            Ok(0) => return true
+            Ok(n) => b.extend_from_slice(&chunk[..n])
+            Err(_) => return true
+        }
+    }
+}
+
+/// The last `REMOTE_STDERR_TAIL_BYTES` of `b`, cut on a char boundary.
+fn tail_of(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b)
+    let s = s.trim_end().to_string()
+    if s.len() <= REMOTE_STDERR_TAIL_BYTES {
+        return s
+    }
+    let mut start = s.len() - REMOTE_STDERR_TAIL_BYTES
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1
+    }
+    s[start..].to_string()
+}
+
+/// Fail unless `o` succeeded.
+fn ensure(o: &RunOutput, what: &str) -> Result<(), String> {
+    if o.success {
+        return Ok(())
+    }
+    Err(format("{what} failed ({:?}): {}", o.code, o.stderr.trim()))
+}
+
+// ---- ssh ------------------------------------------------------------------------------
+pub struct SshTransport { pub host: String }
+
+/// Remote shell prelude that reads each forwarded value from stdin, one line each, then execs the
+/// real argv. Only validated NAMES are interpolated.
+fn env_prelude(names: &[&str]) -> String {
+    let mut s = String::new()
+    for n in names {
+        s.push_str(&format("IFS= read -r {n} && export {n} && "))
+    }
+    s.push_str("exec \"$@\"")
+    s
+}
+
+impl SshTransport {
+    fn base(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new()
+        for a in [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=4",
+            "-T",
+            "--",
+        ] {
+            v.push(a.to_string())
+        }
+        v.push(self.host.clone())
+        v
+    }
+    /// `ssh … -- host '<quoted command>'`.
+    pub fn run_spec(&self, argv: &[String], env: &[(String, String)]) -> Result<Spec, String> {
+        let mut prefix: Vec<u8> = Vec::new()
+        let line = if env.is_empty() {
+            quote_argv(argv)
+        } else {
+            let mut names: Vec<&str> = Vec::new()
+            for (k, v) in env {
+                if !valid_env_name(k) || v.contains('\n') || v.contains('\r') {
+                    return Err(format("forward_env {k}: invalid name or multi-line value"))
+                }
+                prefix.extend_from_slice(v.as_bytes())
+                prefix.push(b'\n')
+                names.push(k.as_str())
+            }
+            let mut full: Vec<String> = Vec::new()
+            full.push("sh")
+            full.push("-c")
+            full.push(env_prelude(names.as_slice()))
+            full.push("shibacode-remote")
+            for a in argv {
+                full.push(a.clone())
+            }
+            quote_argv(full.as_slice())
+        }
+        let mut args = self.base()
+        args.push(line)
+        Ok(Spec { program: "ssh", args, env: Vec::new(), stdin_prefix: prefix })
+    }
+    pub fn copy_to_spec(&self, remote: &str) -> Spec {
+        let mut args = self.base()
+        args.push(format("cat > {}", shell_quote(remote)))
+        Spec { program: "ssh", args, env: Vec::new(), stdin_prefix: Vec::new() }
+    }
+    pub fn copy_from_spec(&self, remote: &str) -> Spec {
+        let mut args = self.base()
+        args.push(quote_argv(&["cat", "--", remote.to_string()]))
+        Spec { program: "ssh", args, env: Vec::new(), stdin_prefix: Vec::new() }
+    }
+}
+
+impl RemoteTransport for SshTransport {
+    fn run(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        out: &mut Sink,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> Result<RunOutput, String> {
+        exec(&self.run_spec(argv, env)?, stdin, out, timeout, cancel)
+    }
+    fn copy_to(&self, local: &str, remote: &str) -> Result<(), String> {
+        let bytes = std::fs::read(local).map_err(
+            fn(e) { format("reading {local}: {}", e.message()) },
+        )?
+        let o = exec(
+            &self.copy_to_spec(remote),
+            Some(bytes.as_slice()),
+            &mut Sink::Capture,
+            None,
+            &CancelToken::new(),
+        )?
+        ensure(&o, "ssh upload")
+    }
+    fn copy_from(&self, remote: &str, local: &str) -> Result<(), String> {
+        let o = exec(
+            &self.copy_from_spec(remote),
+            None,
+            &mut Sink::File(local),
+            None,
+            &CancelToken::new(),
+        )?
+        ensure(&o, "ssh download")
+    }
+}
+
+// ---- docker ---------------------------------------------------------------------------
+pub struct DockerTransport {
+    pub docker_host: Option<String>
+    pub container: String
+}
+
+impl DockerTransport {
+    fn base(&self) -> Vec<String> {
+        match &self.docker_host {
+            Some(h) => {
+                let mut v = vec![String::from("--host"), h.clone()]
+                v
+            }
+            None => Vec::new()
+        }
+    }
+    /// `docker exec -i -e NAME … <container> argv…`; values ride the docker CLI's own env, never its
+    /// argv.
+    pub fn run_spec(&self, argv: &[String], env: &[(String, String)]) -> Spec {
+        let mut args = self.base()
+        args.push("exec")
+        args.push("-i")
+        for (k, _) in env {
+            args.push("-e")
+            args.push(k.clone())
+        }
+        args.push(self.container.clone())
+        for a in argv {
+            args.push(a.clone())
+        }
+        Spec { program: "docker", args, env: env.to_vec(), stdin_prefix: Vec::new() }
+    }
+    pub fn copy_to_spec(&self, local: &str, remote: &str) -> Spec {
+        let mut args = self.base()
+        args.push("cp")
+        args.push("--")
+        args.push(local.to_string())
+        args.push(format("{}:{remote}", self.container))
+        Spec { program: "docker", args, env: Vec::new(), stdin_prefix: Vec::new() }
+    }
+    pub fn copy_from_spec(&self, remote: &str, local: &str) -> Spec {
+        let mut args = self.base()
+        args.push("cp")
+        args.push("--")
+        args.push(format("{}:{remote}", self.container))
+        args.push(local.to_string())
+        Spec { program: "docker", args, env: Vec::new(), stdin_prefix: Vec::new() }
+    }
+}
+
+impl RemoteTransport for DockerTransport {
+    fn run(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        out: &mut Sink,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> Result<RunOutput, String> {
+        exec(&self.run_spec(argv, env), stdin, out, timeout, cancel)
+    }
+    fn copy_to(&self, local: &str, remote: &str) -> Result<(), String> {
+        let o = exec(
+            &self.copy_to_spec(local, remote),
+            None,
+            &mut Sink::Capture,
+            None,
+            &CancelToken::new(),
+        )?
+        ensure(&o, "docker cp (upload)")
+    }
+    fn copy_from(&self, remote: &str, local: &str) -> Result<(), String> {
+        let o = exec(
+            &self.copy_from_spec(remote, local),
+            None,
+            &mut Sink::Capture,
+            None,
+            &CancelToken::new(),
+        )?
+        ensure(&o, "docker cp (download)")
+    }
+}
+
+// ---- local dir (tests / same-host) -----------------------------------------------------
+/// Simulates a remote on this machine: remote paths are local paths, argv runs directly.
+pub struct LocalDirTransport {
+    /// Extra env for every run (tests pin `HOME`, git identity, …).
+    pub base_env: Vec<(String, String)>
+}
+
+impl RemoteTransport for LocalDirTransport {
+    fn run(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        out: &mut Sink,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> Result<RunOutput, String> {
+        let mut it = argv.iter()
+        let Some(p) = it.next() else {
+            return Err("empty argv")
+        }
+        let program = p.clone()
+        let mut args: Vec<String> = Vec::new()
+        for a in it {
+            args.push(a.clone())
+        }
+        let mut all = self.base_env.clone()
+        for kv in env {
+            all.push(kv.clone())
+        }
+        let spec = Spec { program, args, env: all, stdin_prefix: Vec::new() }
+        exec(&spec, stdin, out, timeout, cancel)
+    }
+    fn copy_to(&self, local: &str, remote: &str) -> Result<(), String> {
+        match std::fs::copy(local, remote) {
+            Ok(_) => Ok(())
+            Err(e) => Err(format("copying {local} to {remote}: {}", e.message()))
+        }
+    }
+    fn copy_from(&self, remote: &str, local: &str) -> Result<(), String> {
+        match std::fs::copy(remote, local) {
+            Ok(_) => Ok(())
+            Err(e) => Err(format("copying {remote} to {local}: {}", e.message()))
+        }
+    }
+}

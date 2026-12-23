@@ -1,0 +1,499 @@
+//! Goal: branch slugs, plan paths and hashes, the acceptance-script freeze, the plan path scan
+//! `resolve_review_base` is here too — it is the `/autoreview` preflight.
+use std::hash::fnv1a
+use std::sync::atomic::AtomicU64
+
+use pkg::goal::acceptance::extract_acceptance_script
+use pkg::goal::state::DEFAULT_MAX_ITER
+
+/// Sanitize free-form goal text into a git-ref-safe branch slug fragment.
+///
+/// `git check-ref-format` rejects spaces and many punctuation characters, so a plain byte slice of
+/// the goal text produced invalid branch names for essentially every multi-word goal, silently
+/// disabling worktree isolation. Here we take the first `MAX` *characters* (never bytes), lowercase
+/// ASCII, map any run of non-`[a-z0-9]` to a single `-`, and trim leading/trailing `-`. Empty input
+/// (e.g. an all-emoji goal) falls back to `"goal"`.
+pub fn sanitize_branch_name(text: &str) -> String {
+    const MAX: usize = 24
+    let mut out = String::new()
+    // Suppress a leading dash.
+    let mut last_dash = true
+    let mut n = 0
+    for ch in text.chars() {
+        if n >= MAX {
+            break
+        }
+        n += 1
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase())
+            last_dash = false
+        } else if !last_dash {
+            out.push('-')
+            last_dash = true
+        }
+    }
+    let trimmed = out.trim_matches('-')
+    if trimmed.is_empty() {
+        "goal"
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Monotonic counter behind `unique_goal_branch`'s suffix.
+static NEXT_GOAL_ID: AtomicU64 = AtomicU64::new(1)
+
+/// Build a unique, valid goal branch name: `goal-<slug>-<millis-hex>-<counter-hex>`.
+///
+/// The millisecond timestamp makes it unique across processes, the counter within one.
+pub fn unique_goal_branch(text: &str) -> String {
+    let slug = sanitize_branch_name(text)
+    let millis = std::time::SystemTime::now().duration_since_epoch().as_millis()
+    let id = NEXT_GOAL_ID.fetch_add(1)
+    format("goal-{slug}-{millis:x}-{id:x}")
+}
+
+/// Parse the text after `/goal`, honouring an optional leading `--max-iter N`.
+/// Returns `(max_iter, goal_text)`.
+pub fn parse_goal_args(rest: &str) -> (u32, String) {
+    parse_goal_args_with_default(rest, DEFAULT_MAX_ITER)
+}
+
+/// `parse_goal_args` with the fallback taken from `default_max_iter`.
+pub fn parse_goal_args_in(rest: &str, cwd: &str) -> (u32, String) {
+    parse_goal_args_with_default(rest, default_max_iter(cwd))
+}
+
+/// Configured `goal_max_iter` (project > global), else `DEFAULT_MAX_ITER`.
+pub fn default_max_iter(cwd: &str) -> u32 {
+    let project = match pkg::config::project::Store::from_env() {
+        Ok(st) => match st.load(cwd) {
+            Some(m) => m.get("goal_max_iter").and_then(fn(v) { v.as_u64() })
+            None => None
+        }
+        Err(_) => None
+    }
+    let global = fn() -> Option<u64> {
+        let path = pkg::config::persist::global_path().ok()?
+        let m = pkg::config::persist::load_checked(&path).ok()??
+        m.get("goal_max_iter").and_then(fn(v) { v.as_u64() })
+    }
+    pick_max_iter(project.or_else(global))
+}
+
+/// A configured value `>= 1`, else `DEFAULT_MAX_ITER`.
+pub fn pick_max_iter(configured: Option<u64>) -> u32 {
+    match configured {
+        Some(n) => if n >= 1 {
+            u32::saturating_from(n)
+        } else {
+            DEFAULT_MAX_ITER
+        }
+        None => DEFAULT_MAX_ITER
+    }
+}
+
+pub fn parse_goal_args_with_default(rest: &str, default: u32) -> (u32, String) {
+    let trimmed = rest.trim()
+    if let Some(after) = trimmed.strip_prefix("--max-iter") {
+        let after = after.trim_start()
+        let mut parts = after.splitn(2, fn(c: char) -> bool { c.is_whitespace() })
+        if let Some(num) = parts.next() {
+            if let Ok(n) = num.parse::<u32>() {
+                if n >= 1 {
+                    let text = match parts.next() {
+                        Some(t) => t.trim().to_string()
+                        None => String::new()
+                    }
+                    return (n, text)
+                }
+            }
+        }
+    }
+    (default, trimmed.to_string())
+}
+
+/// The branch `/autoreview` measures a run against, and the commit its diff starts at.
+#[derive(Clone, Debug)]
+pub struct ReviewBase {
+    /// The parent branch, as git names it (`main`, `origin/main`).
+    pub branch: String
+    /// The merge base of that branch and `HEAD` — the commit the branch under review was cut from,
+    /// so `commit..HEAD` is exactly the work it added.
+    pub commit: String
+    /// The size of `commit..HEAD`, measured once here so the preflight cap and the fan-out decision
+    /// read a number instead of re-running `git diff`.
+    pub stat: pkg::git::query::ShortStat
+}
+
+/// Resolve the parent branch of the current branch and the merge base to diff against — what an
+/// `/autoreview` run reviews.
+///
+/// Candidates are probed in order of how exactly each names the parent: the branch's own configured
+/// upstream, the remote's default branch, then the conventional local names. A candidate counts only
+/// when it shares history with `HEAD`, which is what makes `commit..HEAD` a real range instead of an
+/// error the critic would have to interpret.
+pub fn resolve_review_base(cwd: &str) -> Result<ReviewBase, String> {
+    let Some(b) = pkg::git::query::current_branch(cwd) else {
+        return Err(
+            "/autoreview reviews a branch against its parent, but HEAD is detached — check out the branch you want reviewed and run it again",
+        )
+    }
+    if b == "HEAD" {
+        return Err(
+            "/autoreview reviews a branch against its parent, but HEAD is detached — check out the branch you want reviewed and run it again",
+        )
+    }
+    let head = b
+    let mut candidates: Vec<String> = Vec::new()
+    if let Ok(Some(up)) = pkg::git::query::upstream_branch(cwd) {
+        candidates.push(up)
+    }
+    if let Ok(Some(def)) = pkg::git::query::default_branch(cwd) {
+        candidates.push(def)
+    }
+    for name in ["main", "master", "develop", "trunk"] {
+        candidates.push(name.to_string())
+    }
+    let mut tried: Vec<String> = Vec::new()
+    for c in candidates {
+        if c == head || tried.iter().any(fn(t) { t.as_str() == c.as_str() }) {
+            continue
+        }
+        tried.push(c)
+    }
+    // Priority order is preserved by picking the first candidate *in list order* whose probe
+    // succeeded, not the first to finish: concurrency would change wall time only, never the winner,
+    // so this stays sequential (no thread fan-out without a measured need).
+    let mut winner: Option<(String, String)> = None
+    for c in tried.iter() {
+        if let Ok(Some(commit)) = pkg::git::query::merge_base(cwd, c, "HEAD") {
+            winner = Some((c.clone(), commit))
+            break
+        }
+    }
+    let Some((branch, commit)) = winner else {
+        return Err(
+            format(
+                "/autoreview could not find the parent branch of `{head}`: none of {} shares history with it. Check out the branch you want it measured against (or give this one an upstream with `git branch --set-upstream-to`) and run it again.",
+                tried.join(", "),
+            ),
+        )
+    }
+    // One extra `git diff --shortstat` on the critical path, ~30 ms warm. It runs before the
+    // worktree is cut, so a misattributed parent is refused before any state is created.
+    let range = format("{commit}..HEAD")
+    let stat = pkg::git::query::diff_shortstat(cwd, &range).unwrap_or_else(
+        fn(_) { pkg::git::query::ShortStat::default() },
+    )
+    Ok(ReviewBase { branch, commit, stat })
+}
+
+/// Parse the integer argument after `/autoreview`: the cap on review passes.
+/// Unlike `/goal` there is no free-form text — the subject is the branch.
+pub fn parse_autoreview_args(rest: &str) -> Result<u32, String> {
+    const USAGE: &str = "usage: /autoreview <max review passes>  (e.g. /autoreview 3)"
+    let first = rest.trim().split_whitespace().next().ok_or_else(fn() { USAGE.to_string() })?
+    match first.parse::<u32>() {
+        Ok(n) => {
+            if n >= 1 {
+                Ok(n)
+            } else {
+                Err(USAGE.to_string())
+            }
+        }
+        Err(_) => Err(USAGE.to_string())
+    }
+}
+
+/// The plan path used by goal sessions created before plans moved into `docs/`.
+/// Persisted sessions without a `plan_path` read this.
+pub const LEGACY_PLAN_FILE: &str = "PLAN.md"
+
+/// The repo-relative plan path for a new goal: `docs/plan-<slug>.md`.
+pub fn plan_rel_path(worktree: &str, text: &str) -> String {
+    let slug = sanitize_branch_name(text)
+    let mut candidate = format("docs/plan-{slug}.md")
+    let mut n = 1
+    // Bounded: a repo with 999 plans for one slug is pathological, and looping forever on a tree
+    // that reports every path as existing is worse than reusing a name.
+    while std::fs::exists(format("{worktree}/{candidate}").as_str()) && n < 1000 {
+        n += 1
+        candidate = format("docs/plan-{slug}-{n}.md")
+    }
+    candidate
+}
+
+/// The repo-relative plan path for a goal branch: `docs/plan-<branch minus "goal-">.md`.
+///
+/// Unique per run by construction, unlike a slug of the goal text: two goals whose text shares its
+/// first 24 characters used to choose the same path, and the second merge was an add/add conflict on
+/// the plan file alone.
+pub fn plan_rel_path_for_branch(worktree: &str, branch: &str) -> String {
+    let stem = branch.strip_prefix("goal-").unwrap_or_else(fn() { branch })
+    let mut candidate = format("docs/plan-{stem}.md")
+    let mut n = 1
+    while std::fs::exists(format("{worktree}/{candidate}").as_str()) && n < 1000 {
+        n += 1
+        candidate = format("docs/plan-{stem}-{n}.md")
+    }
+    candidate
+}
+
+/// Hash the plan at `cwd`-relative `rel`. `None` if the file does not exist or cannot
+/// be read. FNV-1a: persisted in the resume sidecar, so it must not change with the toolchain the way
+/// `DefaultHasher` may.
+pub fn plan_hash(cwd: &str, rel: &str) -> Option<u64> {
+    let contents = std::fs::read(format("{cwd}/{rel}").as_str()).ok()?
+    Some(fnv1a(contents.as_slice()))
+}
+
+/// Hash the plan's `## Acceptance` script *body*, for the goal loop's tamper-evident gate freeze.
+pub fn acceptance_script_hash(script: &str) -> u64 {
+    fnv1a(script.trim().as_bytes())
+}
+
+/// [`acceptance_script_hash`] of the `## Acceptance` script in the plan at `cwd`-relative `rel`.
+pub fn plan_acceptance_hash(cwd: &str, rel: &str) -> Option<u64> {
+    match plan_acceptance_script(cwd, rel) {
+        Some(s) => Some(acceptance_script_hash(&s))
+        None => None
+    }
+}
+
+/// The `## Acceptance` script in the plan at `cwd`-relative `rel`, if any.
+pub fn plan_acceptance_script(cwd: &str, rel: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format("{cwd}/{rel}").as_str()).ok()?
+    extract_acceptance_script(&text)
+}
+
+/// The pre-FNV [`plan_hash`], only for migrating a legacy sidecar.
+///
+/// The legacy hash covered the file's bytes as `Hash for [u8]` writes them: the length as a usize
+/// then the raw bytes — *not* the `str` form below, which appends a `0xFF` terminator instead. The
+/// two disagree on every input, so the distinction is load-bearing for reading an old sidecar.
+pub fn legacy_plan_hash(cwd: &str, rel: &str) -> Option<u64> {
+    let contents = std::fs::read(format("{cwd}/{rel}").as_str()).ok()?
+    Some(default_hash_bytes(contents.as_slice()))
+}
+
+/// The pre-FNV [`acceptance_script_hash`], only for migrating a legacy sidecar.
+pub fn legacy_acceptance_script_hash(script: &str) -> u64 {
+    default_hash_str(script.trim().as_bytes())
+}
+
+/// `DefaultHasher` over `bytes` as `Hash for [u8]` writes them: the length as a usize, then the
+/// bytes, with no terminator.
+fn default_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = digest::sip::SipHasher13::new()
+    h.write_usize(bytes.len())
+    h.write(bytes)
+    h.finish()
+}
+
+/// `DefaultHasher` over `bytes` as `Hash for str` writes them.
+fn default_hash_str(bytes: &[u8]) -> u64 {
+    let mut h = digest::sip::SipHasher13::new()
+    h.write(bytes)
+    // `Hash for str` writes this terminator so `("ab",)` and `("a","b")` differ.
+    h.write_u8(0xFF)
+    h.finish()
+}
+
+/// The heading a final review pass writes its unfixed findings under. Matched
+/// case-insensitively, any level, trailing text tolerated.
+pub const RESIDUALS_HEADING: &str = "known residuals"
+
+/// The body of the plan's `## Known residuals` section, or `None` when the section is absent or
+/// empty.
+pub fn plan_residuals(cwd: &str, rel: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format("{cwd}/{rel}").as_str()).ok()?
+    let mut in_section = false
+    let mut section_level: usize = 0
+    let mut body: Vec<String> = Vec::new()
+    for line in prose_lines(&text) {
+        let trimmed = line.trim_start()
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(fn(c) { *c == '#' }).count()
+            if in_section {
+                // A sibling or shallower heading ends the section; a deeper one is part of it — the
+                // same rule as `extract_acceptance_script`.
+                if level <= section_level {
+                    break
+                }
+                body.push(line.to_string())
+                continue
+            }
+            let heading = trimmed.trim_start_matches('#').trim().to_lowercase()
+            if heading.starts_with(RESIDUALS_HEADING) {
+                in_section = true
+                section_level = level
+            }
+            continue
+        }
+        if in_section {
+            body.push(line.to_string())
+        }
+    }
+    let joined = body.join("\n")
+    let joined = joined.trim()
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.to_string())
+    }
+}
+
+/// Extensions that mark a token as naming a file. A token must *also* contain a `/`
+/// to be treated as a path — see [`is_path_like`].
+const PATH_LIKE_EXTS: [&str; 13] = [
+    ".rs", ".toml", ".md", ".ts", ".tsx", ".js", ".json", ".sh", ".html", ".css", ".yml", ".yaml",
+    ".py",
+]
+
+/// The lines of `plan_text` that lie OUTSIDE fenced code blocks.
+///
+/// Every plan contains fences by construction — the acceptance script is one — and a path quoted
+/// inside one is an example, not a claim about this repo.
+pub fn prose_lines(plan_text: &str) -> Vec<&str> {
+    let mut in_fence = false
+    let mut out: Vec<&str> = Vec::new()
+    for line in plan_text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if !in_fence {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Whether a token is a claim about a file in this repo. Requires a `/` **and** a
+/// known extension. Both halves are load-bearing: `Cargo.toml` alone is a mention, not a path, and
+/// `a/b` alone is not a file.
+fn is_path_like(token: &str) -> bool {
+    if token.is_empty() || token.contains("://") || token.contains('*') ||
+        token.contains(fn(c: char) -> bool { c.is_whitespace() }) {
+        return false
+    }
+    if !token.contains('/') {
+        return false
+    }
+    for ext in PATH_LIKE_EXTS {
+        if token.ends_with(ext) {
+            return true
+        }
+    }
+    false
+}
+
+/// Path-like tokens on one line: backtick-quoted spans plus whitespace-delimited tokens, stripped of
+/// surrounding punctuation.
+fn path_candidates(line: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new()
+    let mut rest = line.to_string()
+    loop {
+        let Some(open) = rest.find('`') else {
+            break
+        }
+        let after = rest[open + 1..].to_string()
+        let Some(close) = after.find('`') else {
+            break
+        }
+        candidates.push(after[..close].to_string())
+        rest = after[close + 1..].to_string()
+    }
+    for w in line.split_whitespace() {
+        candidates.push(w.to_string())
+    }
+    let mut out: Vec<String> = Vec::new()
+    for raw in candidates {
+        let t = raw.trim_matches('`')
+        let t = t.trim_end_matches(
+            fn(c: char) -> bool {
+                c == ',' || c == '.' || c == ';' || c == ':' || c == ')' || c == '!' || c == '?' ||
+                    c == '`'
+            },
+        )
+        if is_path_like(t) {
+            out.push(t.to_string())
+        }
+    }
+    out
+}
+
+/// Scan `plan_text` for path-like tokens and return one human-readable flag line per problem token
+/// Fenced code blocks are skipped.
+pub fn scan_plan_paths(plan_text: &str, repo_root: &str) -> Vec<String> {
+    let mut new_paths: Vec<String> = Vec::new()
+    for line in prose_lines(plan_text) {
+        if !line.contains("(new)") {
+            continue
+        }
+        for t in path_candidates(line) {
+            if !new_paths.iter().any(fn(p) { p.as_str() == t.as_str() }) {
+                new_paths.push(t)
+            }
+        }
+    }
+    let mut flags: Vec<String> = Vec::new()
+    for line in prose_lines(plan_text) {
+        for token in path_candidates(line) {
+            // The absolute-path check deliberately precedes the `(new)` exemption: `(new)` excuses a
+            // file that does not exist yet, never a path that names the wrong tree.
+            let flag = if token.starts_with('/') {
+                format("`{token}` — absolute path; must be repo-relative")
+            } else if !new_paths.iter().any(fn(p) { p.as_str() == token.as_str() }) &&
+                !std::fs::exists(format("{repo_root}/{token}").as_str()) {
+                format(
+                    "`{token}` — does not resolve in the repo (fix the path, or mark its line `(new)` if the file will be created)",
+                )
+            } else {
+                continue
+            }
+            if !flags.iter().any(fn(f) { f.as_str() == flag.as_str() }) {
+                flags.push(flag)
+            }
+        }
+    }
+    flags
+}
+
+/// Run [`scan_plan_paths`] over the plan at `cwd`-relative `rel`. `None` when the
+/// file is unreadable or nothing is flagged.
+pub fn plan_path_report(cwd: &str, rel: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format("{cwd}/{rel}").as_str()).ok()?
+    let flags = scan_plan_paths(&text, cwd)
+    if flags.is_empty() {
+        return None
+    }
+    // Advisory, not imperative. This report is injected into the verify prompt, which also tells the
+    // subagent to leave correct parts of the plan byte for byte unchanged — so an over-confident
+    // wording here does not merely waste tokens, it issues contradictory orders and can drive a
+    // subagent to "fix" a plan that was right. The scan is a heuristic over prose; it says so.
+    let mut report = format(
+        "Mechanical path check — these {rel} tokens look like file paths that do not resolve. This is a heuristic and can produce false positives: check each against the repo and correct only the ones that are genuinely wrong, leaving everything else byte for byte unchanged. (`(new)` marks a file the plan will create — that excuses a missing file, never an absolute path.)",
+    )
+    for flag in &flags {
+        report.push_str("\n- ")
+        report.push_str(flag)
+    }
+    Some(report)
+}
+
+/// [`GoalSession::plan_written_this_turn`], the delete-proof "plan was written" signal the
+/// `Clarifying` stage advances on.
+pub fn is_plan_write(name: &str, arguments: &str, rel: &str) -> bool {
+    if name != "write_file" && name != "edit_file" {
+        return false
+    }
+    let Ok(v) = std::json::parse(arguments) else {
+        return false
+    }
+    match v.get_str("path") {
+        Some(p) => p.ends_with(rel)
+        None => false
+    }
+}

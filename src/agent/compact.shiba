@@ -1,0 +1,333 @@
+//! Compaction request and result assembly: pure parts.
+//! The driver (client call, events, ledger) is `compact_run`.
+use std::sync::Arc
+
+use pkg::agent::checkpoint::{Checkpoint, render}
+use pkg::agent::rewind::{is_real_turn, STEER_MARKER}
+use pkg::agent::truncate::{assistant_round_boundaries, user_turn_boundaries}
+use pkg::base::limits
+use pkg::llm::tokens::{estimate_total_tokens, suffix_token_estimates}
+use pkg::model::history::reconcile_tool_pairs
+use pkg::model::message::{Content, Message, OPEN_PLAN_MARKER, Role, SUMMARY_MARKER}
+use pkg::model::usage::Usage
+
+pub const COMPACTION_SYSTEM_PROMPT: &str = include_str("../../data/prompts/compaction/system.txt")
+
+pub const COMPACTION_TAIL_NOTE: &str = include_str("../../data/prompts/compaction/tail_note.txt")
+
+pub const COMPACTION_USER_PROMPT: &str = include_str("../../data/prompts/compaction/user.txt")
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CompactionShape {
+    /// The agent's own system prompt and tools, instruction last: a cached prefix for a same-model summarizer.
+    SharedPrefix
+    /// Compaction system prompt, no tools.
+    Standalone
+}
+
+pub fn compaction_system_prompt(partial: bool) -> String {
+    if partial {
+        format("{COMPACTION_SYSTEM_PROMPT}{COMPACTION_TAIL_NOTE}")
+    } else {
+        COMPACTION_SYSTEM_PROMPT.to_string()
+    }
+}
+
+/// Worth a summarization round trip: more than four messages.
+pub fn should_compact_history(msgs: &[Arc<Message>]) -> bool {
+    msgs.len() > limits::COMPACT_MIN_HISTORY_MESSAGES
+}
+
+pub fn tail_budget_tokens(context_length: Option<u64>) -> Option<u64> {
+    context_length.map(fn(c) { c.saturating_mul(u64::from(limits::TAIL_BUDGET_PCT)) / 100 })
+}
+
+/// Tail start keeping the last `keep` turns (assistant rounds as the subagent fallback), shrunk to the budget.
+pub fn partial_compaction_cut_point(
+    msgs: &[Arc<Message>],
+    keep: usize,
+    tail_budget: Option<u64>,
+) -> Option<usize> {
+    let mut b = user_turn_boundaries(msgs)
+    if b.len() <= keep + 1 {
+        b = assistant_round_boundaries(msgs)
+        if b.len() <= keep + 1 {
+            return None
+        }
+    }
+    let mut idx = b.len().saturating_sub(keep)
+    if let Some(budget) = tail_budget {
+        let suffix = suffix_token_estimates(msgs)
+        while idx + 1 < b.len() && suffix[b[idx]] > budget {
+            idx += 1
+        }
+    }
+    Some(b[idx])
+}
+
+/// `Err` = skip; `Ok(None)` = full compaction.
+pub fn compaction_cut_point(
+    msgs: &[Arc<Message>],
+    partial: bool,
+    context_length: Option<u64>,
+) -> Result<Option<usize>, String> {
+    if !should_compact_history(msgs) {
+        return Err("nothing to compact")
+    }
+    if !partial {
+        return Ok(None)
+    }
+    Ok(
+        partial_compaction_cut_point(
+            msgs,
+            limits::KEEP_RECENT_TURNS,
+            tail_budget_tokens(context_length),
+        ),
+    )
+}
+
+/// True when `msgs[live+1..end]` holds a plan nudge (it fires only after an answer), or (`answer_ends`) a final answer.
+/// Other synthetic turns (`[read_image]`, hook context) arrive mid-turn and do not end it.
+fn turn_ended(msgs: &[Arc<Message>], live: usize, end: usize, answer_ends: bool) -> bool {
+    msgs[live + 1..end.min(msgs.len())].iter().any(
+        fn(m) {
+            (m.role == Role::User &&
+                m.content_text().map_or(false, fn(t) { t.starts_with(OPEN_PLAN_MARKER) })) ||
+                (answer_ends && m.role == Role::Assistant && m.tool_calls.is_empty())
+        },
+    )
+}
+
+/// Text of the latest real user prompt in `msgs` (not synthetic, not a mid-turn steer), capped at
+/// 2,048 chars. It may sit in the preserved tail, so the caller passes the whole history.
+/// `None` once a plan nudge has superseded it (a finished turn's goal still steers a manual compact).
+pub fn current_request(msgs: &[Arc<Message>]) -> Option<String> {
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        let m = &msgs[i]
+        if m.role != Role::User || m.is_synthetic_turn() {
+            continue
+        }
+        let t = m.content_text()?
+        if t.starts_with(STEER_MARKER) {
+            continue
+        }
+        let t = t.trim()
+        if t.is_empty() || turn_ended(msgs, i, msgs.len(), false) {
+            return None
+        }
+        return Some(t.chars().take(2048).collect())
+    }
+    None
+}
+
+/// Request: (system prompt | agent's own history prefix), history up to the cut, checkpoints, instruction.
+pub fn build_compaction_request(
+    msgs: &[Arc<Message>],
+    cut: Option<usize>,
+    checkpoints: &[Checkpoint],
+    shape: CompactionShape,
+    focus: Option<&str>,
+) -> Vec<Arc<Message>> {
+    let end = cut.unwrap_or(msgs.len())
+    let prompt = compaction_system_prompt(cut.is_some())
+    let mut out: Vec<Arc<Message>> = Vec::new()
+    match shape {
+        CompactionShape::SharedPrefix => out.extend(msgs[..end].iter().cloned())
+        CompactionShape::Standalone => {
+            out.push(Arc::new(Message::system(&prompt)))
+            if end > 1 {
+                out.extend(msgs[1..end].iter().cloned())
+            }
+        }
+    }
+    let block = render(checkpoints)
+    if !block.is_empty() {
+        out.push(Arc::new(Message::user(&block)))
+    }
+    let instruction = match focus.map(fn(f) { f.trim() }).filter(fn(f) { !f.is_empty() }) {
+        Some(f) => {
+            let capped: String = f.chars().take(limits::COMPACTION_FOCUS_MAX_CHARS).collect()
+            format(
+                "{COMPACTION_USER_PROMPT}\n\nThe user asked that this summary especially preserve: {capped}",
+            )
+        }
+        None => COMPACTION_USER_PROMPT.to_string()
+    }
+    let instruction = match current_request(msgs) {
+        Some(r) => format(
+            "{instruction}\n\nThe user's most recent request (the GOAL; NEXT must serve it):\n{r}",
+        )
+        None => instruction
+    }
+    let last = match shape {
+        CompactionShape::SharedPrefix => format("{prompt}\n\n{instruction}")
+        CompactionShape::Standalone => instruction
+    }
+    out.push(Arc::new(Message::user(&last)))
+    match reconcile_tool_pairs(out.as_slice()) {
+        Some(r) => r
+        None => out
+    }
+}
+
+/// As `build_compaction_request`, downgraded to `Standalone` when the shared-prefix request is estimated
+/// past the window.
+pub fn fitted_compaction_request(
+    msgs: &[Arc<Message>],
+    cut: Option<usize>,
+    checkpoints: &[Checkpoint],
+    shape: CompactionShape,
+    tool_units: u64,
+    context_length: Option<u64>,
+    focus: Option<&str>,
+) -> (Vec<Arc<Message>>, CompactionShape) {
+    if shape == CompactionShape::SharedPrefix {
+        let req = build_compaction_request(msgs, cut, checkpoints, shape, focus)
+        let fits = match context_length {
+            None => true
+            Some(c) => c == 0 || estimate_total_tokens(req.as_slice(), tool_units) < c
+        }
+        if fits {
+            return (req, shape)
+        }
+    }
+    (
+        build_compaction_request(msgs, cut, checkpoints, CompactionShape::Standalone, focus),
+        CompactionShape::Standalone,
+    )
+}
+
+/// Drop every `<…>` span containing U+FF5C, collapse 3+ newlines, trim.
+pub fn sanitize_summary(s: &str) -> String {
+    let mut out = String::new()
+    let mut i = 0
+    while i < s.len() {
+        if s.as_bytes()[i] == b'<' {
+            if let Some(rel) = s[i..].find('>') {
+                if s[i..i + rel + 1].contains('\u{FF5C}') {
+                    i += rel + 1
+                    continue
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap()
+        out.push(ch)
+        i += ch.len_utf8()
+    }
+    let mut c = String::new()
+    let mut run = 0
+    for ch in out.chars() {
+        if ch == '\n' {
+            run += 1
+            if run <= 2 {
+                c.push(ch)
+            }
+        } else {
+            run = 0
+            c.push(ch)
+        }
+    }
+    c.trim().to_string()
+}
+
+/// Summary text from the summarizer's reply; `Err` when empty.
+pub fn summary_from_assistant(m: &Message) -> Result<String, String> {
+    if m.role == Role::Assistant {
+        if let Content::Text(c) = &m.content {
+            if !c.trim().is_empty() {
+                return Ok(sanitize_summary(c))
+            }
+        }
+    }
+    Err("empty summary from compaction")
+}
+
+/// Index 1 stays put on a partial compaction while it is the latest real request. A finished opening
+/// task kept verbatim reads as live (one session restarted it and deleted its own task list).
+fn stable_head_end(msgs: &[Arc<Message>], cut: Option<usize>) -> usize {
+    let live = msgs.iter().rposition(
+        fn(m) {
+            m.role == Role::User && !m.is_synthetic_turn() &&
+                !m.content_text().map_or(false, fn(t) { t.starts_with(STEER_MARKER) })
+        },
+    )
+    let pinned = cut.map_or(false, fn(c) { c > 1 }) && live == Some(1)
+    if pinned {
+        2
+    } else {
+        1
+    }
+}
+
+/// `[system, pinned task?, summary, …verbatim tail]`; the tail is the input's `Arc`s.
+pub fn apply_compaction_result(
+    msgs: &[Arc<Message>],
+    system_prompt: &str,
+    summary: &str,
+    cut: Option<usize>,
+) -> Vec<Arc<Message>> {
+    let head_end = stable_head_end(msgs, cut)
+    let mut out: Vec<Arc<Message>> = vec![Arc::new(Message::system(system_prompt))]
+    if head_end > 1 {
+        out.extend(msgs[1..head_end].iter().cloned())
+    }
+    out.push(Arc::new(Message::user(&format("{SUMMARY_MARKER}\n{summary}"))))
+    if let Some(c) = cut {
+        let c = c.max(head_end)
+        // A cut inside a still-live turn would leave the request, and the steers amending it, only as the
+        // summary's paraphrase: keep them.
+        let live = msgs.iter().rposition(fn(m) { is_real_turn(m) }).unwrap_or(0)
+        for i in live.max(head_end)..c.min(msgs.len()) {
+            let m = &msgs[i]
+            if m.role == Role::User && !m.is_synthetic_turn() && !turn_ended(msgs, i, c, true) {
+                out.push(m.clone())
+            }
+        }
+        out.extend(msgs[c..].iter().cloned())
+    }
+    out
+}
+
+fn opt_sum(x: Option<u64>, y: Option<u64>) -> Option<u64> {
+    match (x, y) {
+        (None, None) => None
+        (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0)))
+    }
+}
+
+/// Two attempts' usage, charged once.
+pub fn add_usage(a: Option<Usage>, b: Option<Usage>) -> Option<Usage> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(
+            Usage {
+                prompt_tokens: a.prompt_tokens.saturating_add(b.prompt_tokens),
+                completion_tokens: a.completion_tokens.saturating_add(b.completion_tokens),
+                total_tokens: a.total_tokens.saturating_add(b.total_tokens),
+                prompt_cache_hit_tokens: opt_sum(
+                    a.prompt_cache_hit_tokens,
+                    b.prompt_cache_hit_tokens,
+                ),
+                prompt_cache_miss_tokens: opt_sum(
+                    a.prompt_cache_miss_tokens,
+                    b.prompt_cache_miss_tokens,
+                ),
+                reasoning_tokens: opt_sum(a.reasoning_tokens, b.reasoning_tokens),
+                estimated: a.estimated || b.estimated,
+                cost_usd: match (a.cost_usd, b.cost_usd) {
+                    (None, None) => None
+                    (x, y) => Some(x.unwrap_or(0.0) + y.unwrap_or(0.0))
+                },
+                is_byok: a.is_byok || b.is_byok,
+            },
+        )
+        (a, b) => {
+            if a.is_some() {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}

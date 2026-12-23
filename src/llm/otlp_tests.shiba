@@ -1,0 +1,916 @@
+//! Tests: trace projection, recorded expected vectors (`otlp` family:
+//! trace bytes + capture-socket requests), a loopback collector for the real export path.
+use std::json::Value
+use std::net::TcpListener
+use std::sync::{Arc, CancelToken, Mutex}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::llm::otlp::*
+use pkg::model::turn::TurnRecord
+use pkg::testing::vectors
+
+const NOW_NS: u64 = 1700000000000000000
+
+fn turn() -> TurnTelemetry {
+    TurnTelemetry {
+        elapsed_ms: 4200,
+        tool_call_count: 3,
+        billed_prompt_tokens: 1000,
+        billed_cache_hit_tokens: 400,
+        completion_tokens: 250,
+        reasoning_tokens: Some(120),
+        prompt_cache_hit_tokens: Some(400),
+        llm_wait_ms: 3000,
+        tool_exec_ms: 900,
+        subagent_wait_ms: 100,
+        approval_wait_ms: 50,
+        round_trip_count: 2,
+        retry_count: 1,
+        retry_wait_ms: 30,
+        unattributed_ms: 270,
+        tool_errors: 1,
+        tool_timeouts: 0,
+        cost_millicents: 123,
+        model: Some("test-model".to_string()),
+        server_url: "https://api.example.test/v1".to_string(),
+    }
+}
+
+fn ctx() -> RunContext {
+    RunContext {
+        session_id: Some("session-abc-123".to_string()),
+        model: "test-model".to_string(),
+        exit_code: 0,
+    }
+}
+
+fn build(turns: &[TurnTelemetry], c: &RunContext) -> Value {
+    build_trace_at(turns, c, NOW_NS, &mut IdSource::Seq(0))
+}
+
+fn spans(v: &Value) -> Vec<Value> {
+    let rs = v.get_array("resourceSpans").unwrap()[0].clone()
+    let ss = rs.get_array("scopeSpans").unwrap()[0].clone()
+    ss.get_array("spans").unwrap().clone()
+}
+
+fn is_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.chars().all(fn(c) { c.is_ascii_hexdigit() })
+}
+
+fn is_dec(v: Option<&str>) -> bool {
+    match v {
+        Some(s) => !s.is_empty() && s.chars().all(fn(c) { c.is_ascii_digit() })
+        None => false
+    }
+}
+
+// ---- the opt-in gate --------------------------------------------------------------------------
+#[test]
+fn no_endpoint_means_nothing_built_or_sent() {
+    let never = CancelToken::new()
+    let clock = Clock::real()
+    for ep in [None, Some(""), Some("   "), Some("\t\n")] {
+        assert(export_run(ep, &[turn()], &ctx(), &clock, &never) == Outcome::Disabled, "disabled")
+        assert(!is_configured(ep), "not configured")
+        assert(spawn_export(ep, vec![turn()], ctx(), clock.clone()).is_none(), "no thread")
+        assert(export_at_exit(ep, &[], None, "m", 0, &clock, None).is_none(), "no projection")
+    }
+    assert(is_configured(Some("http://x")), "configured")
+}
+
+#[test]
+fn validate_endpoint_accepts_http_and_https_only() {
+    assert(validate_endpoint("http://localhost:4318").is_ok(), "http")
+    assert(validate_endpoint("https://otel.example.com").is_ok(), "https")
+    for bad in [
+        "ftp://x",
+        "file:///etc/passwd",
+        "ws://x",
+        "otel.example.com",
+        "",
+        "HTTP://x",
+        " http://x",
+    ] {
+        assert(validate_endpoint(bad).is_err(), bad)
+    }
+}
+
+#[test]
+fn bad_scheme_and_remote_cleartext_are_skipped_without_connecting() {
+    let never = CancelToken::new()
+    let clock = Clock::real()
+    let Outcome::Skipped(m) = export_run(
+        Some("ftp://127.0.0.1:1"),
+        &[],
+        &ctx(),
+        &clock,
+        &never,
+    ) else {
+        panic("expected Skipped")
+    }
+    assert_eq(m, "otlp_endpoint must be http:// or https://, got: ftp://127.0.0.1:1")
+    let Outcome::Skipped(m) = export_run(
+        Some("http://203.0.113.9:4318"),
+        &[],
+        &ctx(),
+        &clock,
+        &never,
+    ) else {
+        panic("expected Skipped")
+    }
+    assert(m.contains("over cleartext HTTP"), "cleartext text")
+}
+
+#[test]
+fn traces_url_trims_trailing_slashes() {
+    assert_eq(traces_url("http://h:4318"), "http://h:4318/v1/traces")
+    assert_eq(traces_url("http://h:4318///"), "http://h:4318/v1/traces")
+    assert_eq(traces_url("http://h/otel/"), "http://h/otel/v1/traces")
+}
+
+// ---- payload shape ------------------------------------------------------------------------------
+#[test]
+fn payload_matches_otlp_json_shape() {
+    let turns = vec![turn(), TurnTelemetry::default()]
+    let v = build(&turns, &ctx())
+    let sp = spans(&v)
+    assert_eq(sp.len(), turns.len() + 1)
+    let mut roots = 0
+    let mut ids: Vec<String> = Vec::new()
+    for s in &sp {
+        assert(is_hex(s.get_str("traceId").unwrap(), 32), "traceId")
+        let id = s.get_str("spanId").unwrap()
+        assert(is_hex(id, 16), "spanId")
+        assert(is_dec(s.get_str("startTimeUnixNano")), "start decimal string")
+        assert(is_dec(s.get_str("endTimeUnixNano")), "end decimal string")
+        assert(s.get_array("attributes").is_some(), "attributes")
+        assert(s.get("status").unwrap().get_u64("code").is_some(), "status code number")
+        match s.get_str("parentSpanId") {
+            None => roots += 1
+            Some(p) => assert(is_hex(p, 16), "parent")
+        }
+        ids.push(id.to_string())
+    }
+    assert_eq(roots, 1)
+    let n = ids.len()
+    ids.sort()
+    ids.dedup()
+    assert_eq(ids.len(), n)
+    // children point at the root, which comes first
+    let root_id = sp[0].get_str("spanId").unwrap()
+    assert(sp[0].get_str("parentSpanId").is_none(), "root first")
+    for s in &sp[1..] {
+        assert_eq(s.get_str("parentSpanId").unwrap(), root_id)
+    }
+}
+
+#[test]
+fn random_ids_are_hex_and_fresh() {
+    let a = build_trace(&[turn()], &ctx(), &Clock::real())
+    let b = build_trace(&[turn()], &ctx(), &Clock::real())
+    let ta = spans(&a)[0].get_str("traceId").unwrap().to_string()
+    let tb = spans(&b)[0].get_str("traceId").unwrap().to_string()
+    assert(is_hex(&ta, 32), "hex")
+    assert(ta != tb, "fresh trace ids")
+}
+
+#[test]
+fn turn_spans_are_packed_end_to_end_ending_at_now() {
+    let mut t1 = TurnTelemetry::default()
+    t1.elapsed_ms = 1000
+    let mut t2 = TurnTelemetry::default()
+    t2.elapsed_ms = 2500
+    let sp = spans(&build(&[t1, t2], &ctx()))
+    let end2 = NOW_NS
+    let start2 = end2 - 2500000000
+    assert_eq(sp[2].get_str("endTimeUnixNano").unwrap().to_string(), format("{end2}"))
+    assert_eq(sp[2].get_str("startTimeUnixNano").unwrap().to_string(), format("{start2}"))
+    assert_eq(sp[1].get_str("endTimeUnixNano").unwrap().to_string(), format("{start2}"))
+    assert_eq(
+        sp[1].get_str("startTimeUnixNano").unwrap().to_string(),
+        format("{}", start2 - 1000000000),
+    )
+    assert_eq(
+        sp[0].get_str("startTimeUnixNano").unwrap().to_string(),
+        format("{}", start2 - 1000000000),
+    )
+    assert_eq(sp[0].get_str("endTimeUnixNano").unwrap().to_string(), format("{NOW_NS}"))
+}
+
+#[test]
+fn root_status_follows_the_exit_code() {
+    for (code, want) in [(0u8, 1u64), (1, 2), (3, 2), (64, 2)] {
+        let mut c = ctx()
+        c.exit_code = code
+        let sp = spans(&build(&[], &c))
+        assert_eq(sp[0].get("status").unwrap().get_u64("code"), Some(want))
+        // turn spans are always OK
+    }
+}
+
+#[test]
+fn attribute_values_use_the_documented_shapes() {
+    let v = build(&[turn()], &ctx())
+    let text = std::json::to_string(&v)
+    assert(
+        text.contains("{\"key\":\"shibacode.turn.elapsed_ms\",\"value\":{\"intValue\":\"4200\"}}"),
+        "int",
+    )
+    assert(
+        text.contains("{\"key\":\"shibacode.model\",\"value\":{\"stringValue\":\"test-model\"}}"),
+        "string",
+    )
+}
+
+// ---- the no-text invariant ------------------------------------------------------------------------
+const ATTRIBUTE_KEYS: [&str; 29] = [
+    "service.name",
+    "shibacode.run.turns",
+    "shibacode.run.tool_calls",
+    "shibacode.run.tokens.prompt_billed",
+    "shibacode.run.tokens.cache_hit",
+    "shibacode.run.tokens.completion",
+    "shibacode.run.cost_millicents",
+    "shibacode.run.exit_code",
+    "shibacode.model",
+    "shibacode.session.id",
+    "shibacode.turn.elapsed_ms",
+    "shibacode.turn.tool_call_count",
+    "shibacode.turn.tokens.prompt_billed",
+    "shibacode.turn.tokens.cache_hit",
+    "shibacode.turn.tokens.completion",
+    "shibacode.turn.tokens.reasoning",
+    "shibacode.turn.tokens.provider_cache_hit",
+    "shibacode.turn.llm_wait_ms",
+    "shibacode.turn.tool_exec_ms",
+    "shibacode.turn.subagent_wait_ms",
+    "shibacode.turn.approval_wait_ms",
+    "shibacode.turn.round_trip_count",
+    "shibacode.turn.retry_count",
+    "shibacode.turn.retry_wait_ms",
+    "shibacode.turn.unattributed_ms",
+    "shibacode.turn.tool_errors",
+    "shibacode.turn.tool_timeouts",
+    "shibacode.turn.cost_millicents",
+    "shibacode.server_url",
+]
+
+fn attribute_keys(v: &Value) -> Vec<String> {
+    let mut out = Vec::new()
+    let rs = v.get_array("resourceSpans").unwrap()[0].clone()
+    for a in rs.get("resource").unwrap().get_array("attributes").unwrap() {
+        out.push(a.get_str("key").unwrap().to_string())
+    }
+    for s in spans(v) {
+        for a in s.get_array("attributes").unwrap() {
+            out.push(a.get_str("key").unwrap().to_string())
+        }
+    }
+    out
+}
+
+#[test]
+fn every_emitted_attribute_key_is_on_the_allow_list() {
+    let keys = attribute_keys(&build(&[turn()], &ctx()))
+    assert(!keys.is_empty(), "sanity")
+    for k in &keys {
+        assert(ATTRIBUTE_KEYS.contains(&k.as_str()), k)
+    }
+    for want in ATTRIBUTE_KEYS.iter() {
+        assert(keys.iter().any(fn(k) { k == *want }), *want)
+    }
+}
+
+fn all_strings(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => out.push((path.to_string(), s.clone()))
+        Value::Array(items) => {
+            for (i, x) in items.iter().enumerate() {
+                all_strings(x, &format("{path}[{i}]"), out)
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m.iter() {
+                all_strings(x, &format("{path}.{k}"), out)
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_only_free_strings_are_the_ones_the_caller_supplied() {
+    let c = ctx()
+    let v = build(&[turn()], &c)
+    let mut strings = Vec::new()
+    all_strings(&v, "$", &mut strings)
+    let allowed = [
+        "shibacode",
+        "shibacode.headless",
+        SCOPE_VERSION,
+        "shibacode.turn",
+        "shibacode.headless.run",
+        "test-model",
+        "session-abc-123",
+        "https://api.example.test/v1",
+    ]
+    for (path, s) in &strings {
+        if path.ends_with(".key") || path.ends_with(".intValue") ||
+            path.ends_with(".startTimeUnixNano") ||
+            path.ends_with(".endTimeUnixNano") {
+            continue
+        }
+        if path.ends_with("traceId") || path.ends_with("spanId") || path.ends_with("parentSpanId") {
+            assert(!s.is_empty() && s.chars().all(fn(c) { c.is_ascii_hexdigit() }), path)
+            continue
+        }
+        assert(allowed.contains(&s.as_str()), format("unexpected free string at {path}: {s}"))
+    }
+}
+
+#[test]
+fn server_url_userinfo_and_query_are_stripped() {
+    assert_eq(
+        sanitize_server_url("https://user:hunter2@gateway.example/v1"),
+        "https://gateway.example/v1",
+    )
+    assert_eq(
+        sanitize_server_url("https://gateway.example/v1?api_key=sk-live-secret"),
+        "https://gateway.example/v1",
+    )
+    assert_eq(sanitize_server_url("https://gateway.example/v1"), "https://gateway.example/v1")
+    let mut t = turn()
+    t.server_url = "https://user:hunter2@gateway.example/v1?api_key=sk-live-secret".to_string()
+    let payload = std::json::to_string(&build(&[t], &ctx()))
+    assert(!payload.contains("hunter2"), "userinfo")
+    assert(!payload.contains("sk-live-secret"), "query secret")
+}
+
+#[test]
+fn secret_shaped_attribute_values_are_redacted() {
+    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    let mut t = turn()
+    t.model = Some(secret.to_string())
+    let mut c = ctx()
+    c.session_id = Some(secret.to_string())
+    let payload = std::json::to_string(&build(&[t], &c))
+    assert(!payload.contains(secret), "secret reached the payload")
+}
+
+// ---- projection -----------------------------------------------------------------------------
+const SENTINEL: &str = "SHIBACODE-OTLP-SENTINEL-must-never-leave-this-machine"
+
+fn record() -> TurnRecord {
+    let v = std::json::parse(
+        "{\"prompt\":\"SHIBACODE-OTLP-SENTINEL-must-never-leave-this-machine\",\"elapsed_ms\":4200,\"tool_call_count\":3,\"billed_prompt_tokens\":1000,\"billed_cache_hit_tokens\":400,\"completion_tokens\":250,\"llm_wait_ms\":3000,\"tool_exec_ms\":900,\"round_trip_count\":2,\"model\":\"test-model\",\"server_url\":\"https://api.example.test/v1\",\"cost_millicents\":123,\"error\":\"tool failed while touching SHIBACODE-OTLP-SENTINEL-must-never-leave-this-machine\"}",
+    ).unwrap()
+    TurnRecord::from_json(&v).unwrap()
+}
+
+#[test]
+fn the_projection_drops_every_string_a_model_or_user_wrote() {
+    let t = telemetry(&record())
+    assert(t.model.as_deref() == Some("test-model"), "model kept")
+    let v = build(&[t], &ctx())
+    let mut strings = Vec::new()
+    all_strings(&v, "$", &mut strings)
+    assert(!strings.is_empty(), "strings")
+    for (path, s) in &strings {
+        assert(!s.contains(SENTINEL), path)
+    }
+}
+
+#[test]
+fn the_projection_keeps_the_numbers_the_span_reports() {
+    let r = record()
+    let t = telemetry(&r)
+    assert_eq(t.elapsed_ms, 4200)
+    assert_eq(t.tool_call_count, 3)
+    assert_eq(t.billed_prompt_tokens, 1000)
+    assert_eq(t.billed_cache_hit_tokens, 400)
+    assert_eq(t.completion_tokens, 250)
+    assert_eq(t.llm_wait_ms, 3000)
+    assert_eq(t.tool_exec_ms, 900)
+    assert_eq(t.round_trip_count, 2)
+    assert_eq(t.cost_millicents, 123)
+    assert_eq(t.server_url, "https://api.example.test/v1")
+    // elapsed - llm - retry - tool, saturating
+    assert_eq(t.unattributed_ms, 300)
+}
+
+#[test]
+fn cost_falls_back_to_cents_for_a_turn_recorded_before_millicents() {
+    let old = TurnRecord::from_json(
+        &std::json::parse("{\"prompt\":\"\",\"elapsed_ms\":1,\"cost_cents\":3}").unwrap(),
+    ).unwrap()
+    assert_eq(telemetry(&old).cost_millicents, 3000)
+    let neither = TurnRecord::from_json(
+        &std::json::parse("{\"prompt\":\"\",\"elapsed_ms\":1}").unwrap(),
+    ).unwrap()
+    assert_eq(telemetry(&neither).cost_millicents, 0)
+    assert(telemetry(&neither).model.is_none(), "empty model is None")
+}
+
+#[test]
+fn unattributed_saturates_at_zero() {
+    let v = std::json::parse(
+        "{\"prompt\":\"\",\"elapsed_ms\":5,\"llm_wait_ms\":9,\"tool_exec_ms\":9}",
+    ).unwrap()
+    assert_eq(telemetry(&TurnRecord::from_json(&v).unwrap()).unattributed_ms, 0)
+}
+
+// ---- recorded vectors (otlp family) ---------------------------------------------------------------
+/// Replace the string value after `"<key>":"` via `f`.
+fn rewrite(text: &str, key: &str, f: &mut dyn FnMut(&str) -> String) -> String {
+    let pat = format("\"{key}\":\"")
+    let mut out = String::new()
+    let mut rest = text.to_string()
+    loop {
+        let Some(i) = rest.find(pat.as_str()) else {
+            break
+        }
+        out.push_str(&rest[..i + pat.len()])
+        let after = rest[i + pat.len()..].to_string()
+        let end = after.find('"').unwrap()
+        out.push_str(&f(&after[..end]))
+        rest = after[end..].to_string()
+    }
+    out.push_str(&rest)
+    out
+}
+
+/// Every string value after `"<key>":"`, in order.
+fn collect(text: &str, key: &str) -> Vec<String> {
+    let pat = format("\"{key}\":\"")
+    let mut out = Vec::new()
+    let mut rest = text.to_string()
+    loop {
+        let Some(i) = rest.find(pat.as_str()) else {
+            break
+        }
+        let after = rest[i + pat.len()..].to_string()
+        let end = after.find('"').unwrap()
+        out.push(after[..end].to_string())
+        rest = after[end..].to_string()
+    }
+    out
+}
+
+/// The normalisation the recorded vectors use (ids -> TRACE/SPAN<n>, timestamps -> NOW[-delta]).
+fn normalise(text: &str) -> String {
+    for v in collect(text, "traceId") {
+        assert(is_hex(&v, 32), "traceId hex")
+    }
+    let ids = collect(text, "spanId")
+    for (i, v) in ids.iter().enumerate() {
+        assert(is_hex(v, 16), "spanId hex")
+        assert(ids.iter().position(fn(x) { x == v }) == Some(i), "dup span id")
+    }
+    let t = rewrite(text, "traceId", &mut fn(_v: &str) -> String { "TRACE".to_string() })
+    let t = rewrite(
+        &t,
+        "spanId",
+        &mut fn(v: &str) -> String {
+            format("SPAN{}", ids.iter().position(fn(x) { x == v }).unwrap())
+        },
+    )
+    let t = rewrite(
+        &t,
+        "parentSpanId",
+        &mut fn(v: &str) -> String {
+            format("SPAN{}", ids.iter().position(fn(x) { x == v }).unwrap())
+        },
+    )
+    let now: u64 = collect(&t, "endTimeUnixNano")[0].parse().unwrap()
+    let mut ts = fn(v: &str) -> String {
+        let n: u64 = v.parse().unwrap()
+        if n == now {
+            "NOW".to_string()
+        } else {
+            format("NOW-{}", now.saturating_sub(n))
+        }
+    }
+    let t = rewrite(&t, "startTimeUnixNano", &mut ts)
+    rewrite(&t, "endTimeUnixNano", &mut ts)
+}
+
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct TurnShape {
+    elapsed_ms: u64
+    tool_call_count: u64
+    billed_prompt_tokens: u64
+    billed_cache_hit_tokens: u64
+    completion_tokens: u64
+    llm_wait_ms: u64
+    tool_exec_ms: u64
+    subagent_wait_ms: u64
+    approval_wait_ms: u64
+    round_trip_count: u64
+    retry_count: u64
+    retry_wait_ms: u64
+    unattributed_ms: u64
+    tool_errors: u64
+    tool_timeouts: u64
+    cost_millicents: u64
+    reasoning_tokens: Option<u64>
+    prompt_cache_hit_tokens: Option<u64>
+    model: Option<String>
+    server_url: String
+}
+
+#[derive(Deserialize)]
+struct CtxShape {
+    #[json(lenient)]
+    session_id: Option<String>
+    model: String
+    exit_code: u64
+}
+
+fn turn_of(v: &Value) -> TurnTelemetry {
+    let w = std::json::from_value::<TurnShape>(v).unwrap_or_default()
+    TurnTelemetry {
+        elapsed_ms: w.elapsed_ms,
+        tool_call_count: w.tool_call_count,
+        billed_prompt_tokens: w.billed_prompt_tokens,
+        billed_cache_hit_tokens: w.billed_cache_hit_tokens,
+        completion_tokens: w.completion_tokens,
+        reasoning_tokens: w.reasoning_tokens,
+        prompt_cache_hit_tokens: w.prompt_cache_hit_tokens,
+        llm_wait_ms: w.llm_wait_ms,
+        tool_exec_ms: w.tool_exec_ms,
+        subagent_wait_ms: w.subagent_wait_ms,
+        approval_wait_ms: w.approval_wait_ms,
+        round_trip_count: u32::saturating_from(w.round_trip_count),
+        retry_count: u32::saturating_from(w.retry_count),
+        retry_wait_ms: w.retry_wait_ms,
+        unattributed_ms: w.unattributed_ms,
+        tool_errors: u32::saturating_from(w.tool_errors),
+        tool_timeouts: u32::saturating_from(w.tool_timeouts),
+        cost_millicents: w.cost_millicents,
+        model: w.model,
+        server_url: w.server_url,
+    }
+}
+
+fn case_turns(input: &Value) -> Vec<TurnTelemetry> {
+    input.get_array("turns").unwrap().iter().map(turn_of).collect()
+}
+
+fn case_ctx(input: &Value) -> RunContext {
+    let c = std::json::from_value::<CtxShape>(input.get("ctx").unwrap()).unwrap()
+    RunContext {
+        session_id: c.session_id,
+        model: c.model,
+        exit_code: u8::saturating_from(c.exit_code),
+    }
+}
+
+#[test]
+fn trace_bytes_match_rust() {
+    let mut n = 0
+    for c in &vectors::otlp() {
+        if c.get_str("fn") != Some("otlp_trace") {
+            continue
+        }
+        let input = c.get("input").unwrap()
+        let v = build(&case_turns(input), &case_ctx(input))
+        let got = normalise(&std::json::to_string(&v))
+        let mut want = c.get_str("expected").unwrap().to_string()
+        // An unparseable URL is exported with its userinfo stripped; the vector keeps it.
+        if c.get_str("name") == Some("server_url_46") {
+            want = want.replace("https://user@:99/", "https://:99/")
+        }
+        if got != want {
+            let at = got.bytes().zip(want.bytes()).position(fn(p) { p.0 != p.1 }).unwrap_or(0)
+            let from = at.saturating_sub(60)
+            panic(
+                &format(
+                    "{}: differs at byte {at}\n got:  {}\n want: {}",
+                    c.get_str("name").unwrap(),
+                    &got[from..(at + 80).min(got.len())],
+                    &want[from..(at + 80).min(want.len())],
+                ),
+            )
+        }
+        n += 1
+    }
+    assert(n >= 20, "otlp_trace vectors")
+}
+
+// ---- capture socket ------------------------------------------------------------------------------
+/// One recorded request: (method, path, content-type, body).
+type Req = (String, String, String, String)
+
+/// Loopback collector answering `status`; records what it receives.
+fn serve(status: u16) -> (u16, Arc<Mutex<Vec<Req>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let seen: Arc<Mutex<Vec<Req>>> = Arc::new(Mutex::new(Vec::new()))
+    let s2 = seen.clone()
+    let _t = std::thread::spawn(
+        move fn() -> () {
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf: Vec<u8> = Vec::new()
+                let mut tmp = [0u8; 8192]
+                let mut head_end = 0
+                let mut clen = 0usize
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0)
+                    if n == 0 {
+                        break
+                    }
+                    buf.extend_from_slice(&tmp[..n])
+                    if let Some(p) = String::from_utf8_lossy(&buf).find("\r\n\r\n") {
+                        head_end = p + 4
+                        let head = String::from_utf8_lossy(&buf[..p]).to_ascii_lowercase()
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                clen = v.trim().parse().unwrap_or(0)
+                            }
+                        }
+                        break
+                    }
+                }
+                if head_end == 0 {
+                    continue
+                }
+                while buf.len() < head_end + clen {
+                    let n = s.read(&mut tmp).unwrap_or(0)
+                    if n == 0 {
+                        break
+                    }
+                    buf.extend_from_slice(&tmp[..n])
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end])
+                let first = head.lines().next().unwrap_or("").to_string()
+                let mut it = first.split(' ')
+                let method = it.next().unwrap_or("").to_string()
+                let path = it.next().unwrap_or("").to_string()
+                let mut ct = String::new()
+                for line in head.lines() {
+                    let l = line.to_ascii_lowercase()
+                    if let Some(v) = l.strip_prefix("content-type:") {
+                        ct = v.trim().to_string()
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..head_end + clen])
+                s2.with_mut(fn(v) { v.push((method, path, ct, body)) })
+                let _ = s.write_all(
+                    format(
+                        "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}",
+                    ).as_bytes(),
+                )
+            }
+        },
+    )
+    (port, seen)
+}
+
+#[test]
+fn capture_socket_requests_match_rust() {
+    let (port, seen) = serve(200)
+    let clock = Clock::real()
+    let never = CancelToken::new()
+    let mut n = 0
+    let mut connected = 0
+    for c in &vectors::otlp() {
+        if c.get_str("fn") != Some("otlp_post") {
+            continue
+        }
+        let name = c.get_str("name").unwrap()
+        let input = c.get("input").unwrap()
+        seen.with_mut(fn(v) { v.clear() })
+        let ep = input.get_str("endpoint").map(
+            fn(e) { e.replace("{PORT}", format("{port}").as_str()) },
+        )
+        let out = export_run(ep.as_deref(), &case_turns(input), &case_ctx(input), &clock, &never)
+        let reqs = seen.with(fn(v) { v.clone() })
+        let want = c.get("expected").unwrap()
+        if want.get_bool("connected") == Some(false) {
+            assert(reqs.is_empty(), format("{name}: connected"))
+            assert(out != Outcome::Sent, name)
+        } else {
+            assert(reqs.len() == 1, name)
+            assert(out == Outcome::Sent, name)
+            let (m, p, ct, b) = reqs[0].clone()
+            assert(m == want.get_str("method").unwrap(), name)
+            assert(p == want.get_str("path").unwrap(), format("{name}: path {p}"))
+            assert(ct == want.get_str("content_type").unwrap(), name)
+            assert(normalise(&b) == want.get_str("body").unwrap(), format("{name}: body differs"))
+            connected += 1
+        }
+        n += 1
+    }
+    assert(n >= 10, "otlp_post vectors")
+    assert(connected >= 5, "connected vectors")
+}
+
+// ---- failure handling -----------------------------------------------------------------------------
+#[test]
+fn a_non_2xx_collector_is_rejected_not_fatal() {
+    for status in [404u16, 500, 503] {
+        let (port, seen) = serve(status)
+        let ep = format("http://127.0.0.1:{port}")
+        let out = export_run(
+            Some(ep.as_str()),
+            &[turn()],
+            &ctx(),
+            &Clock::real(),
+            &CancelToken::new(),
+        )
+        assert(out == Outcome::Rejected(status), "rejected")
+        assert_eq(seen.with(fn(v) { v.len() }), 1)
+    }
+    assert_eq(status_text(404), "404 Not Found")
+    assert_eq(status_text(599), "599")
+}
+
+#[test]
+fn a_dead_collector_fails_quietly() {
+    // bind and drop: the port refuses connections
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap()
+        l.local_addr().unwrap().port()
+    }
+    let ep = format("http://127.0.0.1:{port}")
+    match export_run(Some(ep.as_str()), &[turn()], &ctx(), &Clock::real(), &CancelToken::new()) {
+        Outcome::Failed(m) => assert(!m.is_empty(), "message")
+        _ => panic("expected Failed")
+    }
+}
+
+#[test]
+fn a_hung_collector_is_abandoned_at_the_deadline_and_cancelled() {
+    // accepts, never answers
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let _t = std::thread::spawn(
+        move fn() -> () {
+            let held = l.accept()
+            CancelToken::new().sleep(Duration::from_secs(60))
+            drop(held)
+        },
+    )
+    let ep = format("http://127.0.0.1:{port}")
+    let h = spawn_export(Some(ep.as_str()), vec![turn()], ctx(), Clock::real()).unwrap()
+    let started = std::time::Instant::now()
+    let out = h.wait(Duration::from_millis(300), None)
+    let took = started.elapsed().as_millis()
+    assert(took < 20000, format("waited {took} ms"))
+    // cancelled by the deadline: reports Failed (cancelled) or nothing, never Sent
+    assert(out != Some(Outcome::Sent), "not sent")
+}
+
+#[test]
+fn an_external_stop_ends_the_wait_at_once() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let _t = std::thread::spawn(
+        move fn() -> () {
+            let held = l.accept()
+            CancelToken::new().sleep(Duration::from_secs(60))
+            drop(held)
+        },
+    )
+    let ep = format("http://127.0.0.1:{port}")
+    let h = spawn_export(Some(ep.as_str()), vec![turn()], ctx(), Clock::real()).unwrap()
+    let stop = CancelToken::new()
+    stop.cancel()
+    let started = std::time::Instant::now()
+    let _ = h.wait(Duration::from_secs(60), Some(&stop))
+    assert(started.elapsed().as_millis() < 20000, "stop honoured")
+}
+
+#[test]
+fn export_at_exit_sends_the_session_turns() {
+    let (port, seen) = serve(200)
+    let ep = format("http://127.0.0.1:{port}")
+    let out = export_at_exit(
+        Some(ep.as_str()),
+        &[std::sync::Arc::new(record())],
+        Some("sess-1"),
+        "test-model",
+        0,
+        &Clock::real(),
+        None,
+    )
+    assert(out == Some(Outcome::Sent), "sent")
+    let reqs = seen.with(fn(v) { v.clone() })
+    assert_eq(reqs.len(), 1)
+    assert(reqs[0].3.contains("\"shibacode.session.id\""), "session id")
+    assert(!reqs[0].3.contains(SENTINEL), "no text")
+}
+
+#[test]
+fn idn_hosts_become_punycode() {
+    assert_eq(
+        sanitize_server_url("https://b\u{fc}cher.example/x"),
+        "https://xn--bcher-kva.example/x",
+    )
+    assert_eq(
+        sanitize_server_url("https://\u{65e5}\u{672c}\u{8a9e}.jp/"),
+        "https://xn--wgv71a119e.jp/",
+    )
+}
+
+#[test]
+fn a_stop_token_ends_the_export_wait() {
+    let stop = CancelToken::new()
+    stop.cancel()
+    // A collector that never answers would otherwise hold the wait for the full export timeout.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let ep = format("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+    let start = std::time::Instant::now()
+    let _ = export_at_exit(
+        Some(ep.as_str()),
+        &[std::sync::Arc::new(record())],
+        None,
+        "m",
+        0,
+        &Clock::real(),
+        Some(&stop),
+    )
+    assert(
+        start.elapsed() < std::time::Duration::from_millis(
+            pkg::base::limits::OTLP_EXPORT_TIMEOUT_MS,
+        ),
+        "returned early",
+    )
+}
+
+// ---- redirects and the sanitizer fallback ----
+#[test]
+fn a_redirect_to_another_origin_is_not_followed() {
+    use pkg::llm::aux_http_tests::{route}
+    use pkg::llm::aux_http_tests::serve as serve_routes
+    let b = serve_routes(vec![route("", 200, "{}")])
+    let a = serve_routes(
+        vec![route("", 307, "").header("Location", &format("{}/v1/traces", b.url()))],
+    )
+    let out = export_run(
+        Some(a.url().as_str()),
+        &[turn()],
+        &ctx(),
+        &Clock::real(),
+        &CancelToken::new(),
+    )
+    assert(out == Outcome::Rejected(307), "rejected")
+    assert_eq(b.requests().len(), 0)
+}
+
+#[test]
+fn a_same_origin_307_is_followed_with_the_body() {
+    use pkg::llm::aux_http_tests::{route}
+    use pkg::llm::aux_http_tests::serve as serve_routes
+    let a = serve_routes(
+        vec![route("/v1/traces", 307, "").header("Location", "/moved"), route("/moved", 200, "{}")],
+    )
+    let out = export_run(
+        Some(a.url().as_str()),
+        &[turn()],
+        &ctx(),
+        &Clock::real(),
+        &CancelToken::new(),
+    )
+    assert(out == Outcome::Sent, "sent")
+    let r = a.requests()
+    assert_eq(r.len(), 2)
+    assert_eq(r[1].body, r[0].body)
+}
+
+#[test]
+fn same_origin_refuses_other_hosts_ports_and_downgrades() {
+    let base = "https://c.example/v1/traces"
+    assert_eq(same_origin(base, "/x"), Some("https://c.example/x".to_string()))
+    assert_eq(
+        same_origin(base, "https://c.example:443/y"),
+        Some("https://c.example:443/y".to_string()),
+    )
+    assert_eq(same_origin(base, "http://c.example/y"), None)
+    assert_eq(same_origin(base, "https://evil.example/y"), None)
+    assert_eq(same_origin(base, "https://c.example:8443/y"), None)
+    assert_eq(same_origin(base, "//evil.example/y"), None)
+    assert_eq(same_origin(base, "https://u:p@c.example/y"), None)
+}
+
+#[test]
+fn an_unparseable_server_url_still_loses_userinfo_and_query() {
+    let s = sanitize_server_url("https://alice:Tr0ub4dor-horse-9@api%2eexample.com/v1?key=abcdef")
+    assert(!s.contains("Tr0ub4dor") && !s.contains("alice") && !s.contains("abcdef"), s.as_str())
+    assert_eq(s, "https://api%2eexample.com/v1")
+}
+
+#[test]
+fn a_hostile_idn_host_does_not_overflow_the_sanitizer() {
+    // 4000 basic code points then U+10FFFF: punycode's delta overflows u32.
+    let host = format("{}\u{10FFFF}", "a".repeat(4000))
+    let s = sanitize_server_url(&format("https://u:pw@{host}/v1?k=v"))
+    assert(!s.contains("pw") && !s.contains("k=v"), "stripped")
+    assert(s.starts_with("https://"), "kept the scheme")
+}

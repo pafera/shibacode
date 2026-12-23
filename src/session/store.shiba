@@ -1,0 +1,506 @@
+//! Session read (v3 with journal replay), new_path/new_id (writes: `persist`).
+//! Flat sessions dir: `session-<base>-<secs>-<nonce>.json` snapshot,
+//! `<stem>.journal`, `<stem>.json.meta`, `<stem>.json.lock`.
+use std::json::{JsonError, Object, Parser, Token, Value}
+use std::sync::Arc
+
+use pkg::base::clock::Clock
+use pkg::base::fsutil::mtime_ms
+use pkg::base::ids
+use pkg::config::settings::Settings
+use pkg::model::tree::{MessageTree, RAW_AT, raw_at}
+use pkg::model::turn::TurnRecord
+use pkg::session::Session
+use pkg::session::cache::CacheSnapshot
+use pkg::session::journal
+use pkg::session::journal::State
+use pkg::session::meta
+use pkg::session::meta::SessionMeta
+use pkg::session::persist
+use pkg::session::persist::Written
+use pkg::session::undo
+use pkg::session::undo::UndoRecord
+
+pub const VERSION: u32 = 3
+
+pub fn new_id() -> String {
+    std::random::uuid_v4()
+}
+
+/// `<dir>/session-<basename of cwd>-<secs>-<uuid hex>.json`.
+pub fn new_path_in(dir: &str, cwd: &str) -> String {
+    let base = std::path::Path::new(cwd).file_name().unwrap_or("session")
+    let secs = Clock::real().now_unix()
+    let name = format("session-{base}-{secs}-{}.json", ids::uuid_simple())
+    std::path::Path::new(dir).join(name.as_str()).to_string_lossy()
+}
+
+/// Write the v3 snapshot now, ignoring and not touching the session's save baseline.
+pub fn save(s: &Session) -> Result<(), String> {
+    match s.current_plan() {
+        Some(p) => persist::write(&mut Written::none(), &p)
+        None => Ok(())
+    }
+}
+
+/// Moves `key` out of an owned object (no clone of large subtrees).
+fn take_key(o: &mut Object, key: &str) -> Option<Value> {
+    match o.remove(key) {
+        Some(Value::Null) => None
+        other => other
+    }
+}
+
+fn req_str(o: &Object, key: &str, path: &str) -> Result<String, String> {
+    match o.get(key) {
+        Some(Value::String(s)) => Ok(s.clone())
+        Some(_) => Err(format("parsing {path}: invalid field `{key}`"))
+        None => Err(format("parsing {path}: missing field `{key}`"))
+    }
+}
+
+fn req_u64(o: &Object, key: &str, path: &str) -> Result<u64, String> {
+    match o.get(key) {
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(n)
+            None => Err(format("parsing {path}: invalid field `{key}`"))
+        }
+        None => Err(format("parsing {path}: missing field `{key}`"))
+    }
+}
+
+fn arr_of(v: Option<Value>) -> Vec<Value> {
+    match v {
+        Some(Value::Array(a)) => a
+        _ => Vec::new()
+    }
+}
+
+/// A session file as read (snapshot, optionally with its journal folded in).
+pub struct Loaded {
+    pub id: String
+    pub cwd: String
+    pub model: String
+    pub created_unix: u64
+    pub updated_unix: u64
+    pub tree: MessageTree
+    pub turns: Vec<Arc<TurnRecord>>
+    pub cache: Option<Arc<CacheSnapshot>>
+    pub undo: Vec<Arc<UndoRecord>>
+    pub redo: Vec<Arc<UndoRecord>>
+    pub baseline: Written
+}
+
+impl Loaded {
+    /// Listing metadata for this file.
+    pub fn meta(&self) -> SessionMeta {
+        let lin = self.tree.linearize()
+        SessionMeta {
+            version: VERSION,
+            id: self.id.clone(),
+            cwd: self.cwd.clone(),
+            model: self.model.clone(),
+            created_unix: self.created_unix,
+            updated_unix: self.updated_unix,
+            messages_count: lin.len(),
+            first_user_preview: meta::first_user_preview(lin.as_slice()),
+            turns_count: self.turns.len(),
+        }
+    }
+}
+
+/// Load a v3 file, then replay the journal; settings come from the caller.
+pub fn load(path: &str, settings: Arc<Settings>) -> Result<Session, String> {
+    let f = read_file(path, true, false)?
+    let mut s = Session::new(settings, Some(path.to_string()))
+    s.id = f.id
+    s.cwd = f.cwd
+    s.model = f.model
+    s.tree = f.tree
+    s.turns = Arc::new(f.turns)
+    s.created_unix = f.created_unix
+    s.updated_unix = f.updated_unix
+    s.cross_turn_cache = f.cache
+    s.undo_stack = f.undo
+    s.redo_stack = f.redo
+    s.baseline = Some(f.baseline)
+    Ok(s)
+}
+
+fn io_err(what: &str, path: &str, e: std::io::Error) -> String {
+    format("{what} {path}: {}", pkg::base::path_access::io_text(&e))
+}
+
+/// Read a session file; `journal` folds `<stem>.journal` in, `quiet` drops the gap warning.
+pub fn read_file(path: &str, journal: bool, quiet: bool) -> Result<Loaded, String> {
+    read_file_err(path, journal, quiet, true)
+}
+
+/// [`read_file`] for `get_session_info`, which renders the failure differently.
+///
+/// The error is the outer context alone (`reading {path}` / `parsing {path}`), without the
+/// `: <detail>` suffix [`read_file`] appends.
+pub fn read_file_context(path: &str, journal: bool, quiet: bool) -> Result<Loaded, String> {
+    read_file_err(path, journal, quiet, false)
+}
+
+fn read_file_err(path: &str, journal: bool, quiet: bool, full: bool) -> Result<Loaded, String> {
+    let bytes = Arc::new(
+        std::fs::read(path).map_err(
+            fn(e) {
+                if full {
+                    io_err("reading", path, e)
+                } else {
+                    format("reading {path}")
+                }
+            },
+        )?,
+    )
+    let snapshot_len = bytes.len() as u64
+    // `full` appends the parse detail; otherwise only "parsing {path}".
+    let doc = parse_snapshot(&bytes).map_err(
+        fn(e) {
+            if full {
+                format("parsing {path}: {}", e.message())
+            } else {
+                format("parsing {path}")
+            }
+        },
+    )?
+    let Value::Object(mut o) = doc else {
+        return Err(
+            if full {
+                format("parsing {path}: expected a JSON object")
+            } else {
+                format("parsing {path}")
+            },
+        )
+    }
+    let version = req_u64(&o, "version", path)?
+    if version < VERSION as u64 {
+        return Err(
+            format(
+                "{path} is a version {version} session file, too old to load (only version {VERSION} is supported; the file is left untouched)",
+            ),
+        )
+    }
+    if version > VERSION as u64 {
+        return Err(
+            format(
+                "{path} is a version {version} session file, newer than this build supports (up to {VERSION}) — upgrade shibacode to read it",
+            ),
+        )
+    }
+    let id = req_str(&o, "id", path)?
+    let cwd = pkg::base::path_access::slashed(&req_str(&o, "cwd", path)?)
+    let model = req_str(&o, "model", path)?
+    let created_unix = req_u64(&o, "created_unix", path)?
+    let mut updated_unix = req_u64(&o, "updated_unix", path)?
+    let mut journal_aside = false
+    let mut snapshot_id = match o.get("snapshot_id") {
+        Some(Value::String(s)) => Some(s.clone())
+        _ => None
+    }
+    let tree_v = take_key(&mut o, "tree")
+    let mut turns_v = arr_of(take_key(&mut o, "turns"))
+    let mut cache = take_key(&mut o, "cross_turn_cache")
+    let mut undo = arr_of(take_key(&mut o, "undo_stack"))
+    let mut redo = arr_of(take_key(&mut o, "redo_stack"))
+    drop(o)
+    let Some(Value::Object(mut to)) = tree_v else {
+        return Err(format("parsing {path}: missing `tree`"))
+    }
+    let Some(Value::Object(nodes)) = take_key(&mut to, "nodes") else {
+        return Err(format("parsing {path}: tree: missing `nodes`"))
+    }
+    let root_id = req_str(&to, "root_id", path)?
+    let active_leaf = req_str(&to, "active_leaf", path)?
+    let leaves = arr_of(take_key(&mut to, "leaves"))
+    let mut st = State {
+        nodes,
+        root_id,
+        active_leaf,
+        leaves,
+        turns: turns_v,
+        cache,
+        undo,
+        redo,
+        updated_unix,
+    }
+    let jbytes = if journal {
+        std::fs::read(meta::journal_path(path).as_str()).ok()
+    } else {
+        None
+    }
+    if let Some(jb) = jbytes {
+        let r = journal::replay(&jb, snapshot_id.as_ref().map(fn(s) { s.as_str() }), &mut st)
+        if r.gap {
+            // Recovered to the last intact turn; the next save snapshots and moves the
+            // journal aside.
+            snapshot_id = None
+            journal_aside = true
+            if !quiet {
+                eprintln(
+                    "warning: {path} has a damaged turn journal ({}); recovered the session up to the last intact turn — later turns are still in {} but cannot be replayed across the gap",
+                    describe_damage(r.corrupt),
+                    meta::journal_path(path),
+                )
+            }
+        }
+        if !journal_ends_cleanly(&jb) {
+            // Never append after a torn tail. Behind a gap its later records are kept aside;
+            // otherwise the next snapshot drops the fragment.
+            journal_aside = snapshot_id.is_none()
+            snapshot_id = None
+        } else if snapshot_id.is_none() {
+            journal_aside = true
+        }
+    }
+    turns_v = st.turns
+    cache = st.cache
+    undo = st.undo
+    redo = st.redo
+    updated_unix = st.updated_unix
+    decode_active(&mut st.nodes, &st.root_id, &st.active_leaf, &bytes).map_err(
+        fn(e) { format("parsing {path}: {}", e.message()) },
+    )?
+    let mut t = Object::new()
+    let _ = t.insert("nodes".to_string(), Value::object(st.nodes))
+    let _ = t.insert("root_id".to_string(), Value::text(&st.root_id))
+    let _ = t.insert("active_leaf".to_string(), Value::text(&st.active_leaf))
+    let _ = t.insert("leaves".to_string(), Value::array(st.leaves))
+    let tree = MessageTree::from_json_raw(&Value::object(t), Some(&bytes)).map_err(
+        fn(e) { format("parsing {path}: {e}") },
+    )?
+    let mut turns: Vec<Arc<TurnRecord>> = Vec::new()
+    for (i, t) in turns_v.iter().enumerate() {
+        turns.push(
+            Arc::new(
+                TurnRecord::from_json(t).map_err(
+                    fn(e) { format("parsing {path}: turns[{i}]: {e}") },
+                )?,
+            ),
+        )
+    }
+    let jlen = match std::fs::metadata(meta::journal_path(path).as_str()) {
+        Ok(m) => m.len()
+        Err(_) => 0
+    }
+    let cache = cache.map(fn(c) { Arc::new(CacheSnapshot::from_json(&c)) })
+    let undo = undo::stack_from_json(undo.as_slice(), "undo_stack").map_err(
+        fn(e) { format("parsing {path}: {e}") },
+    )?
+    let redo = undo::stack_from_json(redo.as_slice(), "redo_stack").map_err(
+        fn(e) { format("parsing {path}: {e}") },
+    )?
+    let baseline = Written::from_load(
+        snapshot_id,
+        snapshot_len,
+        jlen,
+        journal_aside,
+        &tree,
+        turns.as_slice(),
+        &cache,
+        undo.as_slice(),
+        redo.as_slice(),
+    )
+    Ok(
+        Loaded {
+            id,
+            cwd,
+            model,
+            created_unix,
+            updated_unix,
+            tree,
+            turns,
+            cache,
+            undo,
+            redo,
+            baseline,
+        },
+    )
+}
+
+/// The snapshot as a `Value` whose tree nodes are `RAW_AT` stubs: every field but `message`,
+/// plus the node's byte range in `bytes` (an off-path message is never decoded).
+fn parse_snapshot(bytes: &[u8]) -> Result<Value, JsonError> {
+    let mut p = Parser::new(bytes)
+    let at = peek_at(bytes, &p)
+    if at >= bytes.len() || bytes[at] != b'{' {
+        return std::json::parse_slice(bytes)
+    }
+    let v = object_at(&mut p, bytes, 0)?
+    if p.next_token()?.is_some() {
+        return Err(JsonError::of("trailing characters"))
+    }
+    Ok(v)
+}
+
+/// Offset of the first non-space byte at the cursor.
+fn peek_at(bytes: &[u8], p: &Parser) -> usize {
+    let mut i = p.offset()
+    while i < bytes.len() &&
+        (bytes[i] == b' ' || bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b'\t') {
+        i += 1
+    }
+    i
+}
+
+/// The object at the cursor, in one pass. Level 0 is the document, 1 `tree`, 2 `nodes`, 3 a node:
+/// its `message` is skipped and its range kept under `RAW_AT`.
+fn object_at(p: &mut Parser, bytes: &[u8], level: u32) -> Result<Value, JsonError> {
+    let start = peek_at(bytes, p)
+    let _ = p.next_token()?
+    let mut o = Object::new()
+    let mut first = true
+    let mut stub = false
+    while let Some(k) = next_key(p, first)? {
+        first = false
+        if level == 3 && k == "message" {
+            p.skip_value()?
+            stub = true
+            continue
+        }
+        let deeper = level == 2 || (level == 0 && k == "tree") || (level == 1 && k == "nodes")
+        let at = peek_at(bytes, p)
+        let v = if deeper && at < bytes.len() && bytes[at] == b'{' {
+            object_at(p, bytes, level + 1)?
+        } else {
+            p.parse_value()?
+        }
+        let _ = o.insert(k, v)
+    }
+    if stub {
+        let end = p.offset()
+        let _ = o.insert(RAW_AT.to_string(), Value::array(vec![start.to_json(), end.to_json()]))
+    }
+    Ok(Value::object(o))
+}
+
+/// The next key of an object whose `{` is read, with its `:` consumed; None at `}`.
+fn next_key(p: &mut Parser, first: bool) -> Result<Option<String>, JsonError> {
+    let mut t = p.next_token()?
+    if !first {
+        match t {
+            Some(Token::Comma) => t = p.next_token()?
+            Some(Token::CloseObject) => return Ok(None)
+            _ => return Err(JsonError::of("expected `,` or `}`"))
+        }
+    }
+    let k = match t {
+        Some(Token::Str(k)) => k
+        Some(Token::CloseObject) if first => return Ok(None)
+        _ => return Err(JsonError::of("expected a key"))
+    }
+    match p.next_token()? {
+        Some(Token::Colon) => Ok(Some(k))
+        _ => Err(JsonError::of("expected `:`"))
+    }
+}
+
+/// Replace the stubs on the path from `leaf` to `root` with their full nodes.
+fn decode_active(nodes: &mut Object, root: &str, leaf: &str, bytes: &[u8]) -> Result<
+    (),
+    JsonError,
+> {
+    let mut cur = leaf.to_string()
+    let mut steps = 0
+    while steps <= nodes.len() {
+        let Some(n) = nodes.get(&cur) else {
+            return Ok(())
+        }
+        let parent = n.get_str("parent_id").map(fn(p) { p.to_string() })
+        if let Some((a, b)) = raw_at(n) {
+            let full = std::json::parse_slice(&bytes[a..b])?
+            let _ = nodes.insert(cur.clone(), full)
+        }
+        if cur == root {
+            return Ok(())
+        }
+        let Some(p) = parent else {
+            return Ok(())
+        }
+        cur = p
+        steps += 1
+    }
+    Ok(())
+}
+
+/// What made the journal unreplayable, for the user-facing warning.
+fn describe_damage(corrupt: usize) -> String {
+    match corrupt {
+        0 => "a record from a superseded snapshot"
+        1 => "1 unreadable line"
+        n => format("{n} unreadable lines")
+    }
+}
+
+/// False when the journal's last byte is not a newline (torn append): the next append would fuse.
+fn journal_ends_cleanly(b: &[u8]) -> bool {
+    b.is_empty() || b[b.len() - 1] == 10
+}
+
+fn same_cwd(a: &str, b: &str) -> bool {
+    pkg::base::path_access::path_key(a) == pkg::base::path_access::path_key(b)
+}
+
+/// Most recent session path for `cwd` (auto-resume), if any. Candidates are `*.json` ranked by
+/// the newer of snapshot and journal mtime (a journal append does not touch the snapshot);
+/// the first whose sidecar names `cwd` wins. Sidecar-less files are parsed only when
+/// no sidecar matched.
+pub fn latest_for(dir: &str, cwd: &str) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?
+    let mut ranked: Vec<(u64, String)> = Vec::new()
+    let mut saw_json_only = false
+    for e in entries {
+        if let Ok(e) = e {
+            if !e.file_name().to_string_lossy().ends_with(".json") {
+                continue
+            }
+            let p = e.path().to_string_lossy()
+            let t = mtime_ms(&p).max(mtime_ms(&meta::journal_path(&p)))
+            if !std::path::Path::new(meta::meta_path(&p).as_str()).exists() {
+                saw_json_only = true
+            }
+            ranked.push((t, p))
+        }
+    }
+    ranked.sort_by(fn(a, b) { b.cmp(a) })
+    for (_, p) in &ranked {
+        if let Some(m) = meta::read(p) {
+            if same_cwd(&m.cwd, cwd) {
+                return Some(p.clone())
+            }
+        }
+    }
+    if !saw_json_only {
+        return None
+    }
+    let mut best: Option<(u64, String)> = None
+    for (_, p) in &ranked {
+        if std::path::Path::new(meta::meta_path(p).as_str()).exists() {
+            continue
+        }
+        let Ok(bytes) = std::fs::read(p.as_str()) else {
+            continue
+        }
+        let Ok(v) = std::json::parse_slice(&bytes) else {
+            continue
+        }
+        let Some(c) = v.get_str("cwd") else {
+            continue
+        }
+        if !same_cwd(c, cwd) {
+            continue
+        }
+        let u = v.get_u64("updated_unix").unwrap_or(0)
+        let better = match &best {
+            Some((bu, _)) => u > *bu
+            None => true
+        }
+        if better {
+            best = Some((u, p.clone()))
+        }
+    }
+    best.map(fn(b) { b.1 })
+}

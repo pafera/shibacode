@@ -1,0 +1,276 @@
+//! exec::sandbox: Docker/podman confinement, the backend for hosts with neither `sandbox-exec`
+//! nor bwrap/Landlock.
+//!
+//! Not a `detect::Backend` variant: that enum is resolved once, before config exists, so it cannot
+//! know an image. `wrap::command` consults this module as a fallback, gated on
+//! `detect::container_image()`.
+//!
+//! * Per-command: `docker run --rm` per spawn, because `Policy` is recomputed per spawn.
+//! * No default image: no image configured means unavailable. Presence of `docker` is not consent.
+//! * Reads are restricted to what is mounted, incidentally, not by design.
+//!
+//! `container_args` never emits `--privileged`, a docker socket mount or `--pid=host`; the tests
+//! check the argv against an allow-list of flags. The runtime is a parameter of every `*_with`
+//! function so no test runs docker or podman.
+use std::path::PathBuf
+use std::process::Command
+use std::sync::OnceLock
+
+use pkg::base::ids::uuid_simple
+use pkg::exec::env::scrub_env
+use pkg::exec::sandbox::detect::find_on_path
+use pkg::exec::sandbox::policy::{Policy, git_mounts, guard_git}
+
+/// Which container CLI is present on this host.
+#[derive(Clone, PartialEq)]
+pub enum Runtime {
+    Docker(String)
+    Podman(String)
+    Unavailable
+}
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new()
+
+/// The host's container runtime, resolved once per process.
+pub fn runtime() -> Runtime {
+    RUNTIME.get_or_init(fn() { detect_runtime(find_on_path) }).clone()
+}
+
+/// `docker` preferred over `podman`: CLI-compatible for the flags emitted here. The finder is a
+/// parameter so the order is testable without the real `PATH`.
+pub fn detect_runtime<F>(find: F) -> Runtime where F: Fn(&str) -> Option<String> {
+    if let Some(p) = find("docker") {
+        return Runtime::Docker(p)
+    }
+    if let Some(p) = find("podman") {
+        return Runtime::Podman(p)
+    }
+    Runtime::Unavailable
+}
+
+pub fn runtime_bin(rt: &Runtime) -> Option<String> {
+    match rt {
+        Runtime::Docker(p) => Some(p.clone())
+        Runtime::Podman(p) => Some(p.clone())
+        Runtime::Unavailable => None
+    }
+}
+
+fn image_set(image: Option<&str>) -> bool {
+    match image {
+        Some(i) => !i.trim().is_empty()
+        None => false
+    }
+}
+
+/// Whether this backend can run: a runtime binary present and an image explicitly configured.
+pub fn available(image: Option<&str>) -> bool {
+    available_for(&runtime(), image)
+}
+
+pub fn available_for(rt: &Runtime, image: Option<&str>) -> bool {
+    *rt != Runtime::Unavailable && image_set(image)
+}
+
+/// One-line reason this backend is inactive, or `None` when it is ready.
+pub fn unavailable_reason(image: Option<&str>) -> Option<String> {
+    unavailable_reason_for(&runtime(), image)
+}
+
+pub fn unavailable_reason_for(rt: &Runtime, image: Option<&str>) -> Option<String> {
+    if *rt == Runtime::Unavailable {
+        return Some(
+            "container sandbox is unavailable: neither `docker` nor `podman` was found on PATH.".to_string(),
+        )
+    }
+    if !image_set(image) {
+        return Some(
+            "container sandbox is unavailable: no image is configured. Set `sandbox_container_image = \"...\"` to an image you trust — this backend never pulls a default, since that would silently choose what your shell commands run inside, and there is no image that is right for every project's toolchain anyway.".to_string(),
+        )
+    }
+    None
+}
+
+/// Recognisable prefix for every container this backend creates, so an orphan is findable with
+/// `docker ps -a --filter name=<PREFIX>`.
+pub const NAME_PREFIX: &str = "shibacode-sandbox-"
+
+pub fn new_container_name() -> String {
+    format("{NAME_PREFIX}{}", uuid_simple())
+}
+
+fn bind(p: &PathBuf, suffix: &str) -> String {
+    let s = p.to_string_lossy()
+    format("{s}:{s}{suffix}")
+}
+
+/// Flags for `docker run`/`podman run`, from `run` through the image name; the caller appends the
+/// program and args. Each writable root is bind-mounted at its own absolute path, so a script in
+/// host paths needs no rewriting. Every flag pushed here is on the test allow-list.
+pub fn container_args(policy: &Policy, name: &str, image: &str) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new()
+    args.push("run".to_string())
+    args.push("--rm".to_string())
+    // Reaps zombies a script forks and never waits on.
+    args.push("--init".to_string())
+    args.push("--name".to_string())
+    args.push(name.to_string())
+    args.push("--cap-drop".to_string())
+    args.push("ALL".to_string())
+    args.push("--security-opt".to_string())
+    args.push("no-new-privileges:true".to_string())
+    // The invoking uid/gid, so files created under a bind mount are not root-owned on the host.
+    args.push("--user".to_string())
+    args.push(format("{}:{}", std::process::uid(), std::process::gid()))
+    for root in &policy.writable {
+        // A missing writable root would make `-v` fail the whole spawn; `bwrap_args` skips it too.
+        if root.exists() {
+            args.push("-v".to_string())
+            args.push(bind(root, ""))
+        }
+    }
+    // As `bwrap_args`: git's config and hooks run code in the next unconfined git on the host.
+    if policy.protect_git {
+        for (p, ro) in &git_mounts(policy) {
+            args.push("-v".to_string())
+            args.push(
+                bind(
+                    p,
+                    if *ro {
+                        ":ro"
+                    } else {
+                        ""
+                    },
+                ),
+            )
+        }
+    }
+    // A read-only project still needs mounting: `-w` names it.
+    if !policy.writable.contains(&policy.root) && policy.root.exists() {
+        args.push("-v".to_string())
+        args.push(bind(&policy.root, ":ro"))
+    }
+    if policy.root.exists() {
+        args.push("-w".to_string())
+        args.push(policy.root.to_string_lossy())
+    }
+    if !policy.network {
+        args.push("--network=none".to_string())
+    }
+    args.push(image.to_string())
+    args
+}
+
+/// `docker run`/`podman run` running `program args…` under `policy` in `image`, plus the generated
+/// container name. Callers check `available` first; a missing runtime is refused, never bare.
+pub fn command(program: &str, args: &Vec<String>, policy: &Policy, image: &str) -> (
+    Command,
+    String,
+) {
+    command_with(&runtime(), program, args, policy, image)
+}
+
+pub fn command_with(
+    rt: &Runtime,
+    program: &str,
+    args: &Vec<String>,
+    policy: &Policy,
+    image: &str,
+) -> (Command, String) {
+    let name = new_container_name()
+    let Some(bin) = runtime_bin(rt) else {
+        return (refuse("container sandbox: no docker/podman runtime found on PATH"), name)
+    }
+    if let Err(why) = guard_git(policy) {
+        return (refuse(&why), name)
+    }
+    let mut c = Command::new(&bin)
+    // Scrubs what the local client sees, not the container's environment.
+    scrub_env(&mut c)
+    c.args(&container_args(policy, &name, image))
+    c.arg(program)
+    c.args(args)
+    (c, name)
+}
+
+/// The `sh -c` body of a refusal: prints `reason` to stderr and exits 1. Single quotes in `reason`
+/// are escaped (`NON_UTF8_REFUSAL` has one).
+pub fn refuse_script(reason: &str) -> String {
+    let quoted = reason.replace("'", "'\\''")
+    format("printf '%s\\n' '{quoted}' >&2; exit 1")
+}
+
+/// A command that prints `reason` to stderr and exits 1 instead of running anything.
+pub fn refuse(reason: &str) -> Command {
+    let mut c = Command::new("/bin/sh")
+    c.arg("-c")
+    c.arg(&refuse_script(reason))
+    scrub_env(&mut c)
+    c
+}
+
+/// Remove every orphaned sandbox container left by an earlier run. `docker run --rm` cleans up on a
+/// normal exit, but the container lives in the daemon: killing the local client leaves it running.
+/// A killed command's own container is removed by `pgroups::kill_hard`.
+pub fn sweep_orphans() {
+    sweep_orphans_with(&runtime())
+}
+
+pub fn sweep_orphans_with(rt: &Runtime) {
+    for name in list_orphans_with(rt) {
+        remove_with(rt, &name)
+    }
+}
+
+/// Force-remove a container by name; best-effort, a container already gone is not an error.
+pub fn remove(name: &str) {
+    remove_with(&runtime(), name)
+}
+
+pub fn remove_with(rt: &Runtime, name: &str) {
+    let Some(bin) = runtime_bin(rt) else {
+        return
+    }
+    let mut c = Command::new(&bin)
+    scrub_env(&mut c)
+    c.arg("rm")
+    c.arg("-f")
+    c.arg(name)
+    let _ = c.output()
+}
+
+/// Every container name matching `NAME_PREFIX` that exists (running or exited). Empty when
+/// unavailable or none.
+pub fn list_orphans() -> Vec<String> {
+    list_orphans_with(&runtime())
+}
+
+pub fn list_orphans_with(rt: &Runtime) -> Vec<String> {
+    let Some(bin) = runtime_bin(rt) else {
+        return Vec::new()
+    }
+    let mut c = Command::new(&bin)
+    scrub_env(&mut c)
+    c.arg("ps")
+    c.arg("-a")
+    c.arg("--filter")
+    c.arg(&format("name={NAME_PREFIX}"))
+    c.arg("--format")
+    c.arg("{{.Names}}")
+    match c.output() {
+        Ok(out) => parse_names(&String::from_utf8_lossy(&out.stdout))
+        Err(_) => Vec::new()
+    }
+}
+
+/// Trimmed, non-empty lines of `docker ps` output.
+pub fn parse_names(stdout: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new()
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            v.push(t.to_string())
+        }
+    }
+    v
+}

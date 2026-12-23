@@ -1,0 +1,470 @@
+//! Git: pre/post-command working-tree snapshot, so `/undo` can revert what `bash` changed.
+//! Tracked files come from `git stash create` +
+//! `git diff --name-only --relative`, untracked ones from `ls-files --others`, all from `cwd` (paths
+//! cwd-relative); before-text is the user's own uncommitted state, not HEAD.
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{GIT_UNDO_BUDGET_MS, MAX_UNTRACKED_BYTES, MAX_UNTRACKED_TOTAL_BYTES, UNDO_GIT_CONCURRENCY}
+use pkg::git::hardened::{GitOutput, git_hardened, git_hardened_env}
+
+/// The tree as it stood before a command: a stash commit for tracked files (None: nothing to
+/// stash, diff against HEAD) and the text of every untracked file (None: too big or not UTF-8).
+#[derive(Clone)]
+pub struct TreeSnapshot {
+    base: Option<String>
+    untracked: Vec<Untracked>
+}
+
+#[derive(Clone)]
+struct Untracked {
+    rel: String
+    /// None: too big, not UTF-8 or a link.
+    text: Option<String>
+    mode: Option<u32>
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ChangeKind {
+    Added
+    Deleted
+    Modified
+}
+
+/// One changed file, path as git reports it (relative).
+#[derive(Clone)]
+pub struct FileChange {
+    pub path: String
+    pub before: String
+    pub after: String
+    /// No text to restore (not UTF-8 on one side).
+    pub binary: bool
+    pub kind: ChangeKind
+    /// Permission bits of the created file, else of the file before the command. Git keeps only the
+    /// executable bit of a tracked one (None: not executable).
+    pub mode: Option<u32>
+}
+
+impl TreeSnapshot {
+    /// Untracked files whose content could not be captured.
+    pub fn unrecoverable(&self) -> Vec<&str> {
+        self.untracked.iter().filter(fn(e) { e.text.is_none() }).map(
+            fn(e) { e.rel.as_str() },
+        ).collect()
+    }
+    fn base_rev(&self) -> &str {
+        match &self.base {
+            Some(b) => b.as_str()
+            None => "HEAD"
+        }
+    }
+}
+
+fn over_budget(start: &Instant, what: &str) -> Result<(), String> {
+    if start.elapsed() > Duration::from_millis(GIT_UNDO_BUDGET_MS) {
+        return Err(
+            format(
+                "git {what} exceeded the {}s undo budget and was abandoned; undo coverage is dropped for this command (the command itself is unaffected)",
+                GIT_UNDO_BUDGET_MS / 1000,
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// `Ok(None)` outside a repository.
+pub fn snapshot_tree(cwd: &str) -> Result<Option<TreeSnapshot>, String> {
+    let start = Instant::now()
+    if !is_repo(cwd) {
+        return Ok(None)
+    }
+    // A clean tree prints nothing; an unborn HEAD fails: both mean HEAD (or its absence) is the baseline.
+    let r = git_private_index(cwd, &["stash", "create"])
+    let base = match r {
+        Ok(o) => {
+            let sha = o.stdout.trim().to_string()
+            if o.status == 0 {
+                if sha.is_empty() {
+                    None
+                } else {
+                    Some(sha)
+                }
+            } else if head_exists(cwd) {
+                // An unmerged index: a HEAD baseline would re-record every dirty file.
+                return Err(format("git stash create failed: {}", o.stderr.trim()))
+            } else {
+                None
+            }
+        }
+        Err(e) => return Err(e)
+    }
+    over_budget(&start, "snapshot")?
+    let untracked = capture_untracked(cwd)?
+    over_budget(&start, "snapshot")?
+    Ok(Some(TreeSnapshot { base, untracked }))
+}
+
+/// Never take the real `index.lock`.
+const NO_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0")
+
+/// `git args` on a private copy of the index (the real one when absent), temp removed after.
+fn git_private_index(cwd: &str, args: &[&str]) -> Result<GitOutput, String> {
+    let (idx, tmp) = private_index(cwd)
+    let r = match &idx {
+        Some(i) => git_hardened_env(cwd, args, &[("GIT_INDEX_FILE", i.as_str()), NO_LOCKS])
+        None => git_hardened_env(cwd, args, &[NO_LOCKS])
+    }
+    if let Some(t) = tmp {
+        let _ = std::fs::remove_file(t.as_str())
+        let _ = std::fs::remove_file(format("{t}.lock"))
+    }
+    r
+}
+
+/// (index path to use, temp copy to delete): a private copy of the index, none when absent.
+fn private_index(cwd: &str) -> (Option<String>, Option<String>) {
+    let Ok(o) = git_hardened(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ) else {
+        return (None, None)
+    }
+    let real = o.stdout.trim().to_string()
+    if o.status != 0 || real.is_empty() || !std::fs::exists(real.as_str()) {
+        return (None, None)
+    }
+    sweep_stale_copies(&real)
+    let ns = std::time::SystemTime::now().duration_since_epoch().as_nanos_u64()
+    let tmp = format("{real}.snap.{}.{ns}", std::process::id())
+    match std::fs::copy(real.as_str(), tmp.as_str()) {
+        Ok(_) => (Some(tmp.clone()), Some(tmp))
+        Err(_) => (None, None)
+    }
+}
+
+/// Remove `<index>.snap.*` copies over 10 minutes old: a call killed mid-snapshot leaves its copy.
+fn sweep_stale_copies(real: &str) {
+    let Some((dir, name)) = real.rsplit_once("/") else {
+        return
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return
+    }
+    let pre = format("{name}.snap.")
+    let now = std::time::SystemTime::now().duration_since_epoch().as_secs()
+    for e in entries {
+        let Ok(e) = e else {
+            continue
+        }
+        let n = e.file_name().to_string_lossy()
+        if !n.starts_with(pre.as_str()) {
+            continue
+        }
+        let p = e.path().to_string_lossy()
+        let Ok(m) = std::fs::metadata(p.as_str()) else {
+            continue
+        }
+        if now.saturating_sub(m.modified().duration_since_epoch().as_secs()) > 600 {
+            let _ = std::fs::remove_file(p.as_str())
+        }
+    }
+}
+
+fn is_repo(cwd: &str) -> bool {
+    match git_hardened(cwd, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(o) => o.status == 0 && o.stdout.trim() == "true"
+        Err(_) => false
+    }
+}
+
+fn head_exists(cwd: &str) -> bool {
+    match git_hardened(cwd, &["rev-parse", "--verify", "-q", "HEAD"]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+fn nul_split(s: &str) -> Vec<String> {
+    s.split("\0").filter(fn(p) { !p.is_empty() }).map(fn(p) { p.to_string() }).collect()
+}
+
+fn untracked_paths(cwd: &str) -> Result<Vec<String>, String> {
+    let o = git_hardened_env(
+        cwd,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[NO_LOCKS],
+    )?
+    if o.status != 0 {
+        return Ok(Vec::new())
+    }
+    Ok(nul_split(&o.stdout))
+}
+
+fn full(cwd: &str, rel: &str) -> String {
+    format("{}/{rel}", cwd.trim_end_matches("/"))
+}
+
+/// Whether `path` itself is a symbolic link (not followed).
+pub fn is_symlink(path: &str) -> bool {
+    std::fs::symlink_metadata(path).map_or(false, fn(m) { m.is_symlink() })
+}
+
+/// A missing file reads as ""; None when not UTF-8 or a link (never followed).
+fn read_text(path: &str) -> Option<String> {
+    if is_symlink(path) {
+        return None
+    }
+    match std::fs::read(path) {
+        Ok(b) => String::from_utf8(b).ok()
+        Err(_) => Some(String::new())
+    }
+}
+
+/// Permission bits of `path` itself; None when it is missing or a link.
+fn mode_of(path: &str) -> Option<u32> {
+    let m = std::fs::symlink_metadata(path).ok()?
+    if m.is_symlink() {
+        None
+    } else {
+        Some(m.mode() & 0o777)
+    }
+}
+
+fn capture_untracked(cwd: &str) -> Result<Vec<Untracked>, String> {
+    let mut out: Vec<Untracked> = Vec::new()
+    let mut budget = MAX_UNTRACKED_TOTAL_BYTES
+    for rel in untracked_paths(cwd)? {
+        let p = full(cwd, &rel)
+        let mut mode: Option<u32> = None
+        let content = match std::fs::symlink_metadata(p.as_str()) {
+            Ok(m) => {
+                if m.is_symlink() {
+                    out.push(Untracked { rel, text: None, mode: None })
+                    continue
+                }
+                mode = Some(m.mode() & 0o777)
+                let n = usize::saturating_from(m.len())
+                if n > MAX_UNTRACKED_BYTES || n > budget {
+                    None
+                } else {
+                    budget = budget.saturating_sub(n)
+                    match std::fs::read(p.as_str()) {
+                        Ok(b) => String::from_utf8(b).ok()
+                        Err(_) => None
+                    }
+                }
+            }
+            Err(_) => None
+        }
+        out.push(Untracked { rel, text: content, mode })
+    }
+    Ok(out)
+}
+
+/// (git mode at `rev`, path) of every tracked file that differs. No rename detection: a `git mv` is a
+/// deletion and a creation, and undo needs both.
+fn diff_names(cwd: &str, rev: &str) -> Result<Vec<(String, String)>, String> {
+    let o = git_private_index(
+        cwd,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--raw",
+            "--relative",
+            "-z",
+            rev,
+        ],
+    )?
+    if o.status != 0 {
+        return Ok(Vec::new())
+    }
+    // `:<old mode> <new mode> <old sha> <new sha> <status>`, then the path.
+    let parts = nul_split(&o.stdout)
+    let mut out: Vec<(String, String)> = Vec::new()
+    let mut i = 0
+    while i + 1 < parts.len() {
+        let mode = parts[i].trim_start_matches(':').split(' ').next().unwrap_or("").to_string()
+        out.push((mode, parts[i + 1].clone()))
+        i += 2
+    }
+    Ok(out)
+}
+
+/// Text of `rel` at `rev` as the working tree would hold it (`--filters`): "" when it did not exist
+/// there. The hardened git blanks repo-defined filter drivers.
+pub fn show_at(cwd: &str, rev: &str, rel: &str) -> Result<Option<String>, String> {
+    let spec = format("{rev}:./{rel}")
+    let o = git_hardened(cwd, &["cat-file", "--filters", spec.as_str()])?
+    if o.status != 0 {
+        return Ok(Some(String::new()))
+    }
+    Ok(Some(o.stdout))
+}
+
+/// Whether `rel` exists at `rev`.
+fn exists_at(cwd: &str, rev: &str, rel: &str) -> bool {
+    let spec = format("{rev}:./{rel}")
+    match git_hardened(cwd, &["cat-file", "-e", spec.as_str()]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+fn classify(before: &Option<String>, after: &Option<String>) -> ChangeKind {
+    match (before.as_deref(), after.as_deref()) {
+        (Some(""), _) => ChangeKind::Added
+        (_, Some("")) => ChangeKind::Deleted
+        (None, Some(_)) => ChangeKind::Added
+        (Some(_), None) => ChangeKind::Deleted
+        _ => ChangeKind::Modified
+    }
+}
+
+/// `git show` for each name, a few at a time.
+fn fetch_befores(cwd: &str, rev: &str, names: &[String]) -> Result<Vec<Option<String>>, String> {
+    let workers = names.len().min(UNDO_GIT_CONCURRENCY)
+    let mut slots: Vec<Option<Result<Option<String>, String>>> = Vec::new()
+    for _ in 0..names.len() {
+        slots.push(None)
+    }
+    if workers <= 1 {
+        for (i, n) in names.iter().enumerate() {
+            slots[i] = Some(show_at(cwd, rev, n))
+        }
+    } else {
+        std::thread::scope(
+            fn(s) {
+                let mut hs = Vec::new()
+                for w in 0..workers {
+                    hs.push(
+                        s.spawn(
+                            move fn() {
+                                let mut mine: Vec<(
+                                    usize,
+                                    Result<Option<String>, String>,
+                                )> = Vec::new()
+                                let mut i = w
+                                while i < names.len() {
+                                    mine.push((i, show_at(cwd, rev, &names[i])))
+                                    i += workers
+                                }
+                                mine
+                            },
+                        ),
+                    )
+                }
+                for h in hs {
+                    if let Ok(mine) = h.join() {
+                        for (i, r) in mine {
+                            slots[i] = Some(r)
+                        }
+                    }
+                }
+            },
+        )
+    }
+    let mut out: Vec<Option<String>> = Vec::new()
+    for s in slots {
+        match s {
+            Some(Ok(v)) => out.push(v)
+            Some(Err(e)) => return Err(e)
+            None => return Err("git show worker did not finish")
+        }
+    }
+    Ok(out)
+}
+
+fn components_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let x: Vec<&str> = a.split("/").filter(fn(c) { !c.is_empty() }).collect()
+    let y: Vec<&str> = b.split("/").filter(fn(c) { !c.is_empty() }).collect()
+    x.cmp(&y)
+}
+
+fn untracked_change(
+    u: &Untracked,
+    before: &Option<String>,
+    after: &Option<String>,
+    kind: ChangeKind,
+    mode: Option<u32>,
+) -> FileChange {
+    FileChange {
+        path: u.rel.clone(),
+        before: before.clone().unwrap_or_default(),
+        after: after.clone().unwrap_or_default(),
+        binary: before.is_none() || after.is_none(),
+        kind,
+        mode,
+    }
+}
+
+/// Every file whose text differs from `snap`, sorted by path (component-wise, like `PathBuf` ordering).
+pub fn changes_since(cwd: &str, snap: &TreeSnapshot) -> Result<Vec<FileChange>, String> {
+    let start = Instant::now()
+    let mut out: Vec<FileChange> = Vec::new()
+    let base = snap.base_rev()
+    let changed = diff_names(cwd, base)?
+    let names: Vec<String> = changed.iter().map(fn(c) { c.1.clone() }).collect()
+    over_budget(&start, "undo diff")?
+    let befores = fetch_befores(cwd, base, names.as_slice())?
+    over_budget(&start, "undo diff")?
+    for ((old_mode, rel), before) in changed.iter().zip(befores) {
+        // A link's or submodule's blob is not file text.
+        let before = if old_mode.starts_with("12") || old_mode.starts_with("16") {
+            None
+        } else {
+            before
+        }
+        let after = read_text(&full(cwd, rel))
+        if before == after && before.is_some() {
+            continue
+        }
+        let mut kind = classify(&before, &after)
+        // An empty file that existed at the base was modified, not created.
+        if kind == ChangeKind::Added && exists_at(cwd, base, rel) {
+            kind = ChangeKind::Modified
+        }
+        let binary = before.is_none() || after.is_none()
+        let mode = if kind == ChangeKind::Added {
+            mode_of(&full(cwd, rel))
+        } else if old_mode == "100755" {
+            Some(0o755)
+        } else {
+            None
+        }
+        out.push(
+            FileChange {
+                path: rel.clone(),
+                before: before.unwrap_or_default(),
+                after: after.unwrap_or_default(),
+                binary,
+                kind,
+                mode,
+            },
+        )
+    }
+    let now = capture_untracked(cwd)?
+    for u in &now {
+        match snap.untracked.iter().find(fn(e) { e.rel == u.rel }) {
+            Some(prev) => {
+                if prev.text != u.text {
+                    out.push(
+                        untracked_change(u, &prev.text, &u.text, ChangeKind::Modified, prev.mode),
+                    )
+                }
+            }
+            None => out.push(
+                untracked_change(u, &Some(String::new()), &u.text, ChangeKind::Added, u.mode),
+            )
+        }
+    }
+    for u in &snap.untracked {
+        if now.iter().any(fn(e) { e.rel == u.rel }) {
+            continue
+        }
+        out.push(untracked_change(u, &u.text, &Some(String::new()), ChangeKind::Deleted, u.mode))
+    }
+    out.sort_by(fn(a, b) { components_cmp(&a.path, &b.path) })
+    over_budget(&start, "undo diff")?
+    Ok(out)
+}

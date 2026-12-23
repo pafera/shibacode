@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.10)
+project(Demo VERSION 1.0)
+find_package(Boost REQUIRED)
+find_package(Threads)
+add_executable(demo src/main.cpp)

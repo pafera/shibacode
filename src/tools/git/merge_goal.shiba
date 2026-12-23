@@ -1,0 +1,605 @@
+//! The `merge_goal` tool: the supervision counterpart to `run_goal`.
+//!
+//! `run_goal` leaves finished work committed on a `goal-<slug>-<hex>` branch without touching the
+//! caller's tree; this tool previews, integrates, or reclaims it. Every mode but `diff` and `list`
+//! mutates the tree, so each one is refused for a branch that is not a goal branch, for another
+//! session's still-running goal, and (once past those) for a dirty tree — reported all at once,
+//! because rediscovering preconditions one retry at a time is what makes a model give up and reach
+//! for raw `git`.
+use std::collections::Map
+use std::time::Duration
+
+use pkg::base::paths::worktree_path_for
+use pkg::git::branch::changed_files
+use pkg::git::commit::commit_lock
+use pkg::git::hardened::{git_hardened, git_hardened_scrubbed, GitOutput}
+use pkg::git::hooks_note::repo_hooks_skipped_note
+use pkg::goal::merge::{branch_ref, cleanup_goal, head_branch, is_reclaimable, merge_into_head, merge_into_head_keeping_conflicts, preflight, MergeOutcome, MergeRefusal}
+use pkg::goal::registry::{is_live, snapshot, GoalDriver, LiveGoal}
+use pkg::goal::remote::gate::{merge_verdict, merge_verdict_in}
+use pkg::shell::api::GOAL_BRANCH_PREFIX
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// The modes that change the tree, and so prompt and are prefix-checked.
+const MUTATING: [&str; 4] = ["merge", "squash", "resolve", "cleanup"]
+
+fn result(text: String) -> ToolResult {
+    ToolResult {
+        text,
+        attachments: Vec::new(),
+        display: None,
+    }
+}
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+/// The `mode` argument: absent means `diff`, and the value is lowercased before it is validated
+/// The error text quotes the lowercased form, so callers must read it from here.
+fn mode_of(args: &Args) -> String {
+    match args.str("mode") {
+        Some(m) => m.to_lowercase()
+        None => "diff"
+    }
+}
+
+/// `git <args>` in `cwd`: hardened, no `--no-ext-diff` added here (each diff site passes it).
+fn git(cwd: &str, args: &[&str]) -> Result<GitOutput, ToolError> {
+    match git_hardened(cwd, args) {
+        Ok(o) => Ok(o)
+        Err(e) => fail(e)
+    }
+}
+
+/// The trimmed stdout of a successful read-only git call, or `None`.
+///
+/// This is the `approval` path, which runs before the turn's own environment is known to be clean,
+/// so it scrubs to the toolchain allow-list; `git_hardened_scrubbed` re-applies the git hardening
+/// env after the scrub.
+fn git_sync(cwd: &str, args: &[&str]) -> Option<String> {
+    match git_hardened_scrubbed(cwd, args) {
+        Ok(o) => {
+            if o.status == 0 {
+                Some(o.stdout.trim().to_string())
+            } else {
+                None
+            }
+        }
+        Err(_) => None
+    }
+}
+
+/// After a successful merge/squash, reclaim leftovers when safe. Never fails a merge.
+fn auto_cleanup_note(cwd: &str, branch: &str) -> String {
+    // A live goal cleans up after itself on Finish; defer if it is still running.
+    if is_live(branch) {
+        return "\ncleanup deferred to goal teardown"
+    }
+    // Never reclaim the branch off a detached HEAD. The mutating modes refuse one up
+    // front, but HEAD can move in between — and `branch -D` would then drop the last ref to work
+    // that lives only on the detached HEAD.
+    if head_branch(cwd).is_none() {
+        return "\ncleanup skipped: HEAD is detached; check out a branch, then run merge_goal mode \"cleanup\""
+    }
+    match is_reclaimable(cwd, branch) {
+        // Safe to reclaim (a merge, or a squash whose staged changes were committed).
+        Ok(true) => {
+            match cleanup_goal(cwd, branch, Some(cwd)) {
+                Ok(details) => format("\ncleaned up: {details}")
+                Err(reason) => format("\ncleanup skipped: {reason}")
+            }
+        }
+        // Not yet safe — normal right after a squash. Defer.
+        Ok(false) => String::new()
+        Err(e) => format("\ncleanup skipped: could not check merge state ({e})")
+    }
+}
+
+/// The merge runs through the hardened git calls, so the repo's own hooks are
+/// skipped — say so, or the caller believes a `pre-commit` gate ran. Empty when there is none.
+fn hooks_note(cwd: &str) -> String {
+    match repo_hooks_skipped_note(cwd) {
+        Some(note) => format("\n\n{note}")
+        None => String::new()
+    }
+}
+
+/// The schema bytes (`data/tools/merge_goal.json`).
+pub fn schema() -> &'static str {
+    SCHEMA
+}
+
+const SCHEMA: &str = include_str("../../../data/tools/merge_goal.json")
+
+/// This tool lands a goal branch's whole diff on the caller's current branch (or discards a
+/// worktree and branch). `diff`/`list` stay unprompted (read-only previews); every mutating mode
+/// prompts with a summary built from the same read-only plumbing `call` uses.
+pub fn approval(args: &Args, ctx: &ToolCtx) -> Result<
+    Option<pkg::tools::fs::guard::Approval>,
+    ToolError,
+> {
+    approval_at(args, ctx, None)
+}
+
+/// [`approval`] reading the remote-goal verdict from `marker_dir` instead of the real data dir.
+///
+/// The real `marker_dir()` returns `None` under a test harness with no isolated data dir,
+/// so a test that needs the verdict has to inject the directory through the `_in` form.
+pub fn approval_at(args: &Args, ctx: &ToolCtx, marker_dir: Option<&str>) -> Result<
+    Option<pkg::tools::fs::guard::Approval>,
+    ToolError,
+> {
+    let mode = mode_of(args)
+    if !MUTATING.contains(&mode.as_str()) {
+        return Ok(None)
+    }
+    let branch = match args.str("branch") {
+        Some(b) => b.to_string()
+        None => {
+            let Some(b) = &ctx.active_goal_branch else {
+                // No branch to summarize; `call` refuses this with a clearer message than
+                // `approval` could give, so let it through.
+                return Ok(None)
+            }
+            b.clone()
+        }
+    }
+    let cwd = ctx.cwd.as_str()
+    let target = git_sync(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(
+        fn() { "HEAD" },
+    )
+    let reason = if mode == "cleanup" {
+        format(
+            "merge_goal mode \"cleanup\" will remove the worktree and delete branch `{branch}` (only allowed once it is already integrated into `{target}`).",
+        )
+    } else {
+        let stat = match git_sync(
+            cwd,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--stat",
+                format("{target}...{}", branch_ref(&branch)).as_str(),
+            ],
+        ) {
+            Some(s) => {
+                if s.is_empty() {
+                    String::from("(no diffstat available yet)")
+                } else {
+                    s
+                }
+            }
+            None => "(no diffstat available yet)"
+        }
+        // A remote goal's local acceptance verdict.
+        let tip = git_sync(cwd, &["rev-parse", "--verify", "--quiet", branch_ref(&branch).as_str()])
+        let gate = match verdict_at(marker_dir, &branch, tip.as_deref()) {
+            Ok(Some(note)) => format("\n\n{note}")
+            Err(refusal) => format("\n\n{refusal}")
+            Ok(None) => String::new()
+        }
+        format(
+            "merge_goal mode \"{mode}\" will integrate `{branch}` into your current branch `{target}`:\n\n{stat}{gate}\n\nApprove to run this against your working branch.",
+        )
+    }
+    Ok(
+        Some(
+            pkg::tools::fs::guard::Approval {
+                reason,
+                // Per (target, source) pair: approving a merge of THIS goal branch does not also
+                // approve a later merge of a different one.
+                scope_key: Some(format("merge_goal:{target}:{branch}")),
+            },
+        ),
+    )
+}
+
+/// The remote-goal acceptance verdict for `branch`, from `marker_dir` when a caller injected one.
+fn verdict_at(marker_dir: Option<&str>, branch: &str, tip: Option<&str>) -> Result<
+    Option<String>,
+    String,
+> {
+    match marker_dir {
+        Some(d) => merge_verdict_in(d, branch, tip)
+        None => merge_verdict(branch, tip)
+    }
+}
+
+/// The goal branches `list` and the not-found text both enumerate.
+fn goal_branches(cwd: &str) -> Result<Vec<String>, ToolError> {
+    let list = git(cwd, &["branch", "--list", "goal-*", "goal/*", "--format=%(refname:short)"])?
+    let mut out: Vec<String> = Vec::new()
+    for l in list.stdout.lines() {
+        let t = l.trim()
+        if !t.is_empty() {
+            out.push(t.to_string())
+        }
+    }
+    Ok(out)
+}
+
+/// `mode "list"`: every goal branch with its worktree presence, merge state, LIVE marker and file
+/// overlap against the other listed branches.
+fn list_mode(cwd: &str) -> Result<ToolResult, ToolError> {
+    let branches = goal_branches(cwd)?
+    if branches.is_empty() {
+        return Ok(result("No goal branches found."))
+    }
+    let mut live: Map<String, LiveGoal> = Map::new()
+    for g in snapshot() {
+        live.insert(g.branch.clone(), g)
+    }
+    // File-overlap map: a read-only three-dot diff per branch, empty on any error so one odd branch
+    // cannot sink the whole listing.
+    let mut changed: Map<String, Vec<String>> = Map::new()
+    for b in branches.iter() {
+        let files = changed_files(cwd, "HEAD", &branch_ref(b)).unwrap_or_default()
+        changed.insert(b.clone(), files)
+    }
+    let mut lines: Vec<String> = vec!["Goal branches:"]
+    for b in branches.iter() {
+        let wt = worktree_path_for(cwd, b)
+        let worktree = if wt.exists() {
+            "present"
+        } else {
+            "absent"
+        }
+        let merged = git(cwd, &["merge-base", "--is-ancestor", branch_ref(b).as_str(), "HEAD"])?
+        let merged = if merged.status == 0 {
+            "yes"
+        } else {
+            "no"
+        }
+        let mut line = format("{b} — worktree: {worktree} — merged: {merged}")
+        if let Some(g) = live.get(b) {
+            let driver = g.driver.as_str()
+            let stage = g.stage.label()
+            line.push_str(&format(" — LIVE ({stage} via {driver})"))
+        }
+        let my_files: &Vec<String> = match changed.get(b) {
+            Some(f) => f
+            None => continue
+        }
+        if !my_files.is_empty() {
+            let mut overlaps: Vec<String> = Vec::new()
+            for other in branches.iter() {
+                if other == b {
+                    continue
+                }
+                let their: &Vec<String> = match changed.get(other) {
+                    Some(f) => f
+                    None => continue
+                }
+                if let Some(shared) = my_files.iter().find(fn(f) { their.contains(f) }) {
+                    overlaps.push(format("{other} ({shared})"))
+                }
+            }
+            if !overlaps.is_empty() {
+                line.push_str(&format(" — overlaps: {}", overlaps.join(", ")))
+            }
+        }
+        lines.push(line)
+    }
+    Ok(result(lines.join("\n")))
+}
+
+/// The plural suffix for a precondition count.
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// The `merge_goal` handler.
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    call_at(args, ctx, None)
+}
+
+/// [`call`] with the remote-goal verdict read from `marker_dir` (`approval_at`'s seam).
+pub fn call_at(args: &Args, ctx: &ToolCtx, marker_dir: Option<&str>) -> Result<
+    ToolResult,
+    ToolError,
+> {
+    let cwd = ctx.cwd.as_str()
+    let mode = mode_of(args)
+    if !["diff", "merge", "squash", "resolve", "list", "cleanup"].contains(&mode.as_str()) {
+        return fail(
+            format(
+                "merge_goal: unknown mode `{mode}`; expected one of \"diff\", \"merge\", \"squash\", \"resolve\", \"list\", \"cleanup\"",
+            ),
+        )
+    }
+    // Verify git repo.
+    let toplevel = git(cwd, &["rev-parse", "--show-toplevel"])?
+    if toplevel.status != 0 {
+        return fail(format("merge_goal requires a git repository; {cwd} is not one"))
+    }
+    // `list` needs no branch: enumerate every goal branch with its state.
+    if mode == "list" {
+        return list_mode(cwd)
+    }
+    // Every remaining mode operates on a specific branch. When the caller omits it, fall back to
+    // this session's own active goal branch: inside a goal run that is the only branch a bare
+    // `merge_goal` can sensibly mean, and the guards below still apply to the defaulted value.
+    let branch = match args.str("branch") {
+        Some(b) => b.to_string()
+        None => {
+            let Some(b) = &ctx.active_goal_branch else {
+                return fail(
+                    format(
+                        "merge_goal: mode \"{mode}\" requires a `branch` argument (this session has no active goal branch to default to; call mode \"list\" to see the candidates)",
+                    ),
+                )
+            }
+            b.clone()
+        }
+    }
+    // The mutating modes must refuse a branch that is not a goal branch. `approval`
+    // asks the human to confirm THIS branch; it does not limit which branches can be named at all,
+    // and the bash-level guard only catches a raw `git merge` typed directly.
+    if MUTATING.contains(&mode.as_str()) && !branch.starts_with(GOAL_BRANCH_PREFIX) {
+        return fail(
+            format(
+                "merge_goal: mode \"{mode}\" refuses branch `{branch}` — it does not start with `{GOAL_BRANCH_PREFIX}`, so it is not a goal branch. merge_goal only integrates branches produced by run_goal; merge an arbitrary branch with plain git yourself if that is really what you mean to do.",
+            ),
+        )
+    }
+    // Never merge/squash/clean a branch whose goal is still running in ANOTHER session: its worktree
+    // may be mid-edit and its commits are still moving. This session's own active goal is exempt —
+    // the goal loop's commit phase legitimately merges its own branch back.
+    let own_live_goal = match &ctx.active_goal_branch {
+        Some(b) => b.as_str() == branch.as_str()
+        None => false
+    }
+    if mode != "diff" && !own_live_goal && is_live(&branch) {
+        return fail(
+            format(
+                "merge_goal: branch `{branch}` belongs to a goal another session is still running; let it finish or cancel it first before mode \"{mode}\". Merging or cleaning a live goal's branch mid-run can lose or corrupt its work. (Your own session's active goal branch would be exempt.)",
+            ),
+        )
+    }
+    // Verify the branch exists.
+    let verify = git(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", format("{}^{{commit}}", branch_ref(&branch)).as_str()],
+    )?
+    if verify.status != 0 {
+        let available = goal_branches(cwd)?.join("\n").trim().to_string()
+        let available = if available.is_empty() {
+            String::from("(no goal branches found)")
+        } else {
+            available
+        }
+        return fail(
+            format("merge_goal: branch `{branch}` not found. Available goal branches:\n{available}"),
+        )
+    }
+    // A merge, squash or cleanup onto a detached HEAD lands the work on no branch, and
+    // the auto-cleanup that follows then deletes the goal branch — leaving its commits reachable
+    // only from the detached HEAD's reflog. `preflight` cannot see this: it checks the tree, not
+    // where HEAD points. `list` is read-only and stays allowed.
+    if MUTATING.contains(&mode.as_str()) && head_branch(cwd).is_none() {
+        return fail(
+            format(
+                "merge_goal: {cwd} is on a detached HEAD, so mode \"{mode}\" on `{branch}` would land the work on no branch and the cleanup that follows would delete the only ref to it. Check out a branch first (`git switch -`), then re-run.",
+            ),
+        )
+    }
+    // Refuse a remote goal whose local acceptance gate failed on this exact tip (a
+    // later commit re-opens it).
+    if mode == "merge" || mode == "squash" || mode == "resolve" {
+        let tip = git_sync(cwd, &["rev-parse", "--verify", "--quiet", branch_ref(&branch).as_str()])
+        if let Err(refusal) = verdict_at(marker_dir, &branch, tip.as_deref()) {
+            return fail(format("merge_goal: {refusal}"))
+        }
+    }
+    // `cleanup` reclaims a goal's worktree and branch once it is integrated.
+    if mode == "cleanup" {
+        // SAFETY: never discard unintegrated work. Proceed only if the branch is an ancestor of HEAD,
+        // or its content already equals HEAD's tree (the state a committed squash leaves).
+        match is_reclaimable(cwd, &branch) {
+            Ok(true) => {}
+            Ok(false) => {
+                return fail(
+                    format(
+                        "merge_goal: branch `{branch}` has commits not merged into HEAD and content that differs from HEAD's tree; integrate it first (mode \"merge\", or mode \"squash\" followed by committing the staged changes — cleanup then succeeds because the trees match), or delete it manually with `git branch -D` if you mean to discard it.",
+                    ),
+                )
+            }
+            Err(e) => return fail(format("merge_goal: {e}"))
+        }
+        return match cleanup_goal(cwd, &branch, Some(cwd)) {
+            Ok(details) => Ok(result(format("Cleaned up goal `{branch}`: {details}.")))
+            Err(reason) => fail(format("merge_goal: {reason}"))
+        }
+    }
+    // Mutating modes require a clean working tree: it guarantees that on a conflict the tree can be
+    // restored *exactly* (HEAD is the pre-merge state), and it refuses to merge on top of unrelated
+    // in-progress edits. `merge` re-runs these inside `merge_into_head`; doing them here too is what
+    // lets the refusal name the mode the model actually asked for.
+    if mode != "diff" {
+        let blockers = preflight(cwd, &branch)
+        if !blockers.is_empty() {
+            let n = blockers.len()
+            return fail(
+                format(
+                    "merge_goal: mode \"{mode}\" on `{branch}` is blocked by {n} precondition{}:\n  - {}\n\nResolve ALL of the above (they are reported together so you don't rediscover them one retry at a time), then re-run merge_goal mode \"{mode}\".",
+                    plural(n),
+                    blockers.join("\n  - "),
+                ),
+            )
+        }
+    }
+    if mode == "diff" {
+        let base = git(cwd, &["merge-base", "HEAD", branch_ref(&branch).as_str()])?
+        let diff_out = if base.status == 0 {
+            let base_sha = base.stdout.trim().to_string()
+            git(
+                cwd,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--stat",
+                    format("{base_sha}...{}", branch_ref(&branch)).as_str(),
+                ],
+            )?
+        } else {
+            git(
+                cwd,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--stat",
+                    format("HEAD..{}", branch_ref(&branch)).as_str(),
+                ],
+            )?
+        }
+        let stat = diff_out.stdout.trim().to_string()
+        let stat = if stat.is_empty() {
+            String::from("no differences")
+        } else {
+            stat
+        }
+        return Ok(result(format("Diff between HEAD and `{branch}`:\n{stat}")))
+    }
+    if mode == "merge" {
+        // The merge itself is `goal::merge::merge_into_head`, shared with the goal loop's own
+        // auto-merge. It takes and releases the commit lock internally, so the cleanup sweep below
+        // (which takes the worktree lock) runs with disjoint lock scopes.
+        return match merge_into_head(cwd, &branch) {
+            Ok(report) => {
+                let note = auto_cleanup_note(cwd, &branch)
+                let hooks = hooks_note(cwd)
+                Ok(
+                    result(
+                        format(
+                            "Merged `{branch}` into the current branch.\n{}{note}{hooks}",
+                            report.stat,
+                        ),
+                    ),
+                )
+            }
+            // Naming the remedy is the point. The old text reported the conflicting files and
+            // stopped; the bash gate then refused the only escape the model could think of, and two
+            // sessions resolved the standoff by destroying one side's copy of the file. Order
+            // matters: the union rule fixes the class permanently, "resolve" is the general fallback.
+            Err(MergeRefusal::Conflict { files, stderr }) => {
+                fail(
+                    format(
+                        "merge_goal: merging `{branch}` conflicted; aborted, working tree is clean. Conflicting files:\n{files}\n\nTwo ways forward, in order:\n- If every file above is an append-only log (BUGS.md, DECISIONS.md, FINISHED.md, DESIGN.md), add `<file> merge=union` to `.gitattributes`, commit that, and re-run mode \"merge\". Git then keeps both sides' entries and the conflict cannot recur.\n- Otherwise call merge_goal mode \"resolve\": same merge, but the conflict is left in your working tree so you can edit the markers, `git add` the files and `git commit`.\nDo NOT overwrite one side's file with the other's to force a clean merge — that silently discards everything that side added.\n\ngit stderr: {stderr}",
+                    ),
+                )
+            }
+            // `preflight` already ran above and passed, so a Blocked here means the tree changed
+            // underneath us between the two calls.
+            Err(MergeRefusal::Blocked(blockers)) => {
+                fail(
+                    format(
+                        "merge_goal: merging `{branch}` was blocked:\n  - {}",
+                        blockers.join("\n  - "),
+                    ),
+                )
+            }
+            Err(MergeRefusal::Git(e)) => fail(format("merge_goal: merging `{branch}` failed: {e}"))
+        }
+    }
+    if mode == "resolve" {
+        // The same merge as "merge", minus the abort: a conflict is left in the working tree with
+        // markers, which is the general remedy "merge"'s refusal names.
+        return match merge_into_head_keeping_conflicts(cwd, &branch) {
+            Ok(MergeOutcome::Clean(report)) => {
+                let note = auto_cleanup_note(cwd, &branch)
+                let hooks = hooks_note(cwd)
+                Ok(
+                    result(
+                        format(
+                            "Merged `{branch}` into the current branch — no conflicts, nothing to resolve.\n{}{note}{hooks}",
+                            report.stat,
+                        ),
+                    ),
+                )
+            }
+            Ok(MergeOutcome::Conflicted { files }) => {
+                Ok(
+                    result(
+                        format(
+                            "Merge of `{branch}` is IN PROGRESS with conflicts, left in your working tree on purpose.\nConflicted files:\n{files}\n\nFinish it:\n1. Edit each file above and remove the `<<<<<<<` / `=======` / `>>>>>>>` markers, keeping what BOTH sides intended. For an append-only log that means keeping every entry from both sides — dropping one side's is data loss, not a resolution.\n2. `git add` each resolved file, then `git commit --no-edit`.\n3. Call merge_goal mode \"cleanup\" to reclaim the worktree and branch.\nTo back out instead, run `git merge --abort`: the tree returns to exactly what it was.",
+                        ),
+                    ),
+                )
+            }
+            Err(MergeRefusal::Blocked(blockers)) => {
+                fail(
+                    format(
+                        "merge_goal: mode \"resolve\" on `{branch}` was blocked:\n  - {}",
+                        blockers.join("\n  - "),
+                    ),
+                )
+            }
+            // Unreachable: `merge_into_head_keeping_conflicts` reports conflicts as Ok(Conflicted).
+            Err(MergeRefusal::Conflict { files, stderr }) => {
+                fail(
+                    format(
+                        "merge_goal: mode \"resolve\" on `{branch}` conflicted unexpectedly; working tree left as it was. Conflicting files:\n{files}\n\ngit stderr: {stderr}",
+                    ),
+                )
+            }
+            Err(MergeRefusal::Git(e)) => {
+                fail(format("merge_goal: mode \"resolve\" on `{branch}` failed: {e}"))
+            }
+        }
+    }
+    // "squash": hold the commit lock across preflight + merge, and release it BEFORE the cleanup
+    // sweep — cleanup takes the worktree lock, and the locks are not reentrant.
+    let guard = commit_lock()
+    // Re-checked under the lock: the preflight above ran before it, and a concurrent commit (another
+    // goal, an auto-commit) could have dirtied a tracked path in the window.
+    let blockers = preflight(cwd, &branch)
+    if !blockers.is_empty() {
+        let n = blockers.len()
+        drop(guard)
+        return fail(
+            format(
+                "merge_goal: mode \"squash\" on `{branch}` is blocked by {n} precondition{}:\n  - {}",
+                plural(n),
+                blockers.join("\n  - "),
+            ),
+        )
+    }
+    let merge_out = git(cwd, &["merge", "--squash", branch_ref(&branch).as_str()])?
+    if merge_out.status == 0 {
+        // Same lock discipline as "merge": release before cleanup. A fresh squash leaves the changes
+        // staged and uncommitted, so HEAD still differs from the branch and auto-cleanup stays quiet.
+        // A squash commit's only parent is the previous HEAD, so the branch NEVER becomes an
+        // ancestor; what makes a later explicit cleanup succeed is that committing the squash makes
+        // HEAD's tree equal the branch's, not ancestry.
+        drop(guard)
+        let note = auto_cleanup_note(cwd, &branch)
+        let hooks = hooks_note(cwd)
+        return Ok(
+            result(
+                format(
+                    "Squash-merged `{branch}`. Changes are staged but NOT committed — review and commit them yourself.{note}{hooks}",
+                ),
+            ),
+        )
+    }
+    let conflicts = git(cwd, &["diff", "--no-ext-diff", "--name-only", "--diff-filter=U"])?
+    let files = conflicts.stdout.trim().to_string()
+    // `--squash` sets no MERGE_HEAD, so `git merge --abort` does not apply; a reset to HEAD is the
+    // correct recovery and is exact because every TRACKED path was verified clean beforehand.
+    // Untracked files are untouched by `reset --merge`, so the tree is restored exactly.
+    let _ = git(cwd, &["reset", "--merge", "HEAD"])?
+    drop(guard)
+    let stderr = merge_out.stderr.trim().to_string()
+    fail(
+        format(
+            "merge_goal: squash-merging `{branch}` conflicted; reset, working tree restored to HEAD. Conflicting files:\n{files}\n\ngit stderr: {stderr}",
+        ),
+    )
+}

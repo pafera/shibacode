@@ -1,0 +1,342 @@
+//! Index store: per-project SQLite/FTS5 database.
+use std::collections::Map
+use std::path::PathBuf
+use std::time::Duration
+
+use sqlite::{Connection, Flags, Value}
+
+use pkg::base::index_paths::db_path
+pub use pkg::base::index_paths::project_root_of
+use pkg::base::limits::{INDEX_SCHEMA_VERSION, INDEX_SNIPPET_CHARS}
+use pkg::index::tokenize::expand_text
+use pkg::index::{Chunk, WalkedFile}
+
+/// The `meta` row naming the project an index was built for.
+const META_PROJECT_ROOT: &str = "project_root"
+
+const DROP_SQL: &str = "DROP TABLE IF EXISTS chunk_vectors;
+                 DROP TABLE IF EXISTS embeddings;
+                 DROP TABLE IF EXISTS chunks_fts;
+                 DROP TABLE IF EXISTS chunks;
+                 DROP TABLE IF EXISTS files;
+                 DROP TABLE IF EXISTS file_mtimes;
+                 DROP TABLE IF EXISTS meta;"
+
+const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS files (
+                id         INTEGER PRIMARY KEY,
+                path       TEXT NOT NULL UNIQUE,
+                mtime      INTEGER NOT NULL,
+                size       INTEGER NOT NULL,
+                lang       TEXT NOT NULL,
+                indexed_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chunks (
+                id          INTEGER PRIMARY KEY,
+                file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                symbol_name TEXT,
+                kind        TEXT NOT NULL,
+                start_line  INTEGER NOT NULL,
+                end_line    INTEGER NOT NULL,
+                sel_line    INTEGER NOT NULL DEFAULT 0,
+                sel_char    INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
+             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
+                USING fts5(symbol_name, snippet UNINDEXED, ident, path);
+             CREATE TABLE IF NOT EXISTS file_mtimes (
+                path TEXT PRIMARY KEY,
+                mtime_nanos INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS embeddings (
+                hash  TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dims  INTEGER NOT NULL,
+                vec   BLOB NOT NULL,
+                PRIMARY KEY (hash, model)
+             );
+             CREATE TABLE IF NOT EXISTS chunk_vectors (
+                chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+                model    TEXT NOT NULL,
+                hash     TEXT NOT NULL
+             );"
+
+/// One chunk-level search hit (pre-aggregation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkHit {
+    /// `chunks.id`: the fusion key for hybrid ranking.
+    pub chunk_id: i64
+    pub rel_path: String
+    pub symbol_name: Option<String>
+    pub kind: String
+    pub start_line: u32
+    pub end_line: u32
+    pub sel_line: u32
+    pub sel_char: u32
+    /// Display-only preview, truncated at index time.
+    pub snippet: String
+    /// SQLite bm25 (more negative is better).
+    pub bm25: f64
+}
+
+pub struct Store { pub(package) conn: Connection }
+
+fn err(e: sqlite::Error, what: &str) -> String {
+    format("{what}: {}", e.message)
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(String::from(s))
+}
+
+/// First `INDEX_SNIPPET_CHARS` of the trimmed body plus `…` when cut (idempotent).
+pub fn snippet_of(content: &str) -> String {
+    let trimmed = content.trim()
+    if trimmed.chars().count() <= INDEX_SNIPPET_CHARS {
+        String::from(trimmed)
+    } else {
+        let cut: String = trimmed.chars().take(INDEX_SNIPPET_CHARS).collect()
+        format("{cut}…")
+    }
+}
+
+impl Store {
+    /// Open (or create) the per-project index DB under the data dir and record its project root.
+    pub fn open(cwd: &str) -> Result<Store, String> {
+        let path = db_path(cwd).ok_or(String::from("could not resolve project data directory"))?
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let _dir = pkg::base::paths::prepared_dir(&PathBuf::from(&parent.to_string_lossy()))?
+        }
+        let store = Store::open_at(&path)?
+        // Best effort: a failure costs discoverability, never indexing.
+        let _ = store.set_project_root(cwd)
+        Ok(store)
+    }
+    /// Open a store at an explicit path.
+    pub fn open_at(path: &str) -> Result<Store, String> {
+        let conn = Connection::open(path, Flags::create()).map_err(
+            fn(e) { err(e, &format("opening index db at {path}")) },
+        )?
+        conn.busy_timeout(Duration::from_millis(5000)).map_err(fn(e) { err(e, "busy_timeout") })?
+        conn.exec("PRAGMA foreign_keys = ON").map_err(fn(e) { err(e, "foreign_keys") })?
+        // A WAL-mode connection leaves -wal/-shm beside the db after the call.
+        conn.set_journal_mode("WAL").map_err(fn(e) { err(e, "journal_mode") })?
+        conn.exec("PRAGMA synchronous = NORMAL").map_err(fn(e) { err(e, "synchronous") })?
+        // Disposable cache: a version mismatch drops everything instead of migrating.
+        let on_disk = conn.user_version().map_err(fn(e) { err(e, "user_version") })?
+        if on_disk != INDEX_SCHEMA_VERSION {
+            conn.exec(DROP_SQL).map_err(fn(e) { err(e, "dropping stale index schema") })?
+            // Return the freed pages to the filesystem.
+            conn.exec("VACUUM").map_err(fn(e) { err(e, "vacuuming index db") })?
+        }
+        conn.exec(SCHEMA_SQL).map_err(fn(e) { err(e, "creating index schema") })?
+        conn.set_user_version(INDEX_SCHEMA_VERSION).map_err(fn(e) { err(e, "set user_version") })?
+        Ok(Store { conn })
+    }
+    /// Record the project root this index was built for.
+    pub fn set_project_root(&self, cwd: &str) -> Result<(), String> {
+        let params = vec![text(META_PROJECT_ROOT), text(cwd)]
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params.as_slice(),
+        ).map_err(fn(e) { err(e, "recording project root") })?
+        Ok(())
+    }
+    /// Known `rel_path` to stored mtime, for the freshness diff.
+    pub fn known_files(&self) -> Result<Map<String, i64>, String> {
+        let rows = pkg::base::sqlite_rows::or_err(
+            self.conn.query_map_rows(
+                "SELECT path, mtime FROM files",
+                &[],
+                fn(r) -> sqlite::Result<(String, i64)> { Ok((r.text(0)?, r.i64(1))) },
+            ),
+            "reading known files",
+        )?
+        let mut map: Map<String, i64> = Map::new()
+        for (p, m) in rows {
+            let _ = map.insert(p, m)
+        }
+        Ok(map)
+    }
+    /// Replace a file's row and all its chunks (insert if new).
+    pub fn upsert_file(&mut self, wf: &WalkedFile, chunks: &[Chunk]) -> Result<(), String> {
+        self.conn.transaction(fn(c) { upsert_file_in_tx(c, wf, chunks) }).map_err(
+            fn(e) { err(e, "upserting file") },
+        )
+    }
+    /// Batch form of `upsert_file` under one transaction (one fsync per batch).
+    pub fn upsert_files(&mut self, batch: &[(WalkedFile, Vec<Chunk>)]) -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(())
+        }
+        self.conn.transaction(
+            fn(c) {
+                for (wf, chunks) in batch {
+                    upsert_file_in_tx(c, wf, chunks.as_slice())?
+                }
+                Ok(())
+            },
+        ).map_err(fn(e) { err(e, "upserting files") })
+    }
+    /// Drop a file and its chunks (file vanished from disk).
+    pub fn delete_file(&mut self, rel_path: &str) -> Result<(), String> {
+        self.delete_files(&[rel_path])
+    }
+    /// Batch form of `delete_file` under one transaction.
+    pub fn delete_files(&mut self, rel_paths: &[&str]) -> Result<(), String> {
+        if rel_paths.is_empty() {
+            return Ok(())
+        }
+        self.conn.transaction(
+            fn(c) {
+                for rel in rel_paths {
+                    if let Some(id) = file_id_for(c, rel)? {
+                        delete_chunks_of(c, id)?
+                        c.execute("DELETE FROM files WHERE id = ?1", &[Value::Integer(id)])?
+                    }
+                }
+                Ok(())
+            },
+        ).map_err(fn(e) { err(e, "deleting files") })
+    }
+    /// Update or insert the mtime (unix nanos) for a relative path.
+    pub fn set_mtime(&self, path: &str, nanos: i64) -> Result<(), String> {
+        let params = vec![text(&path.replace('\\', "/")), Value::Integer(nanos)]
+        self.conn.execute(
+            "INSERT INTO file_mtimes (path, mtime_nanos) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET mtime_nanos = excluded.mtime_nanos",
+            params.as_slice(),
+        ).map_err(fn(e) { err(e, "set_mtime") })?
+        Ok(())
+    }
+    /// Clear all mtime entries (full rebuild).
+    pub fn clear_mtimes(&self) -> Result<(), String> {
+        self.conn.execute("DELETE FROM file_mtimes", &[]).map_err(fn(e) { err(e, "clear_mtimes") })?
+        Ok(())
+    }
+    /// Field-weighted BM25 search over a valid FTS5 MATCH expression, best first. The weights are
+    /// positional over all columns incl. the UNINDEXED `snippet` (inert 0.0): symbol_name 10, ident 1, path 3.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<ChunkHit>, String> {
+        let params = vec![text(query), Value::Integer(i64::saturating_from(limit))]
+        pkg::base::sqlite_rows::or_err(
+            self.conn.query_map_rows(
+                "SELECT f.path, c.symbol_name, c.kind, c.start_line, c.end_line,
+                    c.sel_line, c.sel_char,
+                    fts.snippet, bm25(chunks_fts, 10.0, 0.0, 1.0, 3.0) AS score, c.id
+             FROM chunks_fts fts
+             JOIN chunks c ON c.id = fts.rowid
+             JOIN files  f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1
+             ORDER BY score
+             LIMIT ?2",
+                params.as_slice(),
+                fn(r) -> sqlite::Result<ChunkHit> {
+                    Ok(
+                        ChunkHit {
+                            rel_path: r.text(0)?,
+                            symbol_name: if r.is_null(1) {
+                                None
+                            } else {
+                                Some(r.text(1)?)
+                            },
+                            kind: r.text(2)?,
+                            start_line: u32::saturating_from(r.i64(3)),
+                            end_line: u32::saturating_from(r.i64(4)),
+                            sel_line: u32::saturating_from(r.i64(5)),
+                            sel_char: u32::saturating_from(r.i64(6)),
+                            snippet: r.text(7)?,
+                            bm25: r.f64(8),
+                            chunk_id: r.i64(9),
+                        },
+                    )
+                },
+            ),
+            "searching index",
+        )
+    }
+}
+
+/// Replace one file's row and chunks inside an open transaction.
+fn upsert_file_in_tx(c: &Connection, wf: &WalkedFile, chunks: &[Chunk]) -> sqlite::Result<()> {
+    if let Some(id) = file_id_for(c, &wf.rel_path)? {
+        delete_chunks_of(c, id)?
+        c.execute("DELETE FROM files WHERE id = ?1", &[Value::Integer(id)])?
+    }
+    let file_params = vec![
+        text(&wf.rel_path),
+        Value::Integer(wf.mtime),
+        Value::Integer(i64::saturating_from(wf.size)),
+        text(&wf.lang),
+    ]
+    c.execute(
+        "INSERT INTO files (path, mtime, size, lang, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+        file_params.as_slice(),
+    )?
+    let file_id = c.last_insert_rowid()
+    for ch in chunks {
+        let sym = match &ch.symbol_name {
+            Some(s) => text(s)
+            None => Value::Null
+        }
+        let chunk_params = vec![
+            Value::Integer(file_id),
+            sym,
+            text(&ch.kind),
+            Value::Integer(i64::from(ch.start_line)),
+            Value::Integer(i64::from(ch.end_line)),
+            Value::Integer(i64::from(ch.sel_line)),
+            Value::Integer(i64::from(ch.sel_char)),
+        ]
+        c.execute(
+            "INSERT INTO chunks (file_id, symbol_name, kind, start_line, end_line, sel_line, sel_char)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            chunk_params.as_slice(),
+        )?
+        let chunk_id = c.last_insert_rowid()
+        let sym_text = match &ch.symbol_name {
+            Some(s) => s.as_str()
+            None => ""
+        }
+        // `ident` is the chunk's de-duplicated identifier vocabulary (casing styles interconvert);
+        // `snippet` is a raw preview that is never searched.
+        let fts_params = vec![
+            Value::Integer(chunk_id),
+            text(&expand_text(sym_text).join(" ")),
+            text(&snippet_of(&ch.content)),
+            text(&expand_text(&ch.content).join(" ")),
+            text(&wf.rel_path),
+        ]
+        c.execute(
+            "INSERT INTO chunks_fts (rowid, symbol_name, snippet, ident, path)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            fts_params.as_slice(),
+        )?
+    }
+    Ok(())
+}
+
+fn file_id_for(c: &Connection, rel_path: &str) -> sqlite::Result<Option<i64>> {
+    let params = vec![text(rel_path)]
+    let ids = pkg::base::sqlite_rows::collected(
+        c.query_map_rows(
+            "SELECT id FROM files WHERE path = ?1",
+            params.as_slice(),
+            fn(r) -> sqlite::Result<i64> { Ok(r.i64(0)) },
+        ),
+    )?
+    Ok(ids.first().copied())
+}
+
+/// FTS5 is not covered by the FK cascade; delete its rows by rowid. `chunks` go with the file row.
+fn delete_chunks_of(c: &Connection, file_id: i64) -> sqlite::Result<()> {
+    c.execute(
+        "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?1)",
+        &[Value::Integer(file_id)],
+    )?
+    Ok(())
+}

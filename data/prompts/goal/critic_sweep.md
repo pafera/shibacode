@@ -1,0 +1,4 @@
+- GATES AND LINTS: run the project's own gate — `check`, `test`, and any lint the repo treats as blocking (a repo that denies warnings means every warning is a failure). Do not assume a green `check` means a green gate; run the gate the project actually defines. Every failure is a finding.
+- CORRECTNESS AND INTEGRATION: interfaces broken between tasks, logic duplicated or made inconsistent across tasks, and whether the diff actually accomplishes the stated goal.
+- TEST INTEGRITY: do the changed and added tests still exercise what their names claim? A test that now passes for a reason unrelated to its assertion is a finding even though the suite is green.
+- Any other {DIMENSIONS} issue visible only in the combined diff.

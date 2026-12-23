@@ -1,0 +1,259 @@
+//! Session: the Session value owned by the actor thread (never behind a Mutex).
+//! Saves are `Plan`s handed to a per-session saver thread (`saver`), which owns the disk.
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{SESSION_PERSIST_WAIT_MS, SESSION_SAVE_DEBOUNCE_MS}
+use pkg::config::settings::Settings
+use pkg::model::message::{FinishReason, Message}
+use pkg::model::tree::{MessageTree, Node}
+use pkg::model::turn::TurnRecord
+use pkg::session::cache::CacheSnapshot
+use pkg::session::lock::SessionLock
+use pkg::session::persist::{Plan, Written}
+use pkg::session::saver::{SessionSaver, Status}
+use pkg::session::undo::{UndoRecord}
+
+pub struct Session {
+    pub id: String
+    /// Snapshot file; None for `--no-session`.
+    pub path: Option<String>
+    pub cwd: String
+    pub model: String
+    pub tree: MessageTree
+    /// Records shared with pending save plans: a push copies pointers, never records.
+    pub turns: Arc<Vec<Arc<TurnRecord>>>
+    pub settings: Arc<Settings>
+    pub created_unix: u64
+    pub updated_unix: u64
+    /// Cross-turn cache snapshot; replaced, never mutated in place.
+    pub cross_turn_cache: Option<Arc<CacheSnapshot>>
+    /// Undo/redo records; persisted bounded (`undo::bounded_for_persist`).
+    pub undo_stack: Vec<Arc<UndoRecord>>
+    pub redo_stack: Vec<Arc<UndoRecord>>
+    /// Credential-path test (set by the agent).
+    /// Debounce of `request_save`.
+    pub save_debounce: Duration
+    /// Longest wait at drop for the saver's last write (the lock outlives it either way).
+    pub close_wait: Duration
+    /// On-disk baseline from `load`, until the saver thread takes it.
+    pub baseline: Option<Written>
+    pub saver: Option<SessionSaver>
+    /// Held while the session is open; released on drop (after the saver's last write).
+    pub lock: Option<SessionLock>
+}
+
+impl Session {
+    /// Fresh in-memory session; `path` set by `store::new_path_in` unless `--no-session`.
+    pub fn new(settings: Arc<Settings>, path: Option<String>) -> Session {
+        let now = Clock::real().now_unix()
+        Session {
+            id: pkg::session::store::new_id(),
+            path,
+            cwd: settings.cwd.clone(),
+            model: settings.model.clone(),
+            tree: MessageTree::new(),
+            turns: Arc::new(Vec::new()),
+            settings,
+            created_unix: now,
+            updated_unix: now,
+            cross_turn_cache: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            save_debounce: Duration::from_millis(SESSION_SAVE_DEBOUNCE_MS),
+            close_wait: Duration::from_millis(pkg::base::limits::SESSION_DROP_FLUSH_MS),
+            baseline: None,
+            saver: None,
+            lock: None,
+        }
+    }
+    /// Record a finished turn (no record is copied, also while a save plan holds the list).
+    pub fn push_turn(&mut self, rec: TurnRecord) -> Arc<TurnRecord> {
+        let r = Arc::new(rec)
+        Arc::make_mut(&mut self.turns).push(r.clone())
+        r
+    }
+    /// Append a message under the active leaf; returns the node id.
+    pub fn append(&mut self, m: Message, finish: Option<FinishReason>) -> String {
+        self.tree.append(m, finish, Clock::real().now_unix())
+    }
+    /// Linear history (root -> active leaf) as a shared view.
+    pub fn history(&self) -> pkg::model::history::History {
+        pkg::model::history::History::from_tree(&self.tree)
+    }
+    /// The save of the current state; None when nothing is to be written.
+    fn plan(&mut self) -> Option<Plan> {
+        if self.plan_is_noop() {
+            return None
+        }
+        self.updated_unix = Clock::real().now_unix()
+        self.current_plan()
+    }
+    /// The save of the current state as is (no `updated_unix` bump).
+    pub fn current_plan(&self) -> Option<Plan> {
+        let path = self.path.clone()?
+        if self.tree.nodes.is_empty() {
+            return None
+        }
+        Some(
+            Plan {
+                path,
+                id: self.id.clone(),
+                model: self.model.clone(),
+                cwd: self.cwd.clone(),
+                created_unix: self.created_unix,
+                updated_unix: self.updated_unix,
+                nodes: self.tree.nodes.clone(),
+                root_id: self.tree.root_id.clone().unwrap_or_default(),
+                active_leaf: self.tree.active_leaf.clone().unwrap_or_default(),
+                leaves: self.tree.leaves(),
+                turns: self.turns.clone(),
+                cache: self.cross_turn_cache.clone(),
+                undo: self.undo_stack.clone(),
+                redo: self.redo_stack.clone(),
+            },
+        )
+    }
+    fn saver(&mut self) -> &SessionSaver {
+        if self.saver.is_none() {
+            let w = self.baseline.take().unwrap_or_else(Written::none)
+            let path = self.path.clone().unwrap_or_default()
+            self.saver = Some(SessionSaver::start(w, self.save_debounce, &path))
+        }
+        self.saver.as_ref().unwrap()
+    }
+    /// Debounced save: after each assistant round and tool result.
+    pub fn request_save(&mut self) {
+        if let Some(p) = self.plan() {
+            self.saver().request(p)
+        }
+    }
+    /// Save now, off this thread, without waiting; ordered after
+    /// every earlier save.
+    pub fn save_async(&mut self) {
+        if let Some(p) = self.plan() {
+            self.saver().force(p)
+        }
+    }
+    /// Wait (bounded) for every save handed over so far; false on timeout.
+    pub fn flush_saves(&self, limit: Duration) -> bool {
+        match &self.saver {
+            Some(s) => s.flush(limit)
+            None => true
+        }
+    }
+    /// The last save failure since the previous call, user-facing text.
+    pub fn take_save_error(&self) -> Option<String> {
+        self.saver.as_ref().and_then(fn(s) { s.take_error() })
+    }
+    /// Write what changed and wait for it (journal append, or a snapshot when needed).
+    pub fn persist(&mut self) -> Result<(), String> {
+        if self.plan_is_noop() {
+            return Ok(())
+        }
+        self.save_async()
+        if !self.flush_saves(Duration::from_millis(SESSION_PERSIST_WAIT_MS)) {
+            return Err(self.take_save_error().unwrap_or("session save timed out"))
+        }
+        match self.take_save_error() {
+            Some(e) => Err(e)
+            None => Ok(())
+        }
+    }
+    fn plan_is_noop(&self) -> bool {
+        self.path.is_none() || self.tree.nodes.is_empty()
+    }
+    /// Replace the disk-step seam of the writes from now on (tests cut a write at step N).
+    pub fn set_io(&mut self, io: pkg::session::io::Io) {
+        match &self.saver {
+            Some(s) => s.set_io(io)
+            None => {
+                if self.baseline.is_none() {
+                    self.baseline = Some(Written::none())
+                }
+                if let Some(b) = &mut self.baseline {
+                    b.io = io
+                }
+            }
+        }
+    }
+    /// Make the next write a full snapshot.
+    pub fn force_snapshot(&mut self) {
+        match &self.baseline {
+            Some(_) => {
+                if let Some(b) = &mut self.baseline {
+                    b.snapshot_id = None
+                }
+            }
+            None => {
+                if let Some(s) = &self.saver {
+                    s.rebase()
+                }
+            }
+        }
+    }
+    /// Retarget the model the next write records in the header.
+    /// A different name forces a full snapshot: a journal record carries no model, so
+    /// an append would leave the header naming the old one.
+    pub fn set_model(&mut self, model: &str) {
+        if self.model.as_str() != model {
+            self.model = model.to_string()
+            self.force_snapshot()
+        }
+    }
+    /// What is on disk as of the last completed write (call `flush_saves` first for a fresh view).
+    pub fn saved_status(&self) -> Status {
+        match &self.saver {
+            Some(s) => s.status()
+            None => match &self.baseline {
+                Some(b) => Status {
+                    snapshot_id: b.snapshot_id.clone(),
+                    snapshot_bytes: b.snapshot_bytes,
+                    journal_bytes: b.journal_bytes,
+                    on_disk: b.from_disk,
+                    ops: b.ops.clone(),
+                }
+                None => Status {
+                    snapshot_id: None,
+                    snapshot_bytes: 0,
+                    journal_bytes: 0,
+                    on_disk: false,
+                    ops: pkg::session::persist::Ops::zero(),
+                }
+            }
+        }
+    }
+    /// The session file exists (loaded, or written at least once).
+    pub fn has_saved(&self) -> bool {
+        self.saved_status().on_disk
+    }
+}
+
+impl Drop for Session {
+    /// The saver thread owns the lock from here and releases it after its last write, also when
+    /// the bounded wait below gives up; the unlink re-stamps the `.latest` pointer when valid.
+    fn drop(&mut self) {
+        let dir = match &self.path {
+            Some(p) => std::path::Path::new(p.as_str()).parent().map(
+                fn(d) { d.to_string() },
+            ).unwrap_or_default()
+            None => String::new()
+        }
+        if let Some(mut s) = self.saver.take() {
+            if let Some(lk) = self.lock.take() {
+                s.hold(lk, &dir)
+            }
+            let _ = s.close(self.close_wait)
+        }
+        if let Some(lk) = self.lock.take() {
+            match &self.path {
+                Some(_) => pkg::session::latest::restamp_around(
+                    dir.as_str(),
+                    move fn() { drop(lk) },
+                )
+                None => drop(lk)
+            }
+        }
+    }
+}

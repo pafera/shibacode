@@ -1,0 +1,346 @@
+//! Session: undo/redo records as persisted (shape, bounds).
+//! The agent fills the stacks; this file owns their on-disk form only.
+use std::json::{Value, Writer}
+use std::sync::{Arc, Mutex}
+
+use pkg::base::limits::{MAX_PERSISTED_DIFF_BYTES, MAX_PERSISTED_UNDO_BYTES, MAX_PERSISTED_UNDO_TURNS}
+use pkg::model::turn::TurnRecord
+
+/// Placeholder for `before`/`after` of a diff on a sensitive path.
+pub const SENSITIVE_UNDO_MARKER: &str = "[REDACTED: sensitive file, not persisted]"
+
+#[derive(Clone, PartialEq)]
+pub struct StoredDiff {
+    pub path: String
+    pub before: String
+    pub after: String
+    /// The write created the file: undo deletes it instead of emptying it.
+    pub created: bool
+    /// Permission bits for a recreated file: of the deleted file (undo) or the created one (redo).
+    pub mode: Option<u32>
+}
+
+#[derive(Clone)]
+pub struct UndoRecord {
+    pub pre_turn_node: String
+    pub post_turn_node: String
+    pub diffs: Vec<StoredDiff>
+    pub turn_meta: Arc<TurnRecord>
+    /// Paths `bounded_for_persist` dropped (non-empty only in records read back from disk).
+    pub omitted_paths: Vec<String>
+}
+
+/// One turn's file diffs, recorded by the file tools at mutation time; clones share the list.
+#[derive(Clone)]
+pub struct UndoSink {
+    diffs: Arc<Mutex<Vec<StoredDiff>>>
+    /// Directories already told that bash undo is unavailable there (shared across the session).
+    gap_log: Arc<Mutex<Vec<String>>>
+}
+
+impl UndoSink {
+    pub fn new() -> UndoSink {
+        UndoSink::with_gap_log(Arc::new(Mutex::new(Vec::new())))
+    }
+    pub fn with_gap_log(gap_log: Arc<Mutex<Vec<String>>>) -> UndoSink {
+        UndoSink { diffs: Arc::new(Mutex::new(Vec::new())), gap_log }
+    }
+    /// True the first time `cwd` is asked about: the not-a-repository note is said once per directory.
+    pub fn first_gap_in(&self, cwd: &str) -> bool {
+        self.gap_log.with_mut(
+            fn(v) {
+                if v.iter().any(fn(d) { d.as_str() == cwd }) {
+                    false
+                } else {
+                    v.push(cwd.to_string())
+                    true
+                }
+            },
+        )
+    }
+    /// Texts are moved in, not copied.
+    pub fn record(&self, path: String, before: String, after: String) {
+        self.diffs.with_mut(
+            fn(v) { v.push(StoredDiff { path, before, after, created: false, mode: None }) },
+        )
+    }
+    /// `record` for a write that created the file.
+    pub fn record_created(&self, path: String, before: String, after: String) {
+        self.diffs.with_mut(
+            fn(v) { v.push(StoredDiff { path, before, after, created: true, mode: None }) },
+        )
+    }
+    pub fn record_diff(&self, d: StoredDiff) {
+        self.diffs.with_mut(fn(v) { v.push(d) })
+    }
+    /// Edits to files that pre-existed and lie inside `cwd`: scratch (created files, paths outside) is not work.
+    pub fn tracked_len(&self, cwd: &str) -> usize {
+        let root = format("{}/", cwd.replace("\\", "/").trim_end_matches('/'))
+        self.diffs.with(
+            fn(v) {
+                v.iter().filter(
+                    fn(d) { !d.created && d.path.replace("\\", "/").starts_with(root.as_str()) },
+                ).count()
+            },
+        )
+    }
+    /// Changes outside the temp dirs: new files and other worktrees are work, probes are not.
+    pub fn work_len(&self) -> usize {
+        let tmp = format(
+            "{}/",
+            std::env::temp_dir().to_string_lossy().replace("\\", "/").trim_end_matches('/'),
+        )
+        self.diffs.with(
+            fn(v) {
+                v.iter().filter(
+                    fn(d) {
+                        let p = d.path.replace("\\", "/")
+                        let p = p.strip_prefix("/private").unwrap_or(p.as_str())
+                        !p.starts_with("/tmp/") &&
+                            !p.starts_with(tmp.strip_prefix("/private").unwrap_or(tmp.as_str()))
+                    },
+                ).count()
+            },
+        )
+    }
+    pub fn len(&self) -> usize {
+        self.diffs.with(fn(v) { v.len() })
+    }
+    /// Drop diffs recorded after the first `len` (a rolled-back batch).
+    pub fn truncate(&self, len: usize) {
+        self.diffs.with_mut(fn(v) { v.truncate(len) })
+    }
+    /// Everything recorded so far, leaving the sink empty.
+    pub fn take(&self) -> Vec<StoredDiff> {
+        self.diffs.with_mut(fn(v) { std::mem::take(v) })
+    }
+}
+
+fn diff_bytes(d: &StoredDiff) -> usize {
+    d.before.len() + d.after.len()
+}
+
+fn record_bytes(r: &UndoRecord) -> usize {
+    r.diffs.iter().map(diff_bytes).sum()
+}
+
+/// Drop every diff over `cap`, naming each in `omitted_paths`.
+fn shed_diffs_over(r: &mut UndoRecord, cap: usize) {
+    let mut kept: Vec<StoredDiff> = Vec::new()
+    for d in r.diffs.drain(..) {
+        if diff_bytes(&d) > cap {
+            r.omitted_paths.push(d.path.clone())
+        } else {
+            kept.push(d)
+        }
+    }
+    r.diffs = kept
+}
+
+/// Drop the largest remaining diff; false when none is left.
+fn shed_largest_diff(r: &mut UndoRecord) -> bool {
+    let mut at: Option<usize> = None
+    let mut best = 0usize
+    for (i, d) in r.diffs.iter().enumerate() {
+        // `max_by_key` keeps the last maximum.
+        if at.is_none() || diff_bytes(d) >= best {
+            best = diff_bytes(d)
+            at = Some(i)
+        }
+    }
+    match at {
+        Some(i) => {
+            let d = r.diffs.remove(i)
+            r.omitted_paths.push(d.path)
+            true
+        }
+        None => false
+    }
+}
+
+/// One diff per path: the first `before`, the last `after`, in first-touch order; net no-ops
+/// dropped.
+pub fn coalesce_diffs(diffs: Vec<StoredDiff>) -> Vec<StoredDiff> {
+    let mut out: Vec<StoredDiff> = Vec::with_capacity(diffs.len())
+    let mut at: std::collections::Map<String, usize> = std::collections::Map::new()
+    for d in diffs {
+        match at.get(&d.path) {
+            Some(i) => {
+                out[*i].after = d.after
+                if out[*i].mode.is_none() {
+                    out[*i].mode = d.mode
+                }
+            }
+            None => {
+                let _ = at.insert(d.path.clone(), out.len())
+                out.push(d)
+            }
+        }
+    }
+    out.retain(fn(d) { d.before != d.after })
+    out
+}
+
+/// The suffix of `stack` written to disk: newest
+/// `MAX_PERSISTED_UNDO_TURNS` records within `MAX_PERSISTED_UNDO_BYTES`, oldest first; a record
+/// needing no trim is shared, not copied.
+pub fn bounded_for_persist(stack: &[Arc<UndoRecord>]) -> Vec<Arc<UndoRecord>> {
+    let mut budget = MAX_PERSISTED_UNDO_BYTES
+    let mut kept: Vec<Arc<UndoRecord>> = Vec::new()
+    let mut i = stack.len()
+    while i > 0 && kept.len() < MAX_PERSISTED_UNDO_TURNS {
+        i -= 1
+        let src = &stack[i]
+        let over_file = src.diffs.iter().any(fn(d) { diff_bytes(d) > MAX_PERSISTED_DIFF_BYTES })
+        let mut rec = src.clone()
+        if over_file {
+            let mut r = UndoRecord::clone(src)
+            shed_diffs_over(&mut r, MAX_PERSISTED_DIFF_BYTES)
+            rec = Arc::new(r)
+        }
+        let mut size = record_bytes(&rec)
+        if kept.is_empty() {
+            if size > budget {
+                let mut r = UndoRecord::clone(&rec)
+                while size > budget && shed_largest_diff(&mut r) {
+                    size = record_bytes(&r)
+                }
+                rec = Arc::new(r)
+            }
+        } else if size > budget {
+            break
+        }
+        budget = budget.saturating_sub(size)
+        kept.push(rec)
+    }
+    kept.reverse()
+    kept
+}
+
+impl StoredDiff {
+    /// `created` omitted when false; a sensitive path has `before`/`after` blanked.
+    pub fn write_persisted(&self, w: &mut Writer) {
+        let blank = pkg::base::sensitive_paths::sensitive_file(&self.path)
+        w.begin_object()
+        w.key("path")
+        w.string(&self.path)
+        w.key("before")
+        w.string(
+            if blank {
+                SENSITIVE_UNDO_MARKER
+            } else {
+                self.before.as_str()
+            },
+        )
+        w.key("after")
+        w.string(
+            if blank {
+                SENSITIVE_UNDO_MARKER
+            } else {
+                self.after.as_str()
+            },
+        )
+        if self.created {
+            w.key("created")
+            w.value(&true)
+        }
+        if let Some(m) = self.mode {
+            w.key("mode")
+            w.value(&m)
+        }
+        w.end_object()
+    }
+    /// A missing `created` reads as false (older sessions).
+    pub fn from_json(d: &Value) -> Result<StoredDiff, String> {
+        let f = fn(k: &str) -> Result<String, String> {
+            match d.get_str(k) {
+                Some(x) => Ok(x.to_string())
+                None => Err(format("undo diff: missing `{k}`"))
+            }
+        }
+        let mut out = StoredDiff {
+            path: f("path")?,
+            before: f("before")?,
+            after: f("after")?,
+            created: d.get_bool("created").unwrap_or(false),
+            mode: None,
+        }
+        // Never setuid/setgid, whatever the file says.
+        out.mode = d.get_u64("mode").map(fn(m) { u32::saturating_from(m) & 0o777 })
+        Ok(out)
+    }
+}
+
+impl UndoRecord {
+    /// `omitted_paths` skipped when empty; a diff on a sensitive path has
+    /// `before`/`after` blanked. Not yet secret-redacted (`redact::redact_json` does that).
+    pub fn write_persisted(&self, w: &mut Writer) {
+        w.begin_object()
+        w.key("pre_turn_node")
+        w.string(&self.pre_turn_node)
+        w.key("post_turn_node")
+        w.string(&self.post_turn_node)
+        w.key("diffs")
+        w.begin_array()
+        for d in &self.diffs {
+            d.write_persisted(w)
+        }
+        w.end_array()
+        w.key("turn_meta")
+        w.value(&self.turn_meta.to_json())
+        if !self.omitted_paths.is_empty() {
+            w.key("omitted_paths")
+            w.begin_array()
+            for p in &self.omitted_paths {
+                w.string(p)
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    pub fn from_json(v: &Value) -> Result<UndoRecord, String> {
+        let s = fn(k: &str) -> Result<String, String> {
+            match v.get_str(k) {
+                Some(x) => Ok(x.to_string())
+                None => Err(format("undo record: missing `{k}`"))
+            }
+        }
+        let mut diffs: Vec<StoredDiff> = Vec::new()
+        let Some(a) = v.get_array("diffs") else {
+            return Err("undo record: missing `diffs`")
+        }
+        for d in a {
+            diffs.push(StoredDiff::from_json(d)?)
+        }
+        let Some(t) = v.get("turn_meta") else {
+            return Err("undo record: missing `turn_meta`")
+        }
+        let turn_meta = TurnRecord::from_json(t)?
+        let mut omitted_paths: Vec<String> = Vec::new()
+        if let Some(a) = v.get_array("omitted_paths") {
+            for p in a {
+                if let Some(x) = p.as_str() {
+                    omitted_paths.push(x.to_string())
+                }
+            }
+        }
+        Ok(
+            UndoRecord {
+                pre_turn_node: s("pre_turn_node")?,
+                post_turn_node: s("post_turn_node")?,
+                diffs,
+                turn_meta: Arc::new(turn_meta),
+                omitted_paths,
+            },
+        )
+    }
+}
+
+/// Decode a persisted stack; any bad record fails the load.
+pub fn stack_from_json(list: &[Value], what: &str) -> Result<Vec<Arc<UndoRecord>>, String> {
+    let mut out: Vec<Arc<UndoRecord>> = Vec::new()
+    for (i, v) in list.iter().enumerate() {
+        out.push(Arc::new(UndoRecord::from_json(v).map_err(fn(e) { format("{what}[{i}]: {e}") })?))
+    }
+    Ok(out)
+}

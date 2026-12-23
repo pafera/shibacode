@@ -1,0 +1,1 @@
+Dispatch ONE critic per lens above, issuing all of the spawn_subagent calls in a SINGLE message so they run concurrently where the subagent cap allows. Give each critic the same diff scope and tell it which single lens it owns, so no critic tries to cover everything and covers nothing. Every critic is read-only and must NOT edit any file, so they cannot conflict with one another.

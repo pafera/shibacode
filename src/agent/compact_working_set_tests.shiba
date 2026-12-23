@@ -1,0 +1,272 @@
+//! Compaction working set: which read windows survive, invalidation, merging, budget.
+use std::fs::TempDir
+use std::sync::Arc
+
+use pkg::agent::compact_run::TurnCompaction
+use pkg::agent::compact_working_set::{WORKING_SET_MARKER, guarded_read, pending_text, working_set}
+use pkg::agent::prune_test_support::{TEST_CWD, assistant_call, tool_result}
+use pkg::agent::turn_checkpoint::checkpoint_text
+use pkg::agent::turn_record::TurnExtras
+use pkg::base::limits
+use pkg::model::message::{Message, SUMMARY_MARKER}
+use pkg::testing::try_symlink
+
+fn numbered(tag: &str, n: usize) -> String {
+    let lines: Vec<String> = (1..=n).map(fn(i) { format("{tag}-line-{i}") }).collect()
+    lines.join("\n")
+}
+
+fn files(p: &str) -> Option<String> {
+    match p {
+        "src/a.shiba" => Some(numbered("A", 100))
+        "src/b_tests.shiba" => Some(numbered("B", 100))
+        "src/c.shiba" => Some(numbered("C", 100))
+        _ => None
+    }
+}
+
+fn read_args(path: &str, offset: usize, limit: usize) -> String {
+    format("{{\"path\":\"{path}\",\"offset\":{offset},\"limit\":{limit}}}")
+}
+
+fn ws(msgs: &[Arc<Message>], pending: &str, budget: usize) -> Option<(String, usize)> {
+    working_set(msgs, msgs.len(), TEST_CWD, pending, budget, &files).map(
+        fn(w) { (w.text, w.bytes) },
+    )
+}
+
+fn hist(ms: Vec<Message>) -> Vec<Arc<Message>> {
+    let mut out: Vec<Arc<Message>> = vec![Arc::new(Message::system("sys"))]
+    out.push(Arc::new(Message::user("finish round 3")))
+    for m in ms {
+        out.push(Arc::new(m))
+    }
+    out
+}
+
+#[test]
+fn an_edited_file_keeps_windows_read_after_its_last_edit_only() {
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/a.shiba", 10, 5)),
+            tool_result("1", "x"),
+            assistant_call("2", "edit_file", "{\"path\":\"src/a.shiba\",\"edits\":[]}"),
+            tool_result("2", "ok"),
+            assistant_call("3", "read_text_file", &read_args("src/a.shiba", 40, 3)),
+            tool_result("3", "x"),
+        ],
+    )
+    let (t, bytes) = ws(h.as_slice(), "", 1 << 20).unwrap()
+    assert(t.starts_with(WORKING_SET_MARKER), "marker")
+    assert(t.contains("file:src/a.shiba lines 40-42\nA-line-40\nA-line-41\nA-line-42"), t.as_str())
+    assert(!t.contains("A-line-10"), "pre-edit window is stale")
+    assert_eq(bytes, t.len())
+}
+
+#[test]
+fn an_unedited_file_needs_the_pending_task_to_name_it() {
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/b_tests.shiba", 1, 2)),
+            tool_result("1", "x"),
+            assistant_call("2", "read_text_file", &read_args("src/c.shiba", 1, 2)),
+            tool_result("2", "x"),
+        ],
+    )
+    assert(ws(h.as_slice(), "OPEN: nothing", 1 << 20).is_none(), "no reference, no edit")
+    let (t, _) = ws(h.as_slice(), "OPEN: b_tests hardening", 1 << 20).unwrap()
+    assert(t.contains("B-line-1") && !t.contains("C-line-1"), t.as_str())
+    assert(ws(h.as_slice(), "NEXT: edit lib/c.shiba", 1 << 20).is_none(), "another c.shiba")
+    let (t, _) = ws(h.as_slice(), "NEXT: edit src/c.shiba", 1 << 20).unwrap()
+    assert(t.contains("C-line-2") && !t.contains("B-line-1"), t.as_str())
+}
+
+#[test]
+fn sed_windows_in_bash_count_and_overlaps_merge() {
+    let h = hist(
+        vec![
+            assistant_call(
+                "1",
+                "bash",
+                "{\"command\":\"sed -n '5,7p' src/b_tests.shiba; sed -n 6,9p /proj/src/b_tests.shiba\"}",
+            ),
+            tool_result("1", "x"),
+        ],
+    )
+    let (t, _) = ws(h.as_slice(), "b_tests", 1 << 20).unwrap()
+    assert(t.contains("file:src/b_tests.shiba lines 5-9\nB-line-5\n"), t.as_str())
+    assert_eq(t.matches("file:src/").count(), 1)
+}
+
+#[test]
+fn a_failed_read_or_a_missing_file_carries_nothing() {
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/a.shiba", 1, 3)),
+            tool_result("1", "error: denied"),
+            assistant_call("2", "read_text_file", &read_args("src/gone.shiba", 1, 3)),
+            tool_result("2", "x"),
+        ],
+    )
+    assert(ws(h.as_slice(), "src/a.shiba src/gone.shiba", 1 << 20).is_none(), "nothing")
+}
+
+#[test]
+fn budget_drops_the_oldest_and_anything_too_big_alone() {
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/a.shiba", 1, 10)),
+            tool_result("1", "x"),
+            assistant_call("2", "read_text_file", &read_args("src/c.shiba", 1, 100)),
+            tool_result("2", "x"),
+            assistant_call("3", "read_text_file", &read_args("src/b_tests.shiba", 1, 10)),
+            tool_result("3", "x"),
+        ],
+    )
+    let pending = "src/a.shiba src/b_tests.shiba src/c.shiba"
+    let (all, _) = ws(h.as_slice(), pending, 1 << 20).unwrap()
+    let one = all.find("file:src/b_tests").map(fn(i) { all.len() - i }).unwrap()
+    // Room for marker + one ten-line window: the newest stays, the 100-line one never fits.
+    let budget = WORKING_SET_MARKER.len() + one + 2 + 10
+    let (t, bytes) = ws(h.as_slice(), pending, budget).unwrap()
+    assert(
+        t.contains("B-line-10") && !t.contains("A-line-1\n") && !t.contains("C-line"),
+        t.as_str(),
+    )
+    assert(bytes <= budget && bytes == t.len(), "within budget, marker counted")
+    assert(
+        ws(h.as_slice(), pending, WORKING_SET_MARKER.len() + 8).is_none(),
+        "marker alone fills it",
+    )
+}
+
+#[test]
+fn reads_before_the_recent_rounds_are_ignored() {
+    let mut ms = vec![
+        assistant_call("old", "read_text_file", &read_args("src/a.shiba", 1, 3)),
+        tool_result("old", "x"),
+    ]
+    for i in 0..limits::WORKING_SET_RECENT_ROUNDS {
+        let id = format("p{i}")
+        ms.push(assistant_call(&id, "bash", "{\"command\":\"true\"}"))
+        ms.push(tool_result(&id, "ok"))
+    }
+    let h = hist(ms)
+    assert(ws(h.as_slice(), "src/a.shiba", 1 << 20).is_none(), "too old")
+}
+
+#[test]
+fn known_secrets_in_a_window_are_redacted() {
+    let secret = "wsSecretToken-9f8e7d6c5b4a3210"
+    pkg::base::redact::register_secret(secret)
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/a.shiba", 1, 2)),
+            tool_result("1", "x"),
+        ],
+    )
+    let read = fn(_p: &str) -> Option<String> { Some(format("let key = \"{secret}\"\nnext")) }
+    let w = working_set(h.as_slice(), h.len(), TEST_CWD, "src/a.shiba", 1 << 20, &read).unwrap()
+    assert(w.text.contains("[REDACTED]") && !w.text.contains(secret), w.text.as_str())
+    assert_eq(w.bytes, w.text.len())
+}
+
+#[test]
+fn per_entry_and_packed_paths_windows_are_honoured() {
+    let args = "{\"paths\":[{\"path\":\"src/a.shiba\",\"offset\":10,\"limit\":2},\"src/c.shiba\\\",\\\"offset\\\":5,\\\"limit\\\":1\"]}"
+    let h = hist(vec![assistant_call("1", "read_text_file", args), tool_result("1", "x")])
+    let (t, _) = ws(h.as_slice(), "src/a.shiba src/c.shiba", 1 << 20).unwrap()
+    assert(t.contains("file:src/a.shiba lines 10-11\nA-line-10\nA-line-11"), t.as_str())
+    assert(t.contains("file:src/c.shiba lines 5-5\nC-line-5"), t.as_str())
+    assert(!t.contains("A-line-1\n") && !t.contains("C-line-6"), t.as_str())
+}
+
+#[test]
+fn sed_after_a_cwd_or_host_change_is_ignored() {
+    for cmd in [
+        "cd ../other && sed -n '1,3p' src/a.shiba",
+        "git -C ../x log; sed -n 1,3p src/a.shiba",
+        "ssh host sed -n 1,3p src/a.shiba",
+        "pushd sub; sed -n 1,3p src/a.shiba",
+    ] {
+        let mut o = std::json::Object::new()
+        let _ = o.insert("command".to_string(), std::json::Value::text(cmd))
+        let args = std::json::Value::object(o).to_string()
+        let h = hist(vec![assistant_call("1", "bash", &args), tool_result("1", "x")])
+        assert(ws(h.as_slice(), "src/a.shiba", 1 << 20).is_none(), cmd)
+    }
+}
+
+#[test]
+fn a_full_path_reference_needs_segment_boundaries() {
+    let h = hist(
+        vec![
+            assistant_call("1", "read_text_file", &read_args("src/c.shiba", 1, 2)),
+            tool_result("1", "x"),
+        ],
+    )
+    assert(ws(h.as_slice(), "see xsrc/c.shibax", 1 << 20).is_none(), "embedded")
+    assert(ws(h.as_slice(), "see src/c.shiba.bak", 1 << 20).is_none(), "longer name")
+    assert(ws(h.as_slice(), "edit /proj/src/c.shiba, then", 1 << 20).is_some(), "absolute form")
+}
+
+fn canon(d: &TempDir) -> String {
+    std::fs::canonicalize(d.path()).unwrap().to_string_lossy()
+}
+
+#[test]
+fn guarded_read_refuses_symlinks_out_fifos_outside_paths_and_denied_files() {
+    let proj = TempDir::new().unwrap()
+    let out = TempDir::new().unwrap()
+    let (p, o) = (canon(&proj), canon(&out))
+    let no = fn(_r: &str) -> bool { false }
+    std::fs::write(format("{o}/secret.txt"), "outside\n").unwrap()
+    std::fs::write(format("{p}/ok.txt"), "inside\n").unwrap()
+    assert_eq(guarded_read(&p, "ok.txt", &no), Some("inside\n".to_string()))
+    std::fs::write(format("{p}/.env"), "TOKEN=abc\n").unwrap()
+    std::fs::write(format("{p}/server.pem"), "-----BEGIN-----\n").unwrap()
+    assert(guarded_read(&p, ".env", &no).is_none(), "dotenv")
+    assert(guarded_read(&p, "server.pem", &no).is_none(), "key material")
+    let yes = fn(_r: &str) -> bool { true }
+    assert(guarded_read(&p, "ok.txt", &yes).is_none(), "deny rule")
+    // No symlink privilege on this Windows host: the symlink cases cannot be built.
+    if try_symlink(&format("{o}/secret.txt"), &format("{p}/link.txt")) {
+        assert(guarded_read(&p, "link.txt", &no).is_none(), "symlink out of the tree")
+    }
+    assert(guarded_read(&p, &format("{o}/secret.txt"), &no).is_none(), "absolute outside path")
+    let fifo = format("{p}/pipe")
+    let made = std::process::Command::new("/usr/bin/mkfifo").arg(&fifo).status()
+    if made.map(fn(s) { s.success() }).unwrap_or(false) {
+        let t0 = std::time::Instant::now()
+        assert(guarded_read(&p, "pipe", &no).is_none(), "fifo")
+        assert(t0.elapsed() < std::time::Duration::from_secs(2), "did not block")
+    }
+}
+
+#[test]
+fn pending_text_is_goal_and_open_onward_plus_the_request() {
+    let s = "GOAL: g router\nDECISIONS: d mod_x.shiba\nFILES: f\nOPEN: o\nPENDING EDITS: src/a.shiba — fn x — y\nNEXT: n"
+    let p = pending_text(s, Some("req"))
+    assert(p.contains("GOAL: g router") && p.contains("PENDING EDITS: src/a.shiba"), p.as_str())
+    assert(!p.contains("mod_x") && !p.contains("FILES"), p.as_str())
+    assert(p.ends_with("\nreq"), p.as_str())
+    assert_eq(pending_text("free text", None), "free text".to_string())
+}
+
+#[test]
+fn working_set_bytes_reach_the_turn_extras() {
+    let mut tc = TurnCompaction::new()
+    tc.working_set_bytes = 1234
+    let mut x = TurnExtras::zero()
+    tc.fill(&mut x)
+    assert_eq(x.compaction_working_set_bytes, 1234)
+}
+
+#[test]
+fn checkpoint_text_drops_the_working_set() {
+    let s = format(
+        "{SUMMARY_MARKER}\nGOAL: g\nVERIFIED: v\nNEXT: n\n\n{WORKING_SET_MARKER}\n\nWS-TEXT",
+    )
+    let t = checkpoint_text(&s)
+    assert(t.contains("NEXT: n") && !t.contains("WS-TEXT"), t.as_str())
+}

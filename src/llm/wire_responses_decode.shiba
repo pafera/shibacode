@@ -1,0 +1,406 @@
+//! Llm Responses SSE decode: stateful, O(delta) per frame, same `StreamEvent`s as the chat path.
+//! Delta frames take a byte scan (no `Value` tree); every other frame uses the `Value` reference path.
+use std::collections::Map
+use std::json::{Value, Writer}
+
+use pkg::base::limits
+use pkg::llm::chunk::{Fed, MAX_CONSECUTIVE_PARSE_FAILURES}
+use pkg::llm::error::{LlmError, LlmErrorKind}
+use pkg::llm::stream::StreamEvent
+use pkg::model::message::FinishReason
+use pkg::model::usage::Usage
+
+/// Marks a `reasoning_signature` as this dialect's packed blob (never replayed into another dialect).
+pub const SIGNATURE_TAG: &str = "resp1:"
+
+/// `resp1:{"enc":..,"id":..}` (serde key order).
+pub fn pack_reasoning(id: &str, enc: &str) -> String {
+    let mut w = Writer::new()
+    w.begin_object()
+    w.key("enc")
+    w.string(enc)
+    w.key("id")
+    w.string(id)
+    w.end_object()
+    format("{SIGNATURE_TAG}{}", w.into_string())
+}
+
+/// Whether `sig` is this dialect's packed blob.
+pub fn is_responses_signature(sig: &str) -> bool {
+    sig.starts_with(SIGNATURE_TAG)
+}
+
+/// `(id, enc)` out of a packed signature; None for a foreign or malformed one.
+pub fn unpack_reasoning(sig: &str) -> Option<(String, String)> {
+    let raw = sig.strip_prefix(SIGNATURE_TAG)?
+    let v = std::json::parse(raw).ok()?
+    let id = v.get_str("id")?
+    let enc = v.get_str("enc")?
+    Some((id.to_string(), enc.to_string()))
+}
+
+/// A provider count, clamped so sums of two cannot overflow.
+fn count(u: &Value, key: &str) -> Option<u64> {
+    u.get_u64(key).map(fn(n) { n.min(limits::MAX_WIRE_TOKEN_COUNT) })
+}
+
+#[derive(Clone)]
+struct Slot {
+    /// 0 message, 1 reasoning, 2 function call.
+    kind: u8
+    ordinal: u32
+    /// Any argument delta arrived (a no-argument call gets `{}` from its `done` frame).
+    got_args: bool
+    id: String
+}
+
+/// A stream past a bound is a terminal, non-retryable provider error.
+fn over(what: &str) -> Bad {
+    let msg = format("Responses stream exceeds the {what} limit")
+    Bad::Provider(LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &msg))
+}
+
+enum Bad {
+    Parse(String)
+    Provider(LlmError)
+}
+
+pub struct ResponsesDecoder {
+    pub fails: u32
+    /// `completed`/`incomplete` seen: EOF is then expected.
+    pub terminal: bool
+    /// Table probe steps so far (test hook: any table must bump it per step; the count stays linear in frames).
+    pub ops: u64
+    /// Text, reasoning and argument bytes so far, and the ceiling.
+    bytes: u64
+    pub max_bytes: u64
+    /// The last frame decoded to nothing (lifecycle, boundary, malformed): not output, not progress.
+    pub quiet: bool
+    /// A text/reasoning delta field was present (an empty delta is still a chunk).
+    delta_seen: bool
+    items: Map<u64, Slot>
+    tool_ordinal: u32
+    saw_tool_call: bool
+    usage: Option<Usage>
+}
+
+impl ResponsesDecoder {
+    pub fn new() -> ResponsesDecoder {
+        ResponsesDecoder {
+            fails: 0,
+            terminal: false,
+            ops: 0,
+            bytes: 0,
+            max_bytes: limits::MAX_STREAM_MESSAGE_BYTES,
+            quiet: false,
+            delta_seen: false,
+            items: Map::new(),
+            tool_ordinal: 0,
+            saw_tool_call: false,
+            usage: None,
+        }
+    }
+    /// Decode one SSE `data:` payload, appending events to `out`. A malformed payload is skipped
+    /// (counted); the fifth in a row is an error. A provider error frame ends the stream at once.
+    pub fn feed(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Fed {
+        if data == "[DONE]" {
+            return Fed::Done
+        }
+        let before = out.len()
+        self.delta_seen = false
+        self.quiet = false
+        match self.decode(data, out) {
+            Ok(_) => {
+                self.fails = 0
+                self.quiet = out.len() == before && !self.delta_seen
+                Fed::Chunk
+            }
+            Err(Bad::Provider(e)) => {
+                self.terminal = true
+                Fed::Err(e)
+            }
+            Err(Bad::Parse(why)) => {
+                self.fails += 1
+                if self.fails >= MAX_CONSECUTIVE_PARSE_FAILURES {
+                    self.terminal = true
+                    let msg = format(
+                        "parse SSE chunk ({MAX_CONSECUTIVE_PARSE_FAILURES} consecutive failures): {data}: {why}",
+                    )
+                    return Fed::Err(
+                        LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &msg),
+                    )
+                }
+                self.quiet = true
+                Fed::Chunk
+            }
+        }
+    }
+    /// Count `n` more output bytes against the per-message ceiling.
+    fn charge(&mut self, n: usize) -> Result<(), Bad> {
+        self.bytes = self.bytes.saturating_add(u64::saturating_from(n))
+        if self.bytes > self.max_bytes {
+            return Err(over("message size"))
+        }
+        Ok(())
+    }
+    fn args_delta(&mut self, index: u64, delta: String, out: &mut Vec<StreamEvent>) -> Result<
+        (),
+        Bad,
+    > {
+        self.charge(delta.len())?
+        self.ops += 1
+        if let Some(s) = self.items.get_mut(&index) {
+            if s.kind == 2 {
+                s.got_args = true
+                out.push(
+                    StreamEvent::ToolDelta {
+                        index: s.ordinal,
+                        id: None,
+                        name: None,
+                        args: delta,
+                    },
+                )
+            }
+        }
+        Ok(())
+    }
+    fn decode(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Result<(), Bad> {
+        let v = std::json::parse(data).map_err(
+            fn(e) {
+                Bad::Parse(format("{} at line {} column {}", e.message(), e.line(), e.column()))
+            },
+        )?
+        let kind = v.get_str("type").ok_or_else(
+            fn() { Bad::Parse(format("Responses SSE frame without a type: {data}")) },
+        )?
+        match kind {
+            "response.output_item.added" => self.item_added(&v, out)?
+            "response.output_text.delta" => {
+                if let Some(d) = v.get_str("delta") {
+                    self.delta_seen = true
+                    if !d.is_empty() {
+                        self.charge(d.len())?
+                        out.push(StreamEvent::Text(d.to_string()))
+                    }
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(d) = v.get_str("delta") {
+                    self.delta_seen = true
+                    if !d.is_empty() {
+                        self.charge(d.len())?
+                        out.push(StreamEvent::Reasoning(d.to_string()))
+                    }
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let (Some(ix), Some(d)) = (v.get_u64("output_index"), v.get_str("delta")) {
+                    self.args_delta(ix, d.to_string(), out)?
+                }
+            }
+            "response.output_item.done" => self.item_done(&v, out)?
+            "response.completed" => {
+                self.absorb_usage(&v)
+                let f = if self.saw_tool_call {
+                    FinishReason::ToolCalls
+                } else {
+                    FinishReason::Stop
+                }
+                self.finish(f, out)
+            }
+            "response.incomplete" => {
+                self.absorb_usage(&v)
+                let reason = match v.get("response") {
+                    Some(r) => {
+                        match r.get("incomplete_details") {
+                            Some(d) => d.get_str("reason").unwrap_or("")
+                            None => ""
+                        }
+                    }
+                    None => ""
+                }
+                let f = match reason {
+                    "max_output_tokens" => FinishReason::Length
+                    "content_filter" => FinishReason::ContentFilter
+                    _ => FinishReason::Stop
+                }
+                self.finish(f, out)
+            }
+            "response.failed" => {
+                let detail = match v.get("response") {
+                    Some(r) => {
+                        match r.get("error") {
+                            Some(e) => {
+                                let mut e = e.clone()
+                                e.sort_keys()
+                                Some(e)
+                            }
+                            None => None
+                        }
+                    }
+                    None => None
+                }
+                let shown = match &detail {
+                    Some(e) => std::json::to_string(e)
+                    None => data.to_string()
+                }
+                let code = match &detail {
+                    Some(e) => e.get_str("code")
+                    None => None
+                }
+                return Err(
+                    Bad::Provider(provider_error(format("Responses stream failed: {shown}"), code)),
+                )
+            }
+            "error" => {
+                let m = v.get_str("message").unwrap_or(data)
+                return Err(
+                    Bad::Provider(
+                        provider_error(format("Responses stream error: {m}"), v.get_str("code")),
+                    ),
+                )
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn item_added(&mut self, v: &Value, out: &mut Vec<StreamEvent>) -> Result<(), Bad> {
+        let Some(index) = v.get_u64("output_index") else {
+            return Ok(())
+        }
+        let Some(item) = v.get("item") else {
+            return Ok(())
+        }
+        let ty = item.get_str("type")
+        let known = ty == Some("message") || ty == Some("reasoning") || ty == Some("function_call")
+        if index > limits::MAX_STREAM_BLOCK_INDEX && known {
+            return Err(over("output-item index"))
+        }
+        self.ops += 1
+        match ty {
+            Some("message") => {
+                self.items.insert(
+                    index,
+                    Slot { kind: 0, ordinal: 0, got_args: false, id: String::new() },
+                )
+            }
+            Some("reasoning") => {
+                let id = item.get_str("id").unwrap_or("").to_string()
+                self.items.insert(index, Slot { kind: 1, ordinal: 0, got_args: false, id })
+            }
+            Some("function_call") => {
+                if self.tool_ordinal >= limits::MAX_STREAM_TOOL_CALLS {
+                    return Err(over("tool-call count"))
+                }
+                let ordinal = self.tool_ordinal
+                self.tool_ordinal += 1
+                self.saw_tool_call = true
+                self.items.insert(
+                    index,
+                    Slot { kind: 2, ordinal, got_args: false, id: String::new() },
+                )
+                // The id and name arrive only here.
+                out.push(
+                    StreamEvent::ToolDelta {
+                        index: ordinal,
+                        id: item.get_str("call_id").map(fn(s) { s.to_string() }),
+                        name: item.get_str("name").map(fn(s) { s.to_string() }),
+                        args: String::new(),
+                    },
+                )
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn item_done(&mut self, v: &Value, out: &mut Vec<StreamEvent>) -> Result<(), Bad> {
+        let Some(index) = v.get_u64("output_index") else {
+            return Ok(())
+        }
+        let Some(item) = v.get("item") else {
+            return Ok(())
+        }
+        self.ops += 1
+        let Some(s) = self.items.get(&index) else {
+            return Ok(())
+        }
+        let slot = s.clone()
+        if slot.kind == 2 && !slot.got_args {
+            // A no-argument call: `{}` so dispatch has parseable JSON.
+            let args = match item.get_str("arguments") {
+                Some(a) => {
+                    if a.trim().is_empty() {
+                        "{}"
+                    } else {
+                        a
+                    }
+                }
+                None => "{}"
+            }
+            self.charge(args.len())?
+            out.push(
+                StreamEvent::ToolDelta {
+                    index: slot.ordinal,
+                    id: None,
+                    name: None,
+                    args: args.to_string(),
+                },
+            )
+        } else if slot.kind == 1 {
+            // The echo blob exists only now.
+            if let Some(enc) = item.get_str("encrypted_content") {
+                let id = if slot.id.is_empty() {
+                    item.get_str("id").unwrap_or("")
+                } else {
+                    slot.id.as_str()
+                }
+                self.charge(enc.len())?
+                out.push(StreamEvent::Signature(pack_reasoning(id, enc)))
+            }
+        }
+        Ok(())
+    }
+    /// Responses usage folded onto the flat `Usage`; `input_tokens` already includes the cached ones.
+    fn absorb_usage(&mut self, v: &Value) {
+        let Some(r) = v.get("response") else {
+            return
+        }
+        let Some(u) = r.get("usage") else {
+            return
+        }
+        let prompt = count(u, "input_tokens").unwrap_or(0)
+        let completion = count(u, "output_tokens").unwrap_or(0)
+        let mut usage = Usage::zero()
+        usage.prompt_tokens = prompt
+        usage.completion_tokens = completion
+        usage.total_tokens = count(u, "total_tokens").unwrap_or(prompt.saturating_add(completion))
+        usage.prompt_cache_hit_tokens = match u.get("input_tokens_details") {
+            Some(d) => count(d, "cached_tokens")
+            None => None
+        }
+        usage.reasoning_tokens = match u.get("output_tokens_details") {
+            Some(d) => count(d, "reasoning_tokens")
+            None => None
+        }
+        self.usage = Some(usage)
+    }
+    fn finish(&mut self, reason: FinishReason, out: &mut Vec<StreamEvent>) {
+        self.terminal = true
+        if let Some(u) = &self.usage {
+            out.push(StreamEvent::Usage(u.clone()))
+        }
+        out.push(StreamEvent::Finish(reason))
+    }
+}
+
+/// A provider error frame; `code` decides whether a replay is worth it.
+fn provider_error(message: String, code: Option<&str>) -> LlmError {
+    let retryable = match code {
+        Some("server_error") => true
+        Some("rate_limit_exceeded") => true
+        Some("server_is_overloaded") => true
+        Some("slow_down") => true
+        _ => false
+    }
+    LlmError::new(LlmErrorKind::Provider { retryable }, retryable, &message)
+}

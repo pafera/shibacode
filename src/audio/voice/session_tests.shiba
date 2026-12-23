@@ -1,0 +1,959 @@
+//! Tests: the audio source, the interim seam and the two sessions. Every test that records feeds audio
+//! through `WavSource` — no test opens the real microphone.
+use std::sync::Arc
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}
+use std::sync::mpsc::Sender
+use std::time::{Duration, Instant}
+
+use pkg::audio::voice::capture::{StopSignal, record}
+use pkg::audio::voice::engine::{EngineHandle, InterimState, LocalEngine}
+use pkg::audio::voice::session::{VoiceTransport, push_to_talk_event, spawn_hands_free, spawn_push_to_talk, take_is_discarded}
+use pkg::audio::voice::source::{AudioSource, SilentSource, WavSource, audio_disabled, open_source, parse_wav_16_mono}
+use pkg::audio::voice::transcribe::TranscriptionMode
+use pkg::audio::voice::vad::{VadConfig, WordTiming}
+use pkg::base::clock::Clock
+use pkg::base::limits::{VOICE_HANDS_FREE_SILENCE_TIMEOUT_MS, VOICE_SAMPLE_RATE, VOICE_SILENCE_TIMEOUT_MS}
+use pkg::model::event::Event
+use pkg::slash::UserInput
+
+const SPEECH: &str = "tests/data/voice/speech_then_silence.wav"
+
+const SILENCE: &str = "tests/data/voice/silence.wav"
+
+/// A scripted engine: every decode returns the same text and words. Counts its calls so a test can
+/// assert the interim cadence and that the final decode ran.
+struct FakeEngine {
+    text: String
+    words: Vec<WordTiming>
+    calls: Arc<AtomicU64>
+}
+
+impl LocalEngine for FakeEngine {
+    fn decode(&self, _samples: &[f32]) -> Result<(String, Vec<WordTiming>), String> {
+        self.calls.fetch_add(1)
+        Ok((self.text.clone(), self.words.clone()))
+    }
+}
+
+fn engine(text: &str, words: Vec<WordTiming>) -> (EngineHandle, Arc<AtomicU64>) {
+    let calls = Arc::new(AtomicU64::new(0))
+    let e: EngineHandle = Arc::new(
+        FakeEngine {
+            text: text.to_string(),
+            words,
+            calls: calls.clone(),
+        },
+    )
+    (e, calls)
+}
+
+fn word(w: &str, start: f32, end: f32) -> WordTiming {
+    WordTiming {
+        word: w.to_string(),
+        start_secs: start,
+        end_secs: end,
+    }
+}
+
+fn wav(path: &str) -> Box<dyn AudioSource> {
+    Box::new(WavSource::open(path, Instant::now()).unwrap())
+}
+
+/// A source that returns `speech` frames of a loud square wave then silence, paced by real time so
+/// the VAD's frame counter advances without a WAV fixture.
+struct LoudThenSilent {
+    rate: u32
+    loud_frames: usize
+    sent: usize
+    started: Instant
+}
+
+impl LoudThenSilent {
+    fn new(loud_frames: usize) -> LoudThenSilent {
+        LoudThenSilent {
+            rate: VOICE_SAMPLE_RATE,
+            loud_frames,
+            sent: 0,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl AudioSource for LoudThenSilent {
+    fn read(&mut self, out: &mut Vec<f32>, max: usize, timeout: Duration) -> Result<usize, String> {
+        let _ = timeout
+        let frame = usize::saturating_from(VOICE_SAMPLE_RATE as u64 * 50 / 1000)
+        let due = usize::saturating_from(
+            (self.started.elapsed().as_secs_f64() * self.rate as f64) as u64,
+        )
+        let want = due.saturating_sub(self.sent).min(max)
+        let _ = frame
+        for _ in 0..want {
+            out.push(
+                if self.sent < self.loud_frames {
+                    0.5
+                } else {
+                    0.0
+                },
+            )
+        }
+        self.sent += want
+        Ok(want)
+    }
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+}
+
+/// A level callback that bumps `c`; a named fn rather than a closure because the coercion to
+/// `Arc<dyn Fn(f32)>` is not inferred through a closure literal here.
+fn counting_cb(c: Arc<AtomicU64>) -> impl Fn(f32) + Send + Sync {
+    move fn(_l) { c.fetch_add(1) }
+}
+
+/// Collect events until `want` of them are seen or the ceiling elapses.
+///
+/// The meter and the live caption are dropped: they ride the same sink as the terminal events and every test
+/// here asserts the terminal routing rather than the meter.
+fn drain(rx: std::sync::Receiver<Event>, want: usize, ceiling_secs: u64) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::new()
+    let start = Instant::now()
+    while out.len() < want && start.elapsed() < Duration::from_secs(ceiling_secs) {
+        if let Ok(e) = rx.recv_timeout(Duration::from_millis(200)) {
+            match &e {
+                Event::VoiceLevel(_) | Event::VoiceInterim { .. } => {}
+                _ => out.push(e)
+            }
+        }
+    }
+    out
+}
+
+// ---- the WAV source and the switch ----
+/// The WAV source (the test seam): a 16 kHz mono
+/// fixture parses to the sample count its `data` chunk declares.
+#[test]
+fn a_wav_fixture_parses_to_its_declared_samples() {
+    let bytes = std::fs::read(SPEECH).unwrap()
+    let (rate, samples) = parse_wav_16_mono(&bytes).unwrap()
+    assert_eq(rate, VOICE_SAMPLE_RATE)
+    let data_len = bytes.len() - 44
+    assert_eq(samples.len(), data_len / 2, "one f32 per 16-bit frame")
+}
+
+/// A file at another rate is refused rather than silently mis-rated: the VAD thresholds are
+/// calibrated for 16 kHz.
+#[test]
+fn a_wav_at_the_wrong_rate_is_refused() {
+    let bytes = std::fs::read(SILENCE).unwrap()
+    let mut wrong = bytes.clone()
+    // Patch the `fmt ` sample-rate field (offset 24) to 48000.
+    wrong[24] = 0x80
+    wrong[25] = 0xBB
+    wrong[26] = 0x00
+    wrong[27] = 0x00
+    let e = parse_wav_16_mono(&wrong)
+    assert(e.is_err(), "a 48 kHz file must not parse as 16 kHz")
+}
+
+/// `SHIBACODE_NO_AUDIO` refuses both sources: a run that asked for silence must not record.
+#[test]
+fn no_audio_env_refuses_to_open_a_source() {
+    let prior = std::env::var("SHIBACODE_NO_AUDIO")
+    let prior_wav = std::env::var("SHIBACODE_VOICE_INPUT_WAV")
+    std::env::set_var("SHIBACODE_NO_AUDIO", "1")
+    std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", SPEECH)
+    let r = open_source()
+    match prior {
+        Ok(v) => std::env::set_var("SHIBACODE_NO_AUDIO", v)
+        Err(_) => std::env::remove_var("SHIBACODE_NO_AUDIO")
+    }
+    match prior_wav {
+        Ok(v) => std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", v)
+        Err(_) => std::env::remove_var("SHIBACODE_VOICE_INPUT_WAV")
+    }
+    let e = match r {
+        Ok(_) => String::new()
+        Err(e) => e
+    }
+    assert_eq(e, "audio is disabled (SHIBACODE_NO_AUDIO)".to_string())
+}
+
+// ---- the take loop ----
+/// Auto-stop: a take ends on the VAD's silence window after
+/// speech, and the samples carry the speech.
+#[test]
+fn a_take_ends_on_silence_after_speech() {
+    let cfg = VadConfig {
+        silence_timeout_ms: 300,
+        ..VadConfig::default()
+    }
+    let stop = StopSignal::new()
+    let o = record(wav(SPEECH), &stop, cfg, None, None, None, Instant::now()).unwrap()
+    assert(!o.stopped_by_user, "the VAD ended it, not the user")
+    assert(!o.samples.is_empty(), "the speech was captured")
+}
+
+/// A fired stop marks the take user-stopped, which the caller uses to
+/// discard it.
+#[test]
+fn a_fired_stop_marks_the_take_user_stopped() {
+    let cfg = VadConfig::default()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(move fn() { s.fire() })
+    let o = record(wav(SPEECH), &stop, cfg, None, None, None, Instant::now()).unwrap()
+    assert(o.stopped_by_user, "a fired stop is the user's")
+}
+
+/// A source that yields nothing must not spin the loop forever: the stop still ends it.
+#[test]
+fn a_silent_source_ends_only_when_stopped() {
+    let cfg = VadConfig::default()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(200))
+            s.fire()
+        },
+    )
+    let o = record(
+        Box::new(SilentSource::new(VOICE_SAMPLE_RATE)),
+        &stop,
+        cfg,
+        None,
+        None,
+        None,
+        Instant::now(),
+    ).unwrap()
+    assert(o.stopped_by_user)
+    assert(o.samples.is_empty(), "silence captured nothing")
+}
+
+/// The level callback fires on the take's thread, throttled to `VOICE_LEVEL_EMIT_INTERVAL_MS`.
+/// A 3 s fixture cannot produce more than ~60 emits.
+#[test]
+fn the_level_callback_fires_throttled_on_the_take_thread() {
+    let cfg = VadConfig {
+        silence_timeout_ms: 300,
+        ..VadConfig::default()
+    }
+    let stop = StopSignal::new()
+    let count = Arc::new(AtomicU64::new(0))
+    let c = count.clone()
+    let cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(counting_cb(c))
+    let o = record(wav(SPEECH), &stop, cfg, None, None, Some(cb), Instant::now()).unwrap()
+    let n = count.load()
+    assert(n > 0, "the meter saw at least one level")
+    // The bound the throttle implies: one emit per `VOICE_LEVEL_EMIT_INTERVAL_MS` (50 ms) over the
+    // take's length, plus the unthrottled first one. Without the throttle this would be one per
+    // 50 ms FRAME, i.e. the same count — so the real assertion is that the count is a small multiple
+    // of the take's duration in ticks, not of its frame count. The take here is ~3.9 s.
+    let secs = o.samples.len() as f64 / VOICE_SAMPLE_RATE as f64
+    let ceiling = (secs * 1000.0 / 50.0) as u64 + 2
+    assert(
+        n <= ceiling,
+        &format(
+            "{n} emits over {secs:.1} s is more than the 50 ms tick allows ({ceiling}): the meter is unthrottled",
+        ),
+    )
+}
+
+/// The interim decoder emits only when the text changes.
+#[test]
+fn interim_is_emitted_only_when_the_text_changes() {
+    let (e, _calls) = engine("hello there", vec![word("hello", 0.0, 0.4)])
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()))
+    let s = seen.clone()
+    let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(
+        move fn(t: &str) { s.lock().push(t.to_string()) },
+    )
+    let st = InterimState::new(Some(e), Some(cb))
+    let samples = vec![0.1f32; 16000]
+    let now = Instant::now()
+    st.feed_interim(&samples, now)
+    st.feed_interim(&samples, now + Duration::from_millis(600))
+    st.feed_interim(&samples, now + Duration::from_millis(1200))
+    let got = seen.lock().clone()
+    assert_eq(got.len(), 1, "an unchanged text is not re-emitted")
+    assert_eq(got[0], "hello there".to_string())
+}
+
+/// The interim tick is skipped while a decode is in flight, so a slow engine cannot queue work
+/// (the latest wins, the rest is dropped).
+#[test]
+fn the_interim_tick_is_skipped_below_the_interval() {
+    let (e, calls) = engine("x", Vec::new())
+    let st = InterimState::new(Some(e), None)
+    let samples = vec![0.1f32; 16000]
+    let now = Instant::now()
+    st.feed_interim(&samples, now)
+    st.feed_interim(&samples, now + Duration::from_millis(100))
+    match (&calls.load(), &1) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("100 ms is below the 500 ms tick"),
+                ),
+            )
+        }
+    }
+}
+
+/// A take whose text has STOPPED changing still decodes at the tick, not on every frame.
+///
+/// The throttle anchors on the last ATTEMPT, not on the last change. Anchoring it on the change
+/// instant (the first version of this code) let a silent or already-transcribed take decode on every
+/// 50 ms frame — the gap to the change keeps growing, so the interval test never fires — which turned
+/// a 15 s take into ~300 decodes at ~360 ms each instead of the ~30 the tick allows.
+#[test]
+fn an_unchanged_partial_still_decodes_only_once_per_tick() {
+    let (e, calls) = engine("x", Vec::new())
+    let st = InterimState::new(Some(e), None)
+    let samples = vec![0.1f32; 16000]
+    let now = Instant::now()
+    // 40 frames at 50 ms apiece: 2 s of a take whose text never changes.
+    for i in 0..40 {
+        st.feed_interim(&samples, now + Duration::from_millis(i * 50))
+    }
+    let n = calls.load()
+    // 2 s at a 500 ms tick is at most 4 decodes (frame 0, 500, 1000, 1500, 2000 ms).
+    assert(n <= 5, &format("2 s of unchanged text decodes at the tick, not per frame: {n} decodes"))
+    assert(n >= 1, &format("the first frame still decodes: {n} decodes"))
+}
+
+/// Past the interim cap the engine stops re-decoding (measured: a 15 s take is the
+/// longest whose decode fits the 500 ms tick); the final decode still runs.
+#[test]
+fn a_take_past_the_interim_cap_does_not_re_decode() {
+    let (e, calls) = engine("x", Vec::new())
+    let st = InterimState::new(Some(e), None)
+    let long = vec![0.1f32; VOICE_SAMPLE_RATE as usize * 20]
+    let now = Instant::now()
+    st.feed_interim(&long, now)
+    match (&calls.load(), &0) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("past 15 s, no interim decode"),
+                ),
+            )
+        }
+    }
+    let _ = st.take_final_words(&long).unwrap()
+    match (&calls.load(), &1) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("the final decode still runs"),
+                ),
+            )
+        }
+    }
+}
+
+/// No engine: `take_final_words` is empty.
+#[test]
+fn a_take_without_an_engine_has_no_words() {
+    let st = InterimState::new(None, None)
+    let (text, words) = st.take_final_words(&vec![0.1f32; 100]).unwrap()
+    assert_eq(text, String::new())
+    assert(words.is_empty())
+}
+
+// ---- push-to-talk routing ----
+/// The fake server, stopped when the test ends.
+struct FakeServer { child: std::process::Child }
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+fn fake_transport() -> Option<(FakeServer, VoiceTransport)> {
+    let root = std::env::var("SHIBA_FAKELLM").unwrap_or("tests/e2e/fakellm/server.py".to_string())
+    if !std::path::Path::new(&root).exists() {
+        return None
+    }
+    let dir = format("/tmp/fakellm-voice-{}", std::process::id())
+    let _ = std::fs::create_dir_all(&dir)
+    let sc = format("{dir}/s.json")
+    let pf = format("{dir}/port")
+    let _ = std::fs::remove_file(&pf)
+    std::fs::write(
+        &sc,
+        "{\"id\":\"t\",\"turns\":[{\"prompt\":\"hi\",\"rounds\":[{\"text\":\"ok\"}]}],\"faults\":[]}",
+    ).unwrap()
+    let mut child = std::process::Command::new(&pkg::testing::python_exe()).arg(&root).arg(&sc).arg(
+        "--port-file",
+    ).arg(&pf).stdout(std::process::Stdio::null()).stderr(
+        std::process::Stdio::null(),
+    ).spawn().unwrap()
+    let mut port = 0u16
+    for _ in 0..1200 {
+        if let Ok(t) = std::fs::read_to_string(&pf) {
+            if let Ok(p) = t.trim().parse::<u16>() {
+                port = p
+                break
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    if port == 0 {
+        let _ = child.kill()
+        return None
+    }
+    Some(
+        (
+            FakeServer { child },
+            VoiceTransport {
+                http: Arc::new(
+                    pkg::llm::transport::builder_for_url(
+                        &format("http://127.0.0.1:{port}/"),
+                    ).unwrap().build(),
+                ),
+                url: format("http://127.0.0.1:{port}/v1/audio/transcriptions"),
+                api_key: None,
+                model: "whisper-1".to_string(),
+                mode: TranscriptionMode::Whisper,
+            },
+        ),
+    )
+}
+
+/// Points the voice sessions at a WAV fixture and lifts the `SHIBACODE_NO_AUDIO` refusal, restoring
+/// both on drop.
+///
+/// Both variables are process-global, so setting them and walking away leaked a fixture (and a lifted
+/// refusal) into every later test in the same process. A guard makes the restore unconditional,
+/// including on a panic.
+struct SpeechEnv {
+    wav: Option<String>
+    no_audio: Option<String>
+}
+
+impl SpeechEnv {
+    fn set(path: &str) -> SpeechEnv {
+        let guard = SpeechEnv {
+            wav: std::env::var("SHIBACODE_VOICE_INPUT_WAV").ok(),
+            no_audio: std::env::var("SHIBACODE_NO_AUDIO").ok(),
+        }
+        std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", path)
+        std::env::remove_var("SHIBACODE_NO_AUDIO")
+        guard
+    }
+}
+
+impl Drop for SpeechEnv {
+    fn drop(&mut self) {
+        match &self.wav {
+            Some(v) => std::env::set_var("SHIBACODE_VOICE_INPUT_WAV", v)
+            None => std::env::remove_var("SHIBACODE_VOICE_INPUT_WAV")
+        }
+        match &self.no_audio {
+            Some(v) => std::env::set_var("SHIBACODE_NO_AUDIO", v)
+            None => std::env::remove_var("SHIBACODE_NO_AUDIO")
+        }
+    }
+}
+
+/// An ordinary take with no submit request is auto-submitted, because a
+/// completed push-to-talk capture means "send this".
+#[test]
+fn push_to_talk_submits_the_transcript_when_vad_ends_the_take() {
+    let Some((_server, t)) = fake_transport() else {
+        return
+    }
+    let _audio = SpeechEnv::set(SPEECH)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let stop = StopSignal::new()
+    let pending = Arc::new(AtomicBool::new(false))
+    let h = spawn_push_to_talk(tx, stop, pending, Some(t), 0.04, 300, None)
+    let evs = drain(rx, 1, 30)
+    let _ = h.join()
+    assert(!evs.is_empty(), "the take emitted an event")
+    let mut seen = false
+    if let Event::VoiceSubmitted { text } = &evs[0] {
+        assert_eq(text, "fake transcript")
+        seen = true
+    }
+    assert(seen, "the event was VoiceSubmitted")
+}
+
+/// A take stopped without the submit flag is discarded — no event at all
+/// (`stopped_by_user && !submit_requested`).
+#[test]
+fn push_to_talk_stopped_without_submit_is_discarded() {
+    let Some((_server, t)) = fake_transport() else {
+        return
+    }
+    let _audio = SpeechEnv::set(SPEECH)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(300))
+            s.fire()
+        },
+    )
+    let pending = Arc::new(AtomicBool::new(false))
+    let h = spawn_push_to_talk(tx, stop, pending, Some(t), 0.04, 5000, None)
+    let evs = drain(rx, 1, 5)
+    let _ = h.join()
+    assert(evs.is_empty(), "a cancelled take emits nothing")
+}
+
+/// The Enter key sets `submit_pending` before firing the stop: the same take is then submitted
+/// rather than discarded.
+#[test]
+fn push_to_talk_with_enter_pending_submits() {
+    let Some((_server, t)) = fake_transport() else {
+        return
+    }
+    let _audio = SpeechEnv::set(SPEECH)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let stop = StopSignal::new()
+    let pending = Arc::new(AtomicBool::new(true))
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(400))
+            s.fire()
+        },
+    )
+    let h = spawn_push_to_talk(tx, stop, pending, Some(t), 0.04, 5000, None)
+    let evs = drain(rx, 1, 30)
+    let _ = h.join()
+    assert(!evs.is_empty(), "an enter-pending take submits")
+    let mut seen = false
+    if let Event::VoiceSubmitted { text } = &evs[0] {
+        assert_eq(text, "fake transcript")
+        seen = true
+    }
+    assert(seen, "the event was VoiceSubmitted")
+}
+
+/// One-shot loopback server: answers `{"text":"hi"}` and sends the request body it received.
+fn capture_server() -> (VoiceTransport, std::sync::Receiver<Vec<u8>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = listener.local_addr().unwrap().port()
+    let (tx, rx) = std::sync::channel::<Vec<u8>>()
+    std::thread::spawn(
+        move fn() {
+            use std::io::{Read, Write}
+            let Ok((mut c, _)) = listener.accept() else {
+                return
+            }
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)))
+            let mut buf: Vec<u8> = Vec::new()
+            let mut chunk = [0u8; 4096]
+            let mut need: Option<usize> = None
+            loop {
+                let Ok(k) = c.read(&mut chunk) else {
+                    break
+                }
+                if k == 0 {
+                    break
+                }
+                buf.extend_from_slice(&chunk[..k])
+                let text = String::from_utf8_lossy(&buf)
+                if need.is_none() {
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let head = text[..i].to_lowercase()
+                        let len = head.lines().find(
+                            fn(l) { l.starts_with("content-length:") },
+                        ).and_then(fn(l) { l.split(':').nth(1) }).and_then(
+                            fn(v) { v.trim().parse::<usize>().ok() },
+                        )
+                        need = Some(i + 4 + len.unwrap_or(0))
+                    }
+                }
+                if let Some(n) = need {
+                    if buf.len() >= n {
+                        break
+                    }
+                }
+            }
+            let body = "{\"text\":\"hi\"}"
+            let _ = c.write_all(
+                format(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes(),
+            )
+            let _ = c.flush()
+            let _ = tx.send(buf)
+        },
+    )
+    let t = VoiceTransport {
+        http: Arc::new(
+            pkg::llm::transport::builder_for_url(
+                &format("http://127.0.0.1:{port}/"),
+            ).unwrap().build(),
+        ),
+        url: format("http://127.0.0.1:{port}/v1/audio/transcriptions"),
+        api_key: None,
+        model: "whisper-1".to_string(),
+        mode: TranscriptionMode::Whisper,
+    }
+    (t, rx)
+}
+
+/// Run one local-engine push-to-talk take over `SPEECH` and answer its terminal event.
+fn local_take(words: Vec<WordTiming>) -> Option<Event> {
+    let (e, _c) = engine("", words)
+    let _audio = SpeechEnv::set(SPEECH)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let h = spawn_push_to_talk(
+        tx,
+        StopSignal::new(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        0.04,
+        300,
+        Some(e),
+    )
+    let mut evs = drain(rx, 1, 30)
+    let _ = h.join()
+    if evs.is_empty() {
+        None
+    } else {
+        Some(evs.remove(0))
+    }
+}
+
+/// A trailing "cancel" end to end: the head is inserted into the box, nothing is submitted.
+#[test]
+fn a_trailing_cancel_inserts_instead_of_submitting() {
+    let words = vec![word("send", 0.0, 0.2), word("it", 0.2, 0.4), word("cancel", 0.4, 0.8)]
+    match local_take(words) {
+        Some(Event::VoiceTranscribed { text }) => assert_eq(text, "send it")
+        _ => panic("expected VoiceTranscribed")
+    }
+}
+
+/// A take the engine hears nothing in is `VoiceTranscribed` with empty text, never a submit.
+#[test]
+fn an_empty_transcript_is_voice_transcribed_empty() {
+    match local_take(Vec::new()) {
+        Some(Event::VoiceTranscribed { text }) => assert_eq(text, "")
+        _ => panic("expected an empty VoiceTranscribed")
+    }
+}
+
+/// The uploaded WAV header declares 16000 Hz.
+#[test]
+fn the_uploaded_wav_says_16000_hz() {
+    let (t, bodies) = capture_server()
+    let _audio = SpeechEnv::set(SPEECH)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let h = spawn_push_to_talk(
+        tx,
+        StopSignal::new(),
+        Arc::new(AtomicBool::new(false)),
+        Some(t),
+        0.04,
+        300,
+        None,
+    )
+    let evs = drain(rx, 1, 30)
+    let _ = h.join()
+    assert(!evs.is_empty(), "the take reached the server")
+    let body = bodies.recv_timeout(Duration::from_secs(10)).unwrap()
+    let at = body.windows(8).position(fn(w) { w == b"WAVEfmt " }).expect("a WAV in the upload")
+    // "WAVEfmt " + chunk size (4) + format (2) + channels (2), then the u32 rate.
+    let r = at + 8 + 4 + 2 + 2
+    let rate = u32::from_le_bytes([body[r], body[r + 1], body[r + 2], body[r + 3]])
+    assert_eq(rate, 16000u32)
+}
+
+/// The empty-transcript path: `VoiceTranscribed` with an empty text, so the consumer says
+/// "no speech detected" instead of submitting nothing. The end-to-end half is the pure routing
+/// test `a_trailing_cancel_token_routes_to_transcribed_not_submitted`; this one proves a silent
+/// fixture produces no speech at all, so the take's samples never reach the transcriber's words.
+#[test]
+fn a_silent_fixture_has_no_speech_frames() {
+    let cfg = VadConfig {
+        silence_timeout_ms: 300,
+        ..VadConfig::default()
+    }
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(400))
+            s.fire()
+        },
+    )
+    let o = record(wav(SILENCE), &stop, cfg, None, None, None, Instant::now()).unwrap()
+    let loud = o.samples.iter().filter(fn(v) { v.abs() >= 0.04 }).count()
+    assert_eq(loud, 0, "a silent fixture has no frame above the VAD threshold")
+}
+
+/// The routing table, asserted directly (extracted so no device or server is needed).
+#[test]
+fn a_trailing_cancel_token_routes_to_transcribed_not_submitted() {
+    match push_to_talk_event("send the email cancel", false) {
+        Some(Event::VoiceTranscribed { text }) => assert_eq(text, "send the email")
+        _ => panic("a trailing cancel inserts the head, it does not submit")
+    }
+    match push_to_talk_event("send the email", false) {
+        Some(Event::VoiceSubmitted { text }) => assert_eq(text, "send the email")
+        _ => panic("ordinary speech auto-submits")
+    }
+    match push_to_talk_event("", true) {
+        Some(Event::VoiceTranscribed { text }) => assert_eq(text, "")
+        _ => panic("an empty transcript is transcribed-empty, not submitted")
+    }
+    match push_to_talk_event("hello", true) {
+        Some(Event::VoiceSubmitted { text }) => assert_eq(text, "hello")
+        _ => panic("a submit request submits")
+    }
+}
+
+/// The discard rule: a user-stopped take without a submit request never reaches the transcriber,
+/// and a device that delivered nothing is dropped.
+#[test]
+fn a_stopped_take_without_submit_is_discarded() {
+    assert(take_is_discarded(100, true, false), "stopped, no submit: discard")
+    assert(!take_is_discarded(100, true, true), "stopped with submit: keep")
+    assert(!take_is_discarded(100, false, false), "VAD-ended: keep")
+    assert(take_is_discarded(0, false, true), "no samples: discard")
+}
+
+// ---- hands-free ----
+/// A take without the wake word is ordinary speech and is discarded: no submit, no echo.
+#[test]
+fn hands_free_ignores_speech_without_the_wake_word() {
+    let (e, _c) = engine("hello there", vec![word("hello", 0.0, 0.4)])
+    let _audio = SpeechEnv::set(SPEECH)
+    let (etx, erx) = std::sync::channel::<Event>()
+    let (utx, urx) = std::sync::channel::<UserInput>()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(1200))
+            s.fire()
+        },
+    )
+    let h = spawn_hands_free(
+        etx,
+        utx,
+        stop,
+        None,
+        0.04,
+        300,
+        "hey shiba".to_string(),
+        Some(e),
+        None,
+    )
+    let evs = drain(erx, 1, 10)
+    let _ = h.join()
+    assert(urx.try_recv().is_err(), "no wake word, no message")
+    let mut exited = 0
+    for e in &evs {
+        if match e {
+            Event::HandsFreeExited => {
+                true
+            }
+            _ => {
+                false
+            }
+        } {
+            exited += 1
+        }
+    }
+    assert_eq(exited, 1, "exactly one HandsFreeExited")
+}
+
+/// The wake word plus a trailing "engage" past the 2 s gap submits: the message reaches the user
+/// channel and a `UserEcho` precedes it (so the GUI can show the prompt).
+#[test]
+fn hands_free_submits_after_the_wake_word_and_a_long_gap_engage() {
+    let words = vec![
+        word("hey", 0.0, 0.2),
+        word("shiba", 0.3, 0.6),
+        word("hello", 0.7, 1.0),
+        word("engage", 3.5, 3.9),
+    ]
+    let (e, _c) = engine("hey shiba hello engage", words)
+    let _audio = SpeechEnv::set(SPEECH)
+    let (etx, erx) = std::sync::channel::<Event>()
+    let (utx, urx) = std::sync::channel::<UserInput>()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(1500))
+            s.fire()
+        },
+    )
+    let h = spawn_hands_free(
+        etx,
+        utx,
+        stop,
+        None,
+        0.04,
+        300,
+        "hey shiba".to_string(),
+        Some(e),
+        None,
+    )
+    let evs = drain(erx, 2, 15)
+    let _ = h.join()
+    // `UserEcho` comes before the injection so a UI that never sees the direct send can show
+    // the prompt; the message itself is `UserInput::Text`.
+    let mut echoed = false
+    for e in &evs {
+        if let Event::UserEcho { text } = e {
+            assert_eq(text, "hello", "the echo carries the stripped command")
+            echoed = true
+        }
+    }
+    assert(echoed, "a submit echoes the utterance")
+    let mut sent = false
+    if let Ok(UserInput::Text { text }) = urx.try_recv() {
+        assert_eq(text, "hello", "the keyword is stripped from the submitted text")
+        sent = true
+    }
+    assert(sent, "the hands-free submit reached the user channel")
+}
+
+/// The exit phrase needs no wake word and ends the loop with exactly one `HandsFreeExited`
+/// (`is_exit_listening` runs before `wake_word_match`).
+#[test]
+fn hands_free_exit_phrase_ends_with_one_exited_event() {
+    let (e, _c) = engine(
+        "reverse course",
+        vec![word("reverse", 0.0, 0.4), word("course", 0.5, 0.9)],
+    )
+    let _audio = SpeechEnv::set("tests/data/voice/reverse_course_then_silence.wav")
+    let (etx, erx) = std::sync::channel::<Event>()
+    let (utx, _urx) = std::sync::channel::<UserInput>()
+    let stop = StopSignal::new()
+    let h = spawn_hands_free(
+        etx,
+        utx,
+        stop,
+        None,
+        0.04,
+        300,
+        "hey shiba".to_string(),
+        Some(e),
+        None,
+    )
+    let evs = drain(erx, 1, 15)
+    let _ = h.join()
+    let mut exited = 0
+    for e in &evs {
+        if match e {
+            Event::HandsFreeExited => {
+                true
+            }
+            _ => {
+                false
+            }
+        } {
+            exited += 1
+        }
+    }
+    assert_eq(exited, 1, "one exit event, no more")
+}
+
+/// A stop ends the current take at once and the loop with it, rather than leaving the mic
+/// open for the whole 5 s silence window; the ceiling here is 10 s and the fixture still has speech.
+#[test]
+fn hands_free_stop_ends_the_current_take_at_once() {
+    let (e, _c) = engine("hey shiba hello", vec![word("hello", 0.0, 0.4)])
+    let _audio = SpeechEnv::set(SPEECH)
+    let (etx, erx) = std::sync::channel::<Event>()
+    let (utx, _urx) = std::sync::channel::<UserInput>()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(250))
+            s.fire()
+        },
+    )
+    let started = Instant::now()
+    let h = spawn_hands_free(
+        etx,
+        utx,
+        stop,
+        None,
+        0.04,
+        VOICE_HANDS_FREE_SILENCE_TIMEOUT_MS,
+        "hey shiba".to_string(),
+        Some(e),
+        None,
+    )
+    let evs = drain(erx, 1, 10)
+    let _ = h.join()
+    let took = started.elapsed()
+    // The take must end on the STOP, not on the silence window. The fixture's speech is under a
+    // second, so a 5 s silence window would finish the take at ~5.9 s; the stop fires at 250 ms and
+    // the loop then has to join. Two seconds separates the two behaviours with room for a slow box,
+    // and the previous 10 s bound proved nothing because BOTH paths finish inside it.
+    assert(
+        took < Duration::from_secs(2),
+        &format("the stop ended the take at once, not at the 5 s silence window (took {took:?})"),
+    )
+    let mut exited = 0
+    for e in &evs {
+        if match e {
+            Event::HandsFreeExited => {
+                true
+            }
+            _ => {
+                false
+            }
+        } {
+            exited += 1
+        }
+    }
+    assert_eq(exited, 1)
+}
+
+/// Neither a provider nor an engine: the take refuses to open the microphone and names both fixes.
+#[test]
+fn no_provider_and_engine_off_names_both_fixes() {
+    let (tx, rx) = std::sync::channel::<Event>()
+    let stop = StopSignal::new()
+    let pending = Arc::new(AtomicBool::new(false))
+    let _audio = SpeechEnv::set(SPEECH)
+    let h = spawn_push_to_talk(tx, stop, pending, None, 0.04, 300, None)
+    let evs = drain(rx, 1, 10)
+    let _ = h.join()
+    let mut named = false
+    for e in &evs {
+        if let Event::Error(text) = e {
+            assert(text.contains("/voiceprovider"), "the error names the slash command")
+            assert(text.contains("parakeet"), "and the local engine it can install")
+            named = true
+        }
+    }
+    assert(named, "no provider and no engine is an error naming both fixes")
+}
+
+/// A stop signal is idempotent: a second `fire` changes nothing, so the "exactly one
+/// HandsFreeExited" rule cannot be broken by a double stop.
+#[test]
+fn a_stop_signal_fires_once() {
+    let s = StopSignal::new()
+    assert(!s.is_fired())
+    s.fire()
+    s.fire()
+    assert(s.is_fired())
+}

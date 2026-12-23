@@ -1,0 +1,272 @@
+//! Agent: gather the turn's inputs, build the record (`turn_record`), push it, emit `TurnComplete`.
+use std::sync::Arc
+
+use pkg::agent::outcome::TurnCarry
+use pkg::agent::run::RunCtx
+use pkg::agent::turn_record::{build_event, build_record, collect_price_cards, Basis, Ending, LiveCard, TurnExtras}
+use pkg::model::event::{Event, TurnComplete}
+use pkg::model::turn::{TurnEndReason, TurnRecord}
+use pkg::session::Session
+
+/// HTTP-level (retries, backoff ms) since the turn began.
+fn net_retries(ctx: &RunCtx, c: &TurnCarry) -> (u64, u64) {
+    let (n, w) = ctx.llm.retry_stats()
+    (n.saturating_sub(c.retry_base.0), w.saturating_sub(c.retry_base.1))
+}
+
+fn basis(ctx: &RunCtx) -> Basis {
+    let spec = pkg::llm::spec::detect(
+        &ctx.settings.server_url,
+        ctx.llm_cfg.provider_kinds.as_slice(),
+    )
+    let (echo, retain) = ctx.gates.with(
+        fn(g) { (g.last_reasoning_echo, g.retain_completed_reasoning) },
+    )
+    Basis {
+        model: ctx.settings.model.clone(),
+        server_url: pkg::base::url::normalize(&ctx.settings.server_url),
+        origin: ctx.origin.clone(),
+        placement: ctx.placement.clone(),
+        // The route the turn last went out on, else the configured one.
+        reasoning_echo: match echo {
+            Some(e) => e
+            None => spec.caps.reasoning_echo
+        },
+        retain_reasoning: retain,
+        kind: spec.kind,
+        serving_upstream: pkg::llm::stream::upstreams_for(
+            &ctx.llm,
+            &ctx.llm_cfg,
+            &ctx.settings.model,
+        ).serving_upstream(),
+        clock: ctx.clock.clone(),
+    }
+}
+
+/// The counters other modules keep for the record.
+fn extras(ctx: &RunCtx, c: &TurnCarry) -> TurnExtras {
+    let mut x = TurnExtras::zero()
+    ctx.compact.with(fn(st) { st.turn.fill(&mut x) })
+    x.approval_wait_ms = c.approval_wait_ms
+    x.slow_tool_calls = c.slow_calls.clone()
+    x.subagent = ctx.bg.ledger.totals()
+    x.subagent.wait_ms = c.subagent_wait_ms
+    x.cross_turn_hits = c.cross_turn_hits
+    x.cross_turn_bytes_saved = c.cross_turn_bytes
+    let g = &c.gates
+    x.prefix_break.miss_tokens = g.prefix_break.miss_tokens
+    x.prefix_break.min_index = g.prefix_break.min_index
+    x.prefix_break.cause = g.prefix_break.cause.map(fn(k) { k.as_str().to_string() })
+    x.prefix_break.shrink_source = g.prefix_break.shrink_source.map(
+        fn(k) { k.as_str().to_string() },
+    )
+    x.provider_cache_collapse_tokens = g.provider_cache_collapse_tokens
+    x.provider_cache_collapses = g.provider_cache_collapses
+    x.cache_stall_tokens = g.cache_stall_tokens
+    x.cache_stall_episodes = g.cache_stall_episodes
+    x.route_switch_miss_tokens = g.route_switch_miss_tokens
+    x.navigation_round_trips = g.navigation_round_trips
+    x.navigation_declined_price = g.navigation_declined_price
+    if let Some(s) = &ctx.signals {
+        x.signal_tool_timeouts = s.tool_timeouts()
+        x.signal_unverified_commits = s.gate_events().iter().find(
+            fn(e) { e.0 == "commit.unverified" },
+        ).map(fn(e) { e.1 }).unwrap_or(0)
+        x.signal_auto_approved = s.gate_events().into_iter().filter(
+            fn(e) { e.0.starts_with("auto_approved.") },
+        ).collect()
+    }
+    x
+}
+
+/// One price card per upstream the turn ran on (normal end only: the abnormal path is sync).
+fn cards(ctx: &RunCtx, b: &Basis, c: &TurnCarry) -> Vec<pkg::agent::turn_record::PriceCard> {
+    let ups: Vec<String> = c.gates.rows.iter().map(fn(s) { s.up.clone() }).collect()
+    let route = pkg::llm::stream::upstreams_for(&ctx.llm, &ctx.llm_cfg, &b.model)
+    let live = fn(up: &str) -> Option<LiveCard> {
+        // The live lookup is bounded at 5 s.
+        let cancel = std::sync::CancelToken::new()
+        cancel.cancel_after(std::time::Duration::from_secs(5))
+        match pkg::llm::gateway::live_price_card(&ctx.llm, &route, up, &cancel, &ctx.clock) {
+            Some(p) => Some(
+                LiveCard {
+                    prompt: p.prompt,
+                    completion: p.completion,
+                    cache_read: p.input_cache_read,
+                },
+            )
+            None => None
+        }
+    }
+    let table = fn(up: &str) -> pkg::llm::pricing::ModelPrices {
+        let u = if up.is_empty() {
+            None
+        } else {
+            Some(up)
+        }
+        pkg::llm::pricing::prices_of(
+            &pkg::llm::pricing::resolve_on(b.kind, &b.model, u, &ctx.clock),
+        )
+    }
+    let (minute, wd) = pkg::llm::pricing::utc_minute_weekday(&ctx.clock)
+    let peak = pkg::llm::pricing::peak_multiplier(minute / 60, wd) != 1.0
+    collect_price_cards(ups.as_slice(), &live, &table, peak, ctx.clock.now_unix())
+}
+
+fn ending(
+    ctx: &RunCtx,
+    prompt: &str,
+    c: &TurnCarry,
+    reason: TurnEndReason,
+    error: Option<String>,
+    normal: bool,
+    started_at: &str,
+    elapsed_ms: u64,
+) -> Ending {
+    let now = pkg::session::quality::snapshot()
+    Ending {
+        prompt: prompt.to_string(),
+        started_at: started_at.to_string(),
+        elapsed_ms,
+        suspended_ms: 0,
+        reason,
+        error,
+        normal,
+        net_retries: net_retries(ctx, c),
+        quality_tool_errors: now.tool_errors.saturating_sub(c.quality_start.tool_errors),
+        price_cards: Vec::new(),
+    }
+}
+
+/// Build the stored record for a turn that ended `reason` (`error` for abnormal ends).
+pub fn build(
+    ctx: &RunCtx,
+    prompt: &str,
+    c: &TurnCarry,
+    reason: TurnEndReason,
+    error: Option<String>,
+    normal: bool,
+    started_at: &str,
+    elapsed_ms: u64,
+) -> TurnRecord {
+    let b = basis(ctx)
+    let mut e = ending(ctx, prompt, c, reason, error, normal, started_at, elapsed_ms)
+    if normal {
+        e.price_cards = cards(ctx, &b, c)
+    }
+    build_record(&b, c, &extras(ctx, c), &e)
+}
+
+/// The `TurnComplete` event for a finished turn.
+pub fn complete_event(
+    ctx: &RunCtx,
+    prompt: &str,
+    c: &TurnCarry,
+    reason: TurnEndReason,
+    started_at: &str,
+    elapsed_ms: u64,
+) -> TurnComplete {
+    let e = ending(ctx, prompt, c, reason, None, true, started_at, elapsed_ms)
+    build_event(&basis(ctx), c, &extras(ctx, c), &e)
+}
+
+/// Warn with this input's `unverified` commits and non-accepting reviews; both end paths call it.
+pub fn report_unverified(ctx: &RunCtx) {
+    let Some(s) = &ctx.signals else {
+        return
+    }
+    for r in s.take_reports() {
+        pkg::agent::run::emit(ctx, Event::Warning(r))
+    }
+}
+
+/// Normal end: push the record and emit `TurnComplete` (before the actor's `TurnDone`).
+pub fn finalize_turn(
+    session: &mut Session,
+    ctx: &RunCtx,
+    prompt: &str,
+    c: &TurnCarry,
+    reason: TurnEndReason,
+    started_at: &str,
+    elapsed_ms: u64,
+) -> Arc<TurnRecord> {
+    // The turn's rounds are behind us: reclaim completed reasoning if the one shared predicate says so.
+    let _ = pkg::agent::gate_glue::finalize_strip(session, ctx, c.round_trips)
+    let rec = build(ctx, prompt, c, reason.clone(), None, true, started_at, elapsed_ms)
+    let rec = session.push_turn(rec)
+    report_unverified(ctx)
+    pkg::agent::run::emit(
+        ctx,
+        Event::TurnComplete(complete_event(ctx, prompt, c, reason, started_at, elapsed_ms)),
+    )
+    pkg::agent::undo::capture_turn(session, &ctx.undo, &rec)
+    pkg::base::metrics::global().record_turn_breakdown(
+        &pkg::base::metrics::TurnBreakdown {
+            llm_ms: c.llm_wait_ms,
+            tool_ms: c.tool_exec_ms,
+            subagent_ms: c.subagent_wait_ms,
+            approval_ms: c.approval_wait_ms,
+            elapsed_ms,
+            prompt_tokens: c.billed_prompt_tokens,
+            cached_tokens: c.billed_cache_hit_tokens,
+            round_trips: c.round_trips,
+            retry_ms: c.retry_wait_ms,
+            ..pkg::base::metrics::TurnBreakdown::zero()
+        },
+    )
+    // Only normal ends log quality; "unknown" id without a session file.
+    let sid = if session.path.is_some() {
+        session.id.clone()
+    } else {
+        "unknown"
+    }
+    let line = pkg::session::quality::record_line(
+        &sid,
+        &ctx.settings.model,
+        u64::saturating_from(session.turns.len()),
+        &pkg::session::quality::Snapshot::new(),
+        &pkg::agent::outcome::quality_end(c),
+        c.llm_wait_ms,
+        c.tool_exec_ms,
+        0,
+    )
+    pkg::agent::saver::enqueue(
+        Box::new(
+            move fn() {
+                let r = match pkg::session::quality::log_path() {
+                    Ok(p) => pkg::session::quality::append_at(&p, &line)
+                    Err(e) => Err(e)
+                }
+                if let Err(e) = r {
+                    pkg::base::log::warn("quality", &e)
+                }
+            },
+        ),
+    )
+    rec
+}
+
+/// `c` with the final loop break's cause; a value carried from an earlier attempt is replaced.
+pub fn with_loop_detail(c: &TurnCarry, cause: &str) -> TurnCarry {
+    let mut c = c.clone()
+    c.loop_reason = Some(cause.to_string())
+    c
+}
+
+/// Abnormal end (cancel, error, panic): one diagnostic record, no `TurnComplete`.
+pub fn record_abnormal(
+    session: &mut Session,
+    ctx: &RunCtx,
+    prompt: &str,
+    c: &TurnCarry,
+    reason: TurnEndReason,
+    error: Option<String>,
+    started_at: &str,
+    elapsed_ms: u64,
+) {
+    report_unverified(ctx)
+    let rec = build(ctx, prompt, c, reason, error, false, started_at, elapsed_ms)
+    let _ = session.push_turn(rec)
+    // The failed turn's edits stay undoable.
+    pkg::agent::undo::record_abnormal(session, &ctx.undo)
+}

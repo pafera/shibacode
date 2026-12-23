@@ -1,0 +1,270 @@
+//! Tools: bash undo capture. A tree
+//! snapshot before a mutating command and a diff after it; the diffs go to `ToolCtx.undo`.
+use pkg::base::path_access::canonicalize_for_access
+use pkg::config::context::is_agent_note_sink
+use pkg::git::snapshot::{ChangeKind, changes_since, snapshot_tree, TreeSnapshot}
+use pkg::session::undo::StoredDiff
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::script_writes::leading_cd
+use pkg::tools::exec::shiba_layout
+
+#[derive(Clone, PartialEq)]
+pub enum UndoGap {
+    /// Not a git repository: a property of the directory.
+    NotARepo
+    /// The snapshot itself failed: a property of the moment. Carries the error.
+    SnapshotFailed(String)
+}
+
+/// The pre-command state of one `bash` call.
+pub struct Capture {
+    snap: Option<TreeSnapshot>
+    gap: Option<UndoGap>
+    /// Where the snapshot was taken: a leading `cd DIR &&` runs the command there.
+    root: String
+}
+
+/// A command that certainly changes no file (a miss costs one snapshot, a false hit would lose undo).
+/// Writes no file: plan mode's strict read-only, or a lookup (`2>/dev/null`, `echo`, `find`)
+/// whose `sed` scripts only print lines (a 56 s snapshot before `sed -n 'A,Bp'`).
+pub fn read_only(command: &str) -> bool {
+    pkg::shell::api::command_is_read_only(command) ||
+        (pkg::shell::api::command_is_lookup_only(command) &&
+            pkg::shell::api::extract_commands(command).iter().all(
+                fn(a) { a.first().map(fn(p) { p != "sed" }).unwrap_or(true) || sed_prints_lines(a) },
+            ))
+}
+
+/// `sed` with `-n` (or flags `-E`/`-r`) and one script of line addresses and `p` only (no `w`/`e`).
+fn sed_prints_lines(argv: &Vec<String>) -> bool {
+    let ops: Vec<&String> = argv[1..].iter().filter(fn(t) { !t.starts_with("-") }).collect()
+    let Some(sc) = ops.first() else {
+        return false
+    }
+    argv[1..].iter().all(fn(t) { !t.starts_with("-") || t == "-n" || t == "-E" || t == "-r" }) &&
+        sc.ends_with("p") &&
+        sc.chars().all(fn(c) { c.is_ascii_digit() || ",$p;".contains(c) })
+}
+
+/// Snapshot the tree before `command` runs. Taken for every mutating command: the diff also feeds the
+/// session's writes (`files_changed`); the gap is only reported when this call records undo at all.
+pub fn begin(command: &str, ctx: &ToolCtx) -> Capture {
+    let lead = leading_cd(command, &ctx.cwd)
+    let root = if std::fs::metadata(lead.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+        lead
+    } else {
+        ctx.cwd.clone()
+    }
+    if read_only(command) {
+        return Capture { snap: None, gap: None, root }
+    }
+    let (snap, gap) = match snapshot_tree(&root) {
+        Ok(Some(s)) => (Some(s), None)
+        Ok(None) => (None, Some(UndoGap::NotARepo))
+        Err(e) => {
+            pkg::base::log::warn("bash", &format("undo snapshot failed: {e}"))
+            (None, Some(UndoGap::SnapshotFailed(e)))
+        }
+    }
+    // A snapshot taken only for session writes promises no undo.
+    let gap = if ctx.undo.is_some() {
+        gap
+    } else {
+        None
+    }
+    Capture { snap, gap, root }
+}
+
+/// Record what the command changed: the paths arm the check gate (before the run's own
+/// credit) and join the session's writes, the text diffs go to undo. `command` is the model's original
+/// one. Best effort: a failure costs undo coverage, never the command.
+pub fn finish(ctx: &ToolCtx, cap: &Capture, command: &str) {
+    let Some(snap) = &cap.snap else {
+        return
+    }
+    let changes = match changes_since(&cap.root, snap) {
+        Ok(c) => c
+        Err(e) => {
+            pkg::base::log::warn("bash", &format("undo diff failed: {e}"))
+            return
+        }
+    }
+    // Paths are relative to where the snapshot ran (`--relative`).
+    let root = cap.root.trim_end_matches("/")
+    if !changes.is_empty() {
+        if let Some(gate) = &ctx.check_gate {
+            let formatting = is_rustfmt_run(command)
+            let shiba_fmt = is_shiba_format_run(command)
+            for c in &changes {
+                let abs = format("{root}/{}", c.path)
+                if is_agent_note_sink(&abs) {
+                    continue
+                }
+                let ext = std::path::Path::new(abs.as_str()).extension()
+                let inert = !c.binary && c.kind != ChangeKind::Added &&
+                    if formatting && ext == Some("rs") {
+                        same_tokens(&c.before, &c.after)
+                    } else if shiba_fmt && ext == Some("shiba") {
+                        shiba_layout::layout_only(&c.before, &c.after)
+                    } else {
+                        false
+                    }
+                // A formatter rewrite cannot change what a test sees: not a commit-gate write.
+                if inert {
+                    gate.record_format_write(&abs)
+                } else {
+                    gate.record_write(&abs)
+                }
+            }
+        }
+    }
+    // Paths this command changed are this session's.
+    if !changes.is_empty() {
+        let mut g = ctx.files_changed.lock()
+        for c in &changes {
+            let abs = format("{root}/{}", c.path)
+            let canon = canonicalize_for_access(&abs).unwrap_or(abs)
+            if !g.contains(&canon) {
+                g.push(canon)
+            }
+        }
+    }
+    let Some(u) = &ctx.undo else {
+        return
+    }
+    for c in changes {
+        // No text to restore for a binary file.
+        if c.binary {
+            continue
+        }
+        u.record_diff(
+            StoredDiff {
+                path: format("{root}/{}", c.path),
+                before: c.before,
+                after: c.after,
+                created: c.kind == ChangeKind::Added,
+                mode: c.mode,
+            },
+        )
+    }
+}
+
+/// The note above the frame when the command ran without undo coverage; empty when covered.
+/// "Not a repository" is said once per directory and session, a failed snapshot every time (in full once
+/// per directory).
+pub fn gap_note(ctx: &ToolCtx, cap: &Capture) -> String {
+    gap_note_of(ctx, &cap.gap)
+}
+
+pub fn gap_note_of(ctx: &ToolCtx, gap: &Option<UndoGap>) -> String {
+    let reason = match gap {
+        None => return String::new()
+        Some(UndoGap::SnapshotFailed(why)) => {
+            // First line only: the note sits above every result.
+            let first: String = why.lines().next().unwrap_or("").chars().take(200).collect()
+            // The same 250 B budget note on 19 commands under load. Still said every
+            // time (a transient gap), but in full once per dir.
+            let full = match &ctx.undo {
+                Some(u) => u.first_gap_in(&format("{}\0snapshot-failed", ctx.cwd))
+                None => true
+            }
+            if !full {
+                return "[note: no `/undo` snapshot for this command (failed again).]\n\n".to_string()
+            }
+            return format(
+                "[note: `/undo` cannot revert what this command changed — the pre-command tree snapshot failed: {first}.]\n\n",
+            )
+        }
+        Some(UndoGap::NotARepo) => {
+            let first = match &ctx.undo {
+                Some(u) => u.first_gap_in(&ctx.cwd)
+                None => false
+            }
+            if !first {
+                return String::new()
+            }
+            "this directory is not a git repository, so no bash command here is undoable"
+        }
+    }
+    format("[note: `/undo` cannot revert what this command changed — {reason}.]\n\n")
+}
+
+/// This call's changes are recorded for `/undo`.
+pub fn covered(ctx: &ToolCtx, cap: &Capture) -> bool {
+    cap.snap.is_some() && ctx.undo.is_some()
+}
+
+/// Some stage is a rustfmt REWRITE, not a `--check` probe.
+pub fn is_rustfmt_run(command: &str) -> bool {
+    pkg::shell::api::extract_commands(command).iter().any(
+        fn(argv) {
+            let w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+            if w.is_empty() {
+                return false
+            }
+            if w[0] == "rustfmt" {
+                return !w[1..].contains(&"--check")
+            }
+            if w[0] != "cargo" {
+                return false
+            }
+            // `cargo +nightly fmt`.
+            let args = if w.len() > 1 && w[1].starts_with('+') {
+                &w[2..]
+            } else {
+                &w[1..]
+            }
+            !args.is_empty() && args[0] == "fmt" && !args.contains(&"--check")
+        },
+    )
+}
+
+/// Bare `shibac fmt [--] <paths>` from the unmodified PATH (no flags, no env prefix, no `$`, no
+/// subshell or function), riding only with read-only `echo`/`true`/`tail`/`head`/`wc` and no file
+/// redirect. With [`shiba_layout::layout_only`] it proves a layout-only rewrite.
+pub fn is_shiba_format_run(command: &str) -> bool {
+    if command.contains("PATH") || command.chars().any(fn(c) { "$`(){}\n".contains(c) }) ||
+        pkg::shell::api::only_harmless_redirects(command).is_none() {
+        return false
+    }
+    let mut any = false
+    for argv in pkg::shell::api::extract_commands(
+        &pkg::shell::api::without_harmless_redirects(command),
+    ) {
+        let w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+        let Some(first) = w.first() else {
+            return false
+        }
+        if *first == "shibac" {
+            if w.get(1) != Some(&"fmt") {
+                return false
+            }
+            let mut paths_only = false
+            for a in &w[2..] {
+                if paths_only {
+                    continue
+                }
+                if *a == "--" {
+                    paths_only = true
+                } else if a.starts_with('-') {
+                    return false
+                }
+            }
+            any = true
+        } else if !FORMAT_RIDERS.contains(first) {
+            return false
+        }
+    }
+    any
+}
+
+/// Read-only stages that may ride along a formatter run.
+const FORMAT_RIDERS: [&str; 5] = ["echo", "true", "tail", "head", "wc"]
+
+/// Two bodies differ only in whitespace layout; NOT semantic equality. Only ever
+/// consulted beside [`is_rustfmt_run`], which is what makes excusing the write safe.
+pub fn same_tokens(before: &str, after: &str) -> bool {
+    let a: Vec<&str> = before.split_whitespace().collect()
+    let b: Vec<&str> = after.split_whitespace().collect()
+    a == b
+}

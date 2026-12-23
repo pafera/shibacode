@@ -1,0 +1,391 @@
+//! Tools: glob. Agreed `call` signature.
+use std::collections::Set
+use std::fs
+use std::glob::{escape, GlobBuilder}
+use std::path::Path
+use std::walk::{WalkBuilder, WalkEntry, WalkState}
+
+use pkg::base::limits::{GLOB_MAX_BRACE_EXPANSIONS, GLOB_MAX_OUTPUT_BYTES, GLOB_MAX_RESULTS}
+use pkg::base::sensitive_paths
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::glob_paths
+use pkg::tools::fs::guard
+use pkg::tools::registry::{ToolError, ToolResult}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    args.validate("glob")?
+    let pat = args.require_str("pattern")?
+    let text = run_glob(pat, args.str("path"), &ctx.cwd, &ctx.cancel)?
+    Ok(
+        ToolResult {
+            text,
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+/// Dispatcher gate: refusal text, or None to proceed.
+pub fn glob_refusal(ctx: &ToolCtx, args: &Args) -> Option<String> {
+    let pat = args.str("pattern")?
+    let pattern = effective_pattern(pat, args.str("path"))
+    let expanded = expand_braces(&pattern)
+    let mut found: Option<String> = None
+    for p in &expanded {
+        if let Some(r) = guard::outside_glob_reason(&ctx.cwd, p) {
+            found = Some(r)
+            break
+        }
+        if let Some(r) = sensitive_paths::sensitive_glob_reason(p) {
+            found = Some(r)
+            break
+        }
+    }
+    if found.is_none() && brace_expansions_dropped(&pattern, expanded.len()) > 0 {
+        found = Some(
+            "pattern has more brace alternatives than could be checked \u{2014} approve to proceed".to_string(),
+        )
+    }
+    let reason = found?
+    let (base, _r) = glob_paths::glob_split(&pattern)
+    let candidate = if base.is_empty() {
+        ctx.cwd.clone()
+    } else if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(&pattern)) {
+        base
+    } else {
+        format("{}/{base}", ctx.cwd.trim_end_matches("/"))
+    }
+    let ap = guard::Approval {
+        reason,
+        scope_key: Some(guard::canon_for_access(&candidate)),
+    }
+    guard::approval_refusal(ctx, &ap, false)
+}
+
+/// The tool body without a `ToolCtx` (unit-testable).
+pub fn run_glob(
+    pat: &str,
+    path: Option<&str>,
+    cwd: &str,
+    cancel: &std::sync::CancelToken,
+) -> Result<String, ToolError> {
+    let pattern = effective_pattern(pat, path)
+    let text = run(&pattern, cwd, cancel)?
+    Ok(glob_paths::truncate_with_footer(text, GLOB_MAX_OUTPUT_BYTES))
+}
+
+fn strip_dot_prefix(p: &str) -> &str {
+    p.strip_prefix("./").unwrap_or_else(fn() { p })
+}
+
+/// `path` folded into `pattern` (an absolute pattern or empty `path` passes through). Joined with
+/// `/`: `Path::join` writes `\` on Windows, which the glob matcher treats as an ordinary byte.
+pub fn effective_pattern(pattern: &str, path: Option<&str>) -> String {
+    let pat = strip_dot_prefix(pattern)
+    match path {
+        Some(p) => {
+            if !p.is_empty() &&
+                !pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(pat)) {
+                // A forward-slashed join: the glob matcher and the walk compare `/` spellings
+                // (on Windows `Path::join` would hand back `data\\*.txt`, which never matches).
+                return pkg::base::path_access::join(&pkg::base::path_access::slashed(p), pat)
+            }
+            pat.to_string()
+        }
+        None => pat.to_string()
+    }
+}
+
+/// Matcher for the pattern part after the literal `base`, scoped under `base`.
+fn compile(base: &str, rest: &Vec<String>) -> Result<std::glob::Glob, ToolError> {
+    let mut pat = escape(base)
+    if !rest.is_empty() {
+        if !pat.ends_with("/") {
+            pat.push_str("/")
+        }
+        pat.push_str(&rest.join("/"))
+    }
+    let mut b = GlobBuilder::new(&pat)
+    b.literal_separator(true)
+    match b.build() {
+        Ok(g) => Ok(g)
+        Err(e) => Err(ToolError::Other(format("Pattern syntax error: {}", e.message())))
+    }
+}
+
+/// One walk of a root, reused by every brace alternative that resolves to it.
+struct Walked {
+    root: String
+    /// The root's canonical path, so an ordinary entry needs no `realpath`.
+    canon_root: String
+    /// `(path, is_symlink)`, in the serial walk's order.
+    paths: Vec<(String, bool)>
+}
+
+/// All paths under `root` minus ignored; hidden kept, `.git` below the root
+/// pruned, in the serial walk's order (component-wise, a directory before its
+/// contents) whatever order the parallel walk yielded them in.
+fn walk_ignoring(root: &str, cancel: &std::sync::CancelToken) -> Result<Walked, ToolError> {
+    let mut paths: Vec<(String, bool)> = Vec::new()
+    let mut b = WalkBuilder::new(root)
+    b.hidden(false)
+    b.require_git(false)
+    b.sort(true)
+    let w = b.build_parallel()
+    let mut n = 0
+    let mut cancelled = false
+    w.run(
+        fn(e) {
+            n += 1
+            if n % 512 == 0 && cancel.is_cancelled() {
+                cancelled = true
+                return WalkState::Quit
+            }
+            if let Ok(e) = e {
+                // `ignore`'s walk never filters its own root (`skip_entry`
+                // returns at depth 0), so `glob(".git")` — whose walk root *is*
+                // `.git` — matches it; only a `.git` reached below the root is
+                // pruned.
+                if e.depth() > 0 && e.file_name() == Some(".git") {
+                    return WalkState::Skip
+                }
+                paths.push((e.path_str().to_string(), e.is_symlink()))
+            }
+            WalkState::Continue
+        },
+    )
+    if cancelled {
+        return Err(ToolError::Cancelled)
+    }
+    // The parallel walk interleaves directories; one sort restores the order a
+    // serial walk yields, which the tool's output contract fixes.
+    paths.sort_by(fn(a, b) { path_cmp(&a.0, &b.0) })
+    Ok(
+        Walked {
+            root: root.to_string(),
+            canon_root: guard::canon_for_access(root),
+            paths,
+        },
+    )
+}
+
+/// Path order as the serial walk yields it: component by component, a shorter
+/// path (the directory) before the longer one that starts with it. A plain
+/// string compare gets `a/z.rs` and `a.rs` backwards.
+fn path_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.split("/").cmp(b.split("/"))
+}
+
+/// `rel` under `base`, where `rel` is a walked path's tail below `base`.
+fn join_under(base: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        return base.to_string()
+    }
+    if rel.starts_with("/") {
+        format("{}{rel}", base.trim_end_matches("/"))
+    } else {
+        format("{}/{rel}", base.trim_end_matches("/"))
+    }
+}
+
+fn walk_root(base: &str) -> String {
+    let dir = match fs::metadata(base) {
+        Ok(m) => if m.is_dir() {
+            base.to_string()
+        } else {
+            parent_of(base)
+        }
+        Err(_) => parent_of(base)
+    }
+    if dir.is_empty() {
+        ".".to_string()
+    } else {
+        dir
+    }
+}
+
+fn parent_of(p: &str) -> String {
+    match Path::new(p).parent() {
+        Some(pp) => pp.as_str().to_string()
+        None => p.to_string()
+    }
+}
+
+fn run(pattern: &str, cwd: &str, cancel: &std::sync::CancelToken) -> Result<String, ToolError> {
+    let project_root = guard::root_of(cwd)
+    let mut out: Vec<String> = Vec::new()
+    let mut seen: Set<String> = Set::new()
+    let mut walks: Vec<Walked> = Vec::new()
+    let expanded = expand_braces(pattern)
+    let dropped = brace_expansions_dropped(pattern, expanded.len())
+    let mut full_hit = false
+    for pat in &expanded {
+        let full = glob_paths::resolve(cwd, pat)
+        let (base, rest) = glob_paths::glob_split(&full)
+        let matcher = compile(&base, &rest)?
+        let root = walk_root(&base)
+        // Every alternative that lands on the same root borrows the one walk.
+        let mut index = usize::MAX
+        for (i, w) in walks.iter().enumerate() {
+            if w.root == root {
+                index = i
+                break
+            }
+        }
+        if index == usize::MAX {
+            walks.push(walk_ignoring(&root, cancel)?)
+            index = walks.len() - 1
+        }
+        let w = &walks[index]
+        for (path, link) in &w.paths {
+            if !matcher.is_match(path) {
+                continue
+            }
+            // Only a link can leave the tree the walk stayed in, so only a link
+            // needs the kernel's answer; every other entry is the root's
+            // canonical path plus its own tail.
+            let canon = if *link || !path.starts_with(root.as_str()) {
+                guard::canon_for_access(path)
+            } else {
+                join_under(&w.canon_root, &path[root.len()..])
+            }
+            if !guard::under(&project_root, &canon) {
+                continue
+            }
+            let s = guard::display_rel(cwd, path)
+            if !seen.insert(s.clone()) {
+                continue
+            }
+            out.push(s)
+            if out.len() >= GLOB_MAX_RESULTS {
+                out.push("…[truncated, more matches not shown]".to_string())
+                full_hit = true
+                break
+            }
+        }
+        if full_hit {
+            break
+        }
+    }
+    if dropped > 0 {
+        out.push(format("[… {dropped} brace alternatives not expanded — narrow the pattern]"))
+    }
+    if out.is_empty() {
+        return Ok("(no matches)".to_string())
+    }
+    Ok(out.join("\n"))
+}
+
+/// `{a,b}` alternation, depth-first; unbalanced braces leave the pattern unchanged.
+pub fn expand_braces(pattern: &str) -> Vec<String> {
+    let bytes = pattern.as_bytes()
+    let Some(start) = pattern.find("{") else {
+        return vec![pattern.to_string()]
+    }
+    let mut depth = 0usize
+    let mut close: Option<usize> = None
+    for i in start..bytes.len() {
+        if bytes[i] == b'{' {
+            depth += 1
+        } else if bytes[i] == b'}' {
+            depth -= 1
+            if depth == 0 {
+                close = Some(i)
+                break
+            }
+        }
+    }
+    let Some(close) = close else {
+        return vec![pattern.to_string()]
+    }
+    let body = &pattern[start + 1..close]
+    let mut alts: Vec<String> = Vec::new()
+    let bb = body.as_bytes()
+    let mut d = 0usize
+    let mut last = 0usize
+    for (k, &item) in bb.iter().enumerate() {
+        if item == b'{' {
+            d += 1
+        } else if item == b'}' {
+            if d > 0 {
+                d -= 1
+            }
+        } else if item == b',' && d == 0 {
+            alts.push(body[last..k].to_string())
+            last = k + 1
+        }
+    }
+    alts.push(body[last..].to_string())
+    let prefix = &pattern[..start]
+    let suffix = &pattern[close + 1..]
+    let mut out: Vec<String> = Vec::new()
+    for alt in &alts {
+        for e in expand_braces(&format("{prefix}{alt}{suffix}")) {
+            out.push(e)
+            if out.len() >= GLOB_MAX_BRACE_EXPANSIONS {
+                return out
+            }
+        }
+    }
+    out
+}
+
+/// Total alternatives `expand_braces` would give uncapped (arithmetic only).
+pub fn count_brace_expansions(pattern: &str) -> usize {
+    let bytes = pattern.as_bytes()
+    let mut total: usize = 1
+    let mut i = 0usize
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1
+            continue
+        }
+        let mut depth = 1usize
+        let mut j = i + 1
+        while j < bytes.len() && depth > 0 {
+            if bytes[j] == b'{' {
+                depth += 1
+            } else if bytes[j] == b'}' {
+                depth -= 1
+            }
+            j += 1
+        }
+        if depth != 0 {
+            break
+        }
+        let close = j - 1
+        let body = &pattern[i + 1..close]
+        let bb = body.as_bytes()
+        let mut factor = 0usize
+        let mut d = 0usize
+        let mut last = 0usize
+        for (k, &item) in bb.iter().enumerate() {
+            if item == b'{' {
+                d += 1
+            } else if item == b'}' {
+                if d > 0 {
+                    d -= 1
+                }
+            } else if item == b',' && d == 0 {
+                factor = factor.saturating_add(count_brace_expansions(&body[last..k]))
+                last = k + 1
+            }
+        }
+        factor = factor.saturating_add(count_brace_expansions(&body[last..]))
+        total = total.saturating_mul(
+            if factor > 1 {
+                factor
+            } else {
+                1
+            },
+        )
+        i = close + 1
+    }
+    total
+}
+
+/// Alternatives dropped by the expansion cap, or 0.
+pub fn brace_expansions_dropped(pattern: &str, expanded_len: usize) -> usize {
+    count_brace_expansions(pattern).saturating_sub(expanded_len)
+}

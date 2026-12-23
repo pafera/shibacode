@@ -1,0 +1,647 @@
+//! External subagent runner: `claude -p` as a `spawn_subagent` worker.
+//!
+//! The child is a whole agent loop of its own, so it runs OUTSIDE shibacode's dispatch:
+//! no approval gate, no `bash_deny_patterns`, no sandbox — its permissions are its own.
+//! What it does share is the event pipeline: every NDJSON line is translated to a
+//! `SubagentEvent` on the child's event channel, so the parent's forwarder renders it live,
+//! salvages it on timeout, and counts its usage exactly like a native subagent.
+//!
+//! The translator is pure ([`translate_line`]) and tested against recorded fixture lines;
+//! the runner is tested against a fake executable. The NDJSON schema is not stable —
+//! unknown lines and non-JSON lines are ignored, never fatal.
+use std::collections::Map
+use std::io::{BufRead, BufReader, Read, Write}
+use std::json::Value
+use std::process::{Child, Command, Stdio}
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, CancelToken, Mutex, Sender}
+use std::time::Duration
+
+use pkg::agent::subagent::{SalvageBuffer, SubagentError, SubagentSpec, SubagentSummary}
+use pkg::agent::subagent_transcript as tr
+use pkg::agent::subagent_transcript::Transcript
+use pkg::base::limits::{EXEC_REAP_GRACE_MS, EXT_STDERR_CAP_BYTES, EXT_TERM_GRACE_MS, MAX_MCP_LINE_BYTES}
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::tools::subagent::spawn_subagent::ExternalSpec
+
+const SIGKILL: i32 = 9
+
+/// What one translated input line became.
+#[derive(Clone)]
+pub enum XLine {
+    /// Live text / thinking fragment.
+    Progress(SubagentEvent)
+    /// A complete message from the child (tool call or tool result).
+    Progress2(SubagentEvent)
+    /// Terminal `result` line: final text, usage and cost, if the run succeeded.
+    Done {
+        pub ok: bool
+        pub text: String
+        pub usage: Option<Usage>
+        pub cost_usd: Option<f64>
+    }
+    /// A line that carries nothing renderable (hooks, status, rate limits, junk).
+    Ignore
+}
+
+/// Usage summed from a `result` line's `usage` object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usage {
+    pub prompt_tokens: u64
+    pub cached_prompt_tokens: u64
+    pub completion_tokens: u64
+}
+
+#[derive(Deserialize)]
+#[json(lenient)]
+struct UsageRaw {
+    #[json(rename = "input_tokens")]
+    input_tokens: Option<u64>
+    #[json(rename = "cache_creation_input_tokens")]
+    cache_creation_input_tokens: Option<u64>
+    #[json(rename = "cache_read_input_tokens")]
+    cache_read_input_tokens: Option<u64>
+    #[json(rename = "output_tokens")]
+    output_tokens: Option<u64>
+}
+
+fn str_of(v: &Value, key: &str) -> String {
+    v.get_str(key).unwrap_or("").to_string()
+}
+
+/// `usage` → totals. Claude's `input_tokens` excludes cache, so prompt = input +
+/// cache-creation + cache-read; `cached_prompt_tokens` is the read+creation part.
+pub fn usage_of(u: &Value) -> Usage {
+    let Ok(r) = std::json::from_value::<UsageRaw>(u) else {
+        return Usage { prompt_tokens: 0, cached_prompt_tokens: 0, completion_tokens: 0 }
+    }
+    let input = r.input_tokens.unwrap_or(0)
+    let creation = r.cache_creation_input_tokens.unwrap_or(0)
+    let read = r.cache_read_input_tokens.unwrap_or(0)
+    Usage {
+        prompt_tokens: input.saturating_add(creation).saturating_add(read),
+        cached_prompt_tokens: creation.saturating_add(read),
+        completion_tokens: r.output_tokens.unwrap_or(0),
+    }
+}
+
+/// Tool-result bodies: concat `content` text blocks; a bare string passes through.
+fn result_text(content: &Value) -> String {
+    match content.as_str() {
+        Some(s) => s.to_string()
+        None => match content.as_array() {
+            Some(blocks) => {
+                let mut out = String::new()
+                for b in blocks.iter() {
+                    if b.get_str("type") == Some("text") {
+                        out.push_str(b.get_str("text").unwrap_or(""))
+                    }
+                }
+                out
+            }
+            None => String::new()
+        }
+    }
+}
+
+/// Tool blocks of a complete `assistant`/`user` message. Text/thinking blocks are
+/// deliberately skipped: with `--include-partial-messages` their deltas already
+/// streamed live, and re-emitting the complete block would double-count them.
+fn block_events(msg: &Value) -> Vec<SubagentEvent> {
+    let mut out: Vec<SubagentEvent> = Vec::new()
+    let blocks = match msg.get("content").and_then(fn(c) { c.as_array() }) {
+        Some(b) => b.clone()
+        None => return out
+    }
+    for b in blocks.iter() {
+        match b.get_str("type").unwrap_or("") {
+            "tool_use" => {
+                let args = b.get("input").map(fn(v) { v.to_string() }).unwrap_or_else(
+                    fn() { "{}".to_string() },
+                )
+                out.push(
+                    SubagentEvent::ToolCall {
+                        id: str_of(b, "id"),
+                        name: str_of(b, "name"),
+                        arguments: args,
+                    },
+                )
+            }
+            "tool_result" => {
+                let content = b.get("content").cloned().unwrap_or(Value::Null)
+                out.push(
+                    SubagentEvent::ToolResult {
+                        id: str_of(b, "tool_use_id"),
+                        name: String::new(),
+                        ok: b.get_bool("is_error").unwrap_or(false) == false,
+                        output: result_text(&content),
+                        error_kind: None,
+                    },
+                )
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Tool names for `tool_result` events, filled from the calls already seen.
+fn name_of(known: &Map<String, String>, id: &str) -> String {
+    known.get(id).cloned().unwrap_or_default()
+}
+
+/// Translate one NDJSON line. `known` maps tool_use ids to names (mutated as calls land).
+pub fn translate_line(line: &str, known: &mut Map<String, String>) -> Vec<XLine> {
+    let Ok(v) = std::json::parse(line) else {
+        return vec![XLine::Ignore]
+    }
+    match v.get_str("type").unwrap_or("") {
+        "stream_event" => {
+            let Some(e) = v.get("event") else {
+                return vec![XLine::Ignore]
+            }
+            let ev = e.clone()
+            match ev.get_str("type").unwrap_or("") {
+                "content_block_delta" => {
+                    let Some(d) = ev.get("delta") else {
+                        return vec![XLine::Ignore]
+                    }
+                    let d = d.clone()
+                    match d.get_str("type").unwrap_or("") {
+                        "text_delta" => {
+                            let t = str_of(&d, "text")
+                            if t.is_empty() {
+                                vec![XLine::Ignore]
+                            } else {
+                                vec![XLine::Progress(SubagentEvent::Token(t))]
+                            }
+                        }
+                        "thinking_delta" => {
+                            let t = str_of(&d, "thinking")
+                            if t.is_empty() {
+                                vec![XLine::Ignore]
+                            } else {
+                                vec![XLine::Progress(SubagentEvent::Thinking(t))]
+                            }
+                        }
+                        _ => vec![XLine::Ignore]
+                    }
+                }
+                "content_block_stop" => {
+                    // A tool_use block just closed: its accumulated input is complete.
+                    vec![XLine::Ignore]
+                }
+                _ => vec![XLine::Ignore]
+            }
+        }
+        "assistant" | "user" => {
+            let Some(m) = v.get("message") else {
+                return vec![XLine::Ignore]
+            }
+            let msg = m.clone()
+            let mut out: Vec<XLine> = Vec::new()
+            for e in block_events(&msg) {
+                match e {
+                    SubagentEvent::ToolCall { id, name, arguments } => {
+                        let _ = known.insert(id.clone(), name.clone())
+                        out.push(XLine::Progress2(SubagentEvent::ToolCall { id, name, arguments }))
+                    }
+                    SubagentEvent::ToolResult { id, name: _, ok, output, error_kind } => {
+                        let n = name_of(known, &id)
+                        out.push(
+                            XLine::Progress2(
+                                SubagentEvent::ToolResult {
+                                    id,
+                                    name: n,
+                                    ok,
+                                    output,
+                                    error_kind,
+                                },
+                            ),
+                        )
+                    }
+                    other => out.push(XLine::Progress(other))
+                }
+            }
+            if out.is_empty() {
+                vec![XLine::Ignore]
+            } else {
+                out
+            }
+        }
+        "result" => {
+            let ok = v.get_str("subtype") == Some("success")
+            let usage = v.get("usage").map(usage_of)
+            vec![
+                XLine::Done {
+                    ok,
+                    text: str_of(&v, "result"),
+                    usage,
+                    cost_usd: v.get("total_cost_usd").and_then(fn(x) { x.as_f64() }),
+                },
+            ]
+        }
+        _ => vec![XLine::Ignore]
+    }
+}
+
+/// Everything the child produced, before the caller shapes the result.
+pub struct ExtRun {
+    pub events: Vec<SubagentEvent>
+    pub result: Option<(bool, String)>
+    pub usage: Option<Usage>
+    pub cost_usd: Option<f64>
+    pub exit_code: Option<i32>
+    pub stderr: String
+    pub spawn_error: Option<String>
+}
+
+/// The argv for the child. The prompt goes on stdin, never argv: it can be large, it can
+/// start with a dash, and argv is world-visible in `ps`.
+pub fn argv_for(spec: &ExternalSpec, max_turns: Option<u64>) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--include-partial-messages".to_string(),
+        "--verbose".to_string(),
+        "--permission-mode".to_string(),
+        spec.permission_mode.clone(),
+        "--tools".to_string(),
+        spec.tools.join(","),
+        "--strict-mcp-config".to_string(),
+        "--no-session-persistence".to_string(),
+    ]
+    if let Some(m) = &spec.model {
+        a.push("--model".to_string())
+        a.push(m.to_string())
+    }
+    let turns = max_turns.unwrap_or(spec.max_turns)
+    if turns > 0 {
+        a.push("--max-turns".to_string())
+        a.push(turns.to_string())
+    }
+    a
+}
+
+fn drain_stderr(pipe: std::process::ChildStderr, sink: Arc<Mutex<Vec<u8>>>) {
+    let mut r = BufReader::new(pipe)
+    let mut buf = vec![0u8; 8192]
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                sink.with_mut(
+                    fn(v) {
+                        if v.len() < EXT_STDERR_CAP_BYTES {
+                            let room = EXT_STDERR_CAP_BYTES - v.len()
+                            let take = n.min(room)
+                            v.extend_from_slice(&buf[..take])
+                        }
+                    },
+                )
+            }
+            Err(_) => break
+        }
+    }
+}
+
+fn kill_group(pid: u32, sig: i32) {
+    let _ = std::process::kill_group(pid, sig)
+}
+
+/// Run the external runner to completion (or cancel). Events go to `ev_tx` as they land;
+/// `cancel` (the run's own token) kills the child's whole group — SIGTERM, then SIGKILL
+/// after [`TERM_GRACE_MS`] if it has not exited.
+pub fn run_external(
+    spec: &ExternalSpec,
+    cwd: &str,
+    prompt: &str,
+    max_turns: Option<u64>,
+    cancel: &CancelToken,
+    ev_tx: &Sender<Event>,
+    id: u64,
+    transcript: &Transcript,
+    clock_now_ms: &dyn Fn() -> u64,
+) -> ExtRun {
+    let mut events: Vec<SubagentEvent> = Vec::new()
+    let mut cmd = Command::new(&spec.program)
+    for a in argv_for(spec, max_turns).iter() {
+        cmd.arg(a)
+    }
+    cmd.current_dir(cwd)
+    cmd.env("CLAUDE_CODE_ENTRYPOINT", "shibacode")
+    cmd.stdin(Stdio::piped())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    let mut child: Child = match cmd.spawn() {
+        Ok(c) => c
+        Err(e) => {
+            return ExtRun {
+                events,
+                result: None,
+                usage: None,
+                cost_usd: None,
+                exit_code: None,
+                stderr: String::new(),
+                spawn_error: Some(format("could not spawn `{}`: {}", spec.program, e.message())),
+            }
+        }
+    }
+    let pid = child.id()
+    let fg = pkg::exec::pgroups::Foreground::register(pid)
+    let killed = Arc::new(AtomicBool::new(false))
+    let k1 = killed.clone()
+    let _reg = cancel.on_cancel(
+        move fn() {
+            k1.store(true)
+            pkg::exec::pgroups::term(pid)
+        },
+    )
+    // Prompt on stdin, off-thread: a child that never reads must not block us.
+    if let Some(mut stdin) = child.stdin.take() {
+        let p = prompt.to_string()
+        let _ = std::thread::spawn(
+            move fn() {
+                let _ = stdin.write_all(p.as_bytes())
+            },
+        )
+    }
+    let stderr_sink = Arc::new(Mutex::new(Vec::<u8>::new()))
+    let mut stderr_thread: Option<std::thread::JoinHandle<()>> = None
+    if let Some(se) = child.stderr.take() {
+        let sink = stderr_sink.clone()
+        stderr_thread = Some(std::thread::spawn(move fn() { drain_stderr(se, sink) }))
+    }
+    let stdout = child.stdout.take()
+    let mut result: Option<(bool, String)> = None
+    let mut usage: Option<Usage> = None
+    let mut cost_usd: Option<f64> = None
+    let mut last_usage: Option<Usage> = None
+    let mut known: Map<String, String> = Map::new()
+    let emit = fn(ev: SubagentEvent, events: &mut Vec<SubagentEvent>) {
+        let _ = ev_tx.send(Event::SubagentProgress { subagent_id: id, event: ev.clone() })
+        events.push(ev)
+    }
+    if let Some(out) = stdout {
+        let mut rdr = BufReader::new(out)
+        let mut line = String::new()
+        loop {
+            line.clear()
+            match rdr.read_line(&mut line) {
+                Ok(0) => break
+                Ok(_) => {
+                    if line.len() > MAX_MCP_LINE_BYTES {
+                        continue
+                    }
+                    for x in translate_line(line.trim_end(), &mut known) {
+                        match x {
+                            XLine::Progress(e) | XLine::Progress2(e) => {
+                                if let SubagentEvent::TokenCount { prompt, completion, cached, .. } = &e {
+                                    last_usage = Some(
+                                        Usage {
+                                            prompt_tokens: *prompt,
+                                            cached_prompt_tokens: *cached,
+                                            completion_tokens: *completion,
+                                        },
+                                    )
+                                }
+                                let mut o = tr::ev("ext_event")
+                                tr::put_str(&mut o, "kind", kind_of(&e))
+                                transcript.log(o, clock_now_ms())
+                                emit(e, &mut events)
+                            }
+                            XLine::Done { ok, text, usage: u, cost_usd: c } => {
+                                result = Some((ok, text))
+                                if u.is_some() {
+                                    usage = u
+                                }
+                                if c.is_some() {
+                                    cost_usd = c
+                                }
+                            }
+                            XLine::Ignore => {}
+                        }
+                    }
+                }
+                Err(_) => break
+            }
+            if cancel.is_cancelled() {
+                break
+            }
+        }
+    }
+    // Reap: gentle first (the cancel hook SIGTERMs), escalate to the group SIGKILL.
+    let mut status = child.wait_timeout(Duration::from_millis(EXT_TERM_GRACE_MS))
+    if match status {
+        Ok(None) => {
+            true
+        }
+        _ => {
+            false
+        }
+    } {
+        kill_group(pid, SIGKILL)
+        let _ = child.wait_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+        status = Ok(None)
+    } else if cancel.is_cancelled() &&
+        match status {
+            Ok(Some(_)) => {
+                true
+            }
+            _ => {
+                false
+            }
+        } {
+        // Exited on SIGTERM; the group may still hold grandchildren.
+        kill_group(pid, SIGKILL)
+    }
+    drop(fg)
+    if let Some(h) = stderr_thread {
+        let _ = h.join()
+    }
+    let code = match status {
+        Ok(Some(st)) => st.code()
+        _ => None
+    }
+    if usage.is_none() {
+        usage = last_usage
+    }
+    ExtRun {
+        events,
+        result,
+        usage,
+        cost_usd,
+        exit_code: code,
+        stderr: String::from_utf8_lossy(
+            stderr_sink.with(fn(v) { v.clone() }).as_slice(),
+        ).trim().to_string(),
+        spawn_error: None,
+    }
+}
+
+fn kind_of(e: &SubagentEvent) -> &'static str {
+    match e {
+        SubagentEvent::Token(_) => "token"
+        SubagentEvent::Thinking(_) => "thinking"
+        SubagentEvent::TokenCount { .. } => "token_count"
+        SubagentEvent::ToolCall { .. } => "tool_call"
+        SubagentEvent::ToolResult { .. } => "tool_result"
+        SubagentEvent::Error(_) => "error"
+        SubagentEvent::FileChange(_) => "file_change"
+    }
+}
+
+/// Shape an external run's outcome into the native loop's result+summary pair.
+/// `signals_red` is the `with_unresolved_red("")` suffix (empty when nothing is red):
+/// findings and that fact ride along exactly as the native loop adds them.
+pub fn run_subagent_external(
+    spec: &SubagentSpec,
+    ext: &ExternalSpec,
+    cancel: &CancelToken,
+) -> Result<(String, SubagentSummary), SubagentError> {
+    let t = Transcript::open(spec.parent_session_path.as_deref(), spec.id)
+    let model_label = ext.model.clone().unwrap_or_else(fn() { ext.program.clone() })
+    let mut o = tr::ev("start")
+    tr::put_u64(&mut o, "turn", u64::from(spec.ctx.turn_index))
+    tr::put_str(&mut o, "model", &model_label)
+    tr::put_str(&mut o, "prompt", &spec.task)
+    t.log(o, spec.ctx.clock.now_unix_ms())
+    let prompt_text = if spec.system_prompt.trim().is_empty() {
+        spec.task.clone()
+    } else {
+        format("{}\n\n{}", spec.system_prompt, spec.task)
+    }
+    let clock = spec.ctx.clock.clone()
+    let now_ms = move fn() { clock.now_unix_ms() }
+    let run = run_external(
+        ext,
+        &spec.ctx.cwd,
+        &prompt_text,
+        None,
+        cancel,
+        &spec.ctx.events,
+        spec.id,
+        &t,
+        &now_ms,
+    )
+    if let Some(i) = &spec.steer {
+        i.close()
+    }
+    let red = match &spec.ctx.signals {
+        Some(sig) => Some(sig.with_unresolved_red(String::new()))
+        None => None
+    }
+    let out = shape_result(
+        &run,
+        spec.budget.map(fn(b) { b.as_secs() }).unwrap_or(0),
+        cancel.is_cancelled(),
+        red,
+    )
+    let mut e = tr::ev("end")
+    match &out {
+        Ok((text, s)) => {
+            tr::put_bool(&mut e, "ok", true)
+            tr::put_u64(&mut e, "tool_calls", s.tool_call_count)
+            tr::put_str(&mut e, "output", text)
+        }
+        Err(SubagentError::Auth) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", "auth")
+        }
+        Err(SubagentError::Cancelled) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", "cancelled")
+        }
+        Err(SubagentError::Other(m)) => {
+            tr::put_bool(&mut e, "ok", false)
+            tr::put_str(&mut e, "error", m)
+        }
+    }
+    t.log(e, spec.ctx.clock.now_unix_ms())
+    out
+}
+
+pub fn shape_result(
+    run: &ExtRun,
+    budget_secs: u64,
+    cancelled: bool,
+    signals_red: Option<String>,
+) -> Result<(String, SubagentSummary), SubagentError> {
+    let mut summary = SubagentSummary::zero()
+    if let Some(u) = &run.usage {
+        summary.prompt_tokens = u.prompt_tokens
+        summary.cached_prompt_tokens = u.cached_prompt_tokens
+        summary.completion_tokens = u.completion_tokens
+    }
+    if let Some(c) = run.cost_usd {
+        summary.reported_cost_usd = c
+        summary.reported_cost_requests = 1
+        summary.cost_millicents = pkg::llm::pricing::cost_info_for_usd(c).millicents
+    }
+    summary.tool_call_count = run.events.iter().filter(
+        fn(e) {
+            match e {
+                SubagentEvent::ToolCall { .. } => {
+                    true
+                }
+                _ => {
+                    false
+                }
+            }
+        },
+    ).count() as u64
+    if cancelled {
+        return Err(SubagentError::Cancelled)
+    }
+    if let Some(e) = &run.spawn_error {
+        return Err(SubagentError::Other(e.clone()))
+    }
+    match &run.result {
+        Some((true, text)) => {
+            let text = text.clone()
+            let (prose, findings) = pkg::agent::subagent::split_findings(&text)
+            let fin = match findings {
+                Some(arr) => {
+                    summary.findings_count = arr.len()
+                    format(
+                        "{prose}{}",
+                        pkg::agent::subagent::format_findings_section(arr.as_slice()),
+                    )
+                }
+                None => prose
+            }
+            let fin = match signals_red {
+                Some(r) => format("{fin}{r}")
+                None => fin
+            }
+            Ok((fin, summary))
+        }
+        Some((false, text)) => {
+            let msg = if text.trim().is_empty() {
+                format("external runner reported failure (exit {:?})", run.exit_code)
+            } else {
+                text.clone()
+            }
+            Err(SubagentError::Other(with_stderr(msg, &run.stderr)))
+        }
+        None => {
+            // No result line: the child died. Salvage what the parent saw, like a timeout.
+            let _ = budget_secs
+            let mut buf = SalvageBuffer::new()
+            for e in run.events.iter() {
+                buf.observe(e)
+            }
+            Ok((buf.format_crash(), summary))
+        }
+    }
+}
+
+fn with_stderr(msg: String, stderr: &str) -> String {
+    if stderr.is_empty() {
+        msg
+    } else {
+        format("{msg}\n\nstderr: {stderr}")
+    }
+}

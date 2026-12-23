@@ -1,0 +1,189 @@
+//! tools::lsp: `rename`, an atomic multi-file rename via `textDocument/rename`.
+use std::time::{Duration, Instant}
+
+use pkg::lsp::install_hints
+use pkg::lsp::language::detect_for_path
+use pkg::lsp::registry::{SessionResult, notify_file_changed, session_for}
+use pkg::tools::args::{Args, missing_field}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard
+use pkg::tools::fs::guard::{Approval, canon_for_access, check_toctou, outside_write_path_reason}
+use pkg::tools::lsp::workspace_edit::{apply_edits_to_text, is_valid_rename_identifier, parse_workspace_edit}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+struct Parsed {
+    path: String
+    line: u32
+    character: u32
+    new_name: String
+}
+
+fn parse(args: &Args) -> Result<Parsed, ToolError> {
+    args.validate("rename")?
+    let path = args.require_str("path")?.to_string()
+    let new_name = args.require_str("new_name")?.to_string()
+    let Some(n) = args.u64("line") else {
+        return Err(ToolError::BadArguments(missing_field("line")))
+    }
+    let line = u32::saturating_from(n)
+    let Some(n) = args.u64("character") else {
+        return Err(ToolError::BadArguments(missing_field("character")))
+    }
+    let character = u32::saturating_from(n)
+    Ok(Parsed { path, line, character, new_name })
+}
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+fn text(s: String) -> ToolResult {
+    ToolResult { text: s, attachments: Vec::new(), display: None }
+}
+
+/// The full write gate (protected in-project dirs prompt like `edit_file`), not just
+/// the outside-project check.
+pub fn approval(args: &Args, cwd: &str) -> Result<Option<Approval>, ToolError> {
+    let a = parse(args)?
+    Ok(file_ops::file_write_approval(cwd, &a.path))
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let a = parse(args)?
+    if !is_valid_rename_identifier(&a.new_name) {
+        return fail(format("rename: `new_name` {:?} is not a valid identifier", a.new_name))
+    }
+    let path = ctx.resolve(&a.path)
+    if !std::fs::metadata(path.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false) {
+        return fail(format("rename: file not found: {path}"))
+    }
+    // Edits beyond the primary target were never covered by `approval`: a collateral edit landing in
+    // a protected in-project dir is skipped instead of written unprompted.
+    let primary_canon = canon_for_access(&path)
+    let session = match session_for(&ctx.cwd, Some(&path)).map_err(ToolError::Other)? {
+        SessionResult::Ok(s) => s
+        SessionResult::NotInstalled(lang) => return Ok(text(install_hints::render(lang)))
+    }
+    let Some(detected) = detect_for_path(&ctx.cwd, &path) else {
+        return fail(format("could not detect language for {path}"))
+    }
+    let uri = session.ensure_document_open(&path, detected.language.language_id()).map_err(
+        ToolError::Other,
+    )?
+    let params = std::json::parse(
+        &format(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{},\"character\":{}}},\"newName\":{}}}",
+            std::json::to_string(&uri),
+            a.line.saturating_sub(1),
+            a.character.saturating_sub(1),
+            std::json::to_string(&a.new_name),
+        ),
+    ).unwrap()
+    // Right after `didOpen` a server may still be indexing: null or an error is retried for up to 3 s.
+    let poll_start = Instant::now()
+    let response = loop {
+        match session.request("textDocument/rename", params.clone()) {
+            Ok(r) if !r.is_null() => break r
+            Ok(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Err(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Ok(_) => {
+                return Ok(
+                    text(
+                        format(
+                            "rename: no rename available at {path}:{}:{} (cursor not on a renameable identifier?)",
+                            a.line,
+                            a.character,
+                        ),
+                    ),
+                )
+            }
+            Err(e) => return fail(e)
+        }
+    }
+    let file_edits = parse_workspace_edit(&response).map_err(ToolError::Other)?
+    if file_edits.is_empty() {
+        return Ok(text("rename: no edits returned".to_string()))
+    }
+    let mut changed: Vec<String> = Vec::new()
+    let mut skipped: Vec<String> = Vec::new()
+    let project_root = std::fs::canonicalize(ctx.cwd.as_str()).map(fn(p) { p.to_string_lossy() })
+    for fe in &file_edits {
+        // The server chose these paths: a hostile one could point outside the tree, so skip, never write.
+        if let Some(reason) = outside_write_path_reason(&ctx.cwd, &fe.path) {
+            skipped.push(format("  {} ({reason})", fe.path))
+            continue
+        }
+        let fe_canon = canon_for_access(&fe.path)
+        if fe_canon != primary_canon {
+            if let Ok(root) = &project_root {
+                if let Some(reason) = file_ops::sensitive_inproject_write_reason(root, &fe_canon) {
+                    skipped.push(format("  {} ({reason})", fe.path))
+                    continue
+                }
+            }
+        }
+        // The by-path check above misses a directory swapped for a symlink; this walk closes it.
+        if let Err(e) = check_toctou(&fe.path, &ctx.cwd, "write") {
+            skipped.push(format("  {} ({})", fe.path, error_text(e)))
+            continue
+        }
+        let before = match std::fs::read_to_string(fe.path.as_str()) {
+            Ok(b) => b
+            Err(e) => return fail(format("rename: could not read {}: {}", fe.path, e.message()))
+        }
+        let after = apply_edits_to_text(&before, &fe.edits).map_err(ToolError::Other)?
+        // Atomic replace on the resolved target, keeping its mode (same as `write_file`).
+        if let Err(e) = guard::guarded_write(ctx, &fe.path, &after, "write") {
+            return fail(format("rename: could not write {}: {}", fe.path, error_text(e)))
+        }
+        let _ = notify_file_changed(&fe.path)
+        {
+            let mut g = ctx.files_changed.lock()
+            g.push(fe.path.clone())
+        }
+        if let Some(u) = &ctx.undo {
+            u.record(fe.path.clone(), before, after)
+        }
+        changed.push(fe.path.clone())
+    }
+    let n = changed.len()
+    if n == 0 {
+        return Ok(
+            text(
+                format(
+                    "rename: all {} edit target(s) resolved outside the project tree and were skipped:\n{}",
+                    skipped.len(),
+                    skipped.join("\n"),
+                ),
+            ),
+        )
+    }
+    let list = changed.iter().map(fn(p) { format("  {p}") }).collect::<Vec<String>>().join("\n")
+    let skipped_note = if skipped.is_empty() {
+        String::new()
+    } else {
+        format(
+            "\nskipped {} edit target(s) outside the project tree:\n{}",
+            skipped.len(),
+            skipped.join("\n"),
+        )
+    }
+    let plural = if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+    Ok(text(format("renamed `{}` in {n} file{plural}:\n{list}{skipped_note}", a.new_name)))
+}
+
+fn error_text(e: ToolError) -> String {
+    match e {
+        ToolError::Other(m) => m
+        other => format("{other:?}")
+    }
+}

@@ -1,0 +1,1317 @@
+//! Tools: a session's background shell jobs. One `JobTable` per session
+//! (no process-global job state; ids stay process-wide). Waiters block on per-job `done`
+//! tokens and the table's change counter; nothing polls — the pipe readers block on the pipe
+//! themselves.
+use std::io::{ErrorKind, Read}
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio}
+use std::sync::atomic::{AtomicBool, AtomicU64}
+use std::sync::{Arc, CancelToken, Mutex, Sender, mpsc, watch}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits::BASH_SLOW_COMMAND_FLOOR_MS
+use pkg::base::limits::{BASH_JOB_LOG_MAX_BYTES, BASH_JOB_LOG_SESSION_BUDGET, BASH_JOB_WAIT_OUTPUT_OK}
+use pkg::base::limits::{CMD_PREVIEW_CHARS, EXEC_READ_BUF_BYTES, JOB_FAILURE_BLOCK_CAP, JOB_FINISH_NOTICE_TAIL, JOB_PENDING_LINE_MAX_BYTES}
+use pkg::base::limits::{JOB_PIPE_DRAIN_GRACE_MS, JOB_STOP_GRACE_MS, MAX_JOB_OUTPUT, MAX_JOBS}
+use pkg::base::text
+use pkg::exec::pgroups
+
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1)
+
+pub struct Job {
+    pub id: u64
+    pub command: String
+    pub pid: Option<u32>
+    pub cwd: String
+    pub exit_code: Option<i32>
+    /// Last pipeline stage that masks the command's exit status.
+    pub masked_exit: Option<String>
+    pub output: String
+    read_cursor: usize
+    pub finished: bool
+    pub killed: bool
+    pub started_ms: u64
+    pub ran_for_ms: Option<u64>
+    /// Run time already written to the duration history.
+    run_recorded: bool
+    /// Mono ms of the last output chunk.
+    pub last_output_ms: u64
+    notified: bool
+    /// Set by `note_write_probe` for a verification job.
+    write_race: Option<(u64, ProbeHandle)>
+    /// Writes that landed between spawn and exit.
+    writes_during: u64
+    /// Runs a declared gate; later gates queue behind it (`running_gate_pids`).
+    gate: bool
+    /// Cancelled once the job is finished (or killed).
+    done: CancelToken
+    /// The whole-output log, written where bytes enter (before `append_bounded` can drop any).
+    /// Session whose spill dir gets the log at the end; `None` keeps no log.
+    log_session: Option<String>
+    /// The whole output so far (to `log_cap`), written once at the end and then freed.
+    full: String
+    total_bytes: usize
+    log_cap: usize
+    log_budget: u64
+    log_nonce: String
+    log_taken: bool
+    /// The cap was hit: nothing more is kept.
+    full_capped: bool
+    log_outcome: LogOutcome
+    /// Bytes that fell out of `output` before a reader got them.
+    lost_unread: usize
+}
+
+/// What became of a job's whole-output log.
+#[derive(Clone)]
+pub enum LogOutcome {
+    /// Still being collected; written when the job finishes.
+    Open
+    /// Short output (or no session): no file.
+    Skipped
+    Written(LogWritten)
+    Failed(String)
+}
+
+#[derive(Clone)]
+pub struct LogWritten {
+    pub path: String
+    /// Bytes in the file (after redaction) and bytes the job produced.
+    pub bytes: usize
+    pub total: usize
+    /// Bytes past the cap that were not kept.
+    pub lost: usize
+    /// Older logs deleted to fit the session budget.
+    pub evicted: usize
+    /// The job was killed: the log holds its output up to the kill.
+    pub killed: bool
+}
+
+/// `<dir>/bash_job-<nonce>-<id>.log`, created with `create_new` (so an existing file, or a symlink at
+/// the name, is refused rather than followed or overwritten; `std` offers no separate `O_NOFOLLOW`
+/// on this path) and 0600; a `-<n>` suffix on `AlreadyExists`. One write, no handle kept.
+pub fn create_log_file(dir: &str, nonce: &str, id: u64, bytes: &[u8]) -> Result<String, String> {
+    let base = format("bash_job-{nonce}-{id}")
+    for n in 0..100 {
+        let name = if n == 0 {
+            format("{base}.log")
+        } else {
+            format("{base}-{n}.log")
+        }
+        let path = std::path::Path::new(dir).join(name.as_str()).to_string_lossy()
+        let mut opts = std::fs::OpenOptions::new()
+        opts.write(true)
+        opts.create_new(true)
+        opts.mode(0o600)
+        match opts.open(path.as_str()) {
+            Ok(mut f) => {
+                return match std::io::Write::write_all(&mut f, bytes) {
+                    Ok(()) => Ok(path)
+                    Err(e) => {
+                        drop(f)
+                        let _ = std::fs::remove_file(path.as_str())
+                        Err(format("writing {path}: {}", e.message()))
+                    }
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    continue
+                }
+                return Err(format("creating {path}: {}", e.message()))
+            }
+        }
+    }
+    Err(format("no free log name under {dir}"))
+}
+
+/// Delete the oldest job logs in `dir` until `incoming` more bytes fit `budget`; (files, bytes) deleted.
+pub fn evict_old_logs(dir: &str, incoming: u64, budget: u64) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0)
+    }
+    let mut files: Vec<(u64, u64, String)> = Vec::new()
+    let mut total = 0u64
+    for e in rd {
+        let Ok(e) = e else {
+            continue
+        }
+        let name = e.file_name().to_string_lossy()
+        if !name.starts_with("bash_job-") || !name.ends_with(".log") {
+            continue
+        }
+        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+            continue
+        }
+        if !m.is_file() {
+            continue
+        }
+        let len = m.len()
+        total += len
+        files.push(
+            (
+                m.modified().duration_since_epoch().saturating_nanos(),
+                len,
+                e.path().to_string_lossy(),
+            ),
+        )
+    }
+    if total + incoming <= budget {
+        return (0, 0)
+    }
+    files.sort()
+    let (mut n, mut bytes) = (0usize, 0u64)
+    for (_, len, path) in files {
+        if total + incoming <= budget {
+            break
+        }
+        if std::fs::remove_file(path.as_str()).is_ok() {
+            total = total.saturating_sub(len)
+            n += 1
+            bytes += len
+        }
+    }
+    (n, bytes)
+}
+
+/// Redact `text` (the pass the session store applies) and write it as a new log; no table lock held.
+fn write_job_log(
+    session: &str,
+    id: u64,
+    nonce: &str,
+    text: String,
+    total: usize,
+    budget: u64,
+    killed: bool,
+) -> LogOutcome {
+    let Some(dir) = pkg::base::spill::spill_dir(Some(session)) else {
+        return LogOutcome::Failed("the session's spill directory is not available".to_string())
+    }
+    match std::fs::symlink_metadata(dir.as_str()) {
+        Ok(m) if m.is_dir() && !m.is_symlink() => {}
+        _ => return LogOutcome::Failed(
+            "the session's spill directory is a symlink or not a directory".to_string(),
+        )
+    }
+    let kept_in = text.len()
+    let red = match pkg::base::redact::redact_secrets_opt(&text) {
+        Some(r) => r
+        None => text
+    }
+    let evicted = evict_old_logs(&dir, red.len() as u64, budget).0
+    match create_log_file(&dir, nonce, id, red.as_bytes()) {
+        Ok(path) => LogOutcome::Written(
+            LogWritten {
+                path,
+                bytes: red.len(),
+                total,
+                lost: total.saturating_sub(kept_in),
+                evicted,
+                killed,
+            },
+        )
+        Err(e) => LogOutcome::Failed(e)
+    }
+}
+
+impl Job {
+    pub fn status(&self) -> &'static str {
+        if !self.finished {
+            "running"
+        } else if self.killed {
+            "killed"
+        } else {
+            "finished"
+        }
+    }
+    fn take_new_output(&mut self) -> String {
+        let start = floor_boundary(&self.output, self.read_cursor)
+        let out = self.output[start..].to_string()
+        self.read_cursor = self.output.len()
+        out
+    }
+    fn mark_stopped(&mut self) {
+        self.killed = true
+        self.finished = true
+        self.notified = true
+        self.done.cancel()
+    }
+}
+
+fn floor_boundary(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len())
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1
+    }
+    i
+}
+
+/// Append, keeping the last `MAX_JOB_OUTPUT` bytes; bytes dropped from the front.
+pub fn append_bounded(buf: &mut String, chunk: &str) -> usize {
+    buf.push_str(chunk)
+    if buf.len() <= MAX_JOB_OUTPUT {
+        return 0
+    }
+    let cut = buf.len() - text::tail(buf, MAX_JOB_OUTPUT).len()
+    let _ = buf.drain(..cut)
+    cut
+}
+
+pub struct JobTable {
+    jobs: Mutex<Vec<Job>>
+    clock: Clock
+    /// Bumped by every finish (the background-wake source).
+    changed: watch::Sender<u64>
+    finishes: AtomicU64
+    /// Replaced each time a background subagent lands; a `bash_job wait` selects on the current one.
+    landed: Mutex<CancelToken>
+    /// Work a job runs once it exits, before `finish` wakes a waiter.
+    hooks: Mutex<Vec<(u64, ExitHook)>>
+}
+
+/// Work a job runs once it exits, before `finish` wakes a waiter.
+pub type ExitHook = Box<dyn FnOnce() + Send + 'static>
+
+/// A read-only view of one job, for the UI's jobs panel.
+#[derive(Clone, PartialEq)]
+pub struct JobView {
+    pub id: u64
+    pub command: String
+    pub status: &'static str
+    pub exit_code: Option<i32>
+    /// Age while running; run time once finished (age if killed).
+    pub elapsed_ms: u64
+    /// Last `tail_bytes` of output. Never moves the model's read cursor.
+    pub tail: String
+}
+
+impl JobTable {
+    pub fn new(clock: Clock) -> JobTable {
+        let (tx, _rx) = watch::channel(0u64)
+        JobTable {
+            jobs: Mutex::new(Vec::new()),
+            clock,
+            changed: tx,
+            finishes: AtomicU64::new(0),
+            landed: Mutex::new(CancelToken::new()),
+            hooks: Mutex::new(Vec::new()),
+        }
+    }
+    pub fn shared(clock: Clock) -> Arc<JobTable> {
+        Arc::new(JobTable::new(clock))
+    }
+    /// Fires on every job finish.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+    fn bump(&self) {
+        let n = self.finishes.fetch_add(1).saturating_add(1)
+        let _ = self.changed.send_replace(n)
+    }
+    /// The token a waiter selects on to notice the next background-subagent landing.
+    pub fn landed_token(&self) -> CancelToken {
+        self.landed.with(fn(t) { t.clone() })
+    }
+    /// A background subagent finished: cut short running waits.
+    pub fn signal_landed(&self) {
+        let old = self.landed.with_mut(fn(t) { std::mem::replace(t, CancelToken::new()) })
+        old.cancel()
+        self.bump()
+    }
+    /// Run `hook` when job `id` exits, before `finish` wakes a waiter. A job that exits before this
+    /// is called never runs it.
+    pub fn note_exit_hook(&self, id: u64, hook: ExitHook) {
+        let key = id
+        self.hooks.with_mut(
+            fn(v) {
+                v.retain(fn(e) { e.0 != key })
+                v.push((key, hook))
+            },
+        )
+    }
+    /// Remove and return job `id`'s exit hook.
+    fn take_exit_hook(&self, id: u64) -> Option<ExitHook> {
+        self.hooks.with_mut(
+            fn(v) -> Option<ExitHook> {
+                match v.iter().position(fn(e) { e.0 == id }) {
+                    Some(i) => Some(v.remove(i).1)
+                    None => None
+                }
+            },
+        )
+    }
+    /// This table's jobs, ascending by id; never consumes output, so the model's read cursor stays
+    /// where it was.
+    pub fn snapshot(&self, tail_bytes: usize) -> Vec<JobView> {
+        let now = self.clock.mono_ms()
+        let mut out = self.jobs.with(
+            fn(jobs) -> Vec<JobView> {
+                let mut v: Vec<JobView> = Vec::new()
+                for j in jobs.iter() {
+                    v.push(
+                        JobView {
+                            id: j.id,
+                            command: j.command.clone(),
+                            status: j.status(),
+                            exit_code: j.exit_code,
+                            elapsed_ms: match j.ran_for_ms {
+                                Some(r) => r
+                                None => now.saturating_sub(j.started_ms)
+                            },
+                            tail: text::tail(&j.output, tail_bytes).to_string(),
+                        },
+                    )
+                }
+                v
+            },
+        )
+        out.sort_by_key(fn(v) { v.id })
+        out
+    }
+    pub fn now_ms(&self) -> u64 {
+        self.clock.mono_ms()
+    }
+    /// Register a job (the owner is the table).
+    pub fn register(&self, command: &str, pid: Option<u32>, cwd: &str) -> Result<u64, String> {
+        self.register_logged(command, pid, cwd, None)
+    }
+    /// [`register`](Self::register) for a job whose whole output is kept under the session's spill dir.
+    pub fn register_logged(
+        &self,
+        command: &str,
+        pid: Option<u32>,
+        cwd: &str,
+        session_path: Option<String>,
+    ) -> Result<u64, String> {
+        let now = self.clock.mono_ms()
+        self.jobs.with_mut(
+            fn(jobs) {
+                let live = jobs.iter().filter(fn(j) { !j.finished }).count()
+                if live >= MAX_JOBS {
+                    return Err(
+                        format(
+                            "too many background jobs ({live}); kill one with the `bash_job` tool, {{\"action\": \"kill\", \"id\": N}}, first",
+                        ),
+                    )
+                }
+                let id = NEXT_JOB_ID.fetch_add(1)
+                jobs.push(
+                    Job {
+                        id,
+                        command: command.to_string(),
+                        pid,
+                        cwd: pgroups::canonical(cwd),
+                        exit_code: None,
+                        masked_exit: None,
+                        output: String::new(),
+                        read_cursor: 0,
+                        finished: false,
+                        killed: false,
+                        started_ms: now,
+                        ran_for_ms: None,
+                        run_recorded: false,
+                        last_output_ms: now,
+                        notified: false,
+                        write_race: None,
+                        writes_during: 0,
+                        gate: false,
+                        done: CancelToken::new(),
+                        log_session: session_path.clone(),
+                        full: String::new(),
+                        total_bytes: 0,
+                        log_cap: BASH_JOB_LOG_MAX_BYTES,
+                        log_budget: BASH_JOB_LOG_SESSION_BUDGET,
+                        log_nonce: format("{:016x}", std::random::u64()),
+                        log_taken: false,
+                        full_capped: false,
+                        log_outcome: LogOutcome::Open,
+                        lost_unread: 0,
+                    },
+                )
+                Ok(id)
+            },
+        )
+    }
+    pub fn append_output(&self, id: u64, chunk: &str) {
+        let now = self.clock.mono_ms()
+        self.jobs.with_mut(
+            fn(jobs) {
+                if let Some(j) = jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    j.total_bytes += chunk.len()
+                    if j.log_session.is_some() && !j.log_taken && !j.full_capped {
+                        let room = j.log_cap.saturating_sub(j.full.len())
+                        if chunk.len() <= room {
+                            j.full.push_str(chunk)
+                        } else {
+                            j.full.push_str(text::head(chunk, room))
+                            j.full_capped = true
+                            // Cut back to the last whole line so a token is not split before redaction.
+                            if let Some(n) = j.full.rfind('\n') {
+                                j.full.truncate(n + 1)
+                            }
+                        }
+                    }
+                    let dropped = append_bounded(&mut j.output, chunk)
+                    j.lost_unread += dropped.saturating_sub(j.read_cursor)
+                    j.read_cursor = j.read_cursor.saturating_sub(dropped)
+                    j.last_output_ms = now
+                }
+            },
+        )
+    }
+    /// Write the job's whole-output log once (redacted, outside the table lock), then free the copy.
+    fn flush_log(&self, id: u64) {
+        let taken = self.with_job(
+            id,
+            fn(j) {
+                let Some(session) = j.log_session.clone() else {
+                    return None
+                }
+                if j.log_taken {
+                    return None
+                }
+                j.log_taken = true
+                let full = std::mem::take(&mut j.full)
+                if j.total_bytes <= BASH_JOB_WAIT_OUTPUT_OK {
+                    j.log_outcome = LogOutcome::Skipped
+                    return None
+                }
+                Some((session, full, j.total_bytes, j.log_nonce.clone(), j.log_budget, j.killed))
+            },
+        ).flatten()
+        let Some((session, full, total, nonce, budget, killed)) = taken else {
+            return
+        }
+        let outcome = write_job_log(&session, id, &nonce, full, total, budget, killed)
+        let _ = self.with_job(id, fn(j) { j.log_outcome = outcome.clone() })
+    }
+    /// The job's whole-output log file, once written.
+    pub fn log_path(&self, id: u64) -> Option<String> {
+        match self.with_job(id, fn(j) { j.log_outcome.clone() })? {
+            LogOutcome::Written(w) => Some(w.path)
+            _ => None
+        }
+    }
+    /// What to tell the model about the job's whole output, `None` when no log applies.
+    pub fn log_line(&self, id: u64) -> Option<String> {
+        let (outcome, has_session, finished, killed, nonce) = self.with_job(
+            id,
+            fn(j) {
+                (
+                    j.log_outcome.clone(),
+                    j.log_session.is_some(),
+                    j.finished,
+                    j.killed,
+                    j.log_nonce.clone(),
+                )
+            },
+        )?
+        match outcome {
+            LogOutcome::Open => if !has_session {
+                None
+            } else if killed {
+                Some(
+                    format(
+                        "the job was stopped; its full log is written once the process has exited, to bash_job-{nonce}-{id}.log (a -N suffix if taken) in the session's spill directory; `bash_job` output then names it",
+                    ),
+                )
+            } else if finished {
+                Some(
+                    "the full log is being written to a file now; ask again in a moment".to_string(),
+                )
+            } else {
+                Some(
+                    "the full log will be written to a file when the job finishes; the finish result names it".to_string(),
+                )
+            }
+            LogOutcome::Skipped => None
+            LogOutcome::Failed(e) => Some(
+                format(
+                    "the full log could NOT be written ({e}); only this tail of the output is available",
+                ),
+            )
+            LogOutcome::Written(w) => {
+                let mut s = if w.killed {
+                    format(
+                        "the job was killed: the log in the file {} holds its output up to the kill ({} bytes{})",
+                        w.path,
+                        w.bytes,
+                        if w.lost > 0 {
+                            ", TRUNCATED at the cap"
+                        } else {
+                            ""
+                        },
+                    )
+                } else if w.lost == 0 {
+                    format(
+                        "the full log ({} bytes, complete) is in the file {} — read it with the `grep` or `read_text_file` tool (not bash: bash refuses that path)",
+                        w.bytes,
+                        w.path,
+                    )
+                } else {
+                    format(
+                        "the log in the file {} is TRUNCATED: only the first {} of {} bytes were kept (cap reached); the rest is lost",
+                        w.path,
+                        w.total - w.lost,
+                        w.total,
+                    )
+                }
+                if w.evicted > 0 {
+                    s.push_str(
+                        &format(
+                            "; {} older job log(s) were deleted to stay within the session's log budget",
+                            w.evicted,
+                        ),
+                    )
+                }
+                Some(s)
+            }
+        }
+    }
+    /// Bytes that fell out of the job's memory unread since the last call.
+    pub fn take_lost(&self, id: u64) -> usize {
+        self.with_job(id, fn(j) { std::mem::take(&mut j.lost_unread) }).unwrap_or(0)
+    }
+    /// Lower the log's cap and session budget (a test seam).
+    pub fn set_log_limits(&self, id: u64, cap: usize, budget: u64) {
+        let _ = self.with_job(
+            id,
+            fn(j) {
+                j.log_cap = cap
+                j.log_budget = budget
+            },
+        )
+    }
+    pub fn finish(&self, id: u64, exit_code: Option<i32>) {
+        let now = self.clock.mono_ms()
+        self.jobs.with_mut(
+            fn(jobs) {
+                if let Some(j) = jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    j.finished = true
+                    j.exit_code = exit_code
+                    if let Some((at, probe)) = &j.write_race {
+                        j.writes_during = probe.writes().saturating_sub(*at)
+                    }
+                    if !j.killed {
+                        j.ran_for_ms = Some(now.saturating_sub(j.started_ms))
+                    }
+                }
+            },
+        )
+        // The slow redaction and write run with `finished` already set (a `kill` now sees a reaped
+        // job); waiters are released only once the log is in place.
+        self.flush_log(id)
+        self.jobs.with_mut(
+            fn(jobs) {
+                if let Some(j) = jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    j.done.cancel()
+                }
+            },
+        )
+        self.record_run(id)
+        self.bump()
+    }
+    /// Job's own cwd (the history key's scope).
+    pub fn job_cwd(&self, id: u64) -> Option<String> {
+        self.with_job(id, fn(j) { j.cwd.clone() })
+    }
+    /// Write a slow job's run time to the duration history, once, whoever sees the finish first.
+    fn record_run(&self, id: u64) {
+        let Some(ms) = self.take_run_ms(id) else {
+            return
+        }
+        if ms < BASH_SLOW_COMMAND_FLOOR_MS {
+            return
+        }
+        if let (Some(c), Some(cwd)) = (self.command(id), self.job_cwd(id)) {
+            pkg::tools::exec::bash_durations::record(
+                &cwd,
+                &pkg::tools::subagent::bash_job::job_key(&c),
+                ms,
+            )
+        }
+    }
+    pub fn note_masked_exit(&self, id: u64, stage: &str) {
+        self.jobs.with_mut(
+            fn(jobs) {
+                if let Some(j) = jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    j.masked_exit = Some(stage.to_string())
+                }
+            },
+        )
+    }
+    /// Count the writes that land while job `id` runs; `at` was sampled before the spawn.
+    pub fn note_write_probe(&self, id: u64, at: u64, probe: ProbeHandle) {
+        self.jobs.with_mut(
+            fn(jobs) {
+                if let Some(j) = jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    j.write_race = Some((at, probe.clone()))
+                }
+            },
+        )
+    }
+    /// The note for a finished job whose tree changed while it ran.
+    pub fn raced_note(&self, id: u64) -> Option<String> {
+        self.jobs.with(fn(jobs) { jobs.iter().find(fn(j) { j.id == id }).and_then(race_text) })
+    }
+    fn with_job<R, F>(&self, id: u64, f: F) -> Option<R> where F: Fn(&mut Job) -> R {
+        self.jobs.with_mut(
+            fn(jobs) {
+                match jobs.iter_mut().find(fn(j) { j.id == id }) {
+                    Some(j) => Some(f(j))
+                    None => None
+                }
+            },
+        )
+    }
+    pub fn exists(&self, id: u64) -> bool {
+        self.with_job(id, fn(_j) { () }).is_some()
+    }
+    pub fn command(&self, id: u64) -> Option<String> {
+        self.with_job(id, fn(j) { j.command.clone() })
+    }
+    pub fn masked_exit(&self, id: u64) -> Option<String> {
+        self.with_job(id, fn(j) { j.masked_exit.clone() }).and_then(fn(x) { x })
+    }
+    /// Run time of a finished, unkilled job, once: the first caller gets it, later ones None.
+    pub fn take_run_ms(&self, id: u64) -> Option<u64> {
+        self.with_job(
+            id,
+            fn(j) {
+                if j.run_recorded {
+                    return None
+                }
+                j.run_recorded = true
+                j.ran_for_ms
+            },
+        ).and_then(fn(x) { x })
+    }
+    pub fn pid(&self, id: u64) -> Option<u32> {
+        self.with_job(id, fn(j) { j.pid }).and_then(fn(x) { x })
+    }
+    /// Ms since the job started.
+    pub fn age_ms(&self, id: u64) -> Option<u64> {
+        let now = self.clock.mono_ms()
+        self.with_job(id, fn(j) { now.saturating_sub(j.started_ms) })
+    }
+    pub fn quiet_ms(&self, id: u64) -> Option<u64> {
+        let now = self.clock.mono_ms()
+        self.with_job(id, fn(j) { now.saturating_sub(j.last_output_ms) })
+    }
+    pub fn done_token(&self, id: u64) -> Option<CancelToken> {
+        self.with_job(id, fn(j) { j.done.clone() })
+    }
+    /// Mark job `id` as a declared-gate run.
+    pub fn note_gate(&self, id: u64) {
+        self.jobs.with_mut(
+            fn(jobs) {
+                for j in jobs.iter_mut() {
+                    if j.id == id {
+                        j.gate = true
+                    }
+                }
+            },
+        )
+    }
+    /// `(id, pid)` of every running gate job: concurrent gates share the CPU, and a timing-budgeted
+    /// step fails under that load.
+    pub fn running_gate_pids(&self) -> Vec<(u64, u32)> {
+        let mut v: Vec<(u64, u32)> = self.jobs.with(
+            fn(jobs) {
+                jobs.iter().filter(fn(j) { j.gate && !j.finished && j.pid.is_some() }).map(
+                    fn(j) { (j.id, j.pid.unwrap()) },
+                ).collect()
+            },
+        )
+        v.sort()
+        v
+    }
+    /// Ids of running jobs that run a gate or test suite (a write now lands after their snapshot).
+    pub fn running_test_ids(&self) -> Vec<u64> {
+        self.jobs.with(
+            fn(jobs) {
+                jobs.iter().filter(
+                    fn(j) { !j.finished && (j.gate || is_test_command(&j.command)) },
+                ).map(fn(j) { j.id }).collect()
+            },
+        )
+    }
+    /// The job's pid (its pgid) while it is running.
+    pub fn running_pid(&self, id: u64) -> Option<u32> {
+        self.with_job(
+            id,
+            fn(j) {
+                if j.finished {
+                    None
+                } else {
+                    j.pid
+                }
+            },
+        ).and_then(fn(x) { x })
+    }
+    /// Run time of the newest earlier run of the command `same` equates with this job's, and this
+    /// job's pid.
+    pub fn prior_run(&self, id: u64, same: fn(&str, &str) -> bool) -> Option<(u64, Option<u32>)> {
+        self.jobs.with(
+            fn(jobs) {
+                let Some(job) = jobs.iter().find(fn(j) { j.id == id }) else {
+                    return None
+                }
+                let mut best: Option<(u64, u64)> = None
+                for j in jobs.iter() {
+                    if j.id < id && same(j.command.as_str(), job.command.as_str()) {
+                        if let Some(d) = j.ran_for_ms {
+                            if best.map_or(true, fn(b) { j.id > b.0 }) {
+                                best = Some((j.id, d))
+                            }
+                        }
+                    }
+                }
+                best.map(fn(b) { (b.1, job.pid) })
+            },
+        )
+    }
+    /// New output since the last read, status, exit code.
+    pub fn read_new(&self, id: u64) -> Option<(String, &'static str, Option<i32>)> {
+        self.with_job(
+            id,
+            fn(j) {
+                let status = j.status()
+                let code = j.exit_code
+                if j.finished {
+                    j.notified = true
+                }
+                (j.take_new_output(), status, code)
+            },
+        )
+    }
+    /// Notices for jobs that finished since last asked, oldest first.
+    pub fn take_finish_notices(&self) -> Vec<String> {
+        self.jobs.with_mut(
+            fn(jobs) {
+                let mut out: Vec<(u64, String)> = Vec::new()
+                for j in jobs.iter_mut() {
+                    if j.finished && !j.notified {
+                        j.notified = true
+                        out.push((j.id, finish_notice(j)))
+                    }
+                }
+                out.sort_by_key(fn(x) { x.0 })
+                out.into_iter().map(fn(x) { x.1 }).collect()
+            },
+        )
+    }
+    pub fn pending_finish_count(&self) -> usize {
+        self.jobs.with(fn(jobs) { jobs.iter().filter(fn(j) { j.finished && !j.notified }).count() })
+    }
+    pub fn running_ids(&self) -> Vec<u64> {
+        self.jobs.with(
+            fn(jobs) {
+                let mut ids: Vec<u64> = jobs.iter().filter(fn(j) { !j.finished }).map(
+                    fn(j) { j.id },
+                ).collect()
+                ids.sort()
+                ids
+            },
+        )
+    }
+    pub fn list(&self) -> Vec<String> {
+        self.jobs.with(
+            fn(jobs) {
+                let mut v: Vec<&Job> = jobs.iter().collect()
+                v.sort_by_key(fn(j) { j.id })
+                v.iter().map(
+                    fn(j) {
+                        let code = match j.exit_code {
+                            Some(c) => format(" exit={c}")
+                            None => String::new()
+                        }
+                        format(
+                            "[{}] {}{code} — {}",
+                            j.id,
+                            j.status(),
+                            text::collapse_and_truncate(&j.command, CMD_PREVIEW_CHARS),
+                        )
+                    },
+                ).collect()
+            },
+        )
+    }
+    /// `Ok(true)` stopped, `Ok(false)` already finished.
+    pub fn kill(&self, id: u64) -> Result<bool, String> {
+        let r = self.jobs.with_mut(
+            fn(jobs) {
+                let j = jobs.iter_mut().find(fn(j) { j.id == id }).ok_or_else(
+                    fn() { format("no background job with id {id}") },
+                )?
+                if j.finished {
+                    return Ok((true, j.pid))
+                }
+                j.mark_stopped()
+                Ok((false, j.pid))
+            },
+        )
+        let (was_finished, pid) = r?
+        if was_finished {
+            // A finished leader may have left an adopted group behind.
+            return Ok(pid.map_or(false, kill_pgid))
+        }
+        if let Some(p) = pid {
+            stop_group(p)
+        }
+        self.bump()
+        Ok(true)
+    }
+    /// SIGKILL every running job (session end, shutdown).
+    pub fn kill_all(&self) -> usize {
+        let pids = self.jobs.with_mut(
+            fn(jobs) {
+                let mut pids: Vec<Option<u32>> = Vec::new()
+                for j in jobs.iter_mut() {
+                    if !j.finished {
+                        pids.push(j.pid)
+                        j.mark_stopped()
+                    } else if let Some(p) = j.pid {
+                        // Also the groups a finished job left (adopted strays).
+                        let _ = kill_pgid(p)
+                    }
+                    j.notified = true
+                }
+                pids
+            },
+        )
+        for p in pids.iter() {
+            if let Some(p) = p {
+                let _ = pgroups::kill_hard(*p)
+            }
+        }
+        pids.len()
+    }
+    /// SIGKILL running jobs started in `dir` or below, then the adopted groups there (worktree removal).
+    pub fn kill_under(&self, dir: &str) -> usize {
+        let root = pgroups::canonical(dir)
+        let pids = self.jobs.with_mut(
+            fn(jobs) {
+                let mut pids: Vec<Option<u32>> = Vec::new()
+                for j in jobs.iter_mut() {
+                    if !j.finished && under(&j.cwd, &root) {
+                        pids.push(j.pid)
+                        j.mark_stopped()
+                    }
+                }
+                pids
+            },
+        )
+        for p in pids.iter() {
+            if let Some(p) = p {
+                let _ = pgroups::kill_hard(*p)
+            }
+        }
+        pids.len() + pgroups::kill_under(&root)
+    }
+}
+
+/// SIGKILL group `p` if the registry holds it and anything is left in it.
+fn kill_pgid(p: u32) -> bool {
+    pgroups::kill_registered(p)
+}
+
+fn under(path: &str, root: &str) -> bool {
+    let r = root.trim_end_matches('/')
+    // not a gate: kill scope
+    path == r || path.starts_with(format("{r}/").as_str())
+}
+
+/// SIGTERM the group; SIGKILL whatever is left after the grace (one timer, no polling).
+pub fn stop_group(pgid: u32) {
+    pgroups::term(pgid)
+    let _ = std::thread::spawn(
+        move fn() {
+            let t = CancelToken::new()
+            let _ = t.wait_timeout(Duration::from_millis(JOB_STOP_GRACE_MS))
+            let _ = pgroups::kill_registered(pgid)
+        },
+    )
+}
+
+fn race_text(j: &Job) -> Option<String> {
+    if j.finished && j.writes_during > 0 {
+        Some(
+            format(
+                "\n[{} file write(s) landed while this ran, so its result describes a tree that no longer exists — re-run it before trusting either verdict]",
+                j.writes_during,
+            ),
+        )
+    } else {
+        None
+    }
+}
+
+fn finish_notice(j: &Job) -> String {
+    let verdict = match j.exit_code {
+        Some(0) => match &j.masked_exit {
+            Some(stage) => format(
+                "finished, but that exit 0 is `{stage}`'s, not the command's: a failed earlier stage still reports 0 through a pipe",
+            )
+            None => "succeeded"
+        }
+        Some(c) => format("failed (exit {c})")
+        None => "ended without an exit code"
+    }
+    let tail = text::tail(&j.output, JOB_FINISH_NOTICE_TAIL)
+    let failure = notice_part(j.exit_code, &j.output, tail)
+    let body = if tail.trim().is_empty() {
+        String::from(" It produced no output.")
+    } else {
+        format("{failure} Last {} bytes of its output:\n{}", tail.len(), tail.trim_end())
+    }
+    let raced = race_text(j)
+    let advice = if raced.is_some() {
+        ""
+    } else {
+        "; do not re-run the command"
+    }
+    format(
+        "Background job [{}] {verdict} — `{}`.{}{body}\nCall the `bash_job` tool with {{\"action\": \"output\", \"id\": {}}} for the rest{advice}.",
+        j.id,
+        text::collapse_and_truncate(&j.command, CMD_PREVIEW_CHARS),
+        raced.unwrap_or_default(),
+        j.id,
+    )
+}
+
+/// The first failing libtest block not already in `tail`.
+pub fn libtest_failure(output: &str, tail: &str) -> Option<String> {
+    let mut at = 0usize
+    let mut start: Option<usize> = None
+    for line in output.split_inclusive('\n') {
+        let l = line.trim_end()
+        if l.starts_with("---- ") && l.ends_with(" stdout ----") {
+            start = Some(at)
+            break
+        }
+        at += line.len()
+    }
+    let start = start?
+    let rest = &output[start..]
+    let mut end = rest.len()
+    if let Some(i) = rest.find("\nfailures:\n") {
+        end = end.min(i)
+    }
+    if rest.len() > 1 {
+        if let Some(i) = rest[1..].find("\n---- ") {
+            end = end.min(i + 1)
+        }
+    }
+    let block = rest[..end].trim_end()
+    let first = block.lines().next()?
+    if tail.contains(first) {
+        return None
+    }
+    let cut = text::head(block, JOB_FAILURE_BLOCK_CAP)
+    Some(
+        if cut.len() < block.len() {
+            format("{cut}…")
+        } else {
+            cut.to_string()
+        },
+    )
+}
+
+pub fn notice_part(exit: Option<i32>, output: &str, tail: &str) -> String {
+    if exit == Some(0) {
+        return String::new()
+    }
+    match libtest_failure(output, tail) {
+        Some(f) => format(" First failing test's output:\n{f}\n")
+        None => String::new()
+    }
+}
+
+/// What the model is told after a successful start.
+pub fn collect_instructions(id: u64) -> String {
+    format(
+        "you do not have to wait for it: its exit status arrives on its own as a finish notice, so carry on with other work. With nothing else to do, block on it by calling the `bash_job` tool with {{\"action\": \"wait\", \"id\": {id}}}; for output so far without blocking, \"action\": \"output\"; to stop it, \"action\": \"kill\". This is a tool call, not a shell command — never pass `bash_job` to `bash`.",
+    )
+}
+
+// ---- spawning ---------------------------------------------------------------------------------------
+enum Pumped {
+    Eof
+}
+
+/// What a job's exit credits: told the write
+/// count sampled BEFORE the child could touch anything and the exit code, before `finish` wakes a
+/// waiter. A trait because this layer must not name the done-gate.
+pub trait BuildCredit {
+    fn credit(&self, writes_at_start: u64, code: Option<i32>)
+    /// [`credit`](Self::credit) with the job's whole output (empty when any of it was cut). A red
+    /// suite's failures are judged from it.
+    fn credit_with_output(&self, writes_at_start: u64, code: Option<i32>, output: &str) {
+        let _ = output
+        self.credit(writes_at_start, code)
+    }
+}
+
+/// Reads the tree's write counter; a trait for the same layering reason.
+pub trait WriteProbe {
+    fn writes(&self) -> u64
+}
+
+pub type ProbeHandle = Arc<Box<dyn WriteProbe + Send + Sync>>
+
+pub type CreditHandle = Arc<Box<dyn BuildCredit + Send + Sync>>
+
+/// Start `cmd` detached in its own process group, stdin null, output captured line by line into
+/// the table. The reaper adopts a group the leader leaves behind.
+pub fn spawn_detached(table: &Arc<JobTable>, cmd: Command, label: &str, cwd: &str) -> Result<
+    u64,
+    String,
+> {
+    spawn_detached_credit(table, cmd, label, cwd, None)
+}
+
+/// [`spawn_detached`] with the gate credit and the write count sampled at spawn.
+/// A killed job credits nothing.
+pub fn spawn_detached_credit(
+    table: &Arc<JobTable>,
+    cmd: Command,
+    label: &str,
+    cwd: &str,
+    credit: Option<(CreditHandle, u64)>,
+) -> Result<u64, String> {
+    spawn_detached_logged(table, cmd, label, cwd, credit, None)
+}
+
+/// [`spawn_detached_credit`] keeping the job's whole output under the session's spill dir.
+pub fn spawn_detached_logged(
+    table: &Arc<JobTable>,
+    mut cmd: Command,
+    label: &str,
+    cwd: &str,
+    credit: Option<(CreditHandle, u64)>,
+    session_path: Option<String>,
+) -> Result<u64, String> {
+    cmd.stdin(Stdio::null())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    let mut child = cmd.spawn().map_err(
+        fn(e) { format("failed to start background command: {}", e.message()) },
+    )?
+    let pid = child.id()
+    pgroups::track_container(pid, &cmd)
+    let id = match table.register_logged(label, Some(pid), cwd, session_path) {
+        Ok(id) => id
+        // Register failure SIGKILLs the just-spawned group and reaps it.
+        Err(e) => {
+            let _ = pgroups::kill_hard(pid)
+            let _ = child.wait()
+            return Err(e)
+        }
+    }
+    let stdout = child.stdout.take()
+    let stderr = child.stderr.take()
+    let stop = Arc::new(AtomicBool::new(false))
+    let (tx, rx) = mpsc::channel()
+    let mut pumps = 0usize
+    if let Some(p) = stdout {
+        pumps += 1
+        let (t, tx1, s) = (table.clone(), tx.clone(), stop.clone())
+        let _ = std::thread::spawn(move fn() { pump_stdout(p, t, id, tx1, s) })
+    }
+    if let Some(p) = stderr {
+        pumps += 1
+        let (t, tx2, s) = (table.clone(), tx.clone(), stop.clone())
+        let _ = std::thread::spawn(move fn() { pump_stderr(p, t, id, tx2, s) })
+    }
+    drop(tx)
+    let t = table.clone()
+    let dir = cwd.to_string()
+    let _ = std::thread::spawn(move fn() { reap(child, t, id, pid, dir, rx, pumps, stop, credit) })
+    Ok(id)
+}
+
+fn reap(
+    mut child: Child,
+    table: Arc<JobTable>,
+    id: u64,
+    pid: u32,
+    cwd: String,
+    rx: mpsc::Receiver<Pumped>,
+    pumps: usize,
+    stop: Arc<AtomicBool>,
+    credit: Option<(CreditHandle, u64)>,
+) {
+    // Held while the leader runs: the signal/exit path kills it with the foreground groups.
+    let fg = pgroups::Foreground::register(pid)
+    let code = match child.wait() {
+        Ok(st) => st.code()
+        Err(_) => None
+    }
+    drop(fg)
+    // Grandchildren may hold the pipes open: drain for a bounded grace, then stop the pumps.
+    let grace = CancelToken::new()
+    grace.cancel_after(Duration::from_millis(JOB_PIPE_DRAIN_GRACE_MS))
+    let mut left = pumps
+    while left > 0 {
+        let mut sel = std::sync::Select::new()
+        let a = sel.recv(&rx)
+        let _ = sel.recv(&grace)
+        if sel.wait() != a {
+            break
+        }
+        let Ok(Pumped::Eof) = rx.try_recv() else {
+            break
+        }
+        left -= 1
+    }
+    stop.store(true)
+    let killed = table.with_job(id, fn(j) { j.killed }).unwrap_or(false)
+    // Credit and exit hook before `finish` wakes a waiter: a `wait` then `git_commit` must see them.
+    // The hook runs even when killed.
+    if !killed {
+        if let Some((c, at)) = &credit {
+            // Only a whole output: the kept log uncut, else the retained buffer when nothing fell out of
+            // it. A cut one is passed empty, so nothing is judged from a partial failure list.
+            let output = table.with_job(
+                id,
+                fn(j) {
+                    if j.log_session.is_some() && !j.full_capped && !j.log_taken &&
+                        j.full.len() == j.total_bytes {
+                        j.full.clone()
+                    } else if j.output.len() == j.total_bytes {
+                        j.output.clone()
+                    } else {
+                        String::new()
+                    }
+                },
+            ).unwrap_or_default()
+            c.credit_with_output(*at, code, &output)
+        }
+    }
+    if let Some(hook) = table.take_exit_hook(id) {
+        hook()
+    }
+    table.finish(id, code)
+    if !killed {
+        pgroups::adopt(pid, &cwd)
+    }
+}
+
+/// Lines of a pipe into the job's output (`\r\n` tolerated; a final partial line gets its `\n`).
+pub struct Lines { pub pending: Vec<u8> }
+
+impl Lines {
+    pub fn feed(&mut self, bytes: &[u8], table: &JobTable, id: u64) {
+        let mut out = String::new()
+        for b in bytes.iter() {
+            if *b == 10 {
+                push_line(&mut out, self.pending.as_slice())
+                self.pending.clear()
+            } else {
+                self.pending.push(*b)
+                // Unterminated pending line cut at JOB_PENDING_LINE_MAX_BYTES (1 MiB).
+                if self.pending.len() >= JOB_PENDING_LINE_MAX_BYTES {
+                    push_line(&mut out, self.pending.as_slice())
+                    self.pending.clear()
+                }
+            }
+        }
+        if !out.is_empty() {
+            table.append_output(id, &out)
+        }
+    }
+    pub fn flush(&mut self, table: &JobTable, id: u64) {
+        if !self.pending.is_empty() {
+            let mut out = String::new()
+            push_line(&mut out, self.pending.as_slice())
+            self.pending.clear()
+            table.append_output(id, &out)
+        }
+    }
+}
+
+fn push_line(out: &mut String, raw: &[u8]) {
+    let mut line = raw
+    if line.len() > 0 && line[line.len() - 1] == 13 {
+        line = &line[..line.len() - 1]
+    }
+    out.push_str(&String::from_utf8_lossy(line))
+    out.push('\n')
+}
+
+// Blocking reads: the pipe's own EOF ends a pump. Once the drain grace is over `stop` is set and a
+// reader a grandchild still holds open appends nothing more (it ends when that process exits).
+fn pump_stdout(
+    mut pipe: ChildStdout,
+    table: Arc<JobTable>,
+    id: u64,
+    tx: Sender<Pumped>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    let mut lines = Lines { pending: Vec::new() }
+    let mut stopped = false
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                stopped = stop.load()
+                if stopped {
+                    break
+                }
+                lines.feed(&buf[..n], &table, id)
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    if !stopped {
+        lines.flush(&table, id)
+    }
+    let _ = tx.send(Pumped::Eof)
+}
+
+fn pump_stderr(
+    mut pipe: ChildStderr,
+    table: Arc<JobTable>,
+    id: u64,
+    tx: Sender<Pumped>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    let mut lines = Lines { pending: Vec::new() }
+    let mut stopped = false
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                stopped = stop.load()
+                if stopped {
+                    break
+                }
+                lines.feed(&buf[..n], &table, id)
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    if !stopped {
+        lines.flush(&table, id)
+    }
+    let _ = tx.send(Pumped::Eof)
+}
+
+/// A gate or test-suite command (`scripts/gate.sh`, `shibac test`, `cargo test`/`nextest`).
+pub fn is_test_command(cmd: &str) -> bool {
+    ["gate.sh", "shibac test", "cargo test", "cargo nextest"].iter().any(fn(k) { cmd.contains(*k) })
+}

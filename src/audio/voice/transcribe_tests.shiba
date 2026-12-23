@@ -1,0 +1,580 @@
+//! Tests: mode detection, plus wire tests
+//! against `tests/e2e/fakellm` (Whisper) and a loopback mock (every error path, chat-audio).
+use std::encoding::base64::Engine
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::process::{Command, Stdio}
+use std::sync::{Arc, Mutex}
+use std::thread
+use std::time::Duration
+
+use http::v2::Client
+
+use pkg::audio::voice::transcribe::{chat_audio_body, detect_mode, endpoint_path, parse_chat_audio, parse_whisper, transcribe_breaker, transcribe_with, TranscriptionMode, CHAT_AUDIO_PROMPT}
+use pkg::base::clock::Clock
+use pkg::llm::transport::builder_for_url
+
+// ---- mode detection ----
+#[test]
+fn detect_mode_routes_voxtral_to_chat_audio() {
+    assert(detect_mode("voxtral-small-24b") == TranscriptionMode::ChatAudio, "voxtral-small-24b")
+    assert(detect_mode("voxtral-mini-3b") == TranscriptionMode::ChatAudio, "voxtral-mini-3b")
+    assert(detect_mode("Voxtral-Small-24B") == TranscriptionMode::ChatAudio, "Voxtral-Small-24B")
+}
+
+#[test]
+fn detect_mode_routes_audio_models_to_chat_audio() {
+    assert(
+        detect_mode("gpt-4o-audio-preview") == TranscriptionMode::ChatAudio,
+        "gpt-4o-audio-preview",
+    )
+    assert(
+        detect_mode("gpt-4o-mini-audio-preview-2024-12-17") == TranscriptionMode::ChatAudio,
+        "gpt-4o-mini-audio-preview-2024-12-17",
+    )
+}
+
+#[test]
+fn detect_mode_routes_whisper_to_whisper_even_when_audio_appears() {
+    assert(detect_mode("whisper-1") == TranscriptionMode::Whisper, "whisper-1")
+    assert(detect_mode("whisper-large-v3") == TranscriptionMode::Whisper, "whisper-large-v3")
+    assert(detect_mode("whisper-audio-1") == TranscriptionMode::Whisper, "whisper-audio-1")
+}
+
+#[test]
+fn detect_mode_default_is_whisper_for_unknown_models() {
+    assert(detect_mode("claude-3-haiku") == TranscriptionMode::Whisper, "claude-3-haiku")
+    assert(detect_mode("llama-3.1-70b-instruct") == TranscriptionMode::Whisper, "llama")
+    assert(detect_mode("local") == TranscriptionMode::Whisper, "local")
+}
+
+#[test]
+fn chat_audio_base64_round_trips() {
+    let wav: Vec<u8> = vec![0x52, 0x49, 0x46, 0x46, 0xff, 0x00, 0xaa, 0x55]
+    let encoded = Engine::Standard.encode(&wav)
+    let decoded = Engine::Standard.decode(&encoded).expect("decode succeeds")
+    assert_eq(decoded, wav)
+    assert(!encoded.contains('_'), "standard alphabet, not url-safe")
+    assert(!encoded.contains('-'), "standard alphabet, not url-safe")
+}
+
+// ---- the wire ----
+/// A WAV payload whose bytes survive the fake server's lossy utf-8 log decode.
+const WAV: &[u8] = b"RIFF....WAVEfmt fake-wav-bytes"
+
+fn client(url: &str) -> Client {
+    builder_for_url(url).unwrap().build()
+}
+
+/// One request the loopback mock served.
+struct Seen {
+    method: String
+    path: String
+    /// Lower-case names.
+    headers: Vec<(String, String)>
+    body: String
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<String> {
+        for (k, v) in self.headers.iter() {
+            if k == name {
+                return Some(v.clone())
+            }
+        }
+        None
+    }
+}
+
+/// A loopback server answering every request with the same status and body, recording what it saw.
+struct Mock {
+    base: String
+    seen: Arc<Mutex<Vec<Seen>>>
+}
+
+impl Mock {
+    fn start(status: u16, body: &str) -> Mock {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap()
+        let port = l.local_addr().unwrap().port()
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()))
+        let rec = seen.clone()
+        let reply = format(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        thread::spawn(
+            move fn() {
+                loop {
+                    let Ok((mut s, _)) = l.accept() else {
+                        return
+                    }
+                    let req = read_request(&mut s)
+                    rec.with_mut(fn(v) { v.push(req) })
+                    let _ = s.write_all(reply.as_bytes())
+                    let _ = s.flush()
+                }
+            },
+        )
+        Mock { base: format("http://127.0.0.1:{port}"), seen }
+    }
+    fn url(&self, path: &str) -> String {
+        format("{}{path}", self.base)
+    }
+    fn count(&self) -> usize {
+        self.seen.with(fn(v) { v.len() })
+    }
+    fn request(&self, i: usize) -> Seen {
+        self.seen.with(
+            fn(v) {
+                let r = &v[i]
+                Seen {
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                    headers: r.headers.clone(),
+                    body: r.body.clone(),
+                }
+            },
+        )
+    }
+}
+
+fn read_request(s: &mut std::net::TcpStream) -> Seen {
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 4096]
+    let mut head_end = 0usize
+    loop {
+        let Ok(k) = s.read(&mut chunk) else {
+            break
+        }
+        if k == 0 {
+            break
+        }
+        buf.extend_from_slice(&chunk[..k])
+        if let Some(i) = String::from_utf8_lossy(&buf).find("\r\n\r\n") {
+            head_end = i + 4
+            break
+        }
+    }
+    let text = String::from_utf8_lossy(&buf)
+    let head = text[..head_end.max(4) - 4].to_string()
+    let mut lines = head.lines()
+    let first = lines.next().unwrap_or("").to_string()
+    let mut parts = first.split(' ')
+    let method = parts.next().unwrap_or("").to_string()
+    let path = parts.next().unwrap_or("").to_string()
+    let mut headers: Vec<(String, String)> = Vec::new()
+    let mut want = 0usize
+    for l in lines {
+        if let Some(i) = l.find(':') {
+            let k = l[..i].to_lowercase()
+            let v = l[i + 1..].trim().to_string()
+            if k == "content-length" {
+                want = v.parse::<usize>().unwrap_or(0)
+            }
+            headers.push((k, v))
+        }
+    }
+    while buf.len() < head_end + want {
+        let Ok(k) = s.read(&mut chunk) else {
+            break
+        }
+        if k == 0 {
+            break
+        }
+        buf.extend_from_slice(&chunk[..k])
+    }
+    let body = String::from_utf8_lossy(&buf[head_end.min(buf.len())..])
+    Seen { method, path, headers, body }
+}
+
+// ---- tests/e2e/fakellm (answers /v1/audio/transcriptions with {"text":"fake transcript"}) ----
+struct Fake {
+    child: std::process::Child
+    port: u16
+    log: String
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait()
+    }
+}
+
+/// `None` when there is no python3 or no fake server: nothing to probe.
+fn fake_up(tag: &str) -> Option<Fake> {
+    let root = std::env::var("SHIBA_FAKELLM").unwrap_or("tests/e2e/fakellm/server.py".to_string())
+    if !std::path::Path::new(&root).exists() {
+        return None
+    }
+    let dir = format("/tmp/fakellm-{tag}-{}", std::process::id())
+    let _ = std::fs::create_dir_all(&dir)
+    let sc = format("{dir}/s.json")
+    let pf = format("{dir}/port")
+    let log = format("{dir}/requests.jsonl")
+    let _ = std::fs::remove_file(&pf)
+    std::fs::write(
+        &sc,
+        "{\"id\":\"t\",\"turns\":[{\"prompt\":\"x\",\"rounds\":[{\"text\":\"ok\"}]}]}",
+    ).unwrap()
+    let spawned = Command::new(&pkg::testing::python_exe()).arg("-I").arg(&root).arg(&sc).arg(
+        "--log",
+    ).arg(&log).arg("--port-file").arg(&pf).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    let Ok(child) = spawned else {
+        return None
+    }
+    let mut port = 0u16
+    // python3 start-up can take seconds on a loaded box: wait up to 60 s.
+    for _ in 0..1200 {
+        if let Ok(t) = std::fs::read_to_string(&pf) {
+            if let Ok(p) = t.trim().parse::<u16>() {
+                port = p
+                break
+            }
+        }
+        thread::sleep(Duration::from_millis(50))
+    }
+    assert(port != 0, "fakellm never wrote its port")
+    Some(Fake { child, port, log })
+}
+
+/// One line of the fake server's request log (`tests/e2e/fakellm/server.py` `_record`).
+#[derive(Deserialize)]
+struct Logged {
+    method: String
+    path: String
+    body: String
+    headers: std::json::Object
+}
+
+impl Fake {
+    fn url(&self, path: &str) -> String {
+        format("http://127.0.0.1:{}{path}", self.port)
+    }
+    /// The logged requests, oldest first.
+    fn requests(&self) -> Vec<Seen> {
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default()
+        let mut out: Vec<Seen> = Vec::new()
+        for line in text.lines() {
+            let Ok(r) = std::json::from_value::<Logged>(&std::json::parse(line).unwrap()) else {
+                continue
+            }
+            let mut headers: Vec<(String, String)> = Vec::new()
+            for (k, val) in r.headers.iter() {
+                headers.push((k.to_lowercase(), val.as_str().unwrap_or("").to_string()))
+            }
+            out.push(
+                Seen {
+                    method: r.method,
+                    path: r.path,
+                    headers,
+                    body: r.body,
+                },
+            )
+        }
+        out
+    }
+}
+
+/// One multipart part, parsed out of the body.
+struct Part {
+    name: String
+    filename: Option<String>
+    mime: Option<String>
+    body: String
+}
+
+/// The parts of a `multipart/form-data` body, split on the boundary the Content-Type names.
+fn multipart_parts(content_type: &str, body: &str) -> Vec<Part> {
+    let Some((_, b)) = content_type.split_once("boundary=") else {
+        panic(&format("no boundary in {content_type}"))
+    }
+    let boundary = b.trim().to_string()
+    let sep = format("--{boundary}")
+    let mut out: Vec<Part> = Vec::new()
+    for chunk in body.split(sep.as_str()).collect::<Vec<&str>>().iter() {
+        let c = chunk.trim_start_matches("\r\n")
+        if c.is_empty() || c.starts_with("--") {
+            continue
+        }
+        let Some((head, data)) = c.split_once("\r\n\r\n") else {
+            continue
+        }
+        let mut name = String::new()
+        let mut filename: Option<String> = None
+        let mut mime: Option<String> = None
+        for line in head.lines() {
+            if let Some(v) = line.strip_prefix("Content-Disposition: form-data; ") {
+                for kv in v.split("; ").collect::<Vec<&str>>().iter() {
+                    if let Some(n) = kv.strip_prefix("name=\"") {
+                        name = n.trim_end_matches('"').to_string()
+                    }
+                    if let Some(f) = kv.strip_prefix("filename=\"") {
+                        filename = Some(f.trim_end_matches('"').to_string())
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("Content-Type: ") {
+                mime = Some(v.trim().to_string())
+            }
+        }
+        out.push(
+            Part {
+                name,
+                filename,
+                mime,
+                body: data.trim_end_matches("\r\n").to_string(),
+            },
+        )
+    }
+    out
+}
+
+#[test]
+fn whisper_posts_a_multipart_form_and_returns_text() {
+    let Some(f) = fake_up("whisper") else {
+        return
+    }
+    let url = f.url("/v1/audio/transcriptions")
+    let http = client(&url)
+    let clock = Clock::manual(0)
+    let text = transcribe_with(
+        &http,
+        &url,
+        None,
+        "",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).unwrap()
+    assert_eq(text, "fake transcript".to_string())
+    // A key is sent as a bearer token, and only when there is one.
+    let keyed = transcribe_with(
+        &http,
+        &url,
+        Some("sk-voice"),
+        "whisper-large-v3",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).unwrap()
+    assert_eq(keyed, "fake transcript".to_string())
+    let reqs = f.requests()
+    assert_eq(reqs.len(), 2usize)
+    let first = &reqs[0]
+    assert_eq(first.method, "POST".to_string())
+    assert_eq(first.path, "/v1/audio/transcriptions".to_string())
+    assert_eq(first.header("authorization"), None)
+    let ctype = first.header("content-type").unwrap()
+    assert(ctype.starts_with("multipart/form-data; boundary="), ctype.as_str())
+    let parts = multipart_parts(&ctype, &first.body)
+    assert_eq(parts.len(), 2usize)
+    assert_eq(parts[0].name, "model".to_string())
+    // An empty model id is the legacy `whisper-1`.
+    assert_eq(parts[0].body, "whisper-1".to_string())
+    assert_eq(parts[0].filename, None)
+    assert_eq(parts[1].name, "file".to_string())
+    assert_eq(parts[1].filename, Some("voice.wav".to_string()))
+    assert_eq(parts[1].mime, Some("audio/wav".to_string()))
+    assert_eq(parts[1].body, String::from_utf8_lossy(WAV))
+    let second = &reqs[1]
+    assert_eq(second.header("authorization"), Some("Bearer sk-voice".to_string()))
+    let parts2 = multipart_parts(&second.header("content-type").unwrap(), &second.body)
+    assert_eq(parts2[0].body, "whisper-large-v3".to_string())
+}
+
+#[test]
+fn a_404_names_the_url_and_voiceprovider() {
+    // The two endpoints the modes post to.
+    assert_eq(endpoint_path(TranscriptionMode::Whisper), "/v1/audio/transcriptions")
+    assert_eq(endpoint_path(TranscriptionMode::ChatAudio), "/v1/chat/completions")
+    let m = Mock::start(404, "{\"error\":\"not found\"}")
+    let http = client(&m.base)
+    let clock = Clock::manual(0)
+    let url = m.url("/v1/audio/transcriptions")
+    let err = transcribe_with(
+        &http,
+        &url,
+        None,
+        "whisper-1",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).err().unwrap()
+    assert_eq(
+        err,
+        format(
+            "transcription endpoint not found at {url} — the configured provider doesn't implement /v1/audio/transcriptions. Voice input needs a Whisper-compatible API (e.g. whisper.cpp server, faster-whisper, or OpenAI's audio API), or switch to a chat-completions audio model (voxtral, gpt-4o-audio-preview) via /voiceprovider.",
+        ),
+    )
+    let chat = m.url("/v1/chat/completions")
+    let err2 = transcribe_with(
+        &http,
+        &chat,
+        None,
+        "voxtral-small-24b",
+        WAV.to_vec(),
+        TranscriptionMode::ChatAudio,
+        &clock,
+    ).err().unwrap()
+    assert_eq(
+        err2,
+        format(
+            "chat-completions endpoint not found at {chat} — voice provider doesn't expose this path. For chat-audio models (voxtral, gpt-4o-audio-preview), the voice provider URL must point at a host that implements /v1/chat/completions.",
+        ),
+    )
+}
+
+#[test]
+fn a_non_2xx_reports_status_and_body() {
+    let m = Mock::start(500, "boom")
+    let http = client(&m.base)
+    let clock = Clock::manual(0)
+    let url = m.url("/v1/audio/transcriptions")
+    let err = transcribe_with(
+        &http,
+        &url,
+        None,
+        "whisper-1",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).err().unwrap()
+    assert_eq(err, "transcription API returned 500 Internal Server Error: boom".to_string())
+    // The parsers say the same thing on their own.
+    assert_eq(
+        parse_whisper(503, "down").err().unwrap(),
+        "transcription API returned 503 Service Unavailable: down".to_string(),
+    )
+    assert_eq(
+        parse_chat_audio(429, "slow").err().unwrap(),
+        "transcription API returned 429 Too Many Requests: slow".to_string(),
+    )
+}
+
+#[test]
+fn a_body_without_text_is_named() {
+    let m = Mock::start(200, "{\"other\":1}")
+    let http = client(&m.base)
+    let clock = Clock::manual(0)
+    let url = m.url("/v1/audio/transcriptions")
+    let err = transcribe_with(
+        &http,
+        &url,
+        None,
+        "whisper-1",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).err().unwrap()
+    assert_eq(err, "response missing \"text\" field: {\"other\":1}".to_string())
+    // A chat-audio reply without a choice names the path it looked at.
+    assert_eq(
+        parse_chat_audio(200, "{\"choices\":[]}").err().unwrap(),
+        "response missing choices[0].message.content: {\"choices\":[]}".to_string(),
+    )
+    // Whisper's text is returned as it arrived, never trimmed.
+    assert_eq(parse_whisper(200, "{\"text\":\"  hi  \"}").unwrap(), "  hi  ".to_string())
+}
+
+#[test]
+fn chat_audio_sends_input_audio_and_trims_the_answer() {
+    let m = Mock::start(
+        200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  hello there \\n\"}}]}",
+    )
+    let http = client(&m.base)
+    let clock = Clock::manual(0)
+    let url = m.url("/v1/chat/completions")
+    let text = transcribe_with(
+        &http,
+        &url,
+        Some("sk-voice"),
+        "voxtral-small-24b",
+        WAV.to_vec(),
+        TranscriptionMode::ChatAudio,
+        &clock,
+    ).unwrap()
+    assert_eq(text, "hello there".to_string())
+    assert_eq(m.count(), 1usize)
+    let req = m.request(0)
+    assert_eq(req.path, "/v1/chat/completions".to_string())
+    assert_eq(req.header("content-type"), Some("application/json".to_string()))
+    assert_eq(req.header("authorization"), Some("Bearer sk-voice".to_string()))
+    let body = std::json::parse(&req.body).unwrap()
+    assert_eq(body.get("model").and_then(fn(v) { v.as_str() }), Some("voxtral-small-24b"))
+    assert_eq(body.get("stream").and_then(fn(v) { v.as_bool() }), Some(false))
+    assert_eq(body.get("temperature").and_then(fn(v) { v.as_f64() }), Some(0.0))
+    let content = body.get("messages").and_then(fn(m) { m.at(0) }).and_then(
+        fn(m) { m.get("content") },
+    ).and_then(fn(c) { c.as_array() }).unwrap()
+    assert_eq(content.len(), 2usize)
+    let audio = content.get(0).unwrap()
+    assert_eq(audio.get("type").and_then(fn(v) { v.as_str() }), Some("input_audio"))
+    let inner = audio.get("input_audio").unwrap()
+    assert_eq(inner.get("format").and_then(fn(v) { v.as_str() }), Some("wav"))
+    assert_eq(
+        inner.get("data").and_then(fn(v) { v.as_str() }),
+        Some(Engine::Standard.encode(WAV).as_str()),
+    )
+    let instruction = content.get(1).unwrap()
+    assert_eq(instruction.get("type").and_then(fn(v) { v.as_str() }), Some("text"))
+    assert_eq(instruction.get("text").and_then(fn(v) { v.as_str() }), Some(CHAT_AUDIO_PROMPT))
+    // Exact bytes: sorted keys, `0.0`, `false`.
+    assert_eq(
+        std::json::to_string(&chat_audio_body("voxtral-small-24b", WAV)),
+        "{\"messages\":[{\"content\":[{\"input_audio\":{\"data\":\"UklGRi4uLi5XQVZFZm10IGZha2Utd2F2LWJ5dGVz\",\"format\":\"wav\"},\"type\":\"input_audio\"},{\"text\":\"Transcribe the audio verbatim. Output only the transcribed text with no preamble or commentary.\",\"type\":\"text\"}],\"role\":\"user\"}],\"model\":\"voxtral-small-24b\",\"stream\":false,\"temperature\":0.0}".to_string(),
+    )
+    assert_eq(std::json::to_string(&chat_audio_body("voxtral-small-24b", WAV)), req.body)
+}
+
+#[test]
+fn three_failures_open_the_breaker() {
+    let clock = Clock::manual(0)
+    let b = transcribe_breaker()
+    b.record_success()
+    b.record_failure("first", &clock)
+    b.record_failure("second", &clock)
+    assert(b.allow_request(&clock).is_ok(), "two failures do not open it")
+    b.record_failure("third", &clock)
+    assert_eq(b.allow_request(&clock).err().unwrap(), "third".to_string())
+    // The cooldown is 60 s: one probe, then the breaker refuses until it is answered.
+    clock.advance(Duration::from_millis(59_999))
+    assert(b.allow_request(&clock).is_err(), "still cooling down")
+    clock.advance(Duration::from_millis(1))
+    assert(b.allow_request(&clock).is_ok(), "the cooldown elapsed: one probe")
+    assert(b.allow_request(&clock).is_err(), "the probe is in flight")
+    b.record_success()
+    assert(b.allow_request(&clock).is_ok(), "an answered probe closes it")
+}
+
+#[test]
+fn a_failed_transcription_opens_the_breaker_and_the_next_call_names_it() {
+    // Virtual time: the transport retry sleeps its 10 s..600 s schedule without the wall clock.
+    let _paused = std::time::testing::pause()
+    let clock = Clock::manual(0)
+    let b = transcribe_breaker()
+    b.record_success()
+    let url = "http://127.0.0.1:1/v1/audio/transcriptions"
+    let http = client(url)
+    let first = transcribe_with(
+        &http,
+        url,
+        None,
+        "whisper-1",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).err().unwrap()
+    assert(first.starts_with("transcription request failed: "), first.as_str())
+    assert(b.is_open(), "a failed transcription feeds the breaker")
+    let second = transcribe_with(
+        &http,
+        url,
+        None,
+        "whisper-1",
+        WAV.to_vec(),
+        TranscriptionMode::Whisper,
+        &clock,
+    ).err().unwrap()
+    assert(second.starts_with("transcription circuit breaker open: "), second.as_str())
+}

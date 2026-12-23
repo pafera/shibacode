@@ -1,0 +1,1 @@
+`git diff -M {base_commit}..HEAD` — the merge base with the parent branch, so that range is every change this branch has added. The worktree was cut at HEAD, so no unstaged or staged edits exist; do NOT run `git diff` or `git diff --cached` — both are empty by construction here.

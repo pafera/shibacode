@@ -1,0 +1,418 @@
+//! Git: hardened `git` runner (env scrub, no hooks/pager/config, timeout).
+use std::io::Write
+use std::process::{Command, Stdio}
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::mpsc
+use std::time::Duration
+
+#[derive(Debug)]
+pub struct GitOutput {
+    pub status: i32
+    pub stdout: String
+    pub stderr: String
+}
+
+/// git processes spawned (tests measure the probe memo with it).
+static SPAWNS: AtomicU64 = AtomicU64::new(0)
+
+pub fn spawn_count() -> u64 {
+    SPAWNS.load()
+}
+
+/// Wall-clock cap for one git call.
+pub const GIT_TIMEOUT_MS: u64 = pkg::base::limits::GIT_RUN_TIMEOUT_MS
+
+/// The timed runs' cap: [`GIT_TIMEOUT_MS`], or a test's shorter one on its own thread.
+fn git_timeout() -> Duration {
+    Duration::from_millis(test_timeout_ms().unwrap_or(GIT_TIMEOUT_MS))
+}
+
+#[cfg(not(test))]
+fn test_timeout_ms() -> Option<u64> {
+    None
+}
+
+/// Tests: per-thread caps, `(thread id, ms)`.
+#[cfg(test)]
+static TEST_CAPS: std::sync::LazyLock<std::sync::Mutex<Vec<(u64, u64)>>> = std::sync::LazyLock::new(
+    new_caps,
+)
+
+#[cfg(test)]
+fn new_caps() -> std::sync::Mutex<Vec<(u64, u64)>> {
+    std::sync::Mutex::new(Vec::new())
+}
+
+#[cfg(test)]
+fn test_timeout_ms() -> Option<u64> {
+    let me = std::thread::current().id()
+    // No cap set: a wide default, so a loaded box does not trip the 15 s product cap on fixture git.
+    TEST_CAPS.force().with(fn(v) { v.iter().find(fn(e) { e.0 == me }).map(fn(e) { e.1 }) }).or(
+        Some(300_000),
+    )
+}
+
+/// Tests: cap this thread's timed runs at `ms` (`None`: back to [`GIT_TIMEOUT_MS`]).
+#[cfg(test)]
+pub fn set_test_timeout_ms(ms: Option<u64>) {
+    let me = std::thread::current().id()
+    TEST_CAPS.force().with_mut(
+        fn(v) {
+            v.retain(fn(e) { e.0 != me })
+            if let Some(m) = ms {
+                v.push((me, m))
+            }
+        },
+    )
+}
+
+/// Tests: this thread's cap in ms.
+#[cfg(test)]
+pub fn timeout_ms() -> u64 {
+    test_timeout_ms().unwrap_or(GIT_TIMEOUT_MS)
+}
+
+/// `-c` pairs on every internal git call.
+pub const HARDENED_CONFIG: [&str; 9] = [
+    "core.hooksPath=/dev/null",
+    "submodule.recurse=false",
+    "diff.ignoreSubmodules=dirty",
+    "fetch.recurseSubmodules=false",
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "protocol.ext.allow=never",
+    // `diff` runs `git diff` inside the submodule, with its textconv.
+    "diff.submodule=short",
+    // `commit` and `status` run `git log` there, with its `gpg.program`.
+    "status.submoduleSummary=false",
+]
+
+/// Config keys that name a command git (or git-lfs) runs.
+pub const EXEC_KEYS_RE: &str = r"^(filter\..+\.(clean|smudge|process|required)|merge\..+\.driver|diff\.external|diff\..+\.(command|textconv)|core\.(sshcommand|askpass|editor|gitproxy|alternaterefscommand)|sequence\.editor|credential\.(.+\.)?helper|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand|remote\..+\.(uploadpack|receivepack)|trailer\..+\.(command|cmd)|hook\..+\.(command|event)|gc\.recentobjectshook|lfs\.customtransfer\..+\.path|lfs\.extension\..+\.(clean|smudge)|lfs\.standalonetransferagent)$"
+
+/// Keys the probe also asks for (include targets, repo format).
+pub const EXTRA_RE: &str = r"|^include\.path$|^includeif\..+\.path$|^core\.repositoryformatversion$"
+
+/// Repo-local LFS filter lines as `git lfs install --local` writes them.
+const STOCK_LFS: [(&str, &str); 4] = [
+    ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+    ("filter.lfs.process", "git-lfs filter-process"),
+    ("filter.lfs.required", "true"),
+]
+
+/// One `scope\0origin\0key\nvalue\0` probe record.
+pub struct Rec {
+    pub scope: String
+    pub origin: String
+    pub key: String
+    pub val: String
+}
+
+pub fn parse_records(raw: &str) -> Vec<Rec> {
+    let parts: Vec<&str> = raw.split('\0').collect()
+    let mut out: Vec<Rec> = Vec::new()
+    let mut i = 0
+    while i + 2 < parts.len() {
+        let rec = parts[i + 2]
+        let (key, val) = match rec.split_once('\n') {
+            Some((k, v)) => (k, v)
+            None => (rec, "true")
+        }
+        out.push(
+            Rec {
+                scope: parts[i].to_string(),
+                origin: parts[i + 1].to_string(),
+                key: key.to_string(),
+                val: val.to_string(),
+            },
+        )
+        i += 3
+    }
+    out
+}
+
+/// A filter line `git lfs install` writes.
+pub fn is_stock_lfs(key: &str, val: &str) -> bool {
+    STOCK_LFS.iter().any(fn(e) { e.0 == key && e.1 == val })
+}
+
+fn is_include(key: &str) -> bool {
+    key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))
+}
+
+fn is_extra(key: &str) -> bool {
+    key == "core.repositoryformatversion" || is_include(key)
+}
+
+/// Probe records to ordered overrides: per repo-scope exec key an empty reset,
+/// then each global value (an empty entry clears a multi-valued list).
+pub fn parse_exec_config(recs: &[Rec]) -> Vec<(String, String)> {
+    let mut global: Vec<(String, String)> = Vec::new()
+    let mut untrusted: Vec<(String, bool)> = Vec::new()
+    for r in recs {
+        if is_extra(&r.key) {
+            continue
+        }
+        if r.scope == "global" || r.scope == "command" {
+            global.push((r.key.clone(), r.val.clone()))
+            continue
+        }
+        let mut stock = false
+        for (sk, sv) in &STOCK_LFS {
+            if *sk == r.key.as_str() && *sv == r.val.as_str() {
+                stock = true
+            }
+        }
+        let mut found = false
+        for e in untrusted.iter_mut() {
+            if e.0 == r.key {
+                e.1 = e.1 && stock
+                found = true
+            }
+        }
+        if !found {
+            untrusted.push((r.key.clone(), stock))
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new()
+    for (k, stock) in &untrusted {
+        if *stock {
+            continue
+        }
+        out.push((k.clone(), String::new()))
+        for g in &global {
+            if g.0 == *k {
+                out.push((g.0.clone(), g.1.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Run `git` with `argv` (after the hardening `-c` args), `envs` added, capped by `timeout`.
+fn run(cwd: &str, argv: &[String], envs: &[(String, String)], timeout: Duration) -> Result<
+    GitOutput,
+    String,
+> {
+    run_capped(cwd, argv, envs, Some(timeout), None, false, false)
+}
+
+/// [`run`] with the process environment scrubbed to the toolchain allow-list.
+fn run_scrubbed(cwd: &str, argv: &[String], envs: &[(String, String)], timeout: Duration) -> Result<
+    GitOutput,
+    String,
+> {
+    run_capped(cwd, argv, envs, Some(timeout), None, true, false)
+}
+
+/// [`run`]; `None` waits for git however long it takes.
+fn run_capped(
+    cwd: &str,
+    argv: &[String],
+    envs: &[(String, String)],
+    timeout: Option<Duration>,
+    input: Option<Vec<u8>>,
+    scrub: bool,
+    confine: bool,
+) -> Result<GitOutput, String> {
+    SPAWNS.fetch_add(1)
+    let mut args: Vec<String> = Vec::new()
+    for kv in &HARDENED_CONFIG {
+        args.push("-c".to_string())
+        args.push(kv.to_string())
+    }
+    args.extend(argv.iter().cloned())
+    let mut cmd = if confine {
+        let mut p = pkg::exec::sandbox::policy::for_root(&std::path::PathBuf::from(cwd), false)
+        p.writable = Vec::new()
+        pkg::exec::sandbox::wrap::command("git", &args, Some(&p))
+    } else {
+        let mut c = Command::new("git")
+        c.args(&args)
+        c
+    }
+    // Order matters: `scrub_env_toolchain` starts with `env_clear`, so the hardening env below is
+    // what survives. Scrubbing after it would drop the very `-c` pins that make this call hardened.
+    if scrub {
+        pkg::exec::env::scrub_env_toolchain(&mut cmd)
+    }
+    for (k, v) in envs {
+        cmd.env(k, v)
+    }
+    if let Some((dir, helpers)) = pkg::exec::git_shim::exec_path() {
+        cmd.env("GIT_EXEC_PATH", &dir)
+        // First, as git itself looks: a helper planted in a project directory on `PATH` must not win.
+        cmd.env("PATH", format("{helpers}:{}", std::env::var("PATH").unwrap_or(String::new())))
+    }
+    cmd.current_dir(cwd)
+    match input {
+        Some(_) => cmd.stdin(Stdio::piped())
+        None => cmd.stdin(Stdio::null())
+    }
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    pkg::base::no_window::apply(&mut cmd)
+    let mut child = cmd.spawn().map_err(fn(e) { format("cannot run git: {}", e.message()) })?
+    // Written from its own thread: a patch larger than the pipe buffer would otherwise deadlock
+    // against git reading the other end.
+    if let Some(bytes) = input {
+        if let Some(mut si) = child.stdin.take() {
+            let _writer = std::thread::spawn(
+                move fn() {
+                    let _ = si.write_all(bytes.as_slice())
+                },
+            )
+        }
+    }
+    let pid = child.id()
+    let (tx, rx) = mpsc::channel()
+    let _worker = std::thread::spawn(
+        move fn() {
+            let r = child.wait_with_output()
+            let _sent = tx.send(r)
+        },
+    )
+    let got = match timeout {
+        None => rx.recv().map_err(fn(_) { "cannot run git: the wait was lost".to_string() })?
+        Some(t) => match rx.recv_timeout(t) {
+            Ok(r) => r
+            Err(_) => {
+                let _killed = std::process::kill_group(pid, 9)
+                let _drain = rx.recv_timeout(Duration::from_secs(5))
+                return Err(format("git timed out after {} ms", t.as_millis()))
+            }
+        }
+    }
+    match got {
+        Ok(o) => Ok(
+            GitOutput {
+                status: o.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&o.stdout),
+                stderr: String::from_utf8_lossy(&o.stderr),
+            },
+        )
+        Err(e) => Err(format("cannot run git: {}", e.message()))
+    }
+}
+
+/// The git hardening as env: `GIT_CONFIG_NOSYSTEM` plus `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n`
+/// pinning [`HARDENED_CONFIG`] and resetting every exec key set outside global config.
+/// Memoized per `dir` while the config files it read are unchanged (`envcache`).
+pub fn hardened_git_env(dir: &str) -> Vec<(String, String)> {
+    let key = pkg::git::envcache::key(dir)
+    if let Some(k) = &key {
+        if let Some(env) = pkg::git::envcache::get(k) {
+            return env
+        }
+    }
+    let start_ns = std::time::SystemTime::now().duration_since_epoch().as_nanos_u64()
+    let re = format("{EXEC_KEYS_RE}{EXTRA_RE}")
+    let argv: Vec<String> = vec![
+        "config".to_string(),
+        "--show-scope".to_string(),
+        "--show-origin".to_string(),
+        "-z".to_string(),
+        "--get-regexp".to_string(),
+        re,
+    ]
+    let probe_env = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())]
+    let raw = match run(dir, &argv, &probe_env, git_timeout()) {
+        Ok(o) => o.stdout
+        Err(_) => String::new()
+    }
+    let recs = parse_records(&raw)
+    let mut pairs: Vec<(String, String)> = Vec::new()
+    for kv in &HARDENED_CONFIG {
+        if let Some((k, v)) = kv.split_once('=') {
+            pairs.push((k.to_string(), v.to_string()))
+        }
+    }
+    for p in parse_exec_config(&recs) {
+        pairs.push(p)
+    }
+    let mut env: Vec<(String, String)> = Vec::new()
+    let mut i = 0
+    for (k, v) in &pairs {
+        env.push((format("GIT_CONFIG_KEY_{i}"), k.clone()))
+        env.push((format("GIT_CONFIG_VALUE_{i}"), v.clone()))
+        i += 1
+    }
+    env.push(("GIT_CONFIG_COUNT".to_string(), pairs.len().to_string()))
+    env.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()))
+    if let Some(k) = &key {
+        pkg::git::envcache::put(k, &recs, start_ns, &env)
+    }
+    env
+}
+
+/// Run `git <args>` in `cwd` hardened; Err only when git cannot be spawned or times out.
+pub fn git_hardened(cwd: &str, args: &[&str]) -> Result<GitOutput, String> {
+    run_with_timeout(cwd, args, git_timeout())
+}
+
+/// [`git_hardened`] under the OS sandbox with nothing writable and no network, for a repository
+/// whose config a confined command can rewrite between the probe and the run.
+///
+/// The data dir is unreadable there, so deeper repositories may be entered, confined all the same.
+pub fn git_hardened_confined(cwd: &str, args: &[&str]) -> Result<GitOutput, String> {
+    let env = hardened_git_env(cwd)
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run_capped(cwd, &argv, &env, Some(git_timeout()), None, false, true)
+}
+
+/// [`git_hardened`] with `extra` env pairs added after the hardening env (e.g. `GIT_LITERAL_PATHSPECS`).
+pub fn git_hardened_env(cwd: &str, args: &[&str], extra: &[(&str, &str)]) -> Result<
+    GitOutput,
+    String,
+> {
+    let mut env = hardened_git_env(cwd)
+    for (k, v) in extra {
+        env.push((k.to_string(), v.to_string()))
+    }
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run(cwd, &argv, &env, git_timeout())
+}
+
+/// [`git_hardened_env`] without a wall-clock cap: `git add`/`git commit`; a kill mid-commit would leave `index.lock` behind.
+pub fn git_hardened_env_untimed(cwd: &str, args: &[&str], extra: &[(&str, &str)]) -> Result<
+    GitOutput,
+    String,
+> {
+    let mut env = hardened_git_env(cwd)
+    for (k, v) in extra {
+        env.push((k.to_string(), v.to_string()))
+    }
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run_capped(cwd, &argv, &env, None, None, false, false)
+}
+
+/// [`git_hardened_env_untimed`] with `input` piped to git's stdin (`git apply -`).
+pub fn git_hardened_stdin(cwd: &str, args: &[&str], input: &[u8]) -> Result<GitOutput, String> {
+    let env = hardened_git_env(cwd)
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run_capped(cwd, &argv, &env, Some(git_timeout()), Some(input.to_vec()), false, false)
+}
+
+/// [`git_hardened`] with an explicit wall-clock cap.
+pub fn run_with_timeout(cwd: &str, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
+    let env = hardened_git_env(cwd)
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run(cwd, &argv, &env, timeout)
+}
+
+// ---- merge_goal ----
+/// [`git_hardened`] with the process environment scrubbed to the toolchain allow-list first.
+///
+/// `git_sync` runs from `Tool::approval`, where the caller's environment may carry a
+/// `GIT_DIR`/`GIT_WORK_TREE`/`GIT_CONFIG_*` that would point git somewhere else entirely. The
+/// shared `run` deliberately inherits the parent env (every other caller relies on `HOME` for the
+/// user's own `~/.gitconfig`), so the scrub lives here and not inside it. The git hardening env is
+/// re-applied AFTER the scrub — `scrub_env_toolchain` starts with `env_clear`, so applying it first
+/// would drop exactly the `-c` pins that make the call hardened.
+pub fn git_hardened_scrubbed(cwd: &str, args: &[&str]) -> Result<GitOutput, String> {
+    let env = hardened_git_env(cwd)
+    let argv: Vec<String> = args.iter().map(fn(a) { a.to_string() }).collect()
+    run_scrubbed(cwd, &argv, &env, git_timeout())
+}

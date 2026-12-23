@@ -1,0 +1,482 @@
+//! Tools: the per-turn read-window registry and the byte arithmetic that keeps a widened
+//! window a superset of the one asked for.
+//!
+//! The registry records the window **actually served**, never the one requested — recording the
+//! request would let a truncated widened read leave phantom coverage behind, sweep-matching and
+//! widening away from the model a second time.
+//!
+//! Process-global rather than a `ToolCtx` field: a pure heuristic input whose worst-case
+//! misbehaviour is *returning more of a file than asked for*. Subagents or a second session sharing
+//! a turn number can pollute each other's entries, but widening is strictly a superset, so the only
+//! consequence is a wider read, never a wrong or missing one.
+use std::collections::Map
+use std::hash::fnv1a
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{LazyLock, Mutex}
+
+use pkg::tools::fs::read_render as render
+
+/// One window served this turn, and the batch it was served under (`0`: a single-path read).
+struct Win {
+    start: usize
+    end: usize
+    batch: u64
+}
+
+/// Windows per `(scope, path)`, plus the turn they belong to (`self-clears` when the turn advances).
+struct Reg {
+    turn: u64
+    wins: Map<String, Vec<Win>>
+}
+
+static REG: LazyLock<Mutex<Option<Reg>>> = LazyLock::new(fn() { Mutex::new(None) })
+
+/// Paths this agent has written itself this turn: a diff of our own edits is derivable from what the
+/// context already holds, so the injected unstaged-diff block is replaced by a one-line note.
+static SELF_EDITED: LazyLock<Mutex<Option<(u64, Vec<String>)>>> = LazyLock::new(
+    fn() { Mutex::new(None) },
+)
+
+/// Set when a window served this turn CONTAINED one already served for the same file.
+static SUPERSET: LazyLock<Mutex<Option<(u64, bool)>>> = LazyLock::new(fn() { Mutex::new(None) })
+
+/// The open batch's id, or `0`. One call carrying several windows of one file is ONE round trip, so
+/// the windows of a batch must not be evidence against each other.
+static CURRENT_BATCH: AtomicU64 = AtomicU64::new(0)
+
+/// Hands out batch ids. Starts at 1 so `0` can mean "no batch open".
+static NEXT_BATCH: AtomicU64 = AtomicU64::new(1)
+
+/// The per-call context a read needs, as a small struct.
+pub struct Call {
+    pub turn: u64
+    pub scope: u64
+    pub git: bool
+}
+
+/// Which agent a window was served to: the session plus whether the call ran in a subagent.
+/// `turn` alone is shared by a parent and its subagents, so a subagent's windows would otherwise make
+/// the parent's next read look like circling. Any stable hash: only equality is used.
+pub fn sweep_scope(session: Option<&String>, in_subagent: bool) -> u64 {
+    let mut seed = String::from("read-window\u{0}")
+    match session {
+        Some(s) => seed.push_str(s)
+        None => seed.push_str("\u{1}")
+    }
+    if in_subagent {
+        seed.push_str("\u{2}")
+    }
+    fnv1a(seed.as_bytes())
+}
+
+/// Marks a multi-window read as one batch for as long as it is alive.
+pub struct Batch { prev: u64 }
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        CURRENT_BATCH.store(self.prev)
+    }
+}
+
+/// Open a batch; the previous id (usually 0) is restored on drop.
+pub fn open_batch() -> Batch {
+    let prev = CURRENT_BATCH.swap(NEXT_BATCH.fetch_add(1))
+    Batch { prev }
+}
+
+/// Whether a `paths` batch is open — its windows were chosen per entry.
+pub fn in_batch() -> bool {
+    CURRENT_BATCH.load() != 0
+}
+
+/// Record that this agent wrote `path` during `turn`.
+pub fn note_self_edit(turn: u64, path: &str) {
+    SELF_EDITED.force().with_mut(
+        fn(s) {
+            match s {
+                Some(e) => {
+                    if e.0 != turn {
+                        *s = Some((turn, vec![path.to_string()]))
+                    } else if !e.1.contains(&path.to_string()) {
+                        e.1.push(path.to_string())
+                    }
+                }
+                None => *s = Some((turn, vec![path.to_string()]))
+            }
+        },
+    )
+}
+
+/// Undo [`note_self_edit`] — the write was rolled back, so whatever unstaged diff the path still
+/// carries is somebody else's and the model has not seen it.
+pub fn forget_self_edit(turn: u64, path: &str) {
+    SELF_EDITED.force().with_mut(
+        fn(s) {
+            if let Some(e) = s {
+                if e.0 == turn {
+                    let mut kept: Vec<String> = Vec::new()
+                    for p in &e.1 {
+                        if p != path {
+                            kept.push(p.clone())
+                        }
+                    }
+                    e.1 = kept
+                }
+            }
+        },
+    )
+}
+
+/// Whether this agent wrote `path` earlier in `turn`.
+pub fn edited_this_turn(turn: u64, path: &str) -> bool {
+    SELF_EDITED.force().with(
+        fn(s) -> bool {
+            match s {
+                Some(e) => e.0 == turn && e.1.contains(&path.to_string())
+                None => false
+            }
+        },
+    )
+}
+
+fn key_of(scope: u64, path: &str) -> String {
+    format("{scope}:{path}")
+}
+
+fn reg_mut<R, F>(turn: u64, f: F) -> R where F: FnOnce(&mut Map<String, Vec<Win>>) -> R {
+    REG.force().with_mut(
+        fn(r) {
+            let reg = r.get_or_insert_with(fn() { Reg { turn, wins: Map::new() } })
+            if reg.turn != turn {
+                reg.turn = turn
+                reg.wins = Map::new()
+            }
+            f(&mut reg.wins)
+        },
+    )
+}
+
+/// The windows served for `path` so far this turn, oldest first.
+///
+/// The open batch's own entries are hidden: every entry of a call then sees the state the call
+/// started in. Recording still happens per entry — a later entry that overlaps an earlier one must
+/// still set the superset flag.
+pub fn served_windows(turn: u64, scope: u64, path: &str) -> Vec<(usize, usize)> {
+    let key = key_of(scope, path)
+    let batch = CURRENT_BATCH.load()
+    reg_mut(
+        turn,
+        fn(w) -> Vec<(usize, usize)> {
+            let mut out: Vec<(usize, usize)> = Vec::new()
+            if let Some(v) = w.get(&key) {
+                for x in v {
+                    if batch == 0 || x.batch != batch {
+                        out.push((x.start, x.end))
+                    }
+                }
+            }
+            out
+        },
+    )
+}
+
+/// Record `[start, end)` as **served** for `path` this turn.
+pub fn note_served_window(turn: u64, scope: u64, path: &str, start: usize, end: usize) {
+    let key = key_of(scope, path)
+    let batch = CURRENT_BATCH.load()
+    let covered = reg_mut(
+        turn,
+        fn(w) -> bool {
+            let mut covered = false
+            let v = w.entry(key).or_insert_with(fn() { Vec::new() })
+            for x in &*v {
+                if start <= x.start && x.end <= end {
+                    covered = true
+                }
+            }
+            v.push(Win { start, end, batch })
+            covered
+        },
+    )
+    if covered {
+        note_superset_read(turn)
+    }
+}
+
+/// Flag this turn as having served a window that covers an earlier one.
+pub fn note_superset_read(turn: u64) {
+    SUPERSET.force().with_mut(
+        fn(s) {
+            match s {
+                Some(e) => {
+                    if e.0 == turn {
+                        e.1 = true
+                    } else {
+                        *s = Some((turn, true))
+                    }
+                }
+                None => *s = Some((turn, true))
+            }
+        },
+    )
+}
+
+/// Whether a superset read has landed this turn, clearing the flag.
+///
+/// Taken rather than read so one prune pass answers one superset read — re-running it every round
+/// trip would rewrite history (and invalidate the prefix behind it) for nothing.
+pub fn take_superset_read(turn: u64) -> bool {
+    SUPERSET.force().with_mut(
+        fn(s) -> bool {
+            match s {
+                Some(e) => {
+                    if e.0 == turn && e.1 {
+                        e.1 = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false
+            }
+        },
+    )
+}
+
+/// Which way a detected sweep is travelling: widening follows it, since enlarging `limit` alone
+/// would re-serve lines already had without reaching the ones sought.
+#[derive(Clone)]
+pub enum SweepDir {
+    /// This window sits below the one it touches — extend the START downwards.
+    Backward
+    /// This window sits above the one it touches — extend the LIMIT forwards.
+    Forward
+}
+
+/// Whether `[start, end)` continues a sweep over the windows already served for one path.
+///
+/// Touching counts, not just overlapping: consecutive sweep windows abut exactly (`640..940` then
+/// `940..1280`) — the whole signature. Direction comes from the neighbour's start.
+pub fn detect_sweep_in(served: &Vec<(usize, usize)>, start: usize, end: usize) -> Option<SweepDir> {
+    for (c, d) in served {
+        if start <= *d && *c <= end {
+            if start < *c {
+                return Some(SweepDir::Backward)
+            }
+            return Some(SweepDir::Forward)
+        }
+    }
+    None
+}
+
+/// How many DISJOINT regions the windows served for one file cover, once touching and overlapping
+/// ones are merged — the paging/circling discriminator.
+pub fn disjoint_regions(served: &Vec<(usize, usize)>) -> usize {
+    let mut sorted: Vec<(usize, usize)> = Vec::new()
+    for w in served {
+        sorted.push((w.0, w.1))
+    }
+    sorted.sort()
+    let mut regions = 0usize
+    let mut open_end = 0usize
+    for (start, end) in sorted {
+        if regions == 0 || start > open_end {
+            regions += 1
+            open_end = end
+        } else if end > open_end {
+            open_end = end
+        }
+    }
+    regions
+}
+
+/// Whether the window being asked for now lands clear of every region already served — the model
+/// jumping *on this read*, rather than continuing one of them. Same "touching counts" merge rule as
+/// [`disjoint_regions`], so the two agree about what one region is.
+pub fn window_is_a_jump(served: &Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    let mut sorted: Vec<(usize, usize)> = Vec::new()
+    for w in served {
+        sorted.push((w.0, w.1))
+    }
+    sorted.sort()
+    let mut open_start = 0usize
+    let mut open_end = 0usize
+    let mut open = false
+    for (s, e) in sorted {
+        if !open || s > open_end {
+            if open && start <= open_end && end >= open_start {
+                return false
+            }
+            open = true
+            open_start = s
+            open_end = e
+        } else if e > open_end {
+            open_end = e
+        }
+    }
+    !(open && start <= open_end && end >= open_start)
+}
+
+/// Byte length of the DISTINCT lines the served windows cover, overlaps counted once — else a model
+/// circling the same 40 lines looks like one working through the file.
+pub fn served_bytes(lines: &Vec<&str>, served: &Vec<(usize, usize)>) -> usize {
+    let mut sorted: Vec<(usize, usize)> = Vec::new()
+    for w in served {
+        sorted.push((w.0, w.1))
+    }
+    sorted.sort()
+    let mut total = 0usize
+    let mut open_end = 0usize
+    for (start, end) in sorted {
+        let from = if start > open_end {
+            start
+        } else {
+            open_end
+        }
+        if end > from {
+            total = total.saturating_add(render::window_bytes(lines, from, end))
+            open_end = end
+        }
+    }
+    total
+}
+
+/// Whether the whole-file substitution is cheaper than the windows it claims to replace.
+///
+/// Counts bytes on the wire, not distinct lines: each earlier window occupies history separately, so
+/// an overlap is paid for (and counted) twice. Pays only if `served + this window >= whole`.
+pub fn pays_for_the_copy(
+    lines: &Vec<&str>,
+    served: &Vec<(usize, usize)>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    whole_bytes: usize,
+) -> bool {
+    let mut already = 0usize
+    for (start, end) in served {
+        already = already.saturating_add(render::window_bytes(lines, *start, *end))
+    }
+    let start = offset.unwrap_or(1).max(1)
+    let end = match limit {
+        Some(l) => start.saturating_add(l)
+        None => lines.len().saturating_add(1)
+    }
+    already.saturating_add(render::window_bytes(lines, start, end)) >= whole_bytes
+}
+
+/// The 1-based start a backward sweep-widening may reach back to: as far as `SWEEP_SPAN` allows, but
+/// no further than `spare` bytes will carry.
+///
+/// Byte-aware rather than `end - SWEEP_SPAN`: a widened window is held to `WIDENED_READ_MAX_BYTES`,
+/// and `slice_lines_with_header` spends that budget from the START, dropping whatever doesn't fit off
+/// the END. Widening must only ever ADD lines; this makes that arithmetic, not a comment.
+pub fn backward_widen_start(lines: &Vec<&str>, start: usize, floor: usize, spare: usize) -> usize {
+    let mut new_start = start
+    let mut used = 0usize
+    while new_start > floor && new_start >= 1 {
+        let candidate = new_start - 1
+        if candidate < 1 || candidate > lines.len() {
+            break
+        }
+        let len = lines[candidate - 1].len()
+        if used + len > spare {
+            break
+        }
+        used += len
+        new_start = candidate
+    }
+    new_start
+}
+
+/// Byte length of the lines in `[start, end)` that NO window in `served` already covers.
+pub fn unserved_bytes(
+    lines: &Vec<&str>,
+    served: &Vec<(usize, usize)>,
+    start: usize,
+    end: usize,
+) -> usize {
+    let mut sorted: Vec<(usize, usize)> = Vec::new()
+    for w in served {
+        sorted.push((w.0, w.1))
+    }
+    sorted.sort()
+    let mut total = 0usize
+    let mut cursor = start
+    for (s, e) in sorted {
+        if s >= end {
+            break
+        }
+        if e <= cursor {
+            continue
+        }
+        if s > cursor {
+            total = total.saturating_add(render::window_bytes(lines, cursor, s))
+        }
+        cursor = e
+        if cursor >= end {
+            return total
+        }
+    }
+    total.saturating_add(render::window_bytes(lines, cursor, end))
+}
+
+/// Fraction of a widening's added bytes that must be lines the model has not already been shown.
+const WIDEN_MIN_NEW_NUM: usize = pkg::base::limits::WIDEN_MIN_NEW_NUM
+
+const WIDEN_MIN_NEW_DENOM: usize = pkg::base::limits::WIDEN_MIN_NEW_DENOM
+
+/// Most bytes a widened window may be, given the requested window's bytes: it adds at most
+/// `WIDEN_MAX_ADDED_RATIO` times the ask, and never exceeds `WIDENED_READ_MAX_BYTES`.
+pub fn widen_budget(req_bytes: usize) -> usize {
+    pkg::base::limits::WIDENED_READ_MAX_BYTES.min(
+        req_bytes.saturating_mul(pkg::base::limits::WIDEN_MAX_ADDED_RATIO.saturating_add(1)),
+    )
+}
+
+/// Whether a sweep-widening is worth the bytes it adds: the widening's premise ("one wider window
+/// replaces the next few reads") fails when the lines it reaches into are already in context.
+pub fn widening_pays(
+    lines: &Vec<&str>,
+    served: &Vec<(usize, usize)>,
+    added_start: usize,
+    added_end: usize,
+) -> bool {
+    if added_end <= added_start {
+        return false
+    }
+    let added = render::window_bytes(lines, added_start, added_end)
+    added > 0 &&
+        unserved_bytes(lines, served, added_start, added_end).saturating_mul(
+            WIDEN_MIN_NEW_DENOM,
+        ) >= added.saturating_mul(WIDEN_MIN_NEW_NUM)
+}
+
+/// The note attached to a sweep-widened read. Names the caller's own `offset`/`limit` back — else a
+/// widened header looks like a mis-served request.
+pub fn widened_note(offset: usize, limit: usize) -> String {
+    format(
+        "[widened around your window (offset={offset} limit={limit}), which is included below: this turn is already paging this file, so one wider window replaces the next few reads]",
+    )
+}
+
+/// Everything above is a process-global keyed only by turn and scope, and every test builds a
+/// `ToolCtx` with the same default turn — so a test holds this for its whole body.
+static TEST_LOCK: Mutex<()> = Mutex::new(())
+
+/// Test support: serialise everything that touches the state above, and start from a clean registry.
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let g = TEST_LOCK.lock()
+    reset()
+    g
+}
+
+/// Test support: drop the registry without taking the lock.
+pub fn test_lock_reset() {
+    reset()
+}
+
+fn reset() {
+    REG.force().with_mut(fn(r) { *r = None })
+    SELF_EDITED.force().with_mut(fn(s) { *s = None })
+    SUPERSET.force().with_mut(fn(s) { *s = None })
+}

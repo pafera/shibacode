@@ -1,0 +1,810 @@
+//! Llm net: send with retry/backoff/latches, breaker, first-byte, reconnect.
+use std::sync::{Arc, CancelToken}
+use std::time::Duration
+
+use http::ErrorKind
+use http::HttpError
+use http::Request
+use http::TimeoutKind
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::allow_list::allow_entry_names
+use pkg::llm::ctx::{default_ctx, LlmContext}
+pub use pkg::llm::error::{auth_message, LlmError, LlmErrorKind, API_KEY_REQUIRED}
+use pkg::llm::errtext
+use pkg::llm::gateway::Learned
+use pkg::llm::spec::ProviderSpec
+use pkg::llm::spec::is_local_url
+use pkg::llm::transport
+use pkg::llm::wire::WireOpts
+
+#[derive(Clone)]
+pub struct RetryCfg {
+    pub max_attempts: u32
+    pub base_delay_ms: u64
+    pub max_delay_ms: u64
+    pub connect_outage_grace_ms: u64
+    pub connect_max_delay_ms: u64
+    pub log_retries: bool
+}
+
+impl RetryCfg {
+    pub fn standard() -> RetryCfg {
+        RetryCfg {
+            max_attempts: limits::RETRY_MAX_ATTEMPTS,
+            base_delay_ms: limits::RETRY_BASE_DELAY_MS,
+            max_delay_ms: limits::RETRY_MAX_DELAY_MS,
+            connect_outage_grace_ms: 0,
+            connect_max_delay_ms: limits::RETRY_CONNECT_MAX_DELAY_MS,
+            log_retries: false,
+        }
+    }
+    /// The chat-completion envelope; same as `standard()`.
+    pub fn for_chat() -> RetryCfg {
+        RetryCfg::standard()
+    }
+    /// Same schedule as `standard()`, with every retry announced on stderr (US-2).
+    pub fn for_chat_non_interactive() -> RetryCfg {
+        let mut c = RetryCfg::standard()
+        c.log_retries = true
+        c
+    }
+    /// Reachability probe; same schedule as every other request.
+    pub fn probe() -> RetryCfg {
+        RetryCfg::standard()
+    }
+}
+
+/// A response whose body is an SSE stream; consumed by `stream::pump`.
+pub struct RawStream {
+    pub status: u16
+    pub response: http::v2::Response
+    /// Re-sends the same (latched) request for a replay before the first chunk.
+    pub replay: Arc<Replay>
+}
+
+pub struct SendOpts {
+    pub server_url: String
+    pub api_key: Option<String>
+    pub retry: RetryCfg
+    /// `None` = hosted 600 s, none for a local host.
+    pub first_byte_timeout: Option<Duration>
+    /// Stream idle watchdog; `None` = 120 s.
+    pub idle_timeout: Option<Duration>
+    /// Resolved model of the request: names the gateway route (upstream learning, data-policy gate).
+    pub route_model: Option<String>
+}
+
+impl SendOpts {
+    pub fn new(server_url: &str, api_key: Option<String>) -> SendOpts {
+        SendOpts {
+            server_url: server_url.to_string(),
+            api_key,
+            retry: RetryCfg::for_chat(),
+            first_byte_timeout: None,
+            idle_timeout: None,
+            route_model: None,
+        }
+    }
+}
+
+/// `(retries, ms slept)` of the default context (compat; use `LlmContext::retry_stats`).
+pub fn retry_stats() -> (u64, u64) {
+    default_ctx().retry_stats()
+}
+
+/// Where and how one POST goes (resolved once per `send`).
+#[derive(Clone)]
+pub struct Target {
+    pub url: String
+    pub base_url: String
+    pub headers: Vec<(String, String)>
+    pub key_sent: bool
+    pub is_local: bool
+    pub first_byte: Option<Duration>
+    pub idle: Duration
+    pub retry: RetryCfg
+    /// The gateway route this request belongs to (the pump records the serving upstream there).
+    pub route: Option<Arc<Learned>>
+    /// Resolved model of the request (names the per-route latch memory); empty when unknown.
+    pub route_model: String
+}
+
+/// Everything needed to re-send the final request (reconnect before the first chunk).
+pub struct Replay {
+    pub net: LlmContext
+    pub target: Target
+    pub body: Vec<u8>
+}
+
+impl Replay {
+    /// Re-route `body` away from the upstream that last served, when it can express it. Returns
+    /// whether the body changed, i.e. whether the replay left the stuck upstream (decided before the resend is awaited).
+    pub fn switch_away(&self, body: &mut Vec<u8>) -> bool {
+        // A stall names no upstream; the pin is the one that last served.
+        let Some(name) = self.target.route.as_ref().and_then(fn(l) { l.serving_upstream() }) else {
+            return false
+        }
+        match patch_provider_ignore(body.as_slice(), &name) {
+            Some(b) => {
+                *body = b
+                true
+            }
+            None => false
+        }
+    }
+    /// Re-send `body` (already re-routed by `switch_away`, if it was).
+    pub fn resend(&self, body: &Vec<u8>, cancel: &CancelToken, clock: &Clock) -> Result<
+        RawStream,
+        LlmError,
+    > {
+        let bytes = body.clone()
+        let body_for = fn(_w: &WireOpts) -> Vec<u8> { bytes.clone() }
+        send_target(&self.net, &self.target, &body_for, cancel, clock)
+    }
+}
+
+/// Drop every entry of `provider.only` that names `name` from an already-serialized request body.
+/// `None` when there is nothing to do: no `provider` block, no `only`, no entry naming `name`, or
+/// every entry does.
+fn patch_provider_ignore(body: &[u8], name: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(body).ok()?
+    let mut v = std::json::parse(text).ok()?
+    let provider = v.as_object_mut()?.get_mut("provider")?.as_object_mut()?
+    let only = provider.get_mut("only")?.as_array_mut()?
+    let mut any = false
+    let mut all = true
+    for e in only.iter() {
+        let named = match e.as_str() {
+            Some(s) => allow_entry_names(s, name)
+            None => false
+        }
+        if named {
+            any = true
+        } else {
+            all = false
+        }
+    }
+    if !any || all {
+        return None
+    }
+    only.retain(
+        fn(e) {
+            match e.as_str() {
+                Some(s) => !allow_entry_names(s, name)
+                None => true
+            }
+        },
+    )
+    v.sort_keys()
+    Some(std::json::to_string(&v).into_bytes())
+}
+
+/// POST the encoded body; classify and retry per `body_for` re-encodes with updated latches.
+/// Compat: uses the default context; `send_ctx` takes the caller's.
+pub fn send(
+    spec: &ProviderSpec,
+    opts: &SendOpts,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<RawStream, LlmError> {
+    let url = pkg::llm::spec::chat_url(spec, &opts.server_url)
+    let headers = pkg::llm::spec::headers(spec, opts.api_key.as_ref().map(fn(k) { k.as_str() }))
+    send_kind(default_ctx(), &url, headers, opts, spec.kind, body_for, cancel, clock)
+}
+
+/// `send` through the caller's context.
+pub fn send_ctx(
+    ctx: &LlmContext,
+    spec: &ProviderSpec,
+    opts: &SendOpts,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<RawStream, LlmError> {
+    let url = pkg::llm::spec::chat_url(spec, &opts.server_url)
+    let headers = pkg::llm::spec::headers(spec, opts.api_key.as_ref().map(fn(k) { k.as_str() }))
+    send_kind(ctx, &url, headers, opts, spec.kind, body_for, cancel, clock)
+}
+
+/// `send` with an explicit URL, headers and transport (tests); the provider kind is detected from the URL.
+pub fn send_to(
+    net: &LlmContext,
+    url: &str,
+    headers: Vec<(String, String)>,
+    opts: &SendOpts,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<RawStream, LlmError> {
+    let kind = pkg::llm::spec::detect(&opts.server_url, &[]).kind
+    send_kind(net, url, headers, opts, kind, body_for, cancel, clock)
+}
+
+/// The first-byte limit: a configured 0 means none; unset means the default, except on a local host (none).
+pub fn effective_first_byte(configured: Option<Duration>, is_local: bool) -> Option<Duration> {
+    match configured {
+        Some(d) => if d.is_zero() {
+            None
+        } else {
+            Some(d)
+        }
+        None => if is_local {
+            None
+        } else {
+            Some(Duration::from_secs(limits::LLM_FIRST_BYTE_TIMEOUT_SECS))
+        }
+    }
+}
+
+/// The one place the policy runs.
+fn send_kind(
+    net: &LlmContext,
+    url: &str,
+    headers: Vec<(String, String)>,
+    opts: &SendOpts,
+    kind: pkg::llm::spec::ProviderKind,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<RawStream, LlmError> {
+    if let Some(why) = cleartext_refusal(url) {
+        return Err(LlmError::new(LlmErrorKind::Policy, false, &why))
+    }
+    // The data-policy gate: before the body is assembled and before any socket is opened. A request with no route
+    // still answers to the session policy.
+    let model = opts.route_model.clone().unwrap_or(String::new())
+    if let Some(why) = net.gateway.refusal(&opts.server_url, &model, kind) {
+        return Err(LlmError::new(LlmErrorKind::Policy, false, &why))
+    }
+    let route = match &opts.route_model {
+        Some(m) => Some(net.gateway.learned(&opts.server_url, m, kind))
+        None => None
+    }
+    let is_local = is_local_url(&opts.server_url)
+    let first_byte = effective_first_byte(opts.first_byte_timeout, is_local)
+    let idle = match opts.idle_timeout {
+        Some(d) => d
+        None => Duration::from_secs(limits::LLM_STREAM_IDLE_SECS)
+    }
+    let t = Target {
+        url: url.to_string(),
+        base_url: opts.server_url.clone(),
+        headers,
+        key_sent: match &opts.api_key {
+            Some(k) => !k.is_empty()
+            None => false
+        },
+        is_local,
+        first_byte,
+        idle,
+        retry: opts.retry.clone(),
+        route,
+        route_model: opts.route_model.clone().unwrap_or_default(),
+    }
+    let sent = send_target(net, &t, body_for, cancel, clock)
+    // One stream opened on the route (a stream that names no upstream was still placed by the gateway).
+    if sent.is_ok() {
+        if let Some(l) = &t.route {
+            l.begin_stream()
+        }
+    }
+    sent
+}
+
+pub const ALLOW_INSECURE_ENV: &str = transport::ALLOW_INSECURE_ENV
+
+/// Cleartext HTTP only to local hosts unless `SHIBACODE_ALLOW_INSECURE_HTTP` is set (`transport::cleartext_refusal`).
+pub fn cleartext_refusal(url: &str) -> Option<String> {
+    transport::cleartext_refusal(url)
+}
+
+/// Body rewrites already spent (each at most once per send) and the retried-status trail.
+struct Latches {
+    reasoning_floor: bool
+    stream_options: bool
+    reasoning_echo: bool
+    /// Unrepresentable fields already dropped on this send (each once).
+    unrep: Vec<String>
+    trail: Vec<String>
+    /// Retry-After ms already slept; counts toward the next backoff.
+    waited_ms: u64
+}
+
+fn make_request(t: &Target, body: &[u8]) -> Request {
+    let mut r = Request::post(&t.url).idle_timeout(t.idle)
+    for (k, v) in &t.headers {
+        r = if pkg::llm::spec::is_auth_header(k) {
+            r.sensitive_header(k, v)
+        } else {
+            r.header(k, v)
+        }
+    }
+    if let Some(d) = t.first_byte {
+        r = r.first_byte_timeout(d)
+    } else {
+        // None (local host) is unlimited; http's default is 300 s.
+        r = r.no_first_byte_timeout()
+    }
+    r.body(body.to_vec())
+}
+
+fn fmt_secs(d: Duration) -> String {
+    let ms = d.as_millis()
+    if ms % 1000 == 0 {
+        format("{}s", ms / 1000)
+    } else if ms < 1000 {
+        format("{ms}ms")
+    } else {
+        let mut frac = format("{:03}", ms % 1000)
+        while frac.ends_with('0') {
+            frac.pop()
+        }
+        format("{}.{frac}s", ms / 1000)
+    }
+}
+
+/// Classify a transport failure into an `LlmError`.
+pub fn classify_http(e: &HttpError, t: &Target) -> LlmError {
+    match e.kind {
+        ErrorKind::Cancelled => LlmError::cancelled()
+        ErrorKind::Proxy(407) => {
+            LlmError::new(LlmErrorKind::Connect, false, &errtext::hint_proxy_auth(&t.base_url))
+        }
+        ErrorKind::Proxy(_) => {
+            LlmError::new(LlmErrorKind::Connect, true, &errtext::hint_cannot_reach(&t.base_url))
+        }
+        ErrorKind::Dns => LlmError::new(
+            LlmErrorKind::Connect,
+            true,
+            &errtext::hint_cannot_reach(&t.base_url),
+        )
+        ErrorKind::Connect => LlmError::new(
+            LlmErrorKind::Connect,
+            true,
+            &errtext::hint_cannot_reach(&t.base_url),
+        )
+        ErrorKind::Tls => LlmError::new(
+            LlmErrorKind::Connect,
+            true,
+            &errtext::hint_cannot_reach(&t.base_url),
+        )
+        ErrorKind::Timeout(TimeoutKind::Connect) => {
+            LlmError::new(LlmErrorKind::Connect, true, &errtext::hint_cannot_reach(&t.base_url))
+        }
+        ErrorKind::Timeout(TimeoutKind::FirstByte) => {
+            let d = match t.first_byte {
+                Some(d) => d
+                None => Duration::zero()
+            }
+            LlmError::new(
+                LlmErrorKind::Stalled,
+                true,
+                &format("POST {}: no response headers within {}", t.url, fmt_secs(d)),
+            )
+        }
+        ErrorKind::Timeout(_) => {
+            LlmError::new(LlmErrorKind::Timeout, true, &errtext::hint_timed_out(&t.base_url))
+        }
+        ErrorKind::Reset => match transport::transport_error_hint(e, &t.base_url) {
+            // Reset while still connecting (resolve, connect, tunnel, TLS): the server was never reached.
+            Some(h) => LlmError::new(LlmErrorKind::Connect, true, &h)
+            None => LlmError::new(
+                LlmErrorKind::Truncated,
+                true,
+                &format("POST {}: {}", t.url, e.message),
+            )
+        }
+        _ => LlmError::new(LlmErrorKind::Connect, false, &format("POST {}: {}", t.url, e.message))
+    }
+}
+
+fn is_first_byte_timeout(e: &HttpError) -> bool {
+    match e.kind {
+        ErrorKind::Timeout(TimeoutKind::FirstByte) => true
+        _ => false
+    }
+}
+
+fn nanos_now() -> u64 {
+    std::time::SystemTime::now().duration_since_epoch().as_nanos_u64()
+}
+
+fn log_retry(label: &str, attempt: u32, reason: &str, delay_ms: u64) {
+    let mut tenths = delay_ms / 100
+    let rem = delay_ms % 100
+    if rem > 50 || (rem == 50 && tenths % 2 == 1) {
+        tenths += 1
+    }
+    std::io::write(
+        2,
+        &format(
+            "shibacode: {label} error (attempt {attempt}): {reason} — retrying in {}.{}s\n",
+            tenths / 10,
+            tenths % 10,
+        ),
+    )
+}
+
+/// One POST with the transport retry (connect/DNS/TLS/reset; connect class rides the outage grace).
+fn post_with_retry(
+    net: &LlmContext,
+    t: &Target,
+    cfg: &RetryCfg,
+    body: &[u8],
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<http::v2::Response, HttpError> {
+    let client = if t.is_local {
+        &net.local
+    } else {
+        &net.hosted
+    }
+    let breaker = net.breaker_for(&t.base_url)
+    let started = clock.mono_ms()
+    let mut attempt: u32 = 0
+    loop {
+        let req = make_request(t, body)
+        let e = match client.send(&req, cancel) {
+            Ok(resp) => return Ok(resp)
+            Err(e) => e
+        }
+        if e.is_cancelled() || is_first_byte_timeout(&e) || !e.is_retryable() {
+            return Err(e)
+        }
+        let connect_class = e.is_connect()
+        attempt += 1
+        breaker.record_failure(&format("stream_chat transport error (attempt {attempt})"), clock)
+        let elapsed = clock.mono_ms() - started
+        let within_grace = connect_class && cfg.connect_outage_grace_ms > 0 &&
+            elapsed < cfg.connect_outage_grace_ms
+        if !within_grace && attempt >= cfg.max_attempts {
+            return Err(e)
+        }
+        net.note_retry()
+        let ceiling = if within_grace {
+            cfg.connect_max_delay_ms
+        } else {
+            cfg.max_delay_ms
+        }
+        let mut delay = errtext::backoff_ms(attempt, cfg.base_delay_ms, ceiling, nanos_now())
+        if within_grace {
+            let remaining = cfg.connect_outage_grace_ms - elapsed
+            if delay > remaining {
+                delay = remaining
+            }
+        }
+        if cfg.log_retries {
+            log_retry("stream_chat", attempt, &e.message, delay)
+        }
+        net.note_wait(delay)
+        if !net.pause(cancel, clock, delay) {
+            return Err(HttpError::new(http::ErrorKind::Cancelled, "cancelled"))
+        }
+    }
+}
+
+fn read_text(resp: &mut http::v2::Response) -> String {
+    resp.body.read_text(limits::LLM_ERROR_BODY_MAX_BYTES).unwrap_or_default()
+}
+
+enum Step {
+    Ready(RawStream)
+    /// Retry; the body is replaced when a latch re-encoded it.
+    Retry(LlmError, Option<Vec<u8>>)
+    Fail(LlmError)
+}
+
+/// POST until a vetted SSE response or a terminal error.
+fn send_target(
+    net: &LlmContext,
+    t: &Target,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<RawStream, LlmError> {
+    let breaker = net.breaker_for(&t.base_url)
+    if let Err(cached) = breaker.allow_request(clock) {
+        return Err(
+            LlmError::new(LlmErrorKind::Connect, false, &format("circuit breaker open: {cached}")),
+        )
+    }
+    let cfg = &t.retry
+    let mut wire = WireOpts::none()
+    wire.drop_fields = net.dropped_fields(&t.base_url, &t.route_model)
+    wire.reasoning_as_effort = net.reasoning_as_effort(&t.base_url, &t.route_model)
+    let mut body = body_for(&wire)
+    let mut latch = Latches {
+        reasoning_floor: false,
+        stream_options: false,
+        reasoning_echo: false,
+        unrep: Vec::new(),
+        trail: Vec::new(),
+        waited_ms: 0,
+    }
+    let mut last_error: Option<LlmError> = None
+    let mut attempt: u32 = 0
+    // A first-byte-timeout retry is neither counted nor timed (no record_retry).
+    let mut counted = true
+    while attempt < cfg.max_attempts {
+        if cancel.is_cancelled() {
+            return Err(LlmError::cancelled())
+        }
+        if attempt > 0 {
+            let delay_ms = errtext::backoff_ms(
+                attempt,
+                cfg.base_delay_ms,
+                cfg.max_delay_ms,
+                nanos_now(),
+            )
+            let delay_ms = delay_ms.saturating_sub(latch.waited_ms)
+            latch.waited_ms = 0
+            if let (true, Some(e)) = (cfg.log_retries, &last_error) {
+                log_retry("stream_chat", attempt, &e.message, delay_ms)
+            }
+            if counted {
+                net.note_wait(delay_ms)
+            }
+            if !net.pause(cancel, clock, delay_ms) {
+                return Err(LlmError::cancelled())
+            }
+        }
+        counted = true
+        attempt += 1
+        let resp = match post_with_retry(net, t, cfg, &body, cancel, clock) {
+            Ok(r) => r
+            Err(e) => {
+                let err = classify_http(&e, t)
+                if is_first_byte_timeout(&e) {
+                    breaker.record_failure(&err.message, clock)
+                    last_error = Some(err)
+                    counted = false
+                    continue
+                }
+                return Err(err)
+            }
+        }
+        let last = attempt >= cfg.max_attempts
+        let step = vet(net, t, resp, &body, body_for, &mut wire, last, &mut latch, cancel, clock)
+        match step {
+            Step::Ready(raw) => return Ok(raw)
+            Step::Fail(e) => return Err(e)
+            Step::Retry(e, new_body) => {
+                if let Some(b) = new_body {
+                    body = b
+                }
+                last_error = Some(e)
+            }
+        }
+    }
+    let mut err = last_error.unwrap_or_else(
+        fn() {
+            LlmError::new(
+                LlmErrorKind::Connect,
+                true,
+                &format("POST {} failed after {} attempts", t.url, cfg.max_attempts),
+            )
+        },
+    )
+    if !latch.trail.is_empty() {
+        err.message = format(
+            "gave up after {} attempt(s): {}: {}",
+            latch.trail.len(),
+            latch.trail.join(", "),
+            err.message,
+        )
+        err.trail = latch.trail.clone()
+    }
+    Err(err)
+}
+
+/// Judge one response: a stream, a retry (body possibly re-encoded) or a terminal error.
+fn vet(
+    net: &LlmContext,
+    t: &Target,
+    mut resp: http::v2::Response,
+    body: &Vec<u8>,
+    body_for: &dyn Fn(&WireOpts) -> Vec<u8>,
+    wire: &mut WireOpts,
+    last: bool,
+    latch: &mut Latches,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Step {
+    let status = resp.status
+    let breaker = net.breaker_for(&t.base_url)
+    // Any HTTP answer resolves a half-open probe.
+    breaker.record_probe_answered()
+    if status == 401 || status == 403 {
+        let text = read_text(&mut resp)
+        let abody = errtext::auth_error_body(&text)
+        let msg = auth_message(status, t.key_sent, abody.as_ref().map(fn(k) { k.as_str() }))
+        return Step::Fail(
+            LlmError::new(
+                LlmErrorKind::Auth {
+                    status,
+                    key_sent: t.key_sent,
+                },
+                false,
+                &msg,
+            ),
+        )
+    }
+    let success = status >= 200 && status < 300
+    if success {
+        let ct = match resp.header("content-type") {
+            Some(c) => Some(c.to_string())
+            None => None
+        }
+        if !errtext::content_type_is_event_stream(ct.as_ref().map(fn(k) { k.as_str() })) {
+            let text = read_text(&mut resp)
+            let shown = if text.trim().is_empty() {
+                "200 OK with an empty, non-streaming body — the provider returned no completion and no error".to_string()
+            } else {
+                text
+            }
+            let msg = errtext::http_error("POST", &t.url, status, &shown)
+            breaker.record_failure(&msg, clock)
+            return Step::Fail(LlmError::new(LlmErrorKind::Http { status }, false, &msg))
+        }
+        breaker.record_success()
+        let replay = Arc::new(
+            Replay {
+                net: net.clone(),
+                target: t.clone(),
+                body: body.clone(),
+            },
+        )
+        return Step::Ready(
+            RawStream {
+                status,
+                response: resp,
+                replay,
+            },
+        )
+    }
+    if errtext::is_retryable_transient_status(status, t.is_local) {
+        // Retry-After is read before the body is consumed.
+        let ra = match resp.header("retry-after") {
+            Some(v) => errtext::retry_after_uncapped(Some(v), clock)
+            None => None
+        }
+        let text = read_text(&mut resp)
+        let mut step = status.to_string()
+        let mut new_body: Option<Vec<u8>> = None
+        if let Some(failed) = errtext::error_provider_name(&text) {
+            step.push_str(&format(" from {failed}"))
+            // Once per name; declined (body unchanged) when the encoder cannot exclude it.
+            let lf = failed.to_lowercase()
+            if !wire.ignore_upstream.iter().any(fn(n) { n.to_lowercase() == lf }) {
+                let mut w = wire.clone()
+                w.ignore_upstream.push(failed.clone())
+                let nb = body_for(&w)
+                if nb != *body {
+                    *wire = w
+                    new_body = Some(nb)
+                    step.push_str(" (excluded)")
+                }
+            }
+        }
+        latch.trail.push(step)
+        if !last {
+            net.note_retry()
+        }
+        let msg = errtext::http_error("POST", &t.url, status, &text)
+        breaker.record_failure(&msg, clock)
+        if let Some(d) = ra {
+            let cap = Duration::from_secs(limits::RETRY_AFTER_CAP_SECS)
+            if d > cap {
+                let full = format(
+                    "provider asked to retry after {}s, beyond the {}s cap: {msg}",
+                    d.as_secs(),
+                    cap.as_secs(),
+                )
+                return Step::Fail(LlmError::new(LlmErrorKind::Http { status }, false, &full))
+            }
+            if !last {
+                net.note_wait(d.as_millis_u64())
+                latch.waited_ms = d.as_millis_u64()
+                if !net.pause(cancel, clock, d.as_millis_u64()) {
+                    return Step::Fail(LlmError::cancelled())
+                }
+            }
+        }
+        return Step::Retry(LlmError::new(LlmErrorKind::Http { status }, true, &msg), new_body)
+    }
+    let text = read_text(&mut resp)
+    let msg = errtext::http_error("POST", &t.url, status, &text)
+    if status == 400 && errtext::trains_on_data_refused(&text) {
+        // Needs the user's opt-in: no rewrite or retry helps.
+        let hint = errtext::hint_trains_on_data(&text)
+        let line = errtext::status_line(status)
+        let full = format("POST {} → {line}: {hint}", t.url)
+        return Step::Fail(LlmError::new(LlmErrorKind::Http { status }, false, &full))
+    }
+    if status == 400 {
+        // Each rewrite is spent once; a second identical 400 is a different problem.
+        if let Some(f) = errtext::unrepresentable_field(&text) {
+            if f == "reasoning" && !wire.reasoning_as_effort {
+                let mut w = wire.clone()
+                w.reasoning_as_effort = true
+                let nb = body_for(&w)
+                if nb != *body {
+                    net.refuse_reasoning_as_effort(&t.base_url, &t.route_model)
+                    *wire = w
+                    return Step::Retry(
+                        LlmError::new(LlmErrorKind::Http { status }, true, &msg),
+                        Some(nb),
+                    )
+                }
+            }
+            if f != "reasoning" && !wire.drops_field(f) &&
+                !latch.unrep.iter().any(fn(x) { x.as_str() == f }) {
+                let mut w = wire.clone()
+                w.drop_fields.push(f.to_string())
+                let nb = body_for(&w)
+                if nb != *body {
+                    latch.unrep.push(f.to_string())
+                    net.refuse_field(&t.base_url, &t.route_model, f)
+                    *wire = w
+                    return Step::Retry(
+                        LlmError::new(LlmErrorKind::Http { status }, true, &msg),
+                        Some(nb),
+                    )
+                }
+            }
+        }
+        if !latch.reasoning_floor && errtext::reasoning_disable_refused(&text) {
+            let mut w = wire.clone()
+            w.reasoning_floor = true
+            let nb = body_for(&w)
+            if nb != *body {
+                latch.reasoning_floor = true
+                *wire = w
+                return Step::Retry(
+                    LlmError::new(LlmErrorKind::Http { status }, true, &msg),
+                    Some(nb),
+                )
+            }
+        }
+        if !latch.stream_options && errtext::stream_options_refused(&text) {
+            let mut w = wire.clone()
+            w.drop_stream_options = true
+            let nb = body_for(&w)
+            if nb != *body {
+                net.refuse_stream_options(&t.base_url)
+                latch.stream_options = true
+                *wire = w
+                return Step::Retry(
+                    LlmError::new(LlmErrorKind::Http { status }, true, &msg),
+                    Some(nb),
+                )
+            }
+        }
+        if !latch.reasoning_echo && errtext::echo_required(&text) {
+            let mut w = wire.clone()
+            w.reasoning_backfill = true
+            let nb = body_for(&w)
+            if nb != *body {
+                latch.reasoning_echo = true
+                *wire = w
+                return Step::Retry(
+                    LlmError::new(LlmErrorKind::Http { status }, true, &msg),
+                    Some(nb),
+                )
+            }
+        }
+    }
+    // Only a 5xx says the provider is sick; a 4xx is this request's fault.
+    if status >= 500 {
+        breaker.record_failure(&msg, clock)
+    }
+    Step::Fail(LlmError::new(LlmErrorKind::Http { status }, false, &msg))
+}
+
+/// Provider text says the context window was exceeded (the one string-needle classifier).
+pub fn is_context_overflow(message: &str) -> bool {
+    errtext::is_context_overflow(message)
+}

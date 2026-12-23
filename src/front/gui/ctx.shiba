@@ -1,0 +1,316 @@
+//! What every command module is handed.
+//!
+//! Each module is handed this one struct, so a module never
+//! reaches for a global.
+use std::io
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::time::Duration
+
+use pkg::front::gui::agent_host::AgentHost
+use pkg::front::gui::browser::backend::{HelperError, PaneEvent, PaneSink}
+use pkg::front::gui::browser::panel::BrowserPanels
+use pkg::front::gui::drops::DropSet
+use pkg::front::gui::emit::Emitter
+use pkg::front::gui::pty_host::PtyHost
+
+/// How a `plugin:*` command runs its OS helper: `argv` (absolute program first),
+/// optional stdin, and the ceiling the child gets.
+///
+/// A seam, not a `Command`, so a test asserts the argv a helper would run
+/// without `osascript` opening a window on the machine running the suite.
+pub type HelperRunner = Arc<dyn Fn(&Vec<String>, Option<&str>, Duration) -> Result<
+    String,
+    String,
+> + Send + Sync>
+
+/// Append one sent line, dropping the oldest once the cap is reached.
+fn record_sent(sent: &Arc<Mutex<Vec<String>>>, line: String) {
+    let mut held = sent.lock()
+    if held.len() >= pkg::base::limits::HELPER_SENT_CAP {
+        held.remove(0)
+    }
+    held.push(line)
+}
+
+/// The native helper window's link: the pipe to `shibacode-webview`, or the
+/// recorder a test uses in place of one.
+#[derive(Clone)]
+pub struct HelperLink {
+    /// Every command this link was asked to send, oldest first. The real pipe
+    /// writes *and* records, so a test can assert what a window was told.
+    sent: Arc<Mutex<Vec<String>>>
+    /// The helper's stdin, when a real window is attached.
+    pipe: Arc<Mutex<Option<std::process::ChildStdin>>>
+    /// The helper's stdout, kept alive purely so its descriptor stays open.
+    ///
+    /// `ChildStdout` is not `Send`, so the pump thread reads the bare fd -- but
+    /// `ChildStdout::drop` closes that fd. Dropping it when `start` returned
+    /// closed the pipe the pump was about to read, so the pump saw EOF at once,
+    /// emitted `host:window-closed` before the window had drawn, and no `ready`,
+    /// `drag`, `drop` or `blocked` line ever reached the page. Holding the owner
+    /// here keeps the fd valid for as long as the window is attached.
+    out: Arc<Mutex<Option<std::process::ChildStdout>>>
+    /// Replies waiting for the request that sent them, by id.
+    ///
+    /// The pump thread holds a *clone* of this link, so every field here has to be an `Arc` for the
+    /// pump's writes to reach the requester's reads.
+    pending: Arc<Mutex<std::collections::Map<
+        u64,
+        std::sync::Sender<Result<std::json::Value, String>>,
+    >>>
+    /// The next request id. Never reused within a process: a reply to a timed-out request must not
+    /// be able to satisfy a later one.
+    next_id: Arc<AtomicU64>
+    /// Where `pane.load`/`pane.closed` go (installs one).
+    pane_sink: Arc<Mutex<Option<PaneSink>>>
+    /// Set once the pump has seen EOF: the helper is gone and will answer nothing more.
+    ///
+    /// A `pending.clear()` alone is not enough. A request that registers *after* the EOF would find
+    /// an empty map, add itself, and wait out its whole deadline for a reply no process will send —
+    /// which is exactly how `browser open` reported "did not answer within 20s" for a helper that had
+    /// already exited.
+    gone: Arc<AtomicBool>
+}
+
+impl HelperLink {
+    /// The fields every constructor shares. Building them in one place is what keeps a new field
+    /// from being added to three constructors and forgotten in the fourth — which is exactly how
+    /// `out` was lost once and how the pump saw EOF at once.
+    fn shared(
+        pipe: Option<std::process::ChildStdin>,
+        out: Option<std::process::ChildStdout>,
+    ) -> HelperLink {
+        HelperLink {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            pipe: Arc::new(Mutex::new(pipe)),
+            out: Arc::new(Mutex::new(out)),
+            pending: Arc::new(Mutex::new(std::collections::Map::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            pane_sink: Arc::new(Mutex::new(None)),
+            gone: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub fn new() -> HelperLink {
+        HelperLink::shared(None, None)
+    }
+    /// A link that records instead of writing, for a test with no helper.
+    pub fn fake() -> HelperLink {
+        HelperLink::new()
+    }
+    /// A link to a live helper, whose commands go down `pipe`.
+    pub fn pipe(pipe: std::process::ChildStdin) -> HelperLink {
+        HelperLink::shared(Some(pipe), None)
+    }
+    /// A link to a live helper that also owns the child's stdout.
+    ///
+    /// The stdout has to outlive the pump thread's reads (see `out`), so the
+    /// caller hands it here rather than letting it drop at the end of `start`.
+    pub fn with_stdout(
+        pipe: std::process::ChildStdin,
+        out: std::process::ChildStdout,
+    ) -> HelperLink {
+        HelperLink::shared(Some(pipe), Some(out))
+    }
+    /// Send one command to the helper window. Infallible: a helper that has
+    /// gone away is not the caller's problem.
+    ///
+    /// The line is built through the JSON `Object` API, not `format!`: the
+    /// helper's protocol module documents why (`protocol.shiba`), and a `cmd`
+    /// carrying a quote would otherwise emit a line the helper cannot parse.
+    /// The shape is `{"cmd":"<cmd>"}`.
+    pub fn send(&self, cmd: &str) {
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("cmd".to_string(), std::json::Value::text(cmd))
+        let line = std::json::to_string(&std::json::Value::object(payload))
+        record_sent(&self.sent, line.clone())
+        if let Some(pipe) = self.pipe.lock().as_mut() {
+            let _ = pipe.write_all(format("{line}\n").as_bytes())
+            let _ = pipe.flush()
+        }
+    }
+    /// The commands sent so far, for a test.
+    pub fn sent(&self) -> Vec<String> {
+        self.sent.lock().clone()
+    }
+    /// Whether a helper is actually attached, rather than this being the recorder a test uses.
+    ///
+    /// The pane protocol needs this: a `request` to a link with no pipe would otherwise write into
+    /// the recording vector and then wait the full deadline for a reply no process will send.
+    pub fn attached(&self) -> bool {
+        self.pipe.lock().is_some()
+    }
+    /// Write one already-encoded line down the pipe. `false` when there is no pipe or the write
+    /// failed, which the pane protocol reports as `Gone`.
+    ///
+    /// Separate from `send` because the pane protocol builds its own line: it carries an `id` and
+    /// per-command fields, where `send` is the fire-and-forget `{"cmd":…}` the window uses.
+    pub fn write_line(&self, line: &str) -> bool {
+        record_sent(&self.sent, line.to_string())
+        let mut held = self.pipe.lock()
+        let Some(pipe) = held.as_mut() else {
+            return false
+        }
+        match pipe.write_all(format("{line}\n").as_bytes()) {
+            Ok(_) => pipe.flush().is_ok()
+            Err(_) => false
+        }
+    }
+    /// The descriptor the pump thread reads, while the owning `ChildStdout`
+    /// stays alive in this link.
+    pub fn reader(&self) -> Option<i32> {
+        self.out.lock().as_ref().map(fn(o) { o.fd() })
+    }
+    /// Install where `pane.load`/`pane.closed` go.
+    ///
+    /// Replacing is allowed: `/new` rebuilds the panel table, and the old sink would otherwise keep
+    /// a dead table alive.
+    pub fn on_pane_event(&self, sink: PaneSink) {
+        self.pane_sink.with_mut(fn(s) { *s = Some(sink) })
+    }
+    /// The pending map, so a test can stand in for the pump.
+    ///
+    /// A test that cannot run a real child process needs to answer a request by hand, and the map
+    /// is the only place a reply can be delivered to. `#[cfg(test)]` because nothing in the product
+    /// may reach into it: a caller that read the map would be building its own reply matching.
+    #[cfg(test)]
+    pub fn pending_of(&self) -> Arc<Mutex<std::collections::Map<
+        u64,
+        std::sync::Sender<Result<std::json::Value, String>>,
+    >>> {
+        self.pending.clone()
+    }
+    /// Send one pane command and wait for its reply.
+    ///
+    /// The id is registered *before* the write, so a helper fast enough to answer before this call
+    /// reaches `recv_timeout` still finds its sender. On a timeout the id is removed: leaving it
+    /// would leak one entry per timed-out call and, worse, let a late reply satisfy whatever request
+    /// came next.
+    pub fn request(&self, cmd: &str, fields: std::json::Object, timeout: Duration) -> Result<
+        std::json::Value,
+        HelperError,
+    > {
+        if !self.attached() || self.gone.load() {
+            return Err(HelperError::Gone)
+        }
+        let id = self.next_id.fetch_add(1)
+        let (tx, rx) = std::sync::sync_channel::<Result<std::json::Value, String>>(1)
+        self.pending.with_mut(fn(p) { p.insert(id, tx) })
+        let mut payload = fields
+        let _ = payload.insert("cmd".to_string(), std::json::Value::text(cmd))
+        let _ = payload.insert("id".to_string(), id.to_json())
+        let text = std::json::to_string(&std::json::Value::object(payload))
+        if !self.write_line(&text) {
+            self.pending.with_mut(fn(p) { p.remove(&id) })
+            return Err(HelperError::Gone)
+        }
+        let outcome = match rx.recv_timeout(timeout) {
+            Ok(Ok(v)) => Ok(v)
+            Ok(Err(e)) => Err(HelperError::Failed(e))
+            // `Disconnected` means the pump dropped the sender, which only happens when the helper
+            // went away, so the answer is "the page went away before the script returned". Reporting it as a timeout instead tells
+            // the model to retry a page that no longer exists.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(HelperError::Gone)
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(HelperError::TimedOut)
+        }
+        // Removed either way: a `Failed` reply has already been taken out by `deliver`, and leaving
+        // the slot behind would leak one entry per failed call.
+        self.pending.with_mut(fn(p) { p.remove(&id) })
+        outcome
+    }
+    /// Fail every request still waiting, because the helper is gone.
+    ///
+    /// The pump calls this when its read hits EOF. Without it a request outlives the process that
+    /// would have answered it and waits out its whole deadline, so `browser open` on a crashed
+    /// helper reports "did not answer within 20s" instead of "the page went away". Dropping the
+    /// senders is what makes `recv_timeout` report `Disconnected`, which `request` maps to `Gone`.
+    pub fn abandon(&self) {
+        self.gone.store(true)
+        self.pending.with_mut(fn(p) { p.clear() })
+    }
+    /// Hand one line to the pending requests and the pane sink. `true` when it was consumed.
+    ///
+    /// A line this build does not understand returns `false`, so the pump can fall through to the
+    /// window protocol's own decoder — both protocols share one pipe.
+    pub fn deliver(&self, line: &str) -> bool {
+        let text = line.trim()
+        if text.is_empty() {
+            return false
+        }
+        let Ok(v) = std::json::parse(text) else {
+            return false
+        }
+        if let Some((id, answer)) = pkg::front::gui::browser::backend::decode_reply(&v) {
+            // A reply nobody waits for (a late one after a timeout) is dropped, not an error.
+            let tx = self.pending.with_mut(fn(p) { p.remove(&id) })
+            if let Some(t) = tx {
+                // Capacity 1 and exactly one reply per id, so this cannot block the pump.
+                let _ = t.send(answer)
+            }
+            return true
+        }
+        if let Some(ev) = pkg::front::gui::browser::backend::decode_pane_event(&v) {
+            let sink = self.pane_sink.with(fn(s) { s.clone() })
+            if let Some(f) = sink {
+                f(ev)
+            }
+            return true
+        }
+        false
+    }
+}
+
+impl Default for HelperLink {
+    fn default() -> HelperLink {
+        HelperLink::new()
+    }
+}
+
+/// Everything a command module may touch.
+pub struct GuiCtx {
+    pub agents: Arc<AgentHost>
+    pub ptys: Arc<PtyHost>
+    pub events: Emitter
+    /// Whether the window has focus: a notification is suppressed when it does.
+    pub focused: Arc<AtomicBool>
+    pub drops: Arc<Mutex<DropSet>>
+    pub helper: Arc<Mutex<Option<HelperLink>>>
+    /// The previous run's hang summary, for `take_hang_report`.
+    pub hang_report: Arc<Mutex<Option<String>>>
+    /// How a `plugin:*` command runs its OS helper: the real spawner
+    /// here, a recorder in a test.
+    pub run_helper: HelperRunner
+    /// The browser panes and the session→pane bindings.
+    ///
+    /// Shared with the agent host, which hands each session a `SessionBrowser` over the *same*
+    /// table: a tool call and the toolbar have to agree about which pane a session drives, so there
+    /// can only be one table.
+    pub browsers: Arc<BrowserPanels>
+}
+
+impl GuiCtx {
+    pub fn new() -> GuiCtx {
+        // The panels need the emitter and the agent host needs the panels, so the order here is not
+        // free: an emitter cloned afterwards would be a second one, and no command's event would
+        // ever reach the window.
+        let events = Emitter::new()
+        let browsers = BrowserPanels::shared(Some(events.clone()))
+        GuiCtx {
+            agents: Arc::new(AgentHost::with_browsers(browsers.clone())),
+            ptys: Arc::new(PtyHost::new()),
+            events,
+            focused: Arc::new(AtomicBool::new(true)),
+            drops: Arc::new(Mutex::new(DropSet::new())),
+            helper: Arc::new(Mutex::new(None)),
+            hang_report: Arc::new(Mutex::new(None)),
+            run_helper: Arc::new(pkg::front::gui::plugins::run_helper),
+            browsers,
+        }
+    }
+    /// The helper link, when a window is attached.
+    pub fn helper(&self) -> Option<Arc<Mutex<Option<HelperLink>>>> {
+        Some(self.helper.clone())
+    }
+}

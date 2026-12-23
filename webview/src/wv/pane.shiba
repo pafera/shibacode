@@ -1,0 +1,410 @@
+//! The helper's side of the browser pane protocol — the pane table and the command executor.
+//!
+//! Main-thread only, with one exception: `Out` is shared, because a pane's `load`/`closed` callback
+//! fires on the main thread while the pump thread may be answering a `pane.url`. Every stdout line
+//! goes through `Out::line`, which holds a lock for the write: a reply line can exceed `PIPE_BUF`, so
+//! an unlocked write from two threads can interleave and produce a line neither side can parse.
+//!
+//! `ChildView` holds a raw AppKit pointer and may only be created, driven and freed on the main
+//! thread, so the table is an `Arc<Mutex<..>>` reached *from* dispatched closures — never the other
+//! way round.
+use std::sync::Arc
+use std::sync::Mutex
+
+use webview::App
+use webview::child::ChildOptions
+use webview::child::ChildView
+use webview::child::EvalReply
+use webview::child::LoadPhase
+use webview::child::WindowRef
+
+use pkg::wv::protocol::PaneCmd
+use pkg::wv::protocol::encode_pane_closed
+use pkg::wv::protocol::encode_pane_load
+use pkg::wv::protocol::encode_reply_err
+use pkg::wv::protocol::encode_reply_ok
+use pkg::wv::protocol::eval_reply_value
+use pkg::wv::protocol::pane_cmd_id
+
+/// Every stdout line, under one lock.
+///
+/// Cloned into every closure that may write, so it has to be cheap to copy and safe to share: the
+/// `Arc` is the whole point, and a plain field would be a second, unlocked writer.
+#[derive(Clone)]
+pub struct Out { lock: Arc<Mutex<()>> }
+
+impl Out {
+    pub fn new() -> Out {
+        Out { lock: Arc::new(Mutex::new(())) }
+    }
+    /// Write one line, atomically with respect to every other writer in this process.
+    ///
+    /// `try_write`, not `write`: `io::write` issues one syscall and discards the byte count, so a
+    /// line longer than the pipe's free space — which a `pane.eval` reply routinely is, and which is
+    /// the whole reason this lock exists — would be truncated and the rest lost. `try_write` loops
+    /// over short writes and `EINTR`.
+    pub fn line(&self, text: &str) {
+        let _held = self.lock.lock()
+        let bytes = format("{text}\n")
+        let _ = std::io::try_write(1, bytes.as_bytes())
+    }
+}
+
+/// The live panes, by the host's key for them.
+///
+/// # Safety
+///
+/// The table is never *used* off the main thread: the pump thread only carries an `Arc` to it inside
+/// a `Dispatcher::dispatch` closure, and that closure runs on the main thread. The `Send` below is
+/// what lets the `Arc` cross that boundary at all — `ChildView` holds a raw AppKit pointer and is
+/// correctly not `Send` on its own. Every access goes through `dispatch`, which is the same contract
+/// `webview::Dispatcher` states for itself.
+///
+/// The key is the host's pane id (`browser-1`, or a session's fallback key), not the C handle: the
+/// host names panes and the helper answers about them by that name.
+pub struct PaneTable { pub views: std::collections::Map<String, ChildView> }
+
+unsafe impl Send for PaneTable {}
+
+impl PaneTable {
+    pub fn new() -> PaneTable {
+        PaneTable { views: std::collections::Map::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.views.len()
+    }
+}
+
+/// What a pane command needs besides itself.
+///
+/// Passed by value into the dispatched closure because `&App` cannot cross a thread: `App::new`
+/// returns the same handle on a second call (`lib.shiba`), so the closure re-fetches instead.
+pub struct HostCtx {
+    /// Whether the panes are detached windows rather than subviews. Always true in `--pane-host`
+    /// mode, where there is no app window to embed into.
+    pub detached: bool
+    /// `--hidden`: a detached window stays ordered out.
+    pub hidden: bool
+    /// The parent the panes embed into, when there is one.
+    pub parent: Option<WindowRef>
+    /// The app window's size, measured on the main thread before any command ran.
+    ///
+    /// `None` for a pane host, which has no window of its own. Measured once rather than per
+    /// `window.size` because the only caller is the host's first layout, before the window can have
+    /// been resized.
+    pub window: Option<(f64, f64)>
+}
+
+impl HostCtx {
+    /// A copy that can cross into the pump thread.
+    ///
+    /// Every field is `Copy` (`WindowRef` is a bare `i64`), so this is a plain copy — but it exists as
+    /// a named call because the *reason* is not obvious: the pump thread builds the closure and the
+    /// main thread runs it, so what crosses the boundary must own its data and hold no reference into
+    /// the window's callbacks.
+    pub fn copy_for_thread(&self) -> HostCtx {
+        HostCtx {
+            detached: self.detached,
+            hidden: self.hidden,
+            parent: self.parent,
+            window: self.window,
+        }
+    }
+}
+
+/// Answer one command. Runs on the main thread.
+///
+/// A command naming a pane that is not in the table answers `the browser pane is not open` rather
+/// than failing the process: a host that raced a `pane.close` should get a sentence it can show, not
+/// a dead window.
+pub fn run(table: &Arc<Mutex<PaneTable>>, app: &App, host: &HostCtx, cmd: PaneCmd, out: &Out) {
+    let id = pane_cmd_id(&cmd)
+    match cmd {
+        PaneCmd::Create { pane, x, y, width, height, init_script, store, ephemeral, .. } => {
+            match create(
+                app,
+                table,
+                host,
+                out,
+                &pane,
+                x,
+                y,
+                width,
+                height,
+                &init_script,
+                &store,
+                ephemeral,
+            ) {
+                Ok(detached) => {
+                    let mut ok = std::json::Object::new()
+                    let _ = ok.insert("detached".to_string(), std::json::Value::boolean(detached))
+                    out.line(&encode_reply_ok(id, std::json::Value::object(ok)))
+                }
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+        }
+        PaneCmd::Frame { pane, x, y, width, height, .. } => {
+            match with_view(table, &pane, fn(v) { v.set_frame(x, y, width, height) }) {
+                Some(Ok(_)) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                Some(Err(e)) => out.line(&encode_reply_err(id, &e))
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::Visible { pane, visible, .. } => {
+            match with_view(table, &pane, fn(v) { v.set_visible(visible) }) {
+                Some(_) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::Navigate { pane, url, .. } => {
+            match with_view(table, &pane, fn(v) { v.navigate(&url) }) {
+                Some(Ok(_)) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                Some(Err(e)) => out.line(&encode_reply_err(id, &e))
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::Reload { pane, .. } => {
+            match with_view(table, &pane, fn(v) { v.reload() }) {
+                Some(Ok(_)) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                Some(Err(e)) => out.line(&encode_reply_err(id, &e))
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::Url { pane, .. } => {
+            match with_view(table, &pane, fn(v) { v.url() }) {
+                Some(Some(u)) => {
+                    let mut ok = std::json::Object::new()
+                    let _ = ok.insert("url".to_string(), std::json::Value::text(&u))
+                    out.line(&encode_reply_ok(id, std::json::Value::object(ok)))
+                }
+                // A pane that exists but has not navigated has no URL, which is an answer — `null`,
+                // not an error, so the host's `Option` sees the same thing either way.
+                Some(None) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::Eval { pane, js, .. } => {
+            let writer = out.clone()
+            let queued = match with_view(
+                table,
+                &pane,
+                fn(v) {
+                    v.eval(
+                        &js,
+                        move fn(reply) {
+                            writer.line(&encode_reply_ok(id, eval_reply_value_of(&reply)))
+                        },
+                    )
+                },
+            ) {
+                Some(true) => true
+                Some(false) => false
+                None => {
+                    out.line(&encode_reply_err(id, "the browser pane is not open"))
+                    true
+                }
+            }
+            if !queued {
+                // The view refused the job, so the callback will never run and the host would wait
+                // out its deadline for a reply nothing will send.
+                out.line(&encode_reply_err(id, "the browser pane could not run the script"))
+            }
+        }
+        PaneCmd::Snapshot { pane, path, .. } => {
+            let writer = out.clone()
+            let queued = match with_view(
+                table,
+                &pane,
+                fn(v) {
+                    v.snapshot_png(
+                        move fn(reply) {
+                            match reply {
+                                Ok(bytes) => {
+                                    match std::fs::write(&path, bytes.as_slice()) {
+                                        Ok(_) => {
+                                            let mut ok = std::json::Object::new()
+                                            let _ = ok.insert(
+                                                "bytes".to_string(),
+                                                u64::saturating_from(bytes.len()).to_json(),
+                                            )
+                                            writer.line(
+                                                &encode_reply_ok(id, std::json::Value::object(ok)),
+                                            )
+                                        }
+                                        Err(e) => {
+                                            writer.line(
+                                                &encode_reply_err(
+                                                    id,
+                                                    &format(
+                                                        "could not write the screenshot: {}",
+                                                        e.message(),
+                                                    ),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                                Err(e) => writer.line(&encode_reply_err(id, &e))
+                            }
+                        },
+                    )
+                },
+            ) {
+                Some(true) => true
+                Some(false) => false
+                None => {
+                    out.line(&encode_reply_err(id, "the browser pane is not open"))
+                    true
+                }
+            }
+            if !queued {
+                out.line(&encode_reply_err(id, "the browser pane could not capture itself"))
+            }
+        }
+        PaneCmd::Close { pane, .. } => {
+            // Removed from the table *here*, inside the dispatched closure: a `ChildView` dropped off
+            // the main thread is a refused free.
+            let gone = table.with_mut(fn(t) { t.views.remove(&pane) })
+            match gone {
+                Some(view) => {
+                    drop(view)
+                    out.line(&encode_reply_ok(id, std::json::Value::Null))
+                }
+                None => out.line(&encode_reply_err(id, "the browser pane is not open"))
+            }
+        }
+        PaneCmd::WindowSize { .. } => {
+            // The app window's content size in DIPs (`Window::content_size`), which the
+            // page reads as CSS px. A pane host has no window at all, so it reports
+            // nothing and the host falls back.
+            match host.window {
+                Some((w, h)) => {
+                    let mut ok = std::json::Object::new()
+                    let _ = ok.insert("width".to_string(), std::json::Value::float(w))
+                    let _ = ok.insert("height".to_string(), std::json::Value::float(h))
+                    out.line(&encode_reply_ok(id, std::json::Value::object(ok)))
+                }
+                None => out.line(&encode_reply_err(id, "there is no window to measure"))
+            }
+        }
+    }
+}
+
+/// The 16-byte `WKWebsiteDataStore` identifier a store name names.
+///
+/// The host sends `shibacode-panel!` (16 bytes), used verbatim as the UUID. A name that is not
+/// exactly 16 bytes cannot be a UUID and is refused as "no own store", which puts the pane back in
+/// the default store.
+pub fn store_id_of(store: &str) -> Option<[u8; 16]> {
+    let bytes = store.as_bytes()
+    if bytes.len() != 16 {
+        return None
+    }
+    let mut out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = bytes[i]
+    }
+    Some(out)
+}
+
+/// Create one pane, falling back to a detached window when the parent refuses it.
+///
+/// A host whose window cannot hold a child view — or that has no window at all — still gets a
+/// working pane, in a window of its own. That is a first-class path, so the fallback is attempted
+/// rather than reported.
+#[allow(clippy::too_many_arguments)]
+fn create(
+    app: &App,
+    table: &Arc<Mutex<PaneTable>>,
+    host: &HostCtx,
+    out: &Out,
+    pane: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    init_script: &str,
+    store: &str,
+    ephemeral: bool,
+) -> Result<bool, String> {
+    // The host's own `WKWebsiteDataStore` identifier. Dropping it puts the pane in the app chrome's
+    // cookie jar, so a page logged into the user's accounts would share it with the pane.
+    let opts = ChildOptions {
+        init_script: String::from(init_script),
+        store_id: store_id_of(store),
+        ephemeral,
+        hidden: host.hidden,
+    }
+    let parent = if host.detached {
+        None
+    } else {
+        host.parent
+    }
+    let mut detached = parent.is_none()
+    let made = match parent {
+        Some(p) => {
+            match ChildView::new(app, Some(p), x, y, width, height, &opts) {
+                Ok(v) => Ok(v)
+                // Retry detached: the parent may have no content view to hold a pane.
+                Err(_) => {
+                    detached = true
+                    ChildView::new(app, None, x, y, width, height, &opts)
+                }
+            }
+        }
+        None => ChildView::new(app, None, x, y, width, height, &opts)
+    }
+    let mut view = made?
+    // A detached pane's window can be closed by the user; the host has to hear about it or it keeps
+    // driving a webview that is gone.
+    let closer = out.clone()
+    let key = String::from(pane)
+    view.on_closed(
+        move fn() {
+            closer.line(&encode_pane_closed(&key))
+            // Deliberately does NOT remove the view from the table. `on_closed` can fire
+            // *synchronously* from inside an AppKit call — a script that closes its own window, or a
+            // page that navigates itself away — and `with_view` holds the table lock across that
+            // call, so removing here would re-enter a non-reentrant mutex and deadlock the whole
+            // helper. The view is already gone on the AppKit side; the host drops the pane on
+            // `pane.closed`, and the next `pane.*` for this key answers "the browser pane is not
+            // open", which is the truth.
+        },
+    )
+    let loader = out.clone()
+    let load_key = String::from(pane)
+    view.on_load(
+        move fn(phase) {
+            match phase {
+                LoadPhase::Started => loader.line(&encode_pane_load(&load_key, true))
+                LoadPhase::Finished => loader.line(&encode_pane_load(&load_key, false))
+            }
+        },
+    )
+    table.with_mut(fn(t) { t.views.insert(String::from(pane), view) })
+    Ok(detached)
+}
+
+/// Run `f` on the pane named `pane`. `None` when there is no such pane.
+///
+/// The table lock is held across `f`, and `f` may call into AppKit. That is safe only because the
+/// callbacks installed in `create` never touch this table: `on_closed` used to remove its own view,
+/// which deadlocked the helper when WebKit delivered the close synchronously from inside an `eval`.
+/// Anything added here that re-enters `PaneTable` reintroduces that deadlock.
+fn with_view<R, F>(
+    table: &Arc<Mutex<PaneTable>>,
+    pane: &str,
+    f: F,
+) -> Option<R> where F: FnOnce(&ChildView) -> R {
+    table.with(fn(t) { t.views.get(pane).map(f) })
+}
+
+/// `EvalReply` → the `{"kind","text"}` the host decodes.
+fn eval_reply_value_of(reply: &EvalReply) -> std::json::Value {
+    match reply {
+        EvalReply::Null => eval_reply_value("null", "")
+        EvalReply::Text(t) => eval_reply_value("string", t)
+        EvalReply::Other(t) => eval_reply_value("other", t)
+        EvalReply::Error(e) => eval_reply_value("error", e)
+    }
+}

@@ -1,0 +1,852 @@
+//! The whole-suite pre-passes and post-run extras: guards, scoped check, lint stages, sibling suites, failure baseline, zero-match hints.
+use std::fs::TempDir
+use std::hash::{Hasher, KeyedHasher}
+use std::json::Value
+use std::process::{Command, Stdio}
+use std::sync::{LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::base::limits::{TEST_BASELINE_NEW_SHOWN, TEST_LINT_TAIL_LINES, TEST_MAX_SUGGESTIONS, TEST_SCOPE_PROBE_TIMEOUT_SECS}
+use pkg::base::path_access::{canonicalize_for_access, join, resolve}
+use pkg::exec::build::apply_worktree_target_dir
+use pkg::exec::env::scrub_env_toolchain
+use pkg::exec::spawn
+use pkg::git::hardened::{git_hardened, run_with_timeout}
+use pkg::lang::command::LangCommand
+use pkg::lang::{Backend, TestSummary, detect, rust}
+use pkg::tools::check::render::{CHECK_MAX_OUTPUT_LINES, render_diagnostics}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::ToolError
+use pkg::tools::suite::TEST_MAX_FAILURES_SHOWN
+use pkg::tools::suite::commands::{DATA_DIR_PREFIX, Done, Ran, Runner, build_retarget_command, build_test_command, confine_build}
+use pkg::tools::suite::render::render_run_outcome
+
+// ---- prepass -------------------------------------------------------------------------------------
+/// The drift/budget guard target. A repo that has one runs it alone first.
+pub const GUARD_TARGET: &str = "tests/guards.rs"
+
+/// Prepended to a failed pre-pass.
+pub const GUARD_FAIL_NOTE: &str = "[guards pre-pass: `tests/guards.rs` failed, so the full suite was NOT run — fix these, then call `test` again]\n"
+
+/// The remedy line every LOC-ceiling ratchet failure prints.
+pub const CEILING_REMEDY_MARKER: &str = "— if earned, in `"
+
+/// Prepended when only LOC ceilings failed the pre-pass.
+pub const CEILING_ONLY_NOTE: &str = "[guards pre-pass: only LOC-ceiling ratchets are red, so the full suite ran anyway. Bump them once, after your LAST edit — every edit before then moves the number again]\n"
+
+/// Whether every pre-pass failure is a LOC-ceiling ratchet.
+pub fn ceiling_only(s: &TestSummary) -> bool {
+    !s.failures.is_empty() &&
+        s.failures.iter().all(fn(f) { f.message.contains(CEILING_REMEDY_MARKER) })
+}
+
+/// The pre-pass command, or `None` when this backend/repo has no guard target.
+pub fn guard_command(backend: &Backend) -> Option<LangCommand> {
+    let target = backend.test_target()?
+    let file = join(backend.workspace_root(), GUARD_TARGET)
+    if backend.name() == "rust" && std::path::Path::new(file.as_str()).is_file() {
+        return Some(build_retarget_command(backend, target, &[GUARD_TARGET.to_string()]))
+    }
+    None
+}
+
+/// How many near names a zero-match run offers.
+/// `cargo nextest list`, shaped like the run it stands in for.
+pub fn list_command(root: &str) -> LangCommand {
+    let mut args: Vec<String> = vec![
+        "nextest".to_string(),
+        "list".to_string(),
+        "--message-format".to_string(),
+        "oneline".to_string(),
+    ]
+    if rust::is_cargo_workspace_root(root) {
+        args.push("--workspace".to_string())
+    }
+    let mut env: Vec<(String, String)> = Vec::new()
+    apply_worktree_target_dir(&mut env, root)
+    LangCommand { program: "cargo".to_string(), args, cwd: root.to_string(), env }
+}
+
+/// Test names from `listing` closest to `filter`, best first: scored by how many of the filter's words a
+/// name contains, at least half of them needed.
+pub fn closest_names(listing: &str, filter: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new()
+    let mut cur = String::new()
+    for c in filter.chars() {
+        if c.is_alphanumeric() {
+            cur.push(c)
+        } else {
+            if cur.len() >= 3 {
+                words.push(cur.to_lowercase())
+            }
+            cur = String::new()
+        }
+    }
+    if cur.len() >= 3 {
+        words.push(cur.to_lowercase())
+    }
+    if words.is_empty() {
+        return Vec::new()
+    }
+    let need = (words.len() + 1) / 2
+    let mut scored: Vec<(usize, String)> = Vec::new()
+    for l in listing.lines() {
+        // oneline format: `<binary-id> <test name>`
+        let Some((_, n)) = l.split_once(' ') else {
+            continue
+        }
+        let name = n.trim()
+        if name.is_empty() {
+            continue
+        }
+        let lower = name.to_lowercase()
+        let hits = words.iter().filter(fn(w) { lower.contains(w.as_str()) }).count()
+        if hits >= need {
+            scored.push((hits, name.to_string()))
+        }
+    }
+    scored.sort_by(fn(a, b) { b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())) })
+    let mut out: Vec<String> = Vec::new()
+    for (_, n) in &scored {
+        if out.last() != Some(n) {
+            out.push(n.clone())
+        }
+    }
+    out.truncate(TEST_MAX_SUGGESTIONS)
+    out
+}
+
+/// The note appended to a zero-match result, or empty when nothing is close.
+pub fn suggestion_note(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new()
+    }
+    let mut list = String::new()
+    for n in names {
+        list.push_str(&format("\n  - {n}"))
+    }
+    format("\n\nClosest test names (pass one as `filter`):{list}")
+}
+
+/// Tracked files whose stem is `filter`.
+pub fn fixture_note(root: &str, filter: &str) -> String {
+    let mut plain = !filter.is_empty()
+    for c in filter.chars() {
+        if !(c.is_alphanumeric() || c == '_' || c == '-') {
+            plain = false
+        }
+    }
+    if !plain {
+        return String::new()
+    }
+    let glob = format(":(glob)**/{filter}.*")
+    match git_hardened(root, &["ls-files", "--", glob.as_str()]) {
+        Ok(o) => fixture_note_from(filter, &o.stdout)
+        Err(_) => String::new()
+    }
+}
+
+pub fn fixture_note_from(filter: &str, listing: &str) -> String {
+    let files: Vec<&str> = listing.lines().filter(fn(l) { !l.is_empty() }).take(3).collect()
+    if files.is_empty() {
+        return String::new()
+    }
+    format(
+        "\n\n`{filter}` names no test, but it is the stem of {}: likely a fixture a harness test runs. Filter on that harness test, or run the suite.",
+        files.join(", "),
+    )
+}
+
+// ---- scope ---------------------------------------------------------------------------------------
+/// Prepended to a failed scoped pre-pass.
+pub fn scoped_fail_note(pkgs: &[String]) -> String {
+    format(
+        "[scoped pre-pass: the crates your uncommitted changes touch ({}) do not compile, so the full suite was NOT run — fix these, then call `test` again]\n",
+        pkgs.join(", "),
+    )
+}
+
+/// `cargo metadata` and `git` both answer in well under a second warm.
+/// Changes that can alter every package's build.
+const WIDE: [&str; 6] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".cargo/config.toml",
+    ".cargo/config",
+]
+
+/// Packages to pre-pass, or `None` to go straight to the full run: no Rust change, a WIDE file, a file no
+/// member owns, the root package itself, or every member.
+pub fn changed_packages(root: &str) -> Option<Vec<String>> {
+    let changed = changed_paths(root)?
+    let (members, root_pkg) = members(root)?
+    let pkgs = map_to_packages(&changed, &members)?
+    let root_hit = match &root_pkg {
+        Some(r) => pkgs.contains(r)
+        None => false
+    }
+    if !pkgs.is_empty() && pkgs.len() < members.len() && !root_hit {
+        Some(pkgs)
+    } else {
+        None
+    }
+}
+
+/// The pre-pass command: a typecheck of the changed crates alone.
+pub fn scoped_command(backend: &Backend, pkgs: &[String]) -> LangCommand {
+    let mut cmd = backend.check_command()
+    cmd.args.push("--all-targets".to_string())
+    for p in pkgs {
+        cmd.args.push("-p".to_string())
+        cmd.args.push(p.clone())
+    }
+    cmd
+}
+
+fn git_lines(root: &str, args: &[&str]) -> Option<Vec<String>> {
+    let Ok(o) = run_with_timeout(
+        root,
+        args,
+        Duration::from_secs(TEST_SCOPE_PROBE_TIMEOUT_SECS),
+    ) else {
+        return None
+    }
+    if o.status != 0 {
+        return None
+    }
+    Some(o.stdout.lines().map(fn(l) { l.to_string() }).collect())
+}
+
+/// Tracked changes against HEAD plus untracked files.
+fn changed_paths(root: &str) -> Option<Vec<String>> {
+    let mut changed = git_lines(
+        root,
+        &["diff", "--name-only", "--no-renames", "--relative", "HEAD"],
+    )?
+    for l in git_lines(root, &["ls-files", "--others", "--exclude-standard"])? {
+        changed.push(l)
+    }
+    Some(changed)
+}
+
+/// `(dir relative to the workspace root with a trailing '/', name)` per non-root member, plus the root
+/// package's name if the root is one.
+fn members(root: &str) -> Option<(Vec<(String, String)>, Option<String>)> {
+    let mut cmd = Command::new("cargo")
+    cmd.args(&["metadata", "--no-deps", "--format-version", "1"])
+    scrub_env_toolchain(&mut cmd)
+    cmd.current_dir(root)
+    cmd.stdin(Stdio::null())
+    let Ok(Some(out)) = cmd.output_timeout(
+        Duration::from_secs(TEST_SCOPE_PROBE_TIMEOUT_SECS),
+    ) else {
+        return None
+    }
+    if !out.status.success() {
+        return None
+    }
+    let v: Value = match std::json::parse(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    parse_members(&v)
+}
+
+pub fn parse_members(meta: &Value) -> Option<(Vec<(String, String)>, Option<String>)> {
+    let ws = format("{}/", meta.get("workspace_root")?.as_str()?.trim_end_matches('/'))
+    let mut members: Vec<(String, String)> = Vec::new()
+    let mut root_pkg: Option<String> = None
+    for p in meta.get("packages")?.as_array()? {
+        let name = p.get("name")?.as_str()?.to_string()
+        let manifest = p.get("manifest_path")?.as_str()?
+        let parent = manifest.rsplit_once('/')?.0
+        let dir = format("{}/", parent.trim_end_matches('/'))
+        let Some(rel) = dir.strip_prefix(ws.as_str()) else {
+            return None
+        }
+        if rel.is_empty() {
+            root_pkg = Some(name)
+        } else {
+            members.push((rel.to_string(), name))
+        }
+    }
+    if let Some(r) = &root_pkg {
+        members.push((String::new(), r.clone()))
+    }
+    Some((members, root_pkg))
+}
+
+/// Longest-prefix owner of each changed Rust file, sorted. `None` = run everything.
+pub fn map_to_packages(changed: &[String], members: &[(String, String)]) -> Option<Vec<String>> {
+    let mut hit: Vec<String> = Vec::new()
+    for f in changed {
+        if f.is_empty() {
+            continue
+        }
+        if WIDE.contains(&f.as_str()) {
+            return None
+        }
+        let base = match f.rsplit_once('/') {
+            Some((_, b)) => b
+            None => f.as_str()
+        }
+        if !(f.ends_with(".rs") || base == "Cargo.toml" || base == "build.rs") {
+            continue
+        }
+        let mut owner: Option<&(String, String)> = None
+        for m in members {
+            // not a gate: picks which package a changed file belongs to
+            if f.starts_with(m.0.as_str()) {
+                let longer = match owner {
+                    Some(o) => m.0.len() >= o.0.len()
+                    None => true
+                }
+                if longer {
+                    owner = Some(m)
+                }
+            }
+        }
+        let o = owner?
+        if !hit.contains(&o.1) {
+            hit.push(o.1.clone())
+        }
+    }
+    hit.sort()
+    Some(hit)
+}
+
+// ---- lint ----------------------------------------------------------------------------------------
+/// Lines of a failing stage shown, from the end.
+fn lint_command(argv: &[String], root: &str) -> LangCommand {
+    LangCommand {
+        program: argv[0].clone(),
+        args: argv[1..].to_vec(),
+        cwd: root.to_string(),
+        env: Vec::new(),
+    }
+}
+
+/// `cargo fmt --check` and friends: `X fmt` with `--check`.
+fn is_fmt_check(argv: &[String]) -> bool {
+    argv.get(1).map(fn(a) { a.as_str() }) == Some("fmt") &&
+        argv.iter().any(fn(a) { a == "--check" })
+}
+
+/// Whether each of `files` is (`want`) or is not a file this session wrote.
+fn all_files_written(ctx: &ToolCtx, root: &str, files: &[String], want: bool) -> bool {
+    let writes: Vec<String> = ctx.files_changed.lock().iter().map(
+        fn(w) -> String { canonicalize_for_access(w).unwrap_or_else(fn(_) { w.clone() }) },
+    ).collect()
+    !files.is_empty() &&
+        files.iter().all(
+            fn(f) {
+                let p = resolve(root, f)
+                let p = match canonicalize_for_access(&p) {
+                    Ok(c) => c
+                    Err(_) => p
+                }
+                // not a gate: set membership
+                writes.contains(&p) == want
+            },
+        )
+}
+
+/// The diff files of a red `cargo fmt --check` when none is a file this session wrote.
+fn foreign_fmt_files(
+    ctx: &ToolCtx,
+    argv: &[String],
+    stdout: &[u8],
+    root: &str,
+) -> Option<Vec<String>> {
+    if !is_fmt_check(argv) {
+        return None
+    }
+    let files = fmt_diff_files(&String::from_utf8_lossy(stdout))
+    if all_files_written(ctx, root, &files, false) {
+        Some(files)
+    } else {
+        None
+    }
+}
+
+/// A red `cargo fmt --check` whose every diff is in a file this session wrote is fixed in place, not
+/// refused.
+fn autoformat(ctx: &ToolCtx, runner: &Runner, argv: &[String], stdout: &[u8], root: &str) -> Result<
+    Option<String>,
+    ToolError,
+> {
+    if !is_fmt_check(argv) {
+        return Ok(None)
+    }
+    let files = fmt_diff_files(&String::from_utf8_lossy(stdout))
+    if !all_files_written(ctx, root, &files, true) {
+        return Ok(None)
+    }
+    let fix: Vec<String> = argv.iter().filter(fn(a) { a.as_str() != "--check" }).map(
+        fn(a) { a.clone() },
+    ).collect()
+    match runner.run_once(ctx, &lint_command(&fix, root))? {
+        Ran::Completed(o) => if o.success() {
+            Ok(
+                Some(
+                    format(
+                        "[lint pre-pass: `{}` was red only in files this session wrote, so `{}` was run; it reformatted {} — re-read before editing them]\n",
+                        argv.join(" "),
+                        fix.join(" "),
+                        files.join(", "),
+                    ),
+                ),
+            )
+        } else {
+            Ok(None)
+        }
+        Ran::TimedOut => Ok(None)
+    }
+}
+
+/// The files `cargo fmt --check` names: its `Diff in <path>:<line>:` headers.
+pub fn fmt_diff_files(out: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new()
+    for l in out.lines() {
+        if let Some(r) = l.strip_prefix("Diff in ") {
+            if let Some((p, _)) = r.trim_end_matches(':').rsplit_once(':') {
+                files.push(p.to_string())
+            }
+        }
+    }
+    files.sort()
+    files.dedup()
+    files
+}
+
+/// `Ok(notes)` to run the suite, `Err(refusal)` to return instead.
+pub fn lint_prepass(ctx: &ToolCtx, runner: &Runner, root: &str, timeout: Duration) -> Result<
+    Result<String, String>,
+    ToolError,
+> {
+    let Some(g) = &ctx.check_gate else {
+        return Ok(Ok(String::new()))
+    }
+    let gate = g.clone()
+    let mut notes = String::new()
+    for argv in gate.lint_stages_due() {
+        if argv.is_empty() {
+            continue
+        }
+        let shown = argv.join(" ")
+        let Ran::Completed(o) = runner.run_once(ctx, &lint_command(&argv, root))? else {
+            gate.record_lint_refusal()
+            return Ok(
+                Err(
+                    format(
+                        "lint pre-pass (`{shown}`) timed out after {}s, so the full suite was not run.",
+                        timeout.as_secs(),
+                    ),
+                ),
+            )
+        }
+        if o.success() {
+            notes.push_str(&format("[lint pre-pass green: `{shown}` — no need to re-run it]\n"))
+            continue
+        }
+        if let Some(note) = autoformat(ctx, runner, &argv, &o.stdout, root)? {
+            notes.push_str(&note)
+            continue
+        }
+        if let Some(files) = foreign_fmt_files(ctx, &argv, &o.stdout, root) {
+            if !gate.claim_foreign_lint_refusal(&argv, &files) {
+                notes.push_str(
+                    &format(
+                        "[lint pre-pass: `{shown}` is still red only in files this session did not write ({}); already refused once, so the suite ran — leave them]\n",
+                        files.join(", "),
+                    ),
+                )
+                continue
+            }
+        }
+        gate.record_lint_refusal()
+        if let Some(s) = &ctx.signals {
+            s.add_gate_event("test.lint_red")
+        }
+        let text = format(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr),
+        )
+        let lines: Vec<&str> = text.lines().collect()
+        let tail = lines[lines.len().saturating_sub(TEST_LINT_TAIL_LINES)..].join("\n")
+        return Ok(
+            Err(
+                format(
+                    "[lint pre-pass: `{shown}` exited {}, so the full suite was not run. Fix it, then call `test` again; calling it again with no edit runs the suite anyway.]\n{tail}",
+                    debug_code(o.code),
+                ),
+            ),
+        )
+    }
+    Ok(Ok(notes))
+}
+
+// ---- subsuite ------------------------------------------------------------------------------------
+/// Appended when no uncommitted path can affect a Rust test.
+pub const NO_RUST_NOTE: &str = "\n\n[note: no uncommitted `.rs`, `Cargo.*` or `tests/` change — the Rust suite re-verified code this delta did not touch. The part that reads docs and scripts is the guards pre-pass, alone as `test filter=\"tests/guards.rs\"`]"
+
+/// Uncommitted paths (tracked changes and untracked files), repo-relative.
+fn dirty_paths(root: &str) -> Vec<String> {
+    match git_hardened(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]) {
+        Ok(o) => if o.status == 0 {
+            parse_porcelain_z(&o.stdout)
+        } else {
+            Vec::new()
+        }
+        Err(_) => Vec::new()
+    }
+}
+
+/// `XY path\0`, with a rename/copy's source as an extra field to skip.
+pub fn parse_porcelain_z(raw: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new()
+    let mut fields = raw.split('\0')
+    loop {
+        let Some(entry) = fields.next() else {
+            break
+        }
+        if entry.len() < 4 {
+            continue
+        }
+        let xy = &entry[..2]
+        if xy.contains('R') || xy.contains('C') {
+            let _ = fields.next()
+        }
+        paths.push(entry[3..].to_string())
+    }
+    paths
+}
+
+/// True when `path` can change a Rust test's outcome.
+pub fn touches_rust(path: &str) -> bool {
+    let name = match path.rsplit_once('/') {
+        Some((_, n)) => n
+        None => path
+    }
+    // not a gate: file classification by name
+    path.ends_with(".rs") || name.starts_with("Cargo.") || path.starts_with("tests/") ||
+        path.contains("/tests/")
+}
+
+/// The note's guards pre-pass exists only where `tests/guards.rs` does.
+pub fn no_rust_note_applies(root: &str, dirty: &[String]) -> bool {
+    std::path::Path::new(join(root, GUARD_TARGET).as_str()).is_file() &&
+        !dirty.iter().any(fn(p) { touches_rust(p) })
+}
+
+/// Last green whole-suite fingerprint per project dir.
+static GREEN: LazyLock<Mutex<Vec<(String, u64)>>> = LazyLock::new(new_green)
+
+fn new_green() -> Mutex<Vec<(String, u64)>> {
+    Mutex::new(Vec::new())
+}
+
+/// HEAD plus the content of every uncommitted path under `dir` a `backend` suite can read (a non-Rust suite
+/// ignores `.rs`/`Cargo.*`). `None` outside git.
+pub fn fingerprint(dir: &str, backend: &str) -> Option<u64> {
+    let Ok(rev) = git_hardened(dir, &["rev-parse", "--show-toplevel", "HEAD"]) else {
+        return None
+    }
+    let Ok(st) = git_hardened(
+        dir,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
+    ) else {
+        return None
+    }
+    if rev.status != 0 || st.status != 0 {
+        return None
+    }
+    let top = rev.stdout.lines().next()?.to_string()
+    let mut paths = parse_porcelain_z(&st.stdout)
+    // Not `touches_rust`: its `tests/` arm would hide a TS suite's own tests.
+    paths.retain(
+        fn(p) {
+            let name = match p.rsplit_once('/') {
+                Some((_, n)) => n
+                None => p.as_str()
+            }
+            backend == "rust" || !(p.ends_with(".rs") || name.starts_with("Cargo."))
+        },
+    )
+    paths.sort()
+    let mut h = KeyedHasher::new()
+    h.write_usize(rev.stdout.len())
+    h.write(rev.stdout.as_bytes())
+    for p in &paths {
+        h.write_usize(p.len())
+        h.write(p.as_bytes())
+        match std::fs::read(join(&top, p).as_str()) {
+            Ok(b) => {
+                h.write_u8(1)
+                h.write_usize(b.len())
+                h.write(b.as_slice())
+            }
+            Err(_) => h.write_u8(0)
+        }
+    }
+    Some(h.finish())
+}
+
+/// Records a green whole-suite run of `dir`; `fp` is taken BEFORE the run, so an edit landing mid-run is not
+/// credited.
+pub fn subsuite_record_green(dir: &str, fp: Option<u64>) {
+    if let Some(fp) = fp {
+        GREEN.force().with_mut(
+            fn(m) {
+                match m.iter().position(fn(e) { e.0 == dir }) {
+                    Some(i) => m[i].1 = fp
+                    None => m.push((dir.to_string(), fp))
+                }
+            },
+        )
+    }
+}
+
+fn green_is(dir: &str, fp: Option<u64>) -> bool {
+    match fp {
+        Some(f) => GREEN.force().with(
+            fn(m) {
+                match m.iter().find(fn(e) { e.0 == dir }) {
+                    Some(e) => e.1 == f
+                    None => false
+                }
+            },
+        )
+        None => false
+    }
+}
+
+/// Top-level dirs holding a dirty path that are their own project with a different backend: the ones a run
+/// at `root` cannot reach.
+pub fn siblings(root: &str, root_backend: &str, dirty: &[String]) -> Vec<(String, Backend)> {
+    let mut seen: Vec<String> = Vec::new()
+    let mut out: Vec<(String, Backend)> = Vec::new()
+    for p in dirty {
+        let Some((top, _)) = p.split_once('/') else {
+            continue
+        }
+        if seen.iter().any(fn(s) { s.as_str() == top }) {
+            continue
+        }
+        seen.push(top.to_string())
+        let dir = join(root, top)
+        if let Some(b) = detect(&dir) {
+            // not a gate: the sibling is a project of its own only when detection stops at this dir
+            if b.workspace_root() == dir.as_str() && b.name() != root_backend {
+                out.push((dir, b))
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal(cmd: &mut Command) {
+    let _ = cmd.parent_death_signal(9)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_parent_death_signal(_cmd: &mut Command) {}
+
+/// One sibling suite: no progress, no build permit.
+/// `Err(text)` is a spawn failure.
+fn run_quiet(ctx: &ToolCtx, cmd: &LangCommand, timeout: Duration) -> Result<
+    Result<Ran, String>,
+    ToolError,
+> {
+    let mut c = confine_build(cmd, ctx)
+    c.stdin(Stdio::null())
+    c.process_group(0)
+    arm_parent_death_signal(&mut c)
+    match spawn::run_command(c, &cmd.cwd, timeout, &ctx.cancel, None) {
+        Ok(o) => {
+            if o.cancelled {
+                return Err(ToolError::Cancelled)
+            }
+            if o.timed_out {
+                return Ok(Ok(Ran::TimedOut))
+            }
+            Ok(Ok(Ran::Completed(Done { code: o.exit_code, stdout: o.stdout, stderr: o.stderr })))
+        }
+        Err(e) => Ok(Err(e))
+    }
+}
+
+/// Runs each sibling suite and adds [`NO_RUST_NOTE`] where it applies. Whether every sibling suite
+/// passed, and the text to append.
+pub fn subsuite_run(backend: &Backend, ctx: &ToolCtx, runner: &Runner) -> Result<
+    (bool, String),
+    ToolError,
+> {
+    let root = backend.workspace_root()
+    let dirty = dirty_paths(root)
+    if dirty.is_empty() {
+        return Ok((true, String::new()))
+    }
+    let mut ok = true
+    let mut out = String::new()
+    for (dir, sub) in siblings(root, backend.name(), &dirty) {
+        let rel = match dir.strip_prefix(root) {
+            Some(r) => r.trim_start_matches('/').to_string()
+            None => dir.clone()
+        }
+        let fp = fingerprint(&dir, sub.name())
+        if green_is(&dir, fp) {
+            out.push_str(
+                &format(
+                    "\n\n=== skipped `{rel}/` ({}): its suite already passed on this exact content (HEAD + uncommitted files) ===",
+                    sub.name(),
+                ),
+            )
+            continue
+        }
+        let mut cmd = build_test_command(&sub, None)
+        let Ok(data) = TempDir::with_prefix(DATA_DIR_PREFIX) else {
+            continue
+        }
+        cmd.env.push(("SHIBACODE_DATA_DIR".to_string(), data.path().to_string_lossy()))
+        runner.mark_unsandboxed(&cmd)
+        let body = match run_quiet(ctx, &cmd, runner.timeout)? {
+            Ok(Ran::Completed(o)) => {
+                ok = ok && o.success()
+                if o.success() {
+                    subsuite_record_green(&dir, fp)
+                }
+                let s = sub.parse_test_output(&o.stdout, &o.stderr)
+                render_run_outcome(
+                    &s,
+                    o.success(),
+                    o.code,
+                    &o.stderr,
+                    None,
+                    sub.test_filter_hint(),
+                    TEST_MAX_FAILURES_SHOWN,
+                )
+            }
+            Ok(Ran::TimedOut) => {
+                ok = false
+                format("timed out after {}s and was killed", runner.timeout.as_secs())
+            }
+            Err(e) => {
+                ok = false
+                format("failed to start: {e}")
+            }
+        }
+        out.push_str(
+            &format(
+                "\n\n=== also ran `{rel}/` ({}): uncommitted changes touch it, and a run at the root cannot reach its tests ===\n{body}",
+                sub.name(),
+            ),
+        )
+    }
+    if backend.name() == "rust" && no_rust_note_applies(root, &dirty) {
+        out.push_str(NO_RUST_NOTE)
+    }
+    Ok((ok, out))
+}
+
+// ---- baseline ------------------------------------------------------------------------------------
+/// New failures named in the baseline note.
+/// Failing names of the previous whole-suite run per root, sorted.
+static LAST: LazyLock<Mutex<Vec<(String, Vec<String>)>>> = LazyLock::new(new_last)
+
+fn new_last() -> Mutex<Vec<(String, Vec<String>)>> {
+    Mutex::new(Vec::new())
+}
+
+/// Compare a whole-suite run's failing names with the previous one on `root`, then remember this run.
+/// `None` when the list is incomplete (a crash, or fewer names than the count) or there is no previous run.
+/// `Some((known, note))`: `known` when every failure also failed last time.
+pub fn baseline_compare(root: &str, failed: u32, names: &[String]) -> Option<(bool, String)> {
+    let mut now: Vec<String> = names.to_vec()
+    now.sort()
+    now.dedup()
+    if now.len() != failed as usize {
+        return None
+    }
+    let stored = now.clone()
+    let prev: Option<Vec<String>> = LAST.force().with_mut(
+        fn(m) {
+            match m.iter().position(fn(e) { e.0 == root }) {
+                Some(i) => Some(std::mem::replace(&mut m[i].1, stored.clone()))
+                None => {
+                    m.push((root.to_string(), stored.clone()))
+                    None
+                }
+            }
+        },
+    )
+    let prev = prev?
+    if now.is_empty() {
+        return Some((false, String::new()))
+    }
+    let new: Vec<String> = now.iter().filter(fn(n) { !prev.contains(*n) }).map(
+        fn(n) { n.clone() },
+    ).collect()
+    let fixed = prev.iter().filter(fn(n) { !now.contains(*n) }).count()
+    if new.is_empty() {
+        let since = if fixed > 0 {
+            format(", {fixed} since fixed")
+        } else {
+            String::new()
+        }
+        return Some(
+            (
+                true,
+                format(
+                    "[baseline: all {} failures also failed on the previous full run — no new failures{since}]\n",
+                    now.len(),
+                ),
+            ),
+        )
+    }
+    let shown: Vec<String> = new.iter().take(TEST_BASELINE_NEW_SHOWN).map(
+        fn(n) { n.clone() },
+    ).collect()
+    let more = if new.len() > shown.len() {
+        ", …"
+    } else {
+        ""
+    }
+    Some(
+        (
+            false,
+            format(
+                "[baseline: {} NEW failure(s) since the previous full run: {}{more}]\n",
+                new.len(),
+                shown.join(", "),
+            ),
+        ),
+    )
+}
+
+// ---- scoped red body -----------------------------------------------------------------------------
+/// The body of a failed scoped pre-pass. The pre-pass is a `cargo check`, so its failure
+/// is rustc diagnostics; a driver failure writes nothing to parse and the raw stderr is the signal.
+pub fn scoped_red_body(backend: &Backend, o: &Done) -> String {
+    let diags = backend.parse_check_output(&o.stdout, &o.stderr)
+    if diags.is_empty() {
+        return format(
+            "the scoped `cargo check` exited {} without a parseable diagnostic:\n{}",
+            debug_code(o.code),
+            String::from_utf8_lossy(&o.stderr),
+        )
+    }
+    render_diagnostics(&diags, CHECK_MAX_OUTPUT_LINES)
+}
+
+/// Debug form (`{:?}`) of an `Option<i32>`.
+fn debug_code(c: Option<i32>) -> String {
+    match c {
+        Some(n) => format("Some({n})")
+        None => "None".to_string()
+    }
+}

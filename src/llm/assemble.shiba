@@ -1,0 +1,405 @@
+//! Llm assemble: stream events -> assistant message (tool-call delta merge, think split, stutter).
+use std::collections::{Map, Set}
+
+use pkg::llm::jsonprobe::Probe
+use pkg::llm::net::{LlmError, LlmErrorKind}
+use pkg::llm::stream::StreamEvent
+use pkg::llm::stutter::Stutter
+use pkg::llm::thinksplit::ThinkSplitter
+use pkg::model::event::Event
+use pkg::model::message::{FinishReason, Message, ToolCall}
+use pkg::model::usage::Usage
+
+/// Tool calls kept per message; a hostile index must not grow the vec.
+pub const MAX_TOOL_CALLS_PER_TURN: usize = pkg::base::limits::MAX_TOOL_CALLS_PER_TURN
+
+/// Base sentence of a provider generation error.
+pub const GENERATION_ERROR: &str = "provider reported a server-side error during generation"
+
+/// `consume_stream`'s fatal-Length sentence (subagent / compaction callers).
+pub const LENGTH_STOP_MESSAGE: &str = "model stopped because it hit the output or context limit"
+
+/// An assembled assistant response.
+pub struct Completion {
+    pub message: Message
+    pub usage: Option<Usage>
+    pub finish: FinishReason
+    /// A finish reason arrived (else `finish` is the `Stop` default).
+    pub finish_seen: bool
+    /// Why the round failed although the stream ended: content filter, `error` finish, tool calls
+    /// promised but none sent, or a provider error object without a clean finish. `retryable` is
+    /// "the stream produced no content and no tool call" (a re-issue duplicates nothing).
+    pub failure: Option<LlmError>
+    /// Text/thinking flushed when the stream ended (held-back tag bytes, last sentence).
+    pub tail: Vec<Event>
+}
+
+struct Slot {
+    id: String
+    name: String
+    args: String
+    probe: Probe
+}
+
+impl Slot {
+    fn empty() -> Slot {
+        Slot {
+            id: String::new(),
+            name: String::new(),
+            args: String::new(),
+            probe: Probe::new(),
+        }
+    }
+}
+
+pub struct Assembler {
+    /// Synthesised ids handed out (statistic; ids are `shiba_call_<uuid>`, session-unique).
+    pub next_call: u64
+    /// Emit `ToolCallProgress` events (argument fragments) from `push`.
+    pub emit_progress: bool
+    content: String
+    reasoning: String
+    splitter: ThinkSplitter
+    stutter: Stutter
+    calls: Vec<Slot>
+    /// Provider index -> slot, populated only on conflicts.
+    remap: Map<usize, usize>
+    usage: Option<Usage>
+    finish: Option<FinishReason>
+    provider_error: Option<String>
+    /// `Some(None)`: a second signature arrived, dropped to avoid a 400.
+    signature: Option<Option<String>>
+}
+
+impl Assembler {
+    pub fn new() -> Assembler {
+        Assembler {
+            next_call: 0,
+            emit_progress: true,
+            content: String::new(),
+            reasoning: String::new(),
+            splitter: ThinkSplitter::new(),
+            stutter: Stutter::new(),
+            calls: Vec::new(),
+            remap: Map::new(),
+            usage: None,
+            finish: None,
+            provider_error: None,
+            signature: None,
+        }
+    }
+    /// Whether a finish reason has arrived (a later transport error is then benign).
+    pub fn finish_seen(&self) -> bool {
+        self.finish.is_some()
+    }
+    /// Merge one event; returns the text/thinking/tool-progress events to forward to the front end.
+    pub fn push(&mut self, ev: StreamEvent) -> Vec<Event> {
+        let mut out: Vec<Event> = Vec::new()
+        match ev {
+            StreamEvent::Text(t) => self.on_text(&t, &mut out)
+            StreamEvent::Reasoning(r) => {
+                if !r.is_empty() {
+                    self.reasoning.push_str(&r)
+                    out.push(Event::Thinking(r))
+                }
+            }
+            StreamEvent::Signature(s) => {
+                self.signature = match self.signature.take() {
+                    None => Some(Some(s))
+                    Some(_) => Some(None)
+                }
+            }
+            StreamEvent::ToolDelta { index, id, name, args } => self.on_tool(
+                index,
+                id,
+                name,
+                args,
+                &mut out,
+            )
+            StreamEvent::Usage(u) => self.usage = Some(u)
+            StreamEvent::Finish(f) => self.finish = Some(f)
+            StreamEvent::Provider(p) => self.provider_error = Some(p)
+            StreamEvent::KeepAlive => {}
+        }
+        out
+    }
+    fn on_text(&mut self, text: &str, out: &mut Vec<Event>) {
+        let (visible, thought) = self.splitter.feed(text)
+        if !visible.is_empty() {
+            let kept = self.stutter.feed(&visible)
+            if !kept.is_empty() {
+                self.content.push_str(&kept)
+                out.push(Event::Token(kept))
+            }
+        }
+        if !thought.is_empty() {
+            self.reasoning.push_str(&thought)
+            out.push(Event::Thinking(thought))
+        }
+    }
+    fn on_tool(
+        &mut self,
+        index: u32,
+        id: Option<String>,
+        name: Option<String>,
+        args: String,
+        out: &mut Vec<Event>,
+    ) {
+        let idx = index as usize
+        if idx >= MAX_TOOL_CALLS_PER_TURN {
+            return
+        }
+        let mut args = args
+        // A closing echo of the whole arguments is dropped (neither doubles them nor splits a call).
+        let first = match self.remap.get(&idx) {
+            Some(s) => *s
+            None => idx
+        }
+        if first < self.calls.len() && is_argument_echo(&self.calls[first], &id, &name, &args) {
+            args = String::new()
+        }
+        while self.calls.len() <= idx {
+            self.calls.push(Slot::empty())
+        }
+        let Some(slot) = self.reindex_on_conflict(idx, &id, &name, &args) else {
+            return
+        }
+        // A split-off call must not inherit an id another slot holds.
+        let id_taken = match &id {
+            Some(i) => self.calls.iter().any(fn(c) { c.id == *i })
+            None => false
+        }
+        let target = &mut self.calls[slot]
+        if let Some(i) = id {
+            if target.id.is_empty() && !id_taken {
+                target.id = i
+            }
+        }
+        if let Some(n) = name {
+            if target.name.is_empty() {
+                target.name = n
+            }
+        }
+        if !args.is_empty() {
+            target.args.push_str(&args)
+            target.probe.feed(&args)
+            if self.emit_progress {
+                out.push(
+                    Event::ToolCallProgress {
+                        id: target.id.clone(),
+                        name: target.name.clone(),
+                        arguments_delta: args,
+                    },
+                )
+            }
+        }
+    }
+    /// Slot for a streamed delta; a provider that reuses an index for a second call gets a new slot.
+    fn reindex_on_conflict(
+        &mut self,
+        idx: usize,
+        id: &Option<String>,
+        name: &Option<String>,
+        args: &str,
+    ) -> Option<usize> {
+        let slot = match self.remap.get(&idx) {
+            Some(s) => *s
+            None => idx
+        }
+        let target = &self.calls[slot]
+        let id_conflict = match id {
+            Some(i) => !i.is_empty() && !target.id.is_empty() && *i != target.id
+            None => false
+        }
+        let name_conflict = match name {
+            Some(n) => !n.is_empty() && !target.name.is_empty() && *n != target.name
+            None => false
+        }
+        // Accumulated args already form a complete JSON value and this fragment opens another object.
+        let restarts = !target.args.is_empty() && target.probe.is_complete() &&
+            args.trim_start().starts_with('{')
+        if !id_conflict && !name_conflict && !restarts {
+            return Some(slot)
+        }
+        // Omitted `index` for interleaved parallel calls: reunite by id.
+        if !restarts {
+            if let Some(i) = id {
+                if !i.is_empty() {
+                    let mut found: Option<usize> = None
+                    for (k, call) in self.calls.iter().enumerate() {
+                        if call.id == *i {
+                            found = Some(k)
+                            break
+                        }
+                    }
+                    if let Some(existing) = found {
+                        self.remap.insert(idx, existing)
+                        return Some(existing)
+                    }
+                }
+            }
+        }
+        if self.calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+            return None
+        }
+        self.calls.push(Slot::empty())
+        let fresh = self.calls.len() - 1
+        self.remap.insert(idx, fresh)
+        Some(fresh)
+    }
+    /// Finish: flush held bytes, `shiba_call_<uuid>` ids for id-less calls, drop nameless placeholders.
+    pub fn finish(mut self) -> Completion {
+        let mut tail: Vec<Event> = Vec::new()
+        let (tail_content, tail_reasoning) = self.splitter.finish()
+        let tail_content = self.stutter.finish(&tail_content)
+        if !tail_content.is_empty() {
+            self.content.push_str(&tail_content)
+            tail.push(Event::Token(tail_content))
+        }
+        if !tail_reasoning.is_empty() {
+            self.reasoning.push_str(&tail_reasoning)
+            tail.push(Event::Thinking(tail_reasoning))
+        }
+        let mut calls: Vec<ToolCall> = Vec::new()
+        for s in self.calls.drain(..) {
+            if !s.name.is_empty() {
+                calls.push(
+                    ToolCall {
+                        id: s.id,
+                        name: s.name,
+                        arguments: s.args,
+                    },
+                )
+            }
+        }
+        self.next_call += finalize_ids(&mut calls)
+        let produced = !self.content.is_empty() || !calls.is_empty()
+        let detail = match &self.provider_error {
+            Some(d) => {
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.clone())
+                }
+            }
+            None => None
+        }
+        let mut failure: Option<LlmError> = None
+        match &self.finish {
+            Some(FinishReason::ContentFilter) => {
+                failure = Some(
+                    generation_error(
+                        Some("provider filtered the model output".to_string()),
+                        produced,
+                    ),
+                )
+            }
+            Some(FinishReason::Error) => failure = Some(generation_error(detail.clone(), produced))
+            Some(FinishReason::ToolCalls) => {
+                if calls.is_empty() {
+                    failure = Some(
+                        generation_error(
+                            Some("provider indicated tool calls but sent none".to_string()),
+                            produced,
+                        ),
+                    )
+                }
+            }
+            _ => {}
+        }
+        if failure.is_none() && detail.is_some() {
+            let clean = match &self.finish {
+                Some(FinishReason::Stop) => true
+                Some(FinishReason::Length) => true
+                Some(FinishReason::ToolCalls) => true
+                _ => false
+            }
+            if !clean {
+                failure = Some(generation_error(detail.clone(), produced))
+            }
+        }
+        let has_calls = !calls.is_empty()
+        let mut message = if has_calls {
+            let text = if self.content.is_empty() {
+                None
+            } else {
+                Some(self.content.clone())
+            }
+            Message::assistant_calls(text, calls)
+        } else {
+            Message::assistant_text(&self.content)
+        }
+        if !self.reasoning.is_empty() {
+            message.reasoning = Some(self.reasoning.clone())
+        }
+        message.reasoning_signature = self.signature.take().unwrap_or(None)
+        let finish_seen = self.finish.is_some()
+        let finish = self.finish.take().unwrap_or(FinishReason::Stop)
+        Completion {
+            message,
+            usage: self.usage.take(),
+            finish,
+            finish_seen,
+            failure,
+            tail,
+        }
+    }
+}
+
+fn generation_error(detail: Option<String>, produced_output: bool) -> LlmError {
+    let msg = match detail {
+        Some(d) => format("{GENERATION_ERROR}: {d}")
+        None => GENERATION_ERROR.to_string()
+    }
+    LlmError::new(LlmErrorKind::Provider { retryable: !produced_output }, !produced_output, &msg)
+}
+
+/// A delta re-sending the slot's complete arguments with the same (or absent) id/name.
+fn is_argument_echo(target: &Slot, id: &Option<String>, name: &Option<String>, args: &str) -> bool {
+    if args.is_empty() || target.args.is_empty() {
+        return false
+    }
+    let same_id = match id {
+        Some(i) => i.is_empty() || *i == target.id
+        None => true
+    }
+    let same_name = match name {
+        Some(n) => n.is_empty() || *n == target.name
+        None => true
+    }
+    if !same_id || !same_name || !target.probe.is_complete() {
+        return false
+    }
+    let mut p = Probe::new()
+    p.feed(args)
+    if !p.is_complete() {
+        return false
+    }
+    match (std::json::parse(args), std::json::parse(&target.args)) {
+        (Ok(a), Ok(b)) => a == b
+        _ => false
+    }
+}
+
+/// Unique ids across the message; an absent or repeated one is re-synthesised. Returns how many.
+pub fn finalize_ids(calls: &mut Vec<ToolCall>) -> u64 {
+    let mut used: Set<String> = Set::new()
+    for c in calls.iter_mut() {
+        if !c.id.is_empty() && !used.insert(c.id.clone()) {
+            c.id.clear()
+        }
+    }
+    let mut made: u64 = 0
+    for c in calls.iter_mut() {
+        if c.id.is_empty() {
+            let mut cand = format("shiba_call_{}", pkg::base::ids::uuid_simple())
+            while used.contains(&cand) {
+                cand.push('x')
+            }
+            used.insert(cand.clone())
+            c.id = cand
+            made += 1
+        }
+    }
+    made
+}

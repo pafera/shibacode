@@ -1,0 +1,327 @@
+//! The `voice` module's five commands.
+//!
+//! Capture runs host-side, outside the agent loop, emitting `Voice*` events into the session's
+//! stream — the same model the TUI uses. Every command takes one typed parameter (`sessionId`), so
+//! a missing key is a bare-string argument error, exactly as `browser_*` answers it.
+use std::json::Value
+use std::sync::{Arc, Mutex}
+
+use pkg::audio::voice::download::{EventSink, Source, installed}
+use pkg::audio::voice::engine::EngineHandle
+use pkg::audio::voice::session::VoiceTransport
+use pkg::audio::voice::transcribe::{TranscriptionMode, detect_mode, endpoint_path}
+use pkg::config::persist
+use pkg::config::service
+use pkg::config::settings::Settings
+use pkg::front::gui::agent_host::AgentHost
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::forwarder
+use pkg::front::tui::slash_commands::provider::voice::LOCAL_ENGINE_DOWNLOAD
+use pkg::llm::data_policy::DataPolicy
+use pkg::llm::gateway::{Gateway, Upstreams}
+use pkg::model::event::{Event, VoiceModelDownload}
+use pkg::model::wire
+
+/// The five names `data/gui/commands.json` files under `voice`.
+pub fn claimed(cmd: &str) -> bool {
+    match cmd {
+        "cancel_voice" | "start_hands_free" | "start_voice" | "stop_hands_free" | "submit_voice" => true
+        _ => false
+    }
+}
+
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    let out = match cmd {
+        "cancel_voice" => Some(cancel_voice(ctx, args))
+        "start_hands_free" => Some(start_hands_free(ctx, args))
+        "start_voice" => Some(start_voice(ctx, args))
+        "stop_hands_free" => Some(stop_hands_free(ctx, args))
+        "submit_voice" => Some(submit_voice(ctx, args))
+        _ => None
+    }
+    out
+}
+
+/// The `sessionId` argument, as the wire sees a missing one.
+///
+/// A missing key is rejected before the body runs, with a plain `String` rather than the
+/// `CommandError` enum. A refusal the body itself produces stays tagged.
+fn session_id(args: &Value, cmd: &str) -> Result<String, CmdError> {
+    match args::req_str(args, cmd, "sessionId") {
+        Ok(id) => Ok(id)
+        Err(CmdError::BadArguments(s)) => Err(CmdError::Text(s))
+        Err(other) => Err(other)
+    }
+}
+
+/// Map a voice model id to its transcription request shape and endpoint path.
+///
+/// Pure (no I/O) so the routing stays unit-testable.
+pub fn model_to_transport_parts(model: &str) -> (TranscriptionMode, &'static str) {
+    let mode = detect_mode(model)
+    (mode, endpoint_path(mode))
+}
+
+/// The global voice settings: the file only,
+/// never the session's resolved settings.
+fn global_voice_settings() -> (Option<String>, Option<String>) {
+    let Some(m) = persist::global_path().ok().and_then(fn(g) { service::load_global_at(&g) }) else {
+        return (None, None)
+    }
+    let url = m.get("voice_server_url").and_then(fn(v) { v.as_str() }).map(fn(s) { s.to_string() })
+    let model = m.get("voice_model").and_then(fn(v) { v.as_str() }).map(fn(s) { s.to_string() })
+    (url, model)
+}
+
+/// Build the voice transport from global voice settings.
+///
+/// `Ok((None, true))` means "no HTTP transport: use the local engine". A malformed URL falls
+/// through to that branch rather than failing the command. `Err` is the data policy's refusal of the voice URL.
+pub fn voice_transport(policy: DataPolicy) -> Result<(Option<VoiceTransport>, bool), CmdError> {
+    let (voice_server_url, voice_model) = global_voice_settings()
+    let model = voice_model.unwrap_or("whisper-1".to_string())
+    let (mode, path) = model_to_transport_parts(&model)
+    if let Some(url) = voice_server_url {
+        if let Ok(builder) = pkg::llm::transport::builder_for_url(&url) {
+            let http = builder.build()
+            let kind = pkg::llm::spec::sniff(&url).kind
+            let up = Upstreams::new_with_policy(&Gateway::new(), &url, &model, kind, policy)
+            if let Some(why) = up.upload_refusal() {
+                return Err(CmdError::BadArguments(format("voice capture refused: {why}")))
+            }
+            let transport = VoiceTransport {
+                http: Arc::new(http),
+                url: pkg::llm::catalog::endpoint_url(kind, &url, &model, path),
+                api_key: service::process_api_key_for(&url),
+                model,
+                mode,
+            }
+            return Ok((Some(transport), false))
+        }
+    }
+    Ok((None, true))
+}
+
+/// The session's data policy, resolved for its cwd.
+fn session_policy(host: &AgentHost, id: &str) -> Result<DataPolicy, CmdError> {
+    match host.session_cwd(id) {
+        Some(cwd) => Ok(pkg::llm::data_policy::resolved_for_cwd(&cwd))
+        None => Err(not_found(id))
+    }
+}
+
+/// The `NotFound` text for a session that is not running.
+fn not_found(id: &str) -> CmdError {
+    CmdError::NotFound(format("no live session to record into: {id}"))
+}
+
+/// The local speech engine the settings select (`pkg::audio::voice::parakeet::local_engine`).
+///
+/// `off` → `Ok(None)`: no engine, so a capture with no voice URL has nothing to transcribe with.
+/// `parakeet` → the loaded recognizer, or an `Err` naming the fix when it is not installed or the
+/// library is broken. The loader caches per process, so a second call is a handle clone.
+pub fn local_engine_handle(settings: &Settings) -> Result<Option<EngineHandle>, String> {
+    pkg::audio::voice::parakeet::local_engine(settings)
+}
+
+/// The session's stream as an install sink: each `VoiceModelDownload` becomes an agent event.
+fn download_sink(ctx: &GuiCtx, id: &str) -> Option<EventSink> {
+    let emitter = ctx.agents.emitter_of(id)?
+    let goal_active = ctx.agents.goal_running(id)
+    let paused = match ctx.agents.goal_paused_flag(id) {
+        Some(f) => f.load()
+        None => false
+    }
+    let id = id.to_string()
+    Some(
+        Arc::new(
+            move fn(e: VoiceModelDownload) {
+                let projected = wire::project(&Event::VoiceModelDownload(e))
+                let env = forwarder::envelope(&id, goal_active, paused, &projected)
+                emitter.emit(forwarder::AGENT_EVENT, env)
+            },
+        ),
+    )
+}
+
+/// Emit one `VoiceModelDownload::Unsupported` on the session's stream.
+///
+/// The command answers `Ok(())` and says why through this event, so it is not an error the
+/// front end would render as a failed panel.
+fn emit_unsupported(ctx: &GuiCtx, id: &str, reason: String) {
+    if let Some(sink) = download_sink(ctx, id) {
+        sink(VoiceModelDownload::Unsupported { reason })
+    }
+}
+
+/// Emit `VoiceModelDownload::Offer`: no path, so the GUI offers the local engine install.
+fn emit_offer(ctx: &GuiCtx, id: &str) {
+    if let Some(sink) = download_sink(ctx, id) {
+        sink(
+            VoiceModelDownload::Offer { reason: format(
+                "voice needs a provider (/voiceprovider <url>) or the local engine — download and set up the local engine ({LOCAL_ENGINE_DOWNLOAD})?",
+            ) },
+        )
+    }
+}
+
+/// `/voiceprovider local parakeet yes`: select the engine globally, then start its install.
+pub fn install_local_engine(ctx: &GuiCtx, id: &str) -> Result<(), String> {
+    let g = persist::global_path()?
+    persist::update_global_at(
+        &g,
+        fn(m) { service::set_dotted(m, "voice.local_engine", Value::text("parakeet")) },
+    )?
+    start_local_install(ctx, id)
+    Ok(())
+}
+
+/// The session's settings over a fresh global file, so an engine selected after open counts.
+fn voice_settings(ctx: &GuiCtx, id: &str) -> Result<Settings, CmdError> {
+    let cwd = ctx.agents.session_cwd(id).ok_or_else(fn() { not_found(id) })?
+    let global = persist::global_path().ok().and_then(fn(g) { std::fs::read_to_string(&g).ok() })
+    Ok(
+        Settings::from_texts(
+            &cwd,
+            global.as_deref(),
+            None,
+            std::collections::Map::new(),
+            std::collections::Map::new(),
+        ),
+    )
+}
+
+/// Test seam: archives served instead of the pinned GitHub assets.
+static INSTALL_SOURCES: Mutex<Option<(Source, Source)>> = Mutex::new(None)
+
+/// Point the install at `(libs, model)` for the process; `None` restores the pinned assets.
+pub fn set_install_sources_for_tests(sources: Option<(Source, Source)>) {
+    *INSTALL_SOURCES.lock() = sources
+}
+
+/// Start the engine install on a thread, events to the session's stream.
+///
+/// A second call while one runs spawns a thread that waits on `download`'s process-wide guard, then
+/// finds the engine installed and returns without a download or an event.
+fn start_local_install(ctx: &GuiCtx, id: &str) {
+    let Some(vd) = pkg::base::paths::voice_dir() else {
+        return
+    }
+    let Some(sink) = download_sink(ctx, id) else {
+        return
+    }
+    let http = match pkg::llm::transport::builder_for_url(
+        pkg::audio::voice::download::PARAKEET_MODEL_URL,
+    ) {
+        Ok(b) => b.build()
+        Err(e) => {
+            sink(VoiceModelDownload::Failed { error: e })
+            return
+        }
+    }
+    let seam = INSTALL_SOURCES.lock().clone()
+    let _ = match seam {
+        Some((libs, model)) => {
+            pkg::audio::voice::download::spawn_ensure_with_sources(http, vd, libs, model, sink)
+        }
+        None => pkg::audio::voice::download::spawn_ensure_local_engine(http, vd, sink)
+    }
+}
+
+/// Whether `voice.local_engine = parakeet` is selected and nothing is installed yet.
+fn needs_install(settings: &Settings) -> bool {
+    if pkg::audio::voice::parakeet::engine_selected(settings) != "parakeet" {
+        return false
+    }
+    match pkg::base::paths::voice_dir() {
+        Some(d) => installed(&d).is_none()
+        None => false
+    }
+}
+
+/// What one capture runs with, or `None` when neither path is available.
+///
+/// `None` means the command answers `Ok` with no capture: the `Unsupported` notice went out
+/// or the engine install started.
+fn capture_setup(ctx: &GuiCtx, id: &str) -> Result<
+    Option<(Option<VoiceTransport>, Option<EngineHandle>)>,
+    CmdError,
+> {
+    let policy = session_policy(&ctx.agents, id)?
+    let (transport, local) = voice_transport(policy)?
+    if !local {
+        return Ok(Some((transport, None)))
+    }
+    let settings = voice_settings(ctx, id)?
+    if needs_install(&settings) {
+        // First activation downloads; this press answers `Ok` with no capture.
+        start_local_install(ctx, id)
+        return Ok(None)
+    }
+    match local_engine_handle(&settings) {
+        Ok(Some(engine)) => Ok(Some((None, Some(engine))))
+        Ok(None) => {
+            emit_offer(ctx, id)
+            Ok(None)
+        }
+        Err(e) => {
+            emit_unsupported(ctx, id, e)
+            Ok(None)
+        }
+    }
+}
+
+/// Begin a push-to-talk capture.
+fn start_voice(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "start_voice"
+    let id = session_id(args, cmd)?
+    let Some((transport, engine)) = capture_setup(ctx, &id)? else {
+        return Ok(Value::Null)
+    }
+    if !ctx.agents.start_voice(&id, transport, engine) {
+        return Err(not_found(&id))
+    }
+    Ok(Value::Null)
+}
+
+/// Stop the active capture and submit it.
+fn submit_voice(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "submit_voice"
+    let id = session_id(args, cmd)?
+    ctx.agents.submit_voice(&id)
+    Ok(Value::Null)
+}
+
+/// Stop the active capture and discard it.
+fn cancel_voice(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "cancel_voice"
+    let id = session_id(args, cmd)?
+    ctx.agents.cancel_voice(&id)
+    Ok(Value::Null)
+}
+
+/// Start the continuous hands-free loop. The wake word defaults to the
+/// TUI's "hey shiba": there is no config field for it yet.
+fn start_hands_free(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "start_hands_free"
+    let id = session_id(args, cmd)?
+    let Some((transport, engine)) = capture_setup(ctx, &id)? else {
+        return Ok(Value::Null)
+    }
+    if !ctx.agents.start_hands_free(&id, transport, engine, "hey shiba".to_string()) {
+        return Err(not_found(&id))
+    }
+    Ok(Value::Null)
+}
+
+/// Stop the hands-free loop. The loop also self-exits on "reverse course";
+/// either way it emits `HandsFreeExited`.
+fn stop_hands_free(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "stop_hands_free"
+    let id = session_id(args, cmd)?
+    ctx.agents.stop_hands_free(&id)
+    Ok(Value::Null)
+}

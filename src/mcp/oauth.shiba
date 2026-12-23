@@ -1,0 +1,674 @@
+//! Mcp: OAuth 2.1 for remote MCP servers.
+//!
+//! Hosted MCP servers (GitHub, Linear, Sentry, Notion) do not issue long-lived tokens, so a static
+//! `headers` entry cannot reach them. They implement the MCP authorization spec instead: a 401
+//! carrying `WWW-Authenticate: Bearer resource_metadata="…"`, protected-resource and
+//! authorization-server metadata, dynamic client registration, PKCE in the browser, then a refresh
+//! token.
+//!
+//! **Nothing here opens a browser by itself.** [`authorize_interactive`] is called only by the TUI's
+//! `/mcp login`; the transport's 401 path names that command instead, because a headless run has
+//! nobody to click through a consent screen. Tokens live in the same vault `/secret` uses, keyed by
+//! server URL, so `vault_get` seeds the redactor with them on every read.
+use std::collections::Map
+use std::hash::fnv1a
+
+use http::Request
+use http::v2::Client
+
+use pkg::base::limits::{MCP_OAUTH_CALLBACK_WAIT_SECS, MCP_OAUTH_REQUEST_MAX_BYTES}
+use pkg::base::log
+use pkg::base::redact::{redact_known_secrets, register_secret}
+use pkg::config::secrets::SecretStore
+use pkg::llm::spec::is_local_url
+use pkg::llm::transport::builder_for_url
+
+/// A token set for one server URL.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub access_token: String
+    #[json(default, skip_if_none)]
+    pub refresh_token: Option<String>
+    /// Unix seconds. Absent when the server did not say.
+    #[json(default, skip_if_none)]
+    pub expires_at: Option<u64>
+    /// Carried so a refresh needs no discovery round trip.
+    #[json(default, skip_if_none)]
+    pub token_endpoint: Option<String>
+    #[json(default, skip_if_none)]
+    pub client_id: Option<String>
+}
+
+/// The vault key a server URL's tokens live under.
+///
+/// FNV-1a over the URL, hex-encoded: stable across releases (`DefaultHasher` is not), and valid as
+/// a vault name whatever the URL contains.
+pub fn vault_key(server_url: &str) -> String {
+    format("mcp_oauth_{:016x}", fnv1a(server_url.as_bytes()))
+}
+
+/// The global config file plus the process secret store, the pair the vault reads through.
+fn store() -> SecretStore {
+    SecretStore::process().clone()
+}
+
+fn global_config() -> String {
+    pkg::base::paths::global_config_path().map(fn(p) { p.to_string_lossy() }).unwrap_or_default()
+}
+
+/// The `vault_secrets` table as it is on disk.
+fn read_table() -> std::json::Value {
+    let m = pkg::config::persist::load_checked(&global_config()).unwrap_or(None)
+    m.and_then(fn(x) { x.get("vault_secrets").cloned() }).unwrap_or_else(fn() { json!({}) })
+}
+
+/// Seed the redactor with the bare tokens (the vault only sees the JSON blob).
+fn register_tokens(t: &Tokens) {
+    register_secret(&t.access_token)
+    if let Some(r) = &t.refresh_token {
+        register_secret(r)
+    }
+}
+
+/// The stored tokens for `server_url`, if any.
+pub fn stored_tokens(server_url: &str) -> Option<Tokens> {
+    let raw = store().vault_get(Some(&read_table()), &vault_key(server_url))?
+    let t: Tokens = std::json::from_value(&std::json::parse(&raw).ok()?).ok()?
+    register_tokens(&t)
+    Some(t)
+}
+
+/// Replace the stored tokens for `server_url`.
+pub fn store_tokens(server_url: &str, tokens: &Tokens) -> Result<(), String> {
+    register_tokens(tokens)
+    let json = tokens.to_json().to_string()
+    let key = vault_key(server_url)
+    let s = store()
+    pkg::config::persist::update_global_at(
+        &global_config(),
+        fn(m) {
+            let mut table = match m.get("vault_secrets") {
+                Some(std::json::Value::Object(o)) => o.clone()
+                _ => std::json::Object::new()
+            }
+            let _ = s.vault_set(&mut table, &key, &json)
+            m.set("vault_secrets", std::json::Value::object(table))
+        },
+    ).map_err(fn(e) { format("storing MCP OAuth tokens: {e}") })
+}
+
+/// Forget the stored tokens. Returns whether any existed.
+pub fn clear_tokens(server_url: &str) -> Result<bool, String> {
+    let key = vault_key(server_url)
+    let s = store()
+    let mut removed = false
+    pkg::config::persist::update_global_at(
+        &global_config(),
+        fn(m) {
+            let mut table = match m.get("vault_secrets") {
+                Some(std::json::Value::Object(o)) => o.clone()
+                _ => std::json::Object::new()
+            }
+            removed = s.vault_remove(&mut table, &key)
+            m.set("vault_secrets", std::json::Value::object(table))
+        },
+    ).map_err(fn(e) { format("clearing MCP OAuth tokens: {e}") })?
+    Ok(removed)
+}
+
+/// `Authorization` header value for `server_url`, when a token is stored. No expiry check: the
+/// transport's 401 path is what discovers an expired token, and a refresh there is cheaper than a
+/// clock comparison that would have to guess the server's skew tolerance.
+pub fn bearer(server_url: &str) -> Option<String> {
+    stored_tokens(server_url).map(fn(t) { format("Bearer {}", t.access_token) })
+}
+
+/// The `resource_metadata` URL from a `WWW-Authenticate` header.
+pub fn resource_metadata_from_www_authenticate(header: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase()
+    if !lower.starts_with("bearer") {
+        return None
+    }
+    let needle = "resource_metadata=\""
+    let start = lower.find(needle)? + needle.len()
+    let end = header[start..].find('"')? + start
+    Some(header[start..end].to_string())
+}
+
+/// `scheme://host[:port]` of `url`.
+pub fn origin_of(url: &str) -> Result<String, String> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(fn() { format("`{url}` is not a URL") })?
+    let authority = match rest.find('/') {
+        Some(i) => &rest[..i]
+        None => rest
+    }
+    // Drop userinfo: an origin never carries it.
+    let host_port = match authority.rfind('@') {
+        Some(i) => &authority[i + 1..]
+        None => authority
+    }
+    if host_port.is_empty() {
+        return Err(format("`{url}` has no host"))
+    }
+    Ok(format("{scheme}://{host_port}"))
+}
+
+/// The authorization server's published metadata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthServerMeta {
+    pub authorization_endpoint: String
+    pub token_endpoint: String
+    #[json(default, skip_if_none)]
+    pub registration_endpoint: Option<String>
+}
+
+fn http_client(url: &str) -> Result<Client, String> {
+    // The same construction as the transport's — cleartext policy from the URL, no redirects (a
+    // redirect would carry the code to another host).
+    let b = builder_for_url(url)?
+    Ok(b.max_redirects(0).connect_timeout(std::time::Duration::from_secs(30)).build())
+}
+
+fn get_json(client: &Client, url: &str) -> Result<std::json::Value, String> {
+    let req = Request::new("GET", url).header("accept", "application/json").total_timeout(
+        std::time::Duration::from_secs(30),
+    )
+    let mut resp = client.send(&req, &std::sync::CancelToken::new()).map_err(
+        fn(e) { format("GET {url}: {}", e.message) },
+    )?
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(format("GET {url} returned {}", resp.status))
+    }
+    let bytes = resp.body.read_all(MCP_OAUTH_REQUEST_MAX_BYTES * 128).map_err(
+        fn(e) { format("GET {url}: {}", e.message) },
+    )?
+    std::json::parse(&String::from_utf8_lossy(&bytes)).map_err(
+        fn(_) { format("GET {url} is not the JSON it claims") },
+    )
+}
+
+fn post_json(client: &Client, url: &str, body: &str) -> Result<(u16, std::json::Value), String> {
+    let req = Request::post(url).header("content-type", "application/json").header(
+        "accept",
+        "application/json",
+    ).total_timeout(std::time::Duration::from_secs(30)).body(body.as_bytes().to_vec())
+    let mut resp = client.send(&req, &std::sync::CancelToken::new()).map_err(
+        fn(e) { format("POST {url}: {}", e.message) },
+    )?
+    let status = resp.status
+    let bytes = resp.body.read_all(MCP_OAUTH_REQUEST_MAX_BYTES * 128).unwrap_or_default()
+    Ok(
+        (
+            status,
+            std::json::parse(&String::from_utf8_lossy(&bytes)).unwrap_or(std::json::Value::Null),
+        ),
+    )
+}
+
+/// Follow `WWW-Authenticate` → protected-resource metadata → authorization-server metadata.
+pub fn discover(client: &Client, server_url: &str, www_authenticate: Option<&str>) -> Result<
+    AuthServerMeta,
+    String,
+> {
+    let origin = origin_of(server_url)?
+    let pr_url = match www_authenticate.and_then(resource_metadata_from_www_authenticate) {
+        Some(u) => u
+        None => format("{origin}/.well-known/oauth-protected-resource")
+    }
+    let pr = get_json(client, &pr_url).map_err(
+        fn(e) { format("reading the protected-resource metadata: {e}") },
+    )?
+    let mut issuer = origin.clone()
+    let servers = pr.get("authorization_servers").and_then(fn(x) { x.as_array() })
+    if let Some(a) = servers {
+        if let Some(first) = a.first() {
+            if let Some(s) = first.as_str() {
+                issuer = s.to_string()
+            }
+        }
+    }
+    let base = issuer.trim_end_matches('/')
+    let meta_v = match get_json(client, &format("{base}/.well-known/oauth-authorization-server")) {
+        Ok(v) => v
+        // Older servers publish only the OpenID Connect document.
+        Err(first) => {
+            get_json(client, &format("{base}/.well-known/openid-configuration")).map_err(
+                fn(_e) { first },
+            )?
+        }
+    }
+    let authorization_endpoint = checked_endpoint(
+        "authorization_endpoint",
+        meta_v.get_str("authorization_endpoint").unwrap_or(""),
+    )?
+    let token_endpoint = checked_endpoint(
+        "token_endpoint",
+        meta_v.get_str("token_endpoint").unwrap_or(""),
+    )?
+    let registration_endpoint = match meta_v.get_str("registration_endpoint") {
+        Some(r) => Some(checked_endpoint("registration_endpoint", r)?)
+        None => None
+    }
+    Ok(
+        AuthServerMeta {
+            authorization_endpoint,
+            token_endpoint,
+            registration_endpoint,
+        },
+    )
+}
+
+/// Server metadata may only name https URLs (http only to a local host): the authorization endpoint
+/// is handed to the OS opener. Returns the URL serialized as WHATWG would (an empty path is `/`).
+///
+/// The local test is `base::url::is_local_host` (`llm::spec::is_local_url`), not the data
+/// policy's: link-local and unique-local IPv6 count, `.internal`/`.home.arpa` do not.
+pub fn checked_endpoint(what: &str, raw: &str) -> Result<String, String> {
+    let scheme = match raw.split_once("://") {
+        Some((s, rest)) if !rest.is_empty() => s.to_ascii_lowercase()
+        _ => return Err(format("{what} `{raw}` is not a URL"))
+    }
+    let ok = match scheme {
+        "https" => true
+        "http" => is_local_url(raw)
+        _ => false
+    }
+    if !ok {
+        return Err(
+            format(
+                "refusing {what} `{raw}`: only https:// (or http:// to a local host) is accepted",
+            ),
+        )
+    }
+    serialize_url(raw).ok_or_else(fn() { format("{what} `{raw}` is not a URL") })
+}
+
+/// `scheme://[userinfo@]host[:port]path[?query]` with an empty path as `/` and a default port dropped
+/// (WHATWG `Url::as_str` for http(s)).
+fn serialize_url(raw: &str) -> Option<String> {
+    let u = pkg::base::url::parse(raw).ok()?
+    let mut out = format("{}://", u.scheme)
+    if let Some(ui) = &u.userinfo {
+        out.push_str(ui)
+        out.push('@')
+    }
+    out.push_str(&u.host)
+    if let Some(p) = u.port {
+        let default = (u.scheme == "http" && p == 80) || (u.scheme == "https" && p == 443)
+        if !default {
+            out.push_str(&format(":{p}"))
+        }
+    }
+    if u.path.is_empty() {
+        out.push('/')
+    } else {
+        out.push_str(&u.path)
+    }
+    if let Some(q) = &u.query {
+        out.push('?')
+        out.push_str(q)
+    }
+    Some(out)
+}
+
+/// `endpoint` with `params` appended as query pairs: an
+/// endpoint that already carries a query keeps it, and the new pairs follow after `&`.
+pub fn authorization_url(endpoint: &str, params: &[(&str, &str)]) -> Result<String, String> {
+    let mut out = serialize_url(endpoint).ok_or_else(
+        fn() { "the authorization endpoint is not a URL" },
+    )?
+    let mut q = String::new()
+    for (k, v) in params.iter() {
+        pkg::tools::exec::cred_proxy::scrub::append_pair(&mut q, k, v)
+    }
+    match out.split_once('?') {
+        None => out.push('?')
+        Some((_, existing)) => {
+            if !existing.is_empty() {
+                out.push('&')
+            }
+        }
+    }
+    out.push_str(&q)
+    Ok(out)
+}
+
+/// RFC 4648 base64url without padding.
+pub fn base64url(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let mut out = String::new()
+    let mut i = 0
+    while i < bytes.len() {
+        let chunk = &bytes[i..(i + 3).min(bytes.len())]
+        let b0 = chunk[0]
+        let b1 = if chunk.len() > 1 {
+            chunk[1]
+        } else {
+            0
+        }
+        let b2 = if chunk.len() > 2 {
+            chunk[2]
+        } else {
+            0
+        }
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | b2 as u32
+        out.push(alphabet[((n >> 18) & 63) as usize] as char)
+        out.push(alphabet[((n >> 12) & 63) as usize] as char)
+        if chunk.len() > 1 {
+            out.push(alphabet[((n >> 6) & 63) as usize] as char)
+        }
+        if chunk.len() > 2 {
+            out.push(alphabet[(n & 63) as usize] as char)
+        }
+        i += 3
+    }
+    out
+}
+
+/// The S256 PKCE challenge for `verifier` (RFC 7636 §4.2).
+pub fn s256(verifier: &str) -> String {
+    base64url(&digest::sha256::sha256(verifier.as_bytes()))
+}
+
+fn random_hex(n: usize) -> String {
+    let mut b = vec![0u8; n]
+    std::random::fill(&mut b)
+    let mut out = String::with_capacity(n * 2)
+    for x in b.iter() {
+        out.push_str(&format("{:02x}", *x))
+    }
+    out
+}
+
+/// A fresh `(verifier, challenge)`. The verifier is 64 hex characters, inside RFC 7636's
+/// 43..=128 range and its unreserved alphabet.
+pub fn pkce_pair() -> (String, String) {
+    let verifier = random_hex(32)
+    let challenge = s256(&verifier)
+    (verifier, challenge)
+}
+
+/// Dynamically register this client and return its `client_id`.
+pub fn register(client: &Client, meta: &AuthServerMeta, redirect_uri: &str) -> Result<
+    String,
+    String,
+> {
+    let Some(e) = &meta.registration_endpoint else {
+        return Err(
+            "this authorization server has no dynamic registration endpoint; register a client with it by hand and reuse the id",
+        )
+    }
+    let endpoint = e.clone()
+    let mut redirects: Vec<std::json::Value> = Vec::new()
+    redirects.push(std::json::Value::text(redirect_uri))
+    let mut grant_types: Vec<std::json::Value> = Vec::new()
+    grant_types.push(std::json::Value::text("authorization_code"))
+    grant_types.push(std::json::Value::text("refresh_token"))
+    let mut response_types: Vec<std::json::Value> = Vec::new()
+    response_types.push(std::json::Value::text("code"))
+    let mut body = std::json::Object::new()
+    let _ = body.insert("client_name", std::json::Value::text("shibacode"))
+    let _ = body.insert("redirect_uris", std::json::Value::array(redirects))
+    let _ = body.insert("grant_types", std::json::Value::array(grant_types))
+    let _ = body.insert("response_types", std::json::Value::array(response_types))
+    let _ = body.insert("token_endpoint_auth_method", std::json::Value::text("none"))
+    let (status, v) = post_json(client, &endpoint, &std::json::Value::object(body).to_string())?
+    if status < 200 || status >= 300 {
+        return Err(format("dynamic client registration returned {status}"))
+    }
+    match v.get_str("client_id") {
+        Some(c) => Ok(c.to_string())
+        None => Err("dynamic client registration returned no client_id")
+    }
+}
+
+/// One token-endpoint response, turned into the stored shape.
+fn into_tokens(
+    access_token: &str,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    token_endpoint: &str,
+    client_id: &str,
+) -> Tokens {
+    let now = u64::try_from(std::time::SystemTime::now().unix_seconds()).unwrap_or(0)
+    Tokens {
+        access_token: access_token.to_string(),
+        refresh_token,
+        expires_at: expires_in.map(fn(s) { now + s }),
+        token_endpoint: Some(token_endpoint.to_string()),
+        client_id: Some(client_id.to_string()),
+    }
+}
+
+fn post_token(client: &Client, endpoint: &str, form: &[(String, String)]) -> Result<
+    Tokens,
+    String,
+> {
+    let mut encoded = String::new()
+    for (k, v) in form.iter() {
+        pkg::tools::exec::cred_proxy::scrub::append_pair(&mut encoded, k, v)
+    }
+    let req = Request::post(endpoint).header(
+        "content-type",
+        "application/x-www-form-urlencoded",
+    ).header("accept", "application/json").total_timeout(std::time::Duration::from_secs(30)).body(
+        encoded.as_bytes().to_vec(),
+    )
+    let mut resp = client.send(&req, &std::sync::CancelToken::new()).map_err(
+        fn(e) { format("POST {endpoint}: {}", e.message) },
+    )?
+    let status = resp.status
+    let bytes = resp.body.read_all(MCP_OAUTH_REQUEST_MAX_BYTES * 128).unwrap_or_default()
+    let text = String::from_utf8_lossy(&bytes)
+    if status < 200 || status >= 300 {
+        let snippet: String = text.trim().chars().take(512).collect()
+        return Err(format("token endpoint returned {status}: {}", redact_known_secrets(&snippet)))
+    }
+    let v = std::json::parse(&text).map_err(fn(_) { "token endpoint returned a non-token body" })?
+    let Some(access) = v.get_str("access_token") else {
+        return Err("token endpoint returned a non-token body")
+    }
+    Ok(
+        into_tokens(
+            access,
+            v.get_str("refresh_token").map(fn(s) { s.to_string() }),
+            v.get("expires_in").and_then(fn(x) { x.as_u64() }),
+            endpoint,
+            "",
+        ),
+    )
+}
+
+/// Open `url` in the user's browser; the URL is also logged so a session without a browser can
+/// still be completed by hand.
+pub fn open_browser(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        log::warn("mcp", &format("refusing to open a non-http(s) authorization URL: {url}"))
+        return
+    }
+    log::info("mcp", &format("opening the MCP authorization page: {url}"))
+    let argv = pkg::front::gui::launch::open_argv(url)
+    let mut cmd = std::process::Command::new(&argv[0])
+    for a in argv.iter().skip(1) {
+        cmd.arg(a)
+    }
+    pkg::exec::env::scrub_env(&mut cmd)
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+}
+
+/// Accept the loopback callback and return the authorization `code`.
+pub fn wait_for_code(listener: &std::net::TcpListener, expect_state: &str) -> Result<
+    String,
+    String,
+> {
+    let accepted = listener.accept_timeout(
+        std::time::Duration::from_secs(MCP_OAUTH_CALLBACK_WAIT_SECS),
+    ).map_err(fn(e) { format("waiting for the OAuth callback: {}", e.message()) })?
+    let Some((mut sock, _addr)) = accepted else {
+        return Err("no OAuth callback within 5 minutes — run /mcp login again")
+    }
+    let mut buf = vec![0u8; MCP_OAUTH_REQUEST_MAX_BYTES]
+    let n = sock.read(&mut buf).map_err(
+        fn(e) { format("reading the OAuth callback: {}", e.message()) },
+    )?
+    let req = String::from_utf8_lossy(&buf[..n])
+    let mut parts = req.split_whitespace()
+    parts.next()
+    let Some(t) = parts.next() else {
+        return Err("the OAuth callback had no request target")
+    }
+    let target = t.to_string()
+    let mut code: Option<String> = None
+    let mut state: Option<String> = None
+    let mut error: Option<String> = None
+    let query = match target.split_once('?') {
+        Some((_p, q)) => q.to_string()
+        None => String::new()
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v)
+            None => (pair, "")
+        }
+        match k {
+            "code" => code = Some(form_decode(v))
+            "state" => state = Some(form_decode(v))
+            "error" => error = Some(form_decode(v))
+            _ => {}
+        }
+    }
+    let body = if error.is_some() {
+        "Authorization failed — you can close this tab."
+    } else {
+        "shibacode is authorized — you can close this tab."
+    }
+    let reply = format(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    let _ = sock.write_all(reply.as_bytes())
+    if let Some(e) = error {
+        return Err(format("the authorization server refused: {e}"))
+    }
+    if state.as_deref() != Some(expect_state) {
+        return Err("the OAuth callback's `state` did not match — refusing a possibly forged code")
+    }
+    match code {
+        Some(c) => Ok(c)
+        None => Err("the OAuth callback carried no `code`")
+    }
+}
+
+/// A query value as browsers send it: `+` is a space, a malformed escape stays.
+fn form_decode(s: &str) -> String {
+    std::encoding::percent::decode_lossy(&s.replace("+", " "))
+}
+
+/// Run the whole interactive flow and store the resulting tokens.
+///
+/// Only the TUI's `/mcp login` calls this: it binds a loopback listener and opens a browser,
+/// neither of which a headless run can complete.
+pub fn authorize_interactive(server_url: &str) -> Result<Tokens, String> {
+    let client = http_client(server_url)?
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(
+        fn(e) { format("binding the OAuth callback listener: {}", e.message()) },
+    )?
+    let addr = listener.local_addr().map_err(fn(e) { e.message() })?
+    let redirect = format("http://127.0.0.1:{}/callback", addr.port())
+    // A 401 from the server names its metadata; without one, discovery falls back to the
+    // well-known path on the server's own origin.
+    let meta = match discover(&client, server_url, None) {
+        Ok(m) => m
+        Err(without) => {
+            let probe = Request::post(server_url).header(
+                "content-type",
+                "application/json",
+            ).total_timeout(std::time::Duration::from_secs(30)).body(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}".to_vec(),
+            )
+            let www = match client.send(&probe, &std::sync::CancelToken::new()) {
+                Ok(r) => r.header("www-authenticate").map(fn(s) { s.to_string() })
+                Err(_) => None
+            }
+            discover(&client, server_url, www.as_deref()).map_err(fn(_e) { without })?
+        }
+    }
+    let client_id = register(&client, &meta, &redirect)?
+    let (verifier, challenge) = pkce_pair()
+    let state = random_hex(16)
+    let pairs: [(&str, &str); 7] = [
+        ("response_type", "code"),
+        ("client_id", &client_id),
+        ("redirect_uri", &redirect),
+        ("state", &state),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("resource", server_url),
+    ]
+    let auth_url = authorization_url(&meta.authorization_endpoint, &pairs)?
+    open_browser(&auth_url)
+    let code = wait_for_code(&listener, &state)?
+    let form: Vec<(String, String)> = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect.clone()),
+        ("client_id", client_id.clone()),
+        ("code_verifier", verifier),
+    ]
+    let resp = post_token(&client, &meta.token_endpoint, &form)?
+    let tokens = into_tokens(
+        &resp.access_token,
+        resp.refresh_token,
+        resp.expires_at,
+        &meta.token_endpoint,
+        &client_id,
+    )
+    store_tokens(server_url, &tokens)?
+    Ok(tokens)
+}
+
+/// Exchange the stored refresh token for a new access token.
+///
+/// `Ok(None)` means "there is nothing to refresh" — no stored tokens, no refresh token, or no
+/// recorded endpoint — which the transport reports as "run `/mcp login`" rather than as a failure.
+pub fn refresh(server_url: &str) -> Result<Option<String>, String> {
+    let Some(tokens) = stored_tokens(server_url) else {
+        return Ok(None)
+    }
+    let Some(r) = &tokens.refresh_token else {
+        return Ok(None)
+    }
+    let refresh_token = r.clone()
+    let Some(e) = &tokens.token_endpoint else {
+        return Ok(None)
+    }
+    let endpoint = e.clone()
+    let Some(c) = &tokens.client_id else {
+        return Ok(None)
+    }
+    let client_id = c.clone()
+    let client = http_client(server_url)?
+    let form: Vec<(String, String)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.clone()),
+        ("client_id", client_id.clone()),
+    ]
+    let resp = post_token(&client, &endpoint, &form)?
+    let mut next = into_tokens(
+        &resp.access_token,
+        resp.refresh_token,
+        resp.expires_at,
+        &endpoint,
+        &client_id,
+    )
+    // A server that rotates refresh tokens sends a new one; one that does not sends none, and the
+    // old one stays valid.
+    if next.refresh_token.is_none() {
+        next.refresh_token = Some(refresh_token)
+    }
+    store_tokens(server_url, &next)?
+    Ok(Some(next.access_token))
+}

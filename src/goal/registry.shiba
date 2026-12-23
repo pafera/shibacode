@@ -1,0 +1,454 @@
+//! Goal: the process-wide registry of currently-live `/goal` runs.
+//!
+//! Each driver keeps its own single-goal state; this is the cross-driver, cross-session aggregate.
+//! Ephemeral by design — durable per-goal resume state lives on disk; this is the live view.
+//!
+//! Cross-process: each registration also holds a `flock` on `<data_dir>/goal-live/<name>.lock`, so
+//! `is_live` in another process (a second session's `merge_goal` cleanup, the janitor, `/gc`) sees the
+//! goal too. The kernel drops the lock when the owner dies, so a crash never leaves a goal "live".
+use std::io::ErrorKind
+use std::sync::{LazyLock, Mutex, MutexGuard}
+
+use pkg::base::paths::{data_dir, running_under_test_harness}
+use pkg::goal::stage::GoalStage
+
+/// Which driver is running a live goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[json(rename_all = "snake_case")]
+pub enum GoalDriver {
+    /// Interactive `/goal` in the terminal UI (at most one, process-wide).
+    Tui
+    /// Interactive `/goal` in the desktop GUI (one per session/tab).
+    Gui
+    /// The autonomous `run_goal` tool (one per in-flight tool call).
+    RunGoal
+    /// `/goal --remote`: runs on an ssh/docker target.
+    Remote
+}
+
+impl GoalDriver {
+    /// The wire spelling (`snake_case`, as serde's `rename_all` writes it).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GoalDriver::Tui => "tui"
+            GoalDriver::Gui => "gui"
+            GoalDriver::RunGoal => "run_goal"
+            GoalDriver::Remote => "remote"
+        }
+    }
+}
+
+/// A snapshot of one live goal, for the supervisor list and overlap checks.
+#[derive(Clone, Debug)]
+pub struct LiveGoal {
+    /// Unique goal branch (`goal-<slug>-<hex>`) — the registry key.
+    pub branch: String
+    /// The original goal brief/text.
+    pub text: String
+    /// Last-known stage.
+    pub stage: GoalStage
+    /// Isolated worktree path, when one was created.
+    pub worktree_path: Option<String>
+    /// Which front-end / tool is driving this goal.
+    pub driver: GoalDriver
+    /// Owning session id, when the driver has one (TUI/GUI). `None` for `run_goal`.
+    pub session_id: Option<String>
+    /// Wall-clock start (millis since the Unix epoch), for stable ordering.
+    pub started_at_ms: u64
+    /// Errors the tree already had when this run started, from `check`'s baseline capture.
+    pub base_errors: Option<usize>
+}
+
+impl LiveGoal {
+    /// The wire form, in field order.
+    ///
+    /// `stage` is written as `GoalStage::label()`, NOT as the enum's tagged form: the GUI status bar
+    /// renders this string verbatim, and `{"Verifying":{"iter":0}}` would render as garbage there
+    /// `None` is `null`.
+    pub fn to_json(&self) -> std::json::Value {
+        let mut o = std::json::Object::new()
+        let _ = o.insert("branch", std::json::Value::text(&self.branch))
+        let _ = o.insert("text", std::json::Value::text(&self.text))
+        let _ = o.insert("stage", std::json::Value::text(self.stage.label()))
+        let _ = o.insert(
+            "worktree_path",
+            match &self.worktree_path {
+                Some(p) => std::json::Value::text(p)
+                None => std::json::Value::Null
+            },
+        )
+        let _ = o.insert("driver", std::json::Value::text(self.driver.as_str()))
+        let _ = o.insert(
+            "session_id",
+            match &self.session_id {
+                Some(s) => std::json::Value::text(s)
+                None => std::json::Value::Null
+            },
+        )
+        let _ = o.insert("started_at_ms", self.started_at_ms.to_json())
+        let _ = o.insert(
+            "base_errors",
+            match self.base_errors {
+                Some(n) => n.to_json()
+                None => std::json::Value::Null
+            },
+        )
+        std::json::Value::object(o)
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    u64::saturating_from(std::time::SystemTime::now().duration_since_epoch().as_millis())
+}
+
+/// The live goals, keyed by branch. A `Vec` kept sorted by branch on insert: the map is tiny (one row
+/// per running goal) and `snapshot` sorts anyway, so an ordered scan costs nothing and avoids a
+/// `HashMap` dependency here.
+static REGISTRY: LazyLock<Mutex<Vec<LiveGoal>>> = LazyLock::new(new_registry)
+
+fn new_registry() -> Mutex<Vec<LiveGoal>> {
+    Mutex::new(Vec::new())
+}
+
+/// Where the marker files go when a test overrides it (`set_marker_dir_for_test`).
+static MARKER_DIR: LazyLock<Mutex<Option<String>>> = LazyLock::new(new_marker_dir)
+
+fn new_marker_dir() -> Mutex<Option<String>> {
+    Mutex::new(None)
+}
+
+/// Point the marker at `dir` for a test, or back at the real data dir with `None`.
+///
+/// Tests pass the dir in rather than mutating `SHIBACODE_DATA_DIR`, so no test touches
+/// the process environment. Hold `test_guard()` around both this and the body.
+pub fn set_marker_dir_for_test(dir: Option<String>) {
+    MARKER_DIR.with_mut(fn(m) { *m = dir })
+}
+
+/// The process-wide serialization lock; it also empties the registry.
+///
+/// Test-only: the registry is a process global, so a goal left behind by an earlier test is
+/// indistinguishable from one this test started.
+pub fn test_guard() -> MutexGuard<'static, ()> {
+    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(new_test_lock)
+    let g = TEST_LOCK.force().lock()
+    REGISTRY.with_mut(fn(v) { v.clear() })
+    g
+}
+
+fn new_test_lock() -> Mutex<()> {
+    Mutex::new(())
+}
+
+fn position_of(v: &[LiveGoal], branch: &str) -> Option<usize> {
+    for (i, item) in v.iter().enumerate() {
+        if item.branch == branch {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Register (or replace) a live goal, keyed by its unique branch.
+///
+/// The marker is taken FIRST: a goal whose lock could not be taken must still be registered, and
+/// taking it after the insert would leave a window where `is_live` reads false from another process.
+pub fn register(goal: LiveGoal) {
+    marker::hold(&goal.branch)
+    let branch = goal.branch.clone()
+    REGISTRY.with_mut(
+        fn(v) {
+            match position_of(v.as_slice(), &branch) {
+                Some(i) => {
+                    v[i] = goal
+                }
+                None => v.push(goal)
+            }
+        },
+    )
+}
+
+/// Update the last-known stage of a live goal. No-op if the branch is not registered.
+pub fn update_stage(branch: &str, stage: GoalStage) {
+    REGISTRY.with_mut(
+        fn(v) {
+            if let Some(i) = position_of(v.as_slice(), branch) {
+                v[i].stage = stage
+            }
+        },
+    )
+}
+
+/// Remove a live goal. Idempotent.
+pub fn unregister(branch: &str) {
+    REGISTRY.with_mut(
+        fn(v) {
+            if let Some(i) = position_of(v.as_slice(), branch) {
+                let _ = v.remove(i)
+            }
+        },
+    )
+    marker::release(branch)
+}
+
+/// Whether a branch is currently registered as a live goal.
+///
+/// Includes goals live in another process, so `merge_goal` can refuse to merge or clean a branch
+/// whose goal is still running elsewhere and defer post-merge cleanup to that goal's own teardown.
+pub fn is_live(branch: &str) -> bool {
+    let here = REGISTRY.with(fn(v) { position_of(v.as_slice(), branch).is_some() })
+    here || marker::held_elsewhere(branch)
+}
+
+/// Record the pre-existing-error count for `branch`, once its baseline capture completes.
+pub fn record_base_errors(branch: &str, errors: usize) {
+    REGISTRY.with_mut(
+        fn(v) {
+            if let Some(i) = position_of(v.as_slice(), branch) {
+                v[i].base_errors = Some(errors)
+            }
+        },
+    )
+}
+
+/// Errors the tree already had when `branch`'s run started.
+pub fn base_errors(branch: &str) -> Option<usize> {
+    let mut out: Option<usize> = None
+    REGISTRY.with(
+        fn(v) {
+            if let Some(i) = position_of(v.as_slice(), branch) {
+                out = v[i].base_errors
+            }
+        },
+    )
+    out
+}
+
+/// A snapshot of every live goal, oldest first, ties broken by branch.
+pub fn snapshot() -> Vec<LiveGoal> {
+    let mut goals = REGISTRY.with(fn(v) { v.clone() })
+    goals.sort_by(
+        fn(a, b) {
+            match a.started_at_ms.cmp(&b.started_at_ms) {
+                std::cmp::Ordering::Equal => a.branch.cmp(&b.branch)
+                other => other
+            }
+        },
+    )
+    goals
+}
+
+/// Number of live goals.
+pub fn count() -> usize {
+    REGISTRY.with(fn(v) { v.len() })
+}
+
+/// The on-disk half of liveness: one `flock`ed file per registered branch.
+mod marker {
+    use std::fs::{File, OpenOptions}
+    use std::io::ErrorKind
+    use std::path::PathBuf
+    use std::sync::{LazyLock, Mutex}
+
+    use pkg::base::paths::{data_dir, running_under_test_harness}
+    use pkg::goal::registry::marker_dir_override
+
+    /// Branch → (path, the open handle holding the lock).
+    static HELD: LazyLock<Mutex<Vec<(String, (PathBuf, File))>>> = LazyLock::new(new_held)
+
+    fn new_held() -> Mutex<Vec<(String, (PathBuf, File))>> {
+        Mutex::new(Vec::new())
+    }
+
+    fn index_of(v: &[(String, (PathBuf, File))], branch: &str) -> Option<usize> {
+        for (i, item) in v.iter().enumerate() {
+            if item.0 == branch {
+                return Some(i)
+            }
+        }
+        None
+    }
+
+    /// `<marker dir>/goal-live/<escaped branch>.lock`, or `None` when nothing may be written.
+    ///
+    /// A test binary without an isolated data dir must not write the real one. The name escapes
+    /// every character that is not ASCII alnum, `-`, `_` or `.`, so no `/` or `..` survives and a
+    /// branch cannot leave `goal-live/`.
+    pub(package) fn path(branch: &str) -> Option<PathBuf> {
+        let override_dir = marker_dir_override()
+        if override_dir.is_none() && running_under_test_harness() &&
+            std::env::var("SHIBACODE_DATA_DIR").is_err() {
+            return None
+        }
+        let mut name = String::with_capacity(branch.len())
+        for c in branch.chars() {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                name.push(c)
+            } else {
+                name.push('%')
+            }
+        }
+        let root = match override_dir {
+            Some(d) => PathBuf::from(&d)
+            None => data_dir()?
+        }
+        Some(root.join("goal-live").join(format("{name}.lock")))
+    }
+
+    /// `flock(LOCK_EX|LOCK_NB)`: `true` taken, `false` held by another open file description.
+    fn try_take(f: &File) -> bool {
+        match f.try_lock() {
+            Ok(()) => true
+            Err(_) => false
+        }
+    }
+
+    /// `true` when the lock is held by someone else; `false` when it is free or the file is gone.
+    fn try_probe(f: &File) -> bool {
+        match f.try_lock() {
+            Ok(()) => false
+            Err(e) => e.kind() == ErrorKind::WouldBlock
+        }
+    }
+
+    pub(package) fn hold(branch: &str) {
+        let already = HELD.with(fn(v) { index_of(v.as_slice(), branch).is_some() })
+        if already {
+            return
+        }
+        let Some(p) = path(branch) else {
+            return
+        }
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent.as_str())
+        }
+        let Ok(f) = OpenOptions::new().write(true).create(true).truncate(false).open(
+            p.as_str(),
+        ) else {
+            return
+        }
+        if try_take(&f) {
+            let key = branch.to_string()
+            HELD.with_mut(fn(v) { v.push((key, (p, f))) })
+        }
+    }
+
+    /// Remove the file BEFORE dropping the handle, so another process's `held_elsewhere` sees no file
+    /// rather than a still-locked one.
+    pub(package) fn release(branch: &str) {
+        let taken = HELD.with_mut(
+            fn(v) {
+                match index_of(v.as_slice(), branch) {
+                    Some(i) => Some(v.remove(i))
+                    None => None
+                }
+            },
+        )
+        if let Some((_, (p, f))) = taken {
+            let _ = std::fs::remove_file(p.as_str())
+            drop(f)
+        }
+    }
+
+    /// Whether another process holds `branch`'s marker. Probing takes and immediately drops the lock
+    /// when it is free.
+    pub(package) fn held_elsewhere(branch: &str) -> bool {
+        let ours = HELD.with(fn(v) { index_of(v.as_slice(), branch).is_some() })
+        if ours {
+            return false
+        }
+        let Some(p) = path(branch) else {
+            return false
+        }
+        let Ok(f) = File::open(p.as_str()) else {
+            return false
+        }
+        try_probe(&f)
+    }
+
+    /// Test-only: hand the held handle (and its `flock`) to the caller.
+    #[cfg(test)]
+    pub(package) fn take_held(branch: &str) -> Option<File> {
+        let taken = HELD.with_mut(
+            fn(v) {
+                match index_of(v.as_slice(), branch) {
+                    Some(i) => Some(v.remove(i))
+                    None => None
+                }
+            },
+        )
+        match taken {
+            Some((_b, (_p, f))) => Some(f)
+            None => None
+        }
+    }
+}
+
+/// The test-only marker-dir override, read by `marker`.
+pub(package) fn marker_dir_override() -> Option<String> {
+    MARKER_DIR.with(fn(m) { m.clone() })
+}
+
+/// Test-only: the marker path for `branch`, so a test can assert the file exists.
+#[cfg(test)]
+pub fn marker_path_for_test(branch: &str) -> Option<String> {
+    marker::path(branch).map(fn(p) { p.to_string_lossy() })
+}
+
+/// Test-only: take the held marker out of the in-process table, keeping the `flock` alive in the
+/// returned handle.
+///
+/// This is how a test simulates the same branch held by ANOTHER process: the lock survives while the
+/// handle lives, but the registry no longer knows about it.
+#[cfg(test)]
+pub fn take_held_for_test(branch: &str) -> Option<std::fs::File> {
+    marker::take_held(branch)
+}
+
+/// Test-only: drop the in-process row for `branch` WITHOUT releasing its marker.
+pub fn remove_row_for_test(branch: &str) {
+    REGISTRY.with_mut(
+        fn(v) {
+            if let Some(i) = position_of(v.as_slice(), branch) {
+                let _ = v.remove(i)
+            }
+        },
+    )
+}
+
+/// Repos whose last goal finished NOT merged, so the next turn will want `merge_goal`.
+static MERGE_PENDING: LazyLock<Mutex<Vec<String>>> = LazyLock::new(new_merge_pending)
+
+fn new_merge_pending() -> Mutex<Vec<String>> {
+    Mutex::new(Vec::new())
+}
+
+/// Record that `repo` has a finished, unmerged goal branch.
+pub fn mark_merge_pending(repo: &str) {
+    if repo.is_empty() {
+        return
+    }
+    MERGE_PENDING.with_mut(
+        fn(v) {
+            if !v.iter().any(fn(r) { r.as_str() == repo }) {
+                v.push(repo.to_string())
+            }
+        },
+    )
+}
+
+/// Consume the pending mark for any repo containing `cwd`.
+///
+/// `Path::starts_with` compares path COMPONENTS, so `/a/bc` is not under `/a/b`.
+// not a gate: merge_goal promotion hint
+pub fn take_merge_pending(cwd: &str) -> bool {
+    MERGE_PENDING.with_mut(
+        fn(v) {
+            let before = v.len()
+            let here = std::path::Path::new(cwd)
+            v.retain(fn(r) { !here.starts_with(r.as_str()) })
+            v.len() != before
+        },
+    )
+}

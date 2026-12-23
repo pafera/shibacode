@@ -1,0 +1,224 @@
+//! Git: behaviour-probed git capabilities with caching.
+//! A narrow rejection predicate tells a git that lacks an option apart from a repo that is broken.
+//! `SHIBACODE_GIT_FORCE_BASELINE` pins every capability unsupported, so the fallbacks can be run.
+use std::collections::Map
+use std::sync::{LazyLock, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::git::hardened::git_hardened
+
+/// How long an "unsupported" verdict is trusted before the preferred command is tried again.
+/// Long enough not to re-probe in a loop; short enough that upgrading git
+/// mid-session heals on its own.
+const RECHECK_AFTER_SECS: u64 = pkg::base::limits::GIT_CAPABILITY_RECHECK_SECS
+
+/// A git option new enough that some supported git will reject it. One
+/// variant per *option*, not per subcommand: the cache answers "does this git understand this
+/// flag", and that is what the fallback branches on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GitCapability {
+    /// `git worktree list -z` — NUL-terminated records (git 2.36+). Without it, a worktree whose
+    /// path contains a newline is indistinguishable from two worktrees.
+    WorktreeListZ
+}
+
+impl GitCapability {
+    /// The option token this capability is about, used by the rejection predicate.
+    /// Keeping it beside the variant means a new capability cannot be added
+    /// with a predicate that checks for the wrong flag.
+    fn option(&self) -> &'static str {
+        match self {
+            GitCapability::WorktreeListZ => "-z"
+        }
+    }
+}
+
+/// `(capability, supported, recorded at)`; one row per probed capability.
+static CACHE: LazyLock<Mutex<Vec<(GitCapability, bool, Instant)>>> = LazyLock::new(new_cache)
+
+fn new_cache() -> Mutex<Vec<(GitCapability, bool, Instant)>> {
+    Mutex::new(Vec::new())
+}
+
+/// Serialises *probes* — attempts made while the verdict is unknown or expired.
+/// Held across a subprocess spawn, which is normally wrong, and why it is not taken on the
+/// steady-state path: once a verdict is recorded, `attempt` never touches this lock again.
+static PROBE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(new_probe_lock)
+
+fn new_probe_lock() -> Mutex<()> {
+    Mutex::new(())
+}
+
+/// The verdict `attempt` acts on: the baseline override if set, else the cache.
+fn verdict(cap: GitCapability) -> Option<bool> {
+    verdict_with(cap, forced_to_baseline())
+}
+
+/// `verdict` with the override supplied rather than read from the environment.
+///
+/// Split out so the override can be tested without `set_var`, which tests must not do:
+/// the env read stays in the one-line wrapper above.
+pub fn verdict_with(cap: GitCapability, forced: bool) -> Option<bool> {
+    if forced {
+        return Some(false)
+    }
+    cached_verdict(cap)
+}
+
+/// The cached verdict alone, ignoring the override. Split from `verdict` so the cache's own
+/// mechanics — recording, expiry, re-probe — can be tested without the override short-circuiting
+/// the thing under test.
+pub fn cached_verdict(cap: GitCapability) -> Option<bool> {
+    let cache = CACHE.lock()
+    for e in cache.iter() {
+        if e.0 == cap && e.2.elapsed() < Duration::from_secs(RECHECK_AFTER_SECS) {
+            return Some(e.1)
+        }
+    }
+    None
+}
+
+pub fn record(cap: GitCapability, supported: bool) {
+    let mut cache = CACHE.lock()
+    cache.retain(fn(e) { !(e.0 == cap) })
+    cache.push((cap, supported, Instant::now()))
+}
+
+/// Backdate `cap`'s cached verdict past the re-probe interval, so the expiry path can be tested
+/// without waiting ten minutes. Test-only.
+pub fn backdate_for_test(cap: GitCapability, supported: bool) {
+    let mut cache = CACHE.lock()
+    cache.retain(fn(e) { !(e.0 == cap) })
+    let stale = Instant::now().checked_sub(Duration::from_secs(RECHECK_AFTER_SECS + 1))
+    match stale {
+        Some(at) => cache.push((cap, supported, at))
+        None => cache.push((cap, supported, Instant::now()))
+    }
+}
+
+/// Clear the cache. Test-only: the cache is process-wide, so a test that records a verdict
+/// would otherwise leak it into every later test.
+pub fn reset_for_test() {
+    let mut cache = CACHE.lock()
+    cache.clear()
+}
+
+/// Test-only: the cache is process-wide, so tests that record or backdate a verdict hold this for
+/// their whole body. Clears the cache on entry.
+static TEST_LOCK: Mutex<()> = Mutex::new(())
+
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let g = TEST_LOCK.lock()
+    reset_for_test()
+    g
+}
+
+/// `SHIBACODE_GIT_FORCE_BASELINE=1` pins every capability unsupported, so the whole
+/// process runs through the baseline-compatible git commands. Read per call rather than cached: it
+/// is a debugging switch, and one that could only be flipped before the first git invocation would
+/// be useless in a REPL.
+fn forced_to_baseline() -> bool {
+    match std::env::var("SHIBACODE_GIT_FORCE_BASELINE") {
+        Ok(v) => !v.is_empty() && v != "0"
+        Err(_) => false
+    }
+}
+
+/// Whether `stderr` is git rejecting `option` specifically, rather than failing for any other
+/// reason.
+///
+/// Deliberately narrow. A predicate that treated *any* non-zero exit as "unsupported" would
+/// silently downgrade to the fallback whenever the repo was broken, turning a loud error into a
+/// quiet wrong answer — and it would poison the cache for ten minutes on the strength of one
+/// unrelated failure.
+///
+/// Git spells this several ways across versions: `` unknown switch `z' `` for short options,
+/// ``unknown option `merge-base'`` for long ones, and `unrecognized argument` from some
+/// subcommands. All of them name the option with its leading dashes stripped, so the match is on
+/// the bare name.
+pub fn rejects_option(stderr: &str, option: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase()
+    if !(lower.contains("unknown switch") || lower.contains("unknown option") ||
+        lower.contains("unrecognized argument") ||
+        lower.contains("unrecognized option")) {
+        return false
+    }
+    let bare = option.trim_start_matches('-').to_ascii_lowercase()
+    if bare.is_empty() {
+        return false
+    }
+    // The option must be *named*, not merely present somewhere in a usage block: `unknown option
+    // 'porcelain'` alongside a usage line mentioning `-z` must not be read as "-z is unsupported".
+    let mut from = 0
+    loop {
+        let Some(i) = lower[from..].find(bare.as_str()) else {
+            return false
+        }
+        let at = from + i
+        let before = lower[..at].chars().next_back()
+        let after_at = at + bare.len()
+        let after = lower[after_at..].chars().next()
+        let ok_before = match before {
+            Some(c) => c == '`' || c == '\'' || c == '"' || c == '-'
+            None => false
+        }
+        let ok_after = match after {
+            None => true
+            Some(c) => c == '`' || c == '\'' || c == '"' || c == ' ' || c == '\n'
+        }
+        if ok_before && ok_after {
+            return true
+        }
+        from = after_at
+    }
+}
+
+/// What running the preferred command produced.
+pub enum Attempt {
+    /// It ran. Stdout, verbatim.
+    Ok(String)
+    /// This git does not understand the option — use the fallback. The verdict is now cached.
+    Unsupported
+    /// It failed for some *other* reason, which the fallback would hit too.
+    Failed(String)
+}
+
+/// Run `git <args>` in `cwd`, interpreting a rejection of `cap`'s option as `Unsupported` rather
+/// than as a failure. Returns `Unsupported` without spawning anything when the option is
+/// already known to be rejected and the re-probe interval has not elapsed.
+pub fn attempt(cap: GitCapability, cwd: &str, args: &[&str]) -> Attempt {
+    // Steady state: a recorded verdict answers without touching the probe lock.
+    let mut probe_guard: Option<std::sync::MutexGuard<'static, ()>> = None
+    match verdict(cap) {
+        Some(false) => return Attempt::Unsupported
+        Some(true) => {}
+        None => {
+            // Unknown or expired. Coalesce, then re-read under the lock: a concurrent caller may
+            // have just settled it, and the point of coalescing is that the second caller pays
+            // nothing.
+            let guard = PROBE_LOCK.lock()
+            match verdict(cap) {
+                Some(false) => return Attempt::Unsupported
+                Some(true) => {}
+                None => probe_guard = Some(guard)
+            }
+        }
+    }
+    let out = match git_hardened(cwd, args) {
+        Ok(o) => o
+        Err(e) => return Attempt::Failed(e)
+    }
+    if out.status == 0 {
+        record(cap, true)
+        return Attempt::Ok(out.stdout)
+    }
+    let stderr = out.stderr.clone()
+    if rejects_option(&stderr, cap.option()) {
+        record(cap, false)
+        return Attempt::Unsupported
+    }
+    // A failure that is not a capability verdict records nothing, so a broken repo cannot poison
+    // the cache for the next ten minutes.
+    drop(probe_guard)
+    Attempt::Failed(stderr.trim().to_string())
+}

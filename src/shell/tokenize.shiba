@@ -1,0 +1,986 @@
+//! Shell: the bash tokenizer every approval gate builds on.
+//!
+//! Fail-closed contract: anything the scanner cannot classify — an unterminated or
+//! delimiter-less heredoc, a body past the byte cap, nesting past the depth cap — appends
+//! an `api::UNPARSED_SENTINEL` stage instead of silently truncating.
+use pkg::base::limits::{SHELL_MAX_HEREDOC_BODY_BYTES, SHELL_MAX_HEREDOC_RECURSION, SHELL_MAX_TOKEN_NESTING}
+use pkg::shell::api::{SUBST_MARKER, UNPARSED_SENTINEL}
+
+/// Shell reserved words/grouping tokens that land in argv[0] without being the program that runs —
+/// `{ curl … ; }`, `if true; then curl …; fi`, `! curl …` all execute `curl` while argv[0] reads
+/// `{`/`then`/`!`.
+pub const SHELL_KEYWORDS: [&str; 20] = [
+    "{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "case",
+    "esac", "for", "select", "in", "function", "time", "coproc",
+]
+
+/// Parser context for [`extract_commands`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    /// Outside any quoting or substitution.
+    Normal
+    /// Inside `"…"`.
+    DoubleQuote
+    /// Inside `'…'`.
+    SingleQuote
+    /// Inside `$'…'`, where `\'` is an escaped quote.
+    AnsiCQuote
+    /// Inside `` `…` ``.
+    Backtick
+    /// Inside `$(…)`.
+    CmdSubst
+    /// Inside `${…}`, before the modifier (`:-` etc.).
+    ParamExpansion
+    /// Inside `${…}`, after the modifier — collecting the default value.
+    ParamDefault
+}
+
+/// The input as code points plus a read position, with a `next`/`peek` pair. Code points, never
+/// bytes, so multibyte input cannot split.
+struct Cursor {
+    cs: Vec<char>
+    i: usize
+}
+
+impl Cursor {
+    fn new(s: &str) -> Cursor {
+        Cursor { cs: s.chars().collect(), i: 0 }
+    }
+    fn next(&mut self) -> Option<char> {
+        if self.i >= self.cs.len() {
+            return None
+        }
+        let c = self.cs[self.i]
+        self.i += 1
+        Some(c)
+    }
+    fn peek(&self) -> Option<char> {
+        if self.i >= self.cs.len() {
+            return None
+        }
+        Some(self.cs[self.i])
+    }
+    /// The next char starts a `$NAME` reference.
+    fn peek_name_start(&self) -> bool {
+        match self.peek() {
+            Some(c) => c.is_ascii_alphabetic() || c == '_'
+            None => false
+        }
+    }
+    /// The next char continues a `$NAME` reference.
+    fn peek_name_char(&self) -> Option<char> {
+        match self.peek() {
+            Some(c) => {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+    }
+}
+
+/// Unquoted-heredoc body line holds a command substitution the shell runs.
+fn has_subst(line: &str) -> bool {
+    line.contains("$(") || line.contains('`')
+}
+
+/// A redirect's marker in a raw command: the word after it is the redirect's target, never the
+/// program or an operand of it. `OUT` writes (`>`, `>>`, `>|`, `&>`, `<>`), `IN` reads (`<`), `STR`
+/// is a here-string (`<<<word`, text, no path).
+const MARK_OUT: &str = "\u{1}ro\u{1}"
+
+const MARK_IN: &str = "\u{1}ri\u{1}"
+
+const MARK_STR: &str = "\u{1}rs\u{1}"
+
+/// The argv0 of the pseudo-stage that carries a command's write-redirect targets.
+pub const REDIR_OUT_STAGE: &str = "\u{1}redir-out"
+
+/// The argv0 of the pseudo-stage that carries a command's read-redirect targets.
+pub const REDIR_IN_STAGE: &str = "\u{1}redir-in"
+
+/// A redirect pseudo-stage (see [`REDIR_OUT_STAGE`]): its tokens are paths, not a program.
+pub fn is_redirect_stage(argv: &Vec<String>) -> bool {
+    match argv.first() {
+        Some(a) => a == REDIR_OUT_STAGE || a == REDIR_IN_STAGE
+        None => false
+    }
+}
+
+fn is_mark(t: &str) -> bool {
+    t == MARK_OUT || t == MARK_IN || t == MARK_STR
+}
+
+/// Index of the program word in a raw command: past redirect pairs, shell keywords, `NAME=value`
+/// assignments and `time`'s flags. `argv.len()` when there is none yet.
+fn program_start(argv: &Vec<String>) -> usize {
+    let mut i = 0
+    let mut after_time = false
+    while i < argv.len() {
+        let t = argv[i].as_str()
+        if is_mark(t) {
+            i += 2
+            continue
+        }
+        if SHELL_KEYWORDS.contains(&t) {
+            after_time = t == "time"
+            i += 1
+            continue
+        }
+        if after_time && (t == "-p" || t == "--") {
+            i += 1
+            continue
+        }
+        if pkg::shell::wrappers::is_assignment_prefix(t) {
+            i += 1
+            continue
+        }
+        return i
+    }
+    argv.len()
+}
+
+/// The corpus-pinned view: markers removed, a target AFTER the program kept in place, a target
+/// BEFORE it moved behind the arguments so it never stands in the program position.
+fn plain_view(argv: Vec<String>) -> Vec<String> {
+    if !argv.iter().any(fn(t) { is_mark(t) }) {
+        return argv
+    }
+    let prog = program_start(&argv)
+    let mut kept: Vec<String> = Vec::new()
+    let mut moved: Vec<String> = Vec::new()
+    let mut i = 0
+    while i < argv.len() {
+        if is_mark(&argv[i]) {
+            if i + 1 < argv.len() {
+                if i < prog {
+                    moved.push(argv[i + 1].clone())
+                } else {
+                    kept.push(argv[i + 1].clone())
+                }
+            }
+            i += 2
+            continue
+        }
+        kept.push(argv[i].clone())
+        i += 1
+    }
+    kept.extend(moved.into_iter())
+    kept
+}
+
+/// `(argv without any redirect, write targets, read targets)`: here-string words are dropped.
+fn clean_view(argv: Vec<String>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new()
+    let mut outs: Vec<String> = Vec::new()
+    let mut ins: Vec<String> = Vec::new()
+    let mut i = 0
+    while i < argv.len() {
+        if is_mark(&argv[i]) {
+            if i + 1 < argv.len() {
+                if argv[i] == MARK_OUT {
+                    outs.push(argv[i + 1].clone())
+                } else if argv[i] == MARK_IN {
+                    ins.push(argv[i + 1].clone())
+                }
+            }
+            i += 2
+            continue
+        }
+        kept.push(argv[i].clone())
+        i += 1
+    }
+    (kept, outs, ins)
+}
+
+/// Drop leading [`SHELL_KEYWORDS`] from one command's argv so argv[0] is the program actually
+/// executed.
+fn strip_shell_keywords(argv: Vec<String>) -> Vec<String> {
+    let mut start = 0
+    while start < argv.len() && SHELL_KEYWORDS.contains(&argv[start].as_str()) {
+        let kw = argv[start].as_str()
+        start += 1
+        // `coproc NAME { cmd; }`: the name is not the program (`coproc cmd` has none).
+        if kw == "coproc" && start + 1 < argv.len() && argv[start] != "{" &&
+            argv[start + 1] == "{" {
+            start += 1
+        }
+        // `time -p cmd`, `time -- cmd`: `time`'s own flags.
+        if kw == "time" {
+            while start < argv.len() && (argv[start] == "-p" || argv[start] == "--") {
+                start += 1
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new()
+    for (k, w) in argv.into_iter().enumerate() {
+        if k >= start {
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// Flush the in-progress word into the current command's argv.
+fn flush_word(current: &mut String, current_cmd: &mut Vec<String>) {
+    if !current.is_empty() {
+        current_cmd.push(std::mem::take(current))
+    }
+}
+
+/// End the current command, flushing the pending word first.
+fn end_command(
+    current: &mut String,
+    current_cmd: &mut Vec<String>,
+    commands: &mut Vec<Vec<String>>,
+) {
+    flush_word(current, current_cmd)
+    if !current_cmd.is_empty() {
+        commands.push(std::mem::take(current_cmd))
+    }
+}
+
+/// Push a context frame; past the depth cap the command is marked unparsed instead of skipping the
+/// push.
+fn push_ctx(ctx: &mut Vec<Ctx>, v: Ctx, unparsed: &mut bool) {
+    ctx.push(v)
+    if ctx.len() > SHELL_MAX_TOKEN_NESTING {
+        *unparsed = true
+    }
+}
+
+/// Mark the word being built as a substitution's output; `$((` is arithmetic, not a substitution.
+fn mark_subst(cursor: &Cursor, current: &mut String) {
+    if cursor.peek() != Some('(') {
+        current.push_str(SUBST_MARKER)
+    }
+}
+
+/// Flat token list — the flattening of [`extract_commands`].
+pub fn extract_tokens(command: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for argv in extract_commands(command) {
+        for t in argv {
+            let t = t.replace(SUBST_MARKER, "")
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+/// Command-structured tokenizer used by the approval gate: each inner `Vec<String>` is one
+/// command's `[program, arg1, …]`. Handles single quotes, double quotes, `$(...)`, backticks,
+/// `${VAR:-default}`, process substitution (`<(...)`/`>(...)`) and heredocs (`<<DELIM`), discarding
+/// heredoc bodies.
+pub fn extract_commands(command: &str) -> Vec<Vec<String>> {
+    extract_commands_at(command, 0, false)
+}
+
+/// [`extract_commands`] with every redirect target taken out of argv: the target is never a program
+/// or an operand of it (`>x cd` is `cd`, not `cd x`). Each command's targets come as a
+/// pseudo-stage BEFORE it, `[REDIR_OUT_STAGE, t…]` for writes and `[REDIR_IN_STAGE, t…]` for reads
+/// (the shell opens them before the command runs), and here-string words are dropped.
+///
+/// Windows-only for now: the Unix vectors were recorded before this rule and still pin the
+/// plain command view (a redirect target kept in argv where the source wrote it).
+pub fn extract_stages(command: &str) -> Vec<Vec<String>> {
+    extract_commands_at(command, 0, cfg(target_os = "windows"))
+}
+
+/// `extract_commands` at heredoc-recursion `depth`; past the cap the rest is unparsed. `clean`
+/// selects the [`extract_stages`] shape.
+fn extract_commands_at(command: &str, depth: usize, clean: bool) -> Vec<Vec<String>> {
+    let mut commands: Vec<Vec<String>> = Vec::new()
+    let mut current_cmd: Vec<String> = Vec::new()
+    let mut current = String::new()
+    let mut cursor = Cursor::new(command)
+    let mut ctx: Vec<Ctx> = vec![Ctx::Normal]
+    // Set when the scanner consumed input it could not classify.
+    let mut unparsed = false
+    // A top-level `${…}` opened where the program word is still to come: `${u-c}d` is `cd`.
+    let mut glue_next = false
+    // Previous raw char: a `#` starts a comment only at a word start, by bash's blanks
+    // (not `\r`/NBSP, which `is_whitespace` admits).
+    let mut prev: Option<char> = None
+    while let Some(ch) = cursor.next() {
+        let at_word_start = match prev {
+            None => true
+            Some(p) => p == ' ' || p == '\t' || p == '\n' || p == ';' || p == '&' || p == '|'
+        }
+        let prev_raw = prev
+        prev = Some(ch)
+        let Some(c) = ctx.last() else {
+            panic("tokenizer context stack is never empty")
+        }
+        let here = *c
+        match (here, ch) {
+            // single-quote — literal text. Closing does NOT flush: the quote ends mid-word
+            // in shell (`'a b'/c` is ONE word), so the word continues until a real boundary.
+            (Ctx::SingleQuote, '\'') => {
+                let _ = ctx.pop()
+            }
+            (Ctx::SingleQuote, _) => current.push(ch)
+            (Ctx::AnsiCQuote, '\\') => {
+                if let Some(c) = cursor.next() {
+                    ansi_c_escape(c, &mut cursor, &mut current)
+                }
+            }
+            (Ctx::AnsiCQuote, '\'') => {
+                let _ = ctx.pop()
+            }
+            (Ctx::AnsiCQuote, _) => current.push(ch)
+            // double-quote — closing does not flush, same as single-quote:
+            // `"/a b"/c.rs` must stay one token, not split at the quote.
+            (Ctx::DoubleQuote, '"') => {
+                let _ = ctx.pop()
+            }
+            (Ctx::DoubleQuote, '\\') => {
+                if let Some(c) = cursor.next() {
+                    current.push(c)
+                }
+            }
+            (Ctx::DoubleQuote, '$') if cursor.peek() == Some('(') => {
+                cursor.next()
+                mark_subst(&cursor, &mut current)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::DoubleQuote, '$') if cursor.peek() == Some('{') => {
+                cursor.next()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::ParamExpansion, &mut unparsed)
+            }
+            (Ctx::DoubleQuote, '`') => {
+                current.push_str(SUBST_MARKER)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::Backtick, &mut unparsed)
+            }
+            (Ctx::DoubleQuote, _) => current.push(ch)
+            // ANSI-C (`$'…'`) and locale (`$"…"`) quoting: the shell strips the `$` with
+            // the quotes, so drop the sigil and let the quote arm open its own context.
+            // Placed after single/double-quote so a literal `$'` inside quotes is unaffected.
+            (
+                Ctx::Normal | Ctx::CmdSubst | Ctx::Backtick | Ctx::ParamDefault,
+                '$',
+            ) if cursor.peek() == Some('\'') => {
+                cursor.next()
+                push_ctx(&mut ctx, Ctx::AnsiCQuote, &mut unparsed)
+            }
+            (
+                Ctx::Normal | Ctx::CmdSubst | Ctx::Backtick | Ctx::ParamDefault,
+                '$',
+            ) if cursor.peek() == Some('"') => {}
+            // `$NAME` reference. Only `$IFS` is special: it is the canonical way to smuggle
+            // word separators past a string scanner. Every other `$VAR` is pushed literally.
+            (
+                Ctx::Normal | Ctx::CmdSubst | Ctx::Backtick | Ctx::ParamDefault,
+                '$',
+            ) if cursor.peek_name_start() => {
+                let mut name = String::new()
+                while let Some(c) = cursor.peek_name_char() {
+                    name.push(c)
+                    cursor.next()
+                }
+                if name == "IFS" {
+                    flush_word(&mut current, &mut current_cmd)
+                } else {
+                    current.push('$')
+                    current.push_str(&name)
+                }
+            }
+            // backtick — word-split to find absolute paths inside
+            (Ctx::Backtick, '`') => {
+                let _ = ctx.pop()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            (Ctx::Backtick, '$') if cursor.peek() == Some('(') => {
+                cursor.next()
+                mark_subst(&cursor, &mut current)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::Backtick, '$') if cursor.peek() == Some('{') => {
+                cursor.next()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::ParamExpansion, &mut unparsed)
+            }
+            (Ctx::Backtick, '<' | '>') if cursor.peek() == Some('(') => {
+                cursor.next()  // consume '('
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::Backtick, '\'') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::SingleQuote, &mut unparsed)
+            }
+            (Ctx::Backtick, '"') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::DoubleQuote, &mut unparsed)
+            }
+            (Ctx::Backtick, '|' | ';') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            // Backslash escape: the next character is literal, so an escaped space
+            // (`Application\ Support`) continues the current word.
+            (Ctx::Backtick, '\\') => {
+                if let Some(c) = cursor.next() {
+                    if c != '\n' {
+                        current.push(c)
+                    }
+                }
+            }
+            (Ctx::Backtick, '\n') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            (Ctx::Backtick, c) if c.is_whitespace() => {
+                flush_word(&mut current, &mut current_cmd)
+            }
+            (Ctx::Backtick, '&') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                if cursor.peek() == Some('&') {
+                    cursor.next()
+                }
+            }
+            (Ctx::Backtick, _) => current.push(ch)
+            // $(...) — word-split to find absolute paths inside
+            (Ctx::CmdSubst, ')') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                let _ = ctx.pop()
+            }
+            (Ctx::CmdSubst, '(') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '\'') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::SingleQuote, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '"') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::DoubleQuote, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '`') => {
+                current.push_str(SUBST_MARKER)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::Backtick, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '$') if cursor.peek() == Some('(') => {
+                cursor.next()
+                mark_subst(&cursor, &mut current)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '$') if cursor.peek() == Some('{') => {
+                cursor.next()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::ParamExpansion, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '<' | '>') if cursor.peek() == Some('(') => {
+                cursor.next()  // consume '('
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::CmdSubst, '|' | ';') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            (Ctx::CmdSubst, '\\') => {
+                if let Some(c) = cursor.next() {
+                    if c != '\n' {
+                        current.push(c)
+                    }
+                }
+            }
+            (Ctx::CmdSubst, '\n') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            (Ctx::CmdSubst, c) if c.is_whitespace() => {
+                flush_word(&mut current, &mut current_cmd)
+            }
+            (Ctx::CmdSubst, '&') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                if cursor.peek() == Some('&') {
+                    cursor.next()
+                }
+            }
+            (Ctx::CmdSubst, _) => current.push(ch)
+            // ${...} — before-modifier phase. Identifier characters can't be a literal path,
+            // so they are dropped. Fail closed on the forms whose substituted text is the
+            // variable's VALUE, which the string scan never sees: `${!ref}`, `${name@Q}`,
+            // `${name:?}`, `${${x}}`. `${name:-w}`/`${name:+w}` stay vettable.
+            (Ctx::ParamExpansion, '}') => {
+                let _ = ctx.pop()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                // `${u-c}d`: text glued to the expansion is part of the same word, whose value is
+                // not known: mark it so nothing reads `d` as a plain program.
+                if glue_next && ctx.len() == 1 {
+                    glue_next = false
+                    if let Some(n) = cursor.peek() {
+                        if n.is_ascii_alphanumeric() || n == '_' {
+                            current.push_str(SUBST_MARKER)
+                        }
+                    }
+                }
+            }
+            (Ctx::ParamExpansion, '!' | '@' | '?' | '$' | '{') => {
+                unparsed = true
+            }
+            (Ctx::ParamExpansion, ':') if cursor.peek() == Some('-') ||
+                cursor.peek() == Some('=') ||
+                cursor.peek() == Some('+') => {
+                cursor.next()
+                let _ = ctx.pop()
+                push_ctx(&mut ctx, Ctx::ParamDefault, &mut unparsed)
+            }
+            // `${x:N:M}` substring and `${x/pat/rep}` build the operand from the value:
+            // fail closed.
+            (Ctx::ParamExpansion, ':' | '/') => {
+                unparsed = true
+            }
+            (Ctx::ParamExpansion, '-' | '=' | '+' | '#' | '%') => {
+                // Optional doubled forms `##`, `%%`: consume the second char so it
+                // doesn't land in the default.
+                if (ch == '#' || ch == '%') && cursor.peek() == Some(ch) {
+                    cursor.next()
+                }
+                let _ = ctx.pop()
+                push_ctx(&mut ctx, Ctx::ParamDefault, &mut unparsed)
+            }
+            // identifier char — discard
+            (Ctx::ParamExpansion, _) => {}
+            // ${...} — after-modifier phase: collect the default/alternate value as a normal
+            // token stream, honoring nested `$(...)`, `${...}`, backticks and quotes.
+            (Ctx::ParamDefault, '}') => {
+                let _ = ctx.pop()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                // `${u-c}d`: text glued to the expansion is part of the same word, whose value is
+                // not known: mark it so nothing reads `d` as a plain program.
+                if glue_next && ctx.len() == 1 {
+                    glue_next = false
+                    if let Some(n) = cursor.peek() {
+                        if n.is_ascii_alphanumeric() || n == '_' {
+                            current.push_str(SUBST_MARKER)
+                        }
+                    }
+                }
+            }
+            (Ctx::ParamDefault, '\\') => {
+                if let Some(c) = cursor.next() {
+                    current.push(c)
+                }
+            }
+            (Ctx::ParamDefault, '\'') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::SingleQuote, &mut unparsed)
+            }
+            (Ctx::ParamDefault, '"') => {
+                flush_word(&mut current, &mut current_cmd)
+                push_ctx(&mut ctx, Ctx::DoubleQuote, &mut unparsed)
+            }
+            (Ctx::ParamDefault, '`') => {
+                current.push_str(SUBST_MARKER)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::Backtick, &mut unparsed)
+            }
+            (Ctx::ParamDefault, '$') if cursor.peek() == Some('(') => {
+                cursor.next()
+                mark_subst(&cursor, &mut current)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::ParamDefault, '$') if cursor.peek() == Some('{') => {
+                cursor.next()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::ParamExpansion, &mut unparsed)
+            }
+            (Ctx::ParamDefault, c) if c.is_whitespace() => {
+                flush_word(&mut current, &mut current_cmd)
+            }
+            (Ctx::ParamDefault, _) => current.push(ch)
+            // normal (outside any quoting or substitution)
+            // A comment runs to the newline; its quotes are not syntax (`# it's` hid the
+            // next line's commands).
+            (Ctx::Normal, '#') if at_word_start => {
+                while let Some(c) = cursor.peek() {
+                    if c == '\n' {
+                        break
+                    }
+                    cursor.next()
+                }
+            }
+            (Ctx::Normal, '"') => push_ctx(&mut ctx, Ctx::DoubleQuote, &mut unparsed)
+            (Ctx::Normal, '\'') => push_ctx(&mut ctx, Ctx::SingleQuote, &mut unparsed)
+            (Ctx::Normal, '`') => {
+                current.push_str(SUBST_MARKER)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::Backtick, &mut unparsed)
+            }
+            (Ctx::Normal, '$') if cursor.peek() == Some('(') => {
+                cursor.next()
+                mark_subst(&cursor, &mut current)
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            (Ctx::Normal, '$') if cursor.peek() == Some('{') => {
+                cursor.next()
+                glue_next = current.is_empty() && program_start(&current_cmd) >= current_cmd.len()
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::ParamExpansion, &mut unparsed)
+            }
+            // process substitution: `<(...)` or `>(...)`, the `(` immediately after.
+            (Ctx::Normal, '<' | '>') if cursor.peek() == Some('(') => {
+                cursor.next()  // consume '('
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                push_ctx(&mut ctx, Ctx::CmdSubst, &mut unparsed)
+            }
+            // heredoc `<<`/`<<-`, top-level Normal only so a `<<` inside a substitution is
+            // not mis-treated as a heredoc start.
+            (Ctx::Normal, '<') if cursor.peek() == Some('<') => {
+                cursor.next()  // consume second '<'
+                // `<<<` is a HERE-STRING: it feeds one word to stdin and the command
+                // continues on the same line — a word boundary, nothing more.
+                if cursor.peek() == Some('<') {
+                    cursor.next()
+                    flush_word(&mut current, &mut current_cmd)
+                    current_cmd.push(MARK_STR.to_string())
+                    continue
+                }
+                // `<<-` is the tab-stripping form.
+                let strip_tabs = cursor.peek() == Some('-')
+                if strip_tabs {
+                    cursor.next()  // consume '-'
+                }
+                // Skip any whitespace between `<<`/`<<-` and the delimiter.
+                while cursor.peek() == Some(' ') || cursor.peek() == Some('\t') {
+                    cursor.next()
+                }
+                // Collect the delimiter token, stripping surrounding quotes. `\EOF` is NOT
+                // a quoted delimiter (quirk, kept).
+                let mut delim = String::new()
+                let mut quote_char: Option<char> = None
+                let mut delim_quoted = false
+                loop {
+                    let mut done = false
+                    match cursor.peek() {
+                        None => done = true
+                        Some('\n') => done = true
+                        Some(c) if (c == '"' || c == '\'') && quote_char.is_none() => {
+                            quote_char = Some(c)
+                            delim_quoted = true
+                            cursor.next()
+                        }
+                        Some(c) if quote_char == Some(c) => {
+                            cursor.next()  // closing quote
+                            quote_char = None
+                        }
+                        Some(c) if c.is_whitespace() && quote_char.is_none() => done = true
+                        Some(c) => {
+                            delim.push(c)
+                            cursor.next()
+                        }
+                    }
+                    if done {
+                        break
+                    }
+                }
+                // The rest of the introducer line is live command text
+                // (`cat <<EOF ; rm x`, `<<EOF | sh`): tokenize it as stages.
+                let mut rest = String::new()
+                loop {
+                    match cursor.next() {
+                        None => break
+                        Some('\n') => break
+                        Some(c) => rest.push(c)
+                    }
+                }
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                // Heredoc recursion is capped.
+                if depth >= SHELL_MAX_HEREDOC_RECURSION {
+                    unparsed = true
+                } else {
+                    for c in extract_commands_at(&rest, depth + 1, clean) {
+                        commands.push(c)
+                    }
+                }
+                // The introducer consumed the rest of the line including its newline, so
+                // this command is over — don't merely close the word.
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                if delim.is_empty() {
+                    // No delimiter word: the body's extent is unknowable. Fail closed.
+                    unparsed = true
+                } else {
+                    // Scan lines until the terminator, discarding body content.
+                    let mut body_bytes: usize = 0
+                    let mut line = String::new()
+                    let mut terminated = false
+                    'heredoc: loop {
+                        match cursor.next() {
+                            None => {
+                                // EOF: the final line may be the terminator without a
+                                // trailing newline.
+                                if !delim_quoted && has_subst(&line) {
+                                    unparsed = true
+                                }
+                                let check = if strip_tabs {
+                                    line.trim_start_matches('\t')
+                                } else {
+                                    &line
+                                }
+                                terminated = check == delim
+                                break 'heredoc
+                            }
+                            Some('\n') => {
+                                body_bytes = body_bytes.saturating_add(line.len()).saturating_add(1)
+                                if !delim_quoted && has_subst(&line) {
+                                    unparsed = true
+                                }
+                                let check = if strip_tabs {
+                                    line.trim_start_matches('\t')
+                                } else {
+                                    &line
+                                }
+                                if check == delim {
+                                    terminated = true
+                                    break 'heredoc
+                                }
+                                line.clear()
+                                if body_bytes >= SHELL_MAX_HEREDOC_BODY_BYTES {
+                                    // Cap exceeded: stop scanning and resume Normal
+                                    // tokenization from the next character forward.
+                                    break 'heredoc
+                                }
+                            }
+                            Some(c) => {
+                                line.push(c)
+                                body_bytes = body_bytes.saturating_add(c.len_utf8())
+                                if body_bytes >= SHELL_MAX_HEREDOC_BODY_BYTES {
+                                    // Consume the rest of this line then break.
+                                    loop {
+                                        match cursor.next() {
+                                            None => break
+                                            Some('\n') => break
+                                            _ => {}
+                                        }
+                                    }
+                                    break 'heredoc
+                                }
+                            }
+                        }
+                    }
+                    // Reaching EOF without a terminator means the scan swallowed the rest
+                    // of the input as "body", which may hold real commands. Fail closed.
+                    if !terminated {
+                        unparsed = true
+                    }
+                }
+            }
+            // Bare redirects `<`/`>`/`>>` are token-breaking so
+            // `cat /etc/passwd>/tmp/out` yields separate path tokens.
+            (Ctx::Normal, '>' | '<') => {
+                // An unquoted fd number (`2>`, `1>&2`) names no path.
+                let after_digit = match prev_raw {
+                    Some(p) => p.is_ascii_digit()
+                    None => false
+                }
+                if after_digit && current.bytes().all(fn(b) { b.is_ascii_digit() }) {
+                    current.clear()
+                }
+                flush_word(&mut current, &mut current_cmd)
+                let mut dup_swallowed = false
+                // fd dup `>&2`, `<&-`: swallow the target so it is not a command.
+                if cursor.peek() == Some('&') {
+                    let mut la = cursor.i + 1
+                    let mut n: usize = 1
+                    while la < cursor.cs.len() &&
+                        (cursor.cs[la].is_ascii_digit() || cursor.cs[la] == '-') {
+                        la += 1
+                        n += 1
+                    }
+                    let after_ok = la >= cursor.cs.len() ||
+                        {
+                            let c = cursor.cs[la]
+                            c.is_whitespace() || c == ';' || c == '|' || c == '&' || c == '<' ||
+                                c == '>' ||
+                                c == ')'
+                        }
+                    if n > 1 && after_ok {
+                        cursor.i += n
+                        prev = Some('0')
+                        dup_swallowed = true
+                    }
+                }
+                // Every redirect marks its target word: it is never the program or an operand.
+                if !dup_swallowed {
+                    // `>&word`: the `&` belongs to the redirect (a digit or `-` was a dup, above).
+                    if cursor.peek() == Some('&') {
+                        cursor.next()
+                    }
+                    let waiting = match current_cmd.last() {
+                        Some(l) => is_mark(l)
+                        None => false
+                    }
+                    if waiting {
+                        // `>>` / `<>`: the second char refines the first.
+                        if ch == '>' {
+                            let n = current_cmd.len()
+                            current_cmd[n - 1] = MARK_OUT.to_string()
+                        }
+                    } else if ch == '>' {
+                        current_cmd.push(MARK_OUT.to_string())
+                    } else {
+                        current_cmd.push(MARK_IN.to_string())
+                    }
+                }
+            }
+            // Subshell/grouping parens: `$(`/`<(`/`>(` are matched earlier, so a `(` here
+            // opens a subshell — not part of argv.
+            (Ctx::Normal, '(' | ')') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            (Ctx::Normal, '|' | ';') => {
+                // `>|word`: the `|` belongs to the clobber redirect (stage view only; the command
+                // view keeps the corpus-pinned split).
+                let clobber = clean && ch == '|' && current.is_empty() &&
+                    match current_cmd.last() {
+                        Some(l) => l == MARK_OUT
+                        None => false
+                    }
+                if !clobber {
+                    end_command(&mut current, &mut current_cmd, &mut commands)
+                }
+            }
+            // `&` is ALWAYS a command separator: `&&`, spaced `a & b` and no-space `a&b`.
+            (Ctx::Normal, '&') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+                if cursor.peek() == Some('&') {
+                    cursor.next()
+                }
+            }
+            // A newline separates commands, not merely ends a word.
+            (Ctx::Normal, '\n') => {
+                end_command(&mut current, &mut current_cmd, &mut commands)
+            }
+            // Backslash escape: next char is literal. An escaped space is NOT a word
+            // boundary; a backslash-newline is a line continuation.
+            (Ctx::Normal, '\\') => {
+                if let Some(c) = cursor.next() {
+                    if c != '\n' {
+                        current.push(c)
+                    }
+                }
+            }
+            (Ctx::Normal, c) if c.is_whitespace() => {
+                flush_word(&mut current, &mut current_cmd)
+            }
+            (Ctx::Normal, _) => current.push(ch)
+        }
+    }
+    flush_word(&mut current, &mut current_cmd)
+    if !current_cmd.is_empty() {
+        commands.push(current_cmd)
+    }
+    let mut out: Vec<Vec<String>> = Vec::new()
+    if clean {
+        // A redirect left without a target (`>${x:-}`, `<(…)`, end of input) gets an opaque one, so
+        // nothing is ever moved between commands.
+        let mut fixed: Vec<Vec<String>> = Vec::new()
+        for argv in commands {
+            let mut argv = argv
+            let dangling = match argv.last() {
+                Some(l) => is_mark(l)
+                None => false
+            }
+            if dangling {
+                argv.push(SUBST_MARKER.to_string())
+            }
+            fixed.push(argv)
+        }
+        commands = fixed
+    }
+    for argv in commands {
+        if clean {
+            let (kept, outs, ins) = clean_view(argv)
+            if !outs.is_empty() {
+                let mut st: Vec<String> = vec![REDIR_OUT_STAGE.to_string()]
+                st.extend(outs.into_iter())
+                out.push(st)
+            }
+            if !ins.is_empty() {
+                let mut st: Vec<String> = vec![REDIR_IN_STAGE.to_string()]
+                st.extend(ins.into_iter())
+                out.push(st)
+            }
+            let stripped = strip_shell_keywords(kept)
+            if !stripped.is_empty() {
+                out.push(stripped)
+            }
+        } else {
+            let stripped = strip_shell_keywords(plain_view(argv))
+            if !stripped.is_empty() {
+                out.push(stripped)
+            }
+        }
+    }
+    if unparsed {
+        out.push(vec![UNPARSED_SENTINEL.to_string()])
+    }
+    out
+}
+
+/// One `$'…'` digit run of `radix`, at most `max` digits counting `first`.
+fn ansi_digits(cursor: &mut Cursor, radix: u32, max: usize, first: Option<char>) -> u32 {
+    let mut v: u32 = 0
+    let mut n: usize = 0
+    if let Some(f) = first {
+        v = f.to_digit(radix).unwrap_or(0)
+        n = 1
+    }
+    while n < max {
+        let d = match cursor.peek() {
+            Some(c) => c.to_digit(radix)
+            None => None
+        }
+        let Some(d) = d else {
+            break
+        }
+        v = v * radix + d
+        cursor.next()
+        n += 1
+    }
+    v
+}
+
+/// Decode one `$'…'` escape the way bash does (`\x2f` → `/`), so a path or program spelled
+/// with escapes reaches the gates as the shell will run it.
+fn ansi_c_escape(c: char, cursor: &mut Cursor, out: &mut String) {
+    let decoded: Option<char> = match c {
+        'n' => Some('\n')
+        't' => Some('\t')
+        'r' => Some('\r')
+        'a' => Some('\u{7}')
+        'b' => Some('\u{8}')
+        'e' | 'E' => Some('\u{1b}')
+        'f' => Some('\u{c}')
+        'v' => Some('\u{b}')
+        '\\' | '\'' | '"' | '?' => Some(c)
+        'x' => char::from_u32(ansi_digits(cursor, 16, 2, None))
+        'u' => char::from_u32(ansi_digits(cursor, 16, 4, None))
+        'U' => char::from_u32(ansi_digits(cursor, 16, 8, None))
+        '0'..='7' => char::from_u32(ansi_digits(cursor, 8, 3, Some(c)))
+        'c' => match cursor.next() {
+            Some(k) => char::from_u32(k as u32 & 31)
+            None => None
+        }
+        _ => {
+            out.push('\\')
+            Some(c)
+        }
+    }
+    if let Some(d) = decoded {
+        out.push(d)
+    }
+}

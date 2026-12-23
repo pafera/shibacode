@@ -1,0 +1,470 @@
+//! One pty per terminal tab, its output coalesced into frames.
+//!
+//! A session is a shell on a
+//! pseudo-terminal, a reader thread pulling its output, and a watchdog thread
+//! releasing what the reader left behind when the reader is blocked inside
+//! `read()`. Both threads hand their bytes to `Emitter::emit_binary` as the
+//! binary frame `ws_conn::pty_frame` builds, so a terminal tab costs one
+//! thread pair and no polling from the window.
+//!
+//! `GuiCtx.events` is a plain `Emitter`, not an `Arc`, so a
+//! thread cannot own it. `Window` keeps its address instead: the `GuiCtx`
+//! outlives every session, because the server holds it in an `Arc` for the
+//! process's life and a test calls `close_all` before its `GuiCtx` drops.
+use std::collections::Map
+use std::io::tty
+use std::path::Path
+use std::process::{Child, Command, Pty}
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering}
+use std::sync::{Arc, LazyLock, Mutex, Notify, RwLock}
+use std::thread::JoinHandle
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::emit::Emitter
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::limits::{PTY_DRAIN_TIMEOUT_MS, PTY_FLUSH_THRESHOLD_BYTES, PTY_FLUSH_WINDOW_MS, PTY_READ_BUFFER_BYTES, PTY_READ_POLL_MS, PTY_WATCHDOG_TICK_MS}
+use pkg::front::gui::ws_conn::pty_frame
+
+/// How long one read waits before the loop looks at `drained` again
+/// (a blocking read, made interruptible).
+/// The terminal every tab opens with.
+const PTY_ROWS: u16 = 24
+
+/// The terminal every tab opens with.
+const PTY_COLS: u16 = 80
+
+/// Live state of one PTY session, polled by the sidebar's terminal leaves.
+pub struct PtyStatus {
+    /// Program the foreground job is running -- `None` while the shell itself
+    /// sits at the prompt.
+    pub command: Option<String>
+    /// The shell's current directory.
+    pub cwd: Option<String>
+}
+
+impl PtyStatus {
+    pub fn to_json(&self) -> std::json::Value {
+        let mut o = std::json::Object::new()
+        let _ = o.insert("command".to_string(), option_json(&self.command))
+        let _ = o.insert("cwd".to_string(), option_json(&self.cwd))
+        std::json::Value::object(o)
+    }
+}
+
+fn option_json(value: &Option<String>) -> std::json::Value {
+    match value {
+        Some(s) => std::json::Value::text(s)
+        None => std::json::Value::Null
+    }
+}
+
+/// The window a session's frames are broadcast to.
+///
+/// See this module's header for why an address stands in for a handle.
+#[derive(Clone, Copy)]
+struct Window { addr: usize }
+
+impl Window {
+    fn of(ctx: &GuiCtx) -> Window {
+        Window { addr: &ctx.events as *const Emitter as usize }
+    }
+    fn emit_binary(&self, bytes: Vec<u8>) {
+        // SAFETY: the address is a live `Emitter` -- the `GuiCtx` outlives every
+        // session (see the header), and `close`/`close_all` join both threads
+        // before the session is gone.
+        let events = self.addr as *const Emitter
+        unsafe {
+            (*events).emit_binary(bytes)
+        }
+    }
+}
+
+/// Bytes accumulated since the last frame, plus when that frame went out.
+///
+/// Shared between the reader thread (appends) and the watchdog thread
+/// (time-flushes while the reader is blocked inside `read()`). The clock is a
+/// parameter rather than a field so a test states the moment instead of
+/// sleeping for it.
+pub struct PendingState {
+    bytes: Vec<u8>
+    last_flush: u64
+    flushed: bool
+}
+
+impl PendingState {
+    pub fn new() -> PendingState {
+        PendingState {
+            bytes: Vec::with_capacity(PTY_FLUSH_THRESHOLD_BYTES),
+            last_flush: 0,
+            flushed: false,
+        }
+    }
+    pub fn append(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data)
+    }
+    /// The accumulated bytes, if either coalescing rule fires.
+    pub fn take_if_due(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        if self.bytes.is_empty() {
+            return None
+        }
+        let size_ok = self.bytes.len() >= PTY_FLUSH_THRESHOLD_BYTES
+        // The first chunk is due at once: a prompt that waited a window for its
+        // first byte would be a visible stall.
+        let time_ok = !self.flushed || now_ms.saturating_sub(self.last_flush) >= PTY_FLUSH_WINDOW_MS
+        if size_ok || time_ok {
+            return Some(self.take_now(now_ms))
+        }
+        None
+    }
+    /// Unconditional drain -- used at session shutdown.
+    pub fn take_all(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        if self.bytes.is_empty() {
+            return None
+        }
+        Some(self.take_now(now_ms))
+    }
+    fn take_now(&mut self, now_ms: u64) -> Vec<u8> {
+        let bytes = std::mem::take(&mut self.bytes)
+        self.bytes.reserve(PTY_FLUSH_THRESHOLD_BYTES)
+        self.last_flush = now_ms
+        self.flushed = true
+        bytes
+    }
+}
+
+fn now_ms() -> u64 {
+    Clock::real().mono_ms()
+}
+
+/// Emit accumulated PTY bytes as one `pty_output` frame. No-op on empty input.
+fn flush_chunk(window: &Window, sid: i64, bytes: Option<Vec<u8>>) {
+    let Some(bytes) = bytes else {
+        return
+    }
+    window.emit_binary(pty_frame(sid, bytes.as_slice()))
+}
+
+/// Per-session PTY state.
+struct PtySession {
+    master: Mutex<Pty>
+    child: Child
+    reader: JoinHandle<()>
+    watchdog: JoinHandle<()>
+    /// Set `true` by the reader thread after its final flush -- signals the
+    /// watchdog to exit and tells `close` it is safe to join both threads.
+    drained: Arc<AtomicBool>
+    /// Notified when the reader finishes, so `close` waits instead of polling.
+    wake: Arc<Notify>
+    /// The watchdog's tick. A `Notify` rather than `thread::sleep` because a
+    /// sleep in a loop that reads shared state is exactly what W0008 steers
+    /// away from; this one also wakes early when the reader finishes.
+    tick: Arc<Notify>
+}
+
+/// Manages ephemeral shell terminals keyed by an auto-incrementing `i64`.
+pub struct PtyHost {
+    inner: RwLock<Map<i64, PtySession>>
+    next_id: AtomicI64
+}
+
+impl PtyHost {
+    pub fn new() -> PtyHost {
+        PtyHost { inner: RwLock::new(Map::new()), next_id: AtomicI64::new(1) }
+    }
+    /// Spawn the user's login shell in `cwd`. Returns the new session id.
+    pub fn spawn(&self, ctx: &GuiCtx, cwd: &str) -> Result<i64, CmdError> {
+        let id = self.next_id.fetch_add(1)
+        let shell = terminal_shell()
+        let mut command = Command::new(&shell)
+        for arg in terminal_shell_args(&shell).iter() {
+            command.arg(arg)
+        }
+        // `CreateProcessW` takes `C:/x/y` for the current directory, but a
+        // forward-slash spelling has tripped it, so Windows gets backslashes.
+        if cfg(target_os = "windows") {
+            command.current_dir(cwd.replace("/", "\\").as_str())
+        } else {
+            command.current_dir(cwd)
+        }
+        command.env("TERM", "xterm-256color")
+        command.env("COLORTERM", "truecolor")
+        // Inject LANG only when the parent carries no locale var (a Finder or
+        // launchd start inherits none). Windows has no locale env to read.
+        if !cfg(target_os = "windows") && !parent_has_locale() {
+            command.env("LANG", &system_utf8_lang())
+        }
+        let pair = command.spawn_pty(PTY_ROWS, PTY_COLS).map_err(
+            fn(e) { CmdError::Internal(e.message()) },
+        )?
+        let mut child = pair.child
+        let master = pair.master
+        // The reader gets its own handle on the terminal; the session keeps
+        // `master` for writing, resizing and the foreground-group probe.
+        let reader_pty = match master.try_clone() {
+            Ok(pty) => pty
+            Err(e) => {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Err(CmdError::Internal(e.message()))
+            }
+        }
+        let sid = id
+        let drained = Arc::new(AtomicBool::new(false))
+        let wake = Arc::new(Notify::new())
+        let tick = Arc::new(Notify::new())
+        let pending = Arc::new(Mutex::new(PendingState::new()))
+        let window = Window::of(ctx)
+        let drained_r = drained.clone()
+        let wake_r = wake.clone()
+        let tick_r = tick.clone()
+        let pending_r = pending.clone()
+        let reader = std::thread::spawn(
+            move fn() {
+                let mut buffer = vec![0u8; PTY_READ_BUFFER_BYTES]
+                let mut pty = reader_pty
+                loop {
+                    match tty::read_timeout(
+                        pty.fd(),
+                        &mut buffer,
+                        Duration::from_millis(PTY_READ_POLL_MS),
+                    ) {
+                        // The end of the terminal reads as 0 bytes on macOS and
+                        // as an error on Linux; both end the loop.
+                        Ok(Some(0)) => break
+                        Ok(Some(n)) => {
+                            let due = pending_r.with_mut(
+                                fn(s) {
+                                    s.append(buffer.slice(0, n))
+                                    s.take_if_due(now_ms())
+                                },
+                            )
+                            flush_chunk(&window, sid, due)
+                        }
+                        Ok(None) => {}
+                        Err(_) => break
+                    }
+                }
+                // Final flush: emit whatever has not been sent yet.
+                let tail = pending_r.with_mut(fn(s) { s.take_all(now_ms()) })
+                flush_chunk(&window, sid, tail)
+                drained_r.store(true)
+                wake_r.notify_one()
+                tick_r.notify_one()
+            },
+        )
+        let drained_w = drained.clone()
+        let tick_w = tick.clone()
+        let pending_w = pending.clone()
+        let watchdog = std::thread::spawn(
+            move fn() {
+                loop {
+                    let _woke = tick_w.notified_timeout(Duration::from_millis(PTY_WATCHDOG_TICK_MS))
+                    let due = pending_w.with_mut(fn(s) { s.take_if_due(now_ms()) })
+                    flush_chunk(&window, sid, due)
+                    if drained_w.load() {
+                        // Final sweep on shutdown.
+                        let tail = pending_w.with_mut(fn(s) { s.take_all(now_ms()) })
+                        flush_chunk(&window, sid, tail)
+                        return
+                    }
+                }
+            },
+        )
+        let session = PtySession {
+            master: Mutex::new(master),
+            child,
+            reader,
+            watchdog,
+            drained,
+            wake,
+            tick,
+        }
+        let _ = self.inner.write().insert(id, session)
+        Ok(id)
+    }
+    /// Send bytes to a PTY session (keyboard input).
+    pub fn write(&self, id: i64, data: &[u8]) -> Result<(), CmdError> {
+        let sessions = self.inner.read()
+        let session = sessions.get(&id).ok_or_else(fn() { not_found(id) })?
+        session.master.with_mut(
+            fn(pty) { pty.write_all(data).map_err(fn(e) { CmdError::Internal(e.message()) }) },
+        )
+    }
+    /// Foreground job and current directory of a PTY session.
+    ///
+    /// `tcgetpgrp` answers with the shell's own process group while it sits at
+    /// the prompt, so *equality* with the shell's pid is what marks it idle --
+    /// "no group" is not the idle state, and a command that shares the shell's
+    /// group would be invisible either way.
+    pub fn status(&self, id: i64) -> Result<PtyStatus, CmdError> {
+        let sessions = self.inner.read()
+        let session = sessions.get(&id).ok_or_else(fn() { not_found(id) })?
+        // The pid is a `u32` and a pgrp is an `i32`: `try_from` says when it does
+        // not fit rather than wrapping, and a pid that large is not real.
+        let shell_pid = i32::try_from(session.child.id()).map_err(fn(_) { not_found(id) })?
+        let pgrp = session.master.with(fn(pty) { pty.foreground_pgid() })
+        let command = match pgrp {
+            Some(group) => {
+                if group == shell_pid {
+                    None
+                } else {
+                    std::process::name_of(group)
+                }
+            }
+            None => None
+        }
+        Ok(PtyStatus { command, cwd: std::process::cwd_of(shell_pid) })
+    }
+    /// Resize the terminal associated with a PTY session.
+    pub fn resize(&self, id: i64, cols: u16, rows: u16) -> Result<(), CmdError> {
+        let sessions = self.inner.read()
+        let session = sessions.get(&id).ok_or_else(fn() { not_found(id) })?
+        session.master.with(
+            fn(pty) { pty.resize(rows, cols).map_err(fn(e) { CmdError::Internal(e.message()) }) },
+        )
+    }
+    /// Kill and remove a PTY session. Blocks until the reader thread drains.
+    pub fn close(&self, id: i64) {
+        let session = self.inner.write().remove(&id)
+        let Some(mut session) = session else {
+            return
+        }
+        let _ = session.child.kill()
+        // Bounded wait: the reader sets `drained` after its final flush, and
+        // its last read returns the hangup the kill produced.
+        if !wait_drained(&session) {
+            // Something else still holds the terminal (a foreground job that
+            // outlived the shell), so the reader would never reach its EOF:
+            // kill the group, which closes the slave side.
+            let _ = session.child.signal_group(9)
+            let _ = wait_drained(&session)
+        }
+        let _ = session.reader.join()
+        let _ = session.watchdog.join()
+        let _ = session.child.wait()
+    }
+    /// Kill and remove all PTY sessions. Called on app exit.
+    pub fn close_all(&self) {
+        let mut ids: Vec<i64> = Vec::new()
+        for id in self.inner.read().keys() {
+            ids.push(*id)
+        }
+        for id in ids.iter() {
+            self.close(*id)
+        }
+    }
+    /// Whether a session with this id is live.
+    pub fn has_session(&self, id: i64) -> bool {
+        self.inner.read().contains_key(&id)
+    }
+}
+
+impl Default for PtyHost {
+    fn default() -> PtyHost {
+        PtyHost::new()
+    }
+}
+
+/// Wait up to `PTY_DRAIN_TIMEOUT_MS` for the reader's final flush.
+fn wait_drained(session: &PtySession) -> bool {
+    let deadline = now_ms() + PTY_DRAIN_TIMEOUT_MS
+    loop {
+        if session.drained.load() {
+            return true
+        }
+        let left = deadline.saturating_sub(now_ms())
+        if left == 0 {
+            return false
+        }
+        let _woke = session.wake.notified_timeout(Duration::from_millis(left))
+    }
+}
+
+fn not_found(id: i64) -> CmdError {
+    CmdError::NotFound(format("pty session {id} not found"))
+}
+
+/// Whether the parent already carries a locale.
+fn parent_has_locale() -> bool {
+    std::env::var_os("LANG").is_some() || std::env::var_os("LC_ALL").is_some() ||
+        std::env::var_os("LC_CTYPE").is_some()
+}
+
+/// The shell a terminal tab opens.
+///
+/// `SHIBACODE_TERMINAL_SHELL` wins; else on Windows `pwsh.exe`, then
+/// `powershell.exe` on `PATH`, then `%COMSPEC%` (cmd.exe); off Windows `$SHELL`,
+/// default `/bin/bash`.
+pub fn terminal_shell() -> String {
+    if cfg(target_os = "windows") {
+        if let Ok(s) = std::env::var("SHIBACODE_TERMINAL_SHELL") {
+            if !s.is_empty() {
+                return s
+            }
+        }
+        for name in ["pwsh.exe", "powershell.exe"].iter() {
+            if let Some(p) = pkg::base::exe_lookup::find_on_path(name) {
+                return p
+            }
+        }
+        return std::env::var("COMSPEC").unwrap_or("cmd.exe".to_string())
+    }
+    std::env::var("SHELL").unwrap_or_else(fn(_) { "/bin/bash".to_string() })
+}
+
+/// The arguments a terminal shell starts with: `-NoLogo` for PowerShell,
+/// `/d` for cmd (skip AutoRun), nothing else.
+pub fn terminal_shell_args(shell: &str) -> Vec<String> {
+    let name = match shell.rfind(fn(c) { c == '/' || c == '\\' }) {
+        Some(at) => shell[at + 1..].to_lowercase()
+        None => shell.to_lowercase()
+    }
+    if name == "pwsh.exe" || name == "powershell.exe" {
+        return vec!["-NoLogo".to_string()]
+    }
+    if name == "cmd.exe" {
+        return vec!["/d".to_string()]
+    }
+    Vec::new()
+}
+
+/// macOS's `AppleLocale` becomes `<base>.UTF-8` when that locale exists, and
+/// `en_US.UTF-8` otherwise.
+pub fn derive_utf8_lang<F>(
+    apple_locale: Option<&str>,
+    locale_exists: F,
+) -> String where F: Fn(&str) -> bool {
+    let Some(locale) = apple_locale else {
+        return "en_US.UTF-8".to_string()
+    }
+    // `AppleLocale` may carry a `@` modifier (`en_US@currency=EUR`); only the
+    // language part names a locale directory.
+    let base = locale.split('@').next().unwrap_or_else(fn() { locale })
+    let candidate = format("{base}.UTF-8")
+    if locale_exists(candidate.as_str()) {
+        return candidate
+    }
+    "en_US.UTF-8".to_string()
+}
+
+/// The `LANG` a spawn injects when the parent has none, read once.
+fn system_utf8_lang() -> String {
+    static LANG: LazyLock<String> = LazyLock::new(compute_utf8_lang)
+    LANG.force().clone()
+}
+
+fn compute_utf8_lang() -> String {
+    let locale = match Command::new("defaults").arg("read").arg("-g").arg("AppleLocale").output() {
+        Ok(out) => Some(String::from_utf8_lossy(out.stdout.as_slice()).trim().to_string())
+        Err(_) => None
+    }
+    derive_utf8_lang(
+        match &locale {
+            Some(s) => Some(s.as_str())
+            None => None
+        },
+        fn(candidate) { Path::new("/usr/share/locale").join(candidate).exists() },
+    )
+}

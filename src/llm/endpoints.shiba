@@ -1,0 +1,814 @@
+//! Llm endpoints: which upstreams a gateway can route a model to (OpenRouter, Cortecs, Eden AI), their throughput,
+//! and which of them clear the data policy. Public unauthenticated catalogs; every failure is a message, never a panic.
+use std::collections::Map
+use std::json::Value
+use std::sync::CancelToken
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::aux_http
+use pkg::llm::aux_http::{Call}
+use pkg::llm::catalog
+use pkg::llm::catalog::{ModelEndpoint, Pricing, ToolChoiceSupport}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::data_policy as dp
+use pkg::llm::data_policy::{fold, Origin, UpstreamCompliance, Verdict}
+use pkg::llm::errtext
+use pkg::llm::gateway::Upstreams
+use pkg::llm::spec::ProviderKind
+use pkg::llm::transport
+
+/// Total time left for a run of catalog GETs (the sovereignty narrowing has a budget; the pickers do not).
+struct Budget {
+    started_ms: u64
+    total_ms: Option<u64>
+}
+
+impl Budget {
+    fn start(clock: &Clock, total_ms: Option<u64>) -> Budget {
+        Budget {
+            started_ms: clock.mono_ms(),
+            total_ms,
+        }
+    }
+    fn expired_text(&self) -> String {
+        match self.total_ms {
+            Some(ms) => format("the catalog did not answer within {}s", ms / 1000)
+            None => "the catalog did not answer".to_string()
+        }
+    }
+    /// Total timeout for the next GET: the per-request 15 s, or what is left of the budget.
+    fn next_total(&self, clock: &Clock) -> Result<Duration, String> {
+        let per = limits::GATEWAY_CATALOG_GET_TIMEOUT_SECS * 1000
+        match self.total_ms {
+            None => Ok(Duration::from_millis(per))
+            Some(total) => {
+                let used = clock.mono_ms().saturating_sub(self.started_ms)
+                if used >= total {
+                    return Err(self.expired_text())
+                }
+                let left = total - used
+                Ok(
+                    Duration::from_millis(
+                        if left < per {
+                            left
+                        } else {
+                            per
+                        },
+                    ),
+                )
+            }
+        }
+    }
+    fn is_limiting(&self, clock: &Clock) -> bool {
+        match self.total_ms {
+            Some(total) => {
+                let used = clock.mono_ms().saturating_sub(self.started_ms)
+                total.saturating_sub(used) < limits::GATEWAY_CATALOG_GET_TIMEOUT_SECS * 1000
+            }
+            None => false
+        }
+    }
+}
+
+/// `Client::endpoint(path)` for the `/v1` families: the path's `/v1` folds into a base that already ends in it.
+fn join_v1(base: &str, path: &str) -> String {
+    let b = base.trim_end_matches('/')
+    if b.ends_with("/v1") && path.starts_with("/v1") {
+        format("{b}{}", &path[3..])
+    } else {
+        format("{b}{path}")
+    }
+}
+
+/// The API root above the version segment (`.../api/v1` -> `.../api`): the stats route sits under `/api/frontend`.
+pub fn api_root(base_url: &str) -> String {
+    base_url.trim_end_matches('/').trim_end_matches("/v1").to_string()
+}
+
+/// GET one public catalog document as JSON. Errors: the transport hint (or `GET {url}`), the redacted HTTP status
+/// text, or `parsing {url}: ...`.
+fn catalog_get(
+    ctx: &LlmContext,
+    base_url: &str,
+    url: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<Value, String> {
+    if let Some(why) = transport::cleartext_refusal(url) {
+        return Err(why)
+    }
+    let total = b.next_total(clock)?
+    let call = Call::get(url, Vec::new(), total, limits::GATEWAY_CATALOG_BODY_MAX_BYTES)
+    let reply = match aux_http::once(ctx, &call, cancel) {
+        Ok(r) => r
+        Err(e) => {
+            if e.is_timeout() && b.is_limiting(clock) {
+                return Err(b.expired_text())
+            }
+            return Err(
+                transport::transport_error_hint(&e, base_url).unwrap_or_else(
+                    fn() { format("GET {url}") },
+                ),
+            )
+        }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return Err(errtext::http_error("GET", url, reply.status, &reply.body))
+    }
+    match std::json::parse(&reply.body) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(format("parsing {url}: {}", e.message()))
+    }
+}
+
+fn bare_endpoint(name: &str) -> ModelEndpoint {
+    ModelEndpoint {
+        provider_name: name.to_string(),
+        name: None,
+        context_length: None,
+        pricing: None,
+        uptime_last_30m: None,
+        throughput_last_30m: None,
+        quantization: None,
+        max_completion_tokens: None,
+        supports_tool_choice: None,
+        supports_implicit_caching: None,
+        region: None,
+        tag: None,
+    }
+}
+
+/// serde `Option<String>`: absent or null is None; any other non-string is an error.
+fn opt_string(v: &Value, key: &str, url: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
+        None => Ok(None)
+        Some(x) => if x.is_null() {
+            Ok(None)
+        } else {
+            match x.as_str() {
+                Some(s) => Ok(Some(s.to_string()))
+                None => Err(format("parsing {url}: invalid type for `{key}`"))
+            }
+        }
+    }
+}
+
+/// serde `#[serde(default)] String`: absent is empty; null or a non-string is an error.
+fn default_string(v: &Value, key: &str, url: &str) -> Result<String, String> {
+    match v.get(key) {
+        None => Ok(String::new())
+        Some(x) => match x.as_str() {
+            Some(s) => Ok(s.to_string())
+            None => Err(format("parsing {url}: invalid type for `{key}`"))
+        }
+    }
+}
+
+fn str_of(v: &Value, key: &str) -> Option<String> {
+    match v.get(key) {
+        Some(x) => match x.as_str() {
+            Some(s) => Some(s.to_string())
+            None => None
+        }
+        None => None
+    }
+}
+
+fn f64_of(v: &Value, key: &str) -> Option<f64> {
+    match v.get(key) {
+        Some(x) => x.as_f64()
+        None => None
+    }
+}
+
+fn u64_of(v: &Value, key: &str) -> Option<u64> {
+    match v.get(key) {
+        Some(x) => match x.as_i64() {
+            Some(n) => {
+                if n >= 0 {
+                    Some(n as u64)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+        None => None
+    }
+}
+
+fn flag(v: &Value, key: &str) -> bool {
+    v.get_bool(key).unwrap_or(false)
+}
+
+/// Lenient: a missing, null or mistyped member is unknown; a non-object is no value.
+#[derive(Deserialize)]
+#[json(lenient)]
+struct OrPricing {
+    prompt: Option<String>
+    completion: Option<String>
+    input_cache_read: Option<String>
+}
+
+#[derive(Deserialize)]
+#[json(lenient)]
+struct OrToolChoice {
+    none: bool
+    auto: bool
+    required: bool
+    function: bool
+}
+
+/// One OpenRouter endpoint row (`provider_name` is the only required field; anything else missing is unknown).
+fn parse_or_row(r: &Value) -> Result<ModelEndpoint, String> {
+    let Some(name) = str_of(r, "provider_name") else {
+        return Err("missing field `provider_name`".to_string())
+    }
+    let mut e = bare_endpoint(&name)
+    e.name = str_of(r, "name")
+    e.context_length = u64_of(r, "context_length")
+    if let Some(p) = r.get("pricing") {
+        e.pricing = std::json::from_value::<OrPricing>(p).ok().map(
+            fn(w) {
+                Pricing {
+                    prompt: w.prompt,
+                    completion: w.completion,
+                    input_cache_read: w.input_cache_read,
+                }
+            },
+        )
+    }
+    e.uptime_last_30m = f64_of(r, "uptime_last_30m")
+    e.throughput_last_30m = f64_of(r, "throughput_last_30m")
+    e.quantization = str_of(r, "quantization")
+    e.max_completion_tokens = u64_of(r, "max_completion_tokens")
+    if let Some(t) = r.get("supports_tool_choice") {
+        e.supports_tool_choice = std::json::from_value::<OrToolChoice>(t).ok().map(
+            fn(w) {
+                ToolChoiceSupport {
+                    none: w.none,
+                    auto: w.auto,
+                    required: w.required,
+                    function: w.function,
+                }
+            },
+        )
+    }
+    e.supports_implicit_caching = r.get_bool("supports_implicit_caching")
+    e.tag = str_of(r, "tag")
+    Ok(e)
+}
+
+/// `GET /models/{id}/endpoints`: the row list is nested under `data.endpoints`.
+pub fn parse_or_endpoints(v: &Value, url: &str) -> Result<Vec<ModelEndpoint>, String> {
+    let Some(data) = v.get("data") else {
+        return Err(format("parsing {url}: missing field `data`"))
+    }
+    let mut out: Vec<ModelEndpoint> = Vec::new()
+    if let Some(rows) = data.get("endpoints") {
+        let Some(arr) = rows.as_array() else {
+            return Err(format("parsing {url}: invalid type, expected a sequence"))
+        }
+        for r in arr.iter() {
+            match parse_or_row(r) {
+                Ok(e) => out.push(e)
+                Err(why) => return Err(format("parsing {url}: {why}"))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The upstreams a gateway can route `model` to, richest first as the gateway ordered them. Three gateways answer from
+/// a catalog; every other kind (ZenMux included, which publishes no list) returns empty without a request.
+/// `budget_ms`: total time for the requests, `None` = 15 s each.
+pub fn list_model_endpoints(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    budget_ms: Option<u64>,
+) -> Result<Vec<ModelEndpoint>, String> {
+    let b = Budget::start(clock, budget_ms)
+    list_inner(ctx, up, model, cancel, clock, &b)
+}
+
+fn list_inner(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<Vec<ModelEndpoint>, String> {
+    let base = up.base_url.as_str()
+    match up.kind {
+        ProviderKind::OpenRouter => {
+            let url = join_v1(base, &format("/v1/models/{model}/endpoints"))
+            let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+            let mut rows = parse_or_endpoints(&v, &url)?
+            // Where each upstream runs, folded in from the operator directory; best-effort, a blank column on failure.
+            if let Ok(origins) = openrouter_origins(ctx, up, cancel, clock, b) {
+                for r in rows.iter_mut() {
+                    r.region = match origins.get(&fold(&r.provider_name)) {
+                        Some(o) => o.label()
+                        None => None
+                    }
+                }
+            }
+            Ok(rows)
+        }
+        ProviderKind::Cortecs => {
+            let url = catalog::models_url(ProviderKind::Cortecs, base, model)
+            let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+            let Some(models) = catalog::parse_cortecs(&v) else {
+                return Err(format("parsing {url}: unexpected catalog shape"))
+            }
+            for (id, providers) in models.iter() {
+                if id.as_str() == model {
+                    return Ok(providers.iter().map(fn(p) { bare_endpoint(p) }).collect())
+                }
+            }
+            Ok(Vec::new())
+        }
+        ProviderKind::EdenAi => {
+            let url = format(
+                "{}?view=models",
+                catalog::models_url(ProviderKind::EdenAi, base, model),
+            )
+            let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+            let Some(models) = catalog::parse_eden_grouped(&v) else {
+                return Err(format("parsing {url}: unexpected catalog shape"))
+            }
+            for (id, eps) in models.iter() {
+                if id.as_str() == model {
+                    return Ok(eps.clone())
+                }
+            }
+            Ok(Vec::new())
+        }
+        _ => Ok(Vec::new())
+    }
+}
+
+/// The OpenRouter operator directory, keyed by both the display name and the slug (an endpoint row names its upstream
+/// by display name, the directory by slug, and routing accepts either). Memoised for an hour per session.
+fn openrouter_origins(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<Map<String, Origin>, String> {
+    let now = clock.mono_ms()
+    if let Some(m) = up.gw.directory_fresh(now) {
+        return Ok(m)
+    }
+    let base = up.base_url.as_str()
+    let url = join_v1(base, "/v1/providers")
+    let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+    let Some(rows) = v.get("data").and_then(fn(d) { d.as_array() }) else {
+        return Err(format("parsing {url}: missing field `data`"))
+    }
+    let mut map: Map<String, Origin> = Map::new()
+    for p in rows.iter() {
+        let Some(name) = str_of(p, "name") else {
+            return Err(format("parsing {url}: missing field `name`"))
+        }
+        let Some(slug) = str_of(p, "slug") else {
+            return Err(format("parsing {url}: missing field `slug`"))
+        }
+        // serde `Option<Vec<String>>`: null or absent is empty; a non-array or non-string element fails.
+        let mut dcs: Vec<String> = Vec::new()
+        if let Some(a) = p.get("datacenters") {
+            if !a.is_null() {
+                let Some(list) = a.as_array() else {
+                    return Err(format("parsing {url}: invalid type for `datacenters`"))
+                }
+                for d in list.iter() {
+                    let Some(x) = d.as_str() else {
+                        return Err(format("parsing {url}: invalid type for `datacenters`"))
+                    }
+                    dcs.push(x.to_string())
+                }
+            }
+        }
+        let origin = Origin {
+            headquarters: opt_string(p, "headquarters", &url)?,
+            datacenters: dcs,
+        }
+        let _ = map.insert(fold(&slug), origin.clone())
+        let _ = map.insert(fold(&name), origin)
+    }
+    up.gw.store_directory(now, &map)
+    Ok(map)
+}
+
+/// The upstreams OpenRouter lists as zero-retention for this model (per model: the policy is evaluated at the endpoint).
+fn openrouter_zdr_upstreams(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<Vec<String>, String> {
+    let base = up.base_url.as_str()
+    let url = join_v1(base, "/v1/endpoints/zdr")
+    let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+    let Some(rows) = v.get("data").and_then(fn(d) { d.as_array() }) else {
+        return Err(format("parsing {url}: missing field `data`"))
+    }
+    let mut out: Vec<String> = Vec::new()
+    for r in rows.iter() {
+        let id = default_string(r, "model_id", &url)?
+        let name = default_string(r, "provider_name", &url)?
+        if id.as_str() == model {
+            out.push(name)
+        }
+    }
+    Ok(out)
+}
+
+// ---- throughput ----
+/// The variant slug OpenRouter's stats are keyed by, read off an endpoint label (`"Wafer | z-ai/glm-5.3-20260816"`);
+/// never assembled from the model id (the two are not the same string).
+pub fn variant_slug(label: Option<&str>) -> Option<String> {
+    let (_, slug) = label?.split_once(" | ")?
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug.to_string())
+    }
+}
+
+/// The `variant` query parameter: the suffix after `:` (`:batch`), `standard` when there is none.
+pub fn variant_of(permaslug: &str) -> String {
+    match permaslug.rsplit_once(':') {
+        Some((_, v)) => v.to_string()
+        None => "standard".to_string()
+    }
+}
+
+/// Fill each row's `throughput_last_30m` from OpenRouter's own performance stats, matched by endpoint label.
+/// Best-effort: a row with no label, a route that does not answer, and a row the stats do not name all stay `None`.
+/// A figure the catalog itself published wins. Takes the rows rather than fetching them.
+pub fn fill_endpoint_throughput(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    rows: &mut Vec<ModelEndpoint>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) {
+    if up.kind != ProviderKind::OpenRouter || rows.is_empty() {
+        return
+    }
+    let mut slug: Option<String> = None
+    for r in rows.iter() {
+        if let Some(s) = variant_slug(r.name.as_deref()) {
+            slug = Some(s)
+            break
+        }
+    }
+    let Some(slug) = slug else {
+        return
+    }
+    let b = Budget::start(clock, None)
+    let Ok(stats) = openrouter_endpoint_stats(ctx, up, &slug, cancel, clock, &b) else {
+        return
+    }
+    for r in rows.iter_mut() {
+        if r.throughput_last_30m.is_some() {
+            continue
+        }
+        r.throughput_last_30m = match &r.name {
+            Some(n) => stats.get(n).copied()
+            None => None
+        }
+    }
+}
+
+/// p50 completion tokens/second per endpoint label for one model variant, memoised for five minutes per session.
+fn openrouter_endpoint_stats(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    permaslug: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<Map<String, f64>, String> {
+    let now = clock.mono_ms()
+    if let Some(m) = up.gw.stats_fresh(now, permaslug) {
+        return Ok(m)
+    }
+    let base = up.base_url.as_str()
+    let url = format(
+        "{}/frontend/v1/stats/endpoint?permaslug={permaslug}&variant={}",
+        api_root(base),
+        variant_of(permaslug),
+    )
+    let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+    let rows = match v.get("data") {
+        Some(d) => match d.as_array() {
+            Some(a) => a.clone()
+            None => return Err(format("parsing {url}: invalid type, expected a sequence"))
+        }
+        None => Vec::new()
+    }
+    let mut map: Map<String, f64> = Map::new()
+    for r in rows.iter() {
+        let Some(name) = str_of(r, "name") else {
+            continue
+        }
+        let tps = match r.get("stats") {
+            Some(s) => f64_of(s, "p50_throughput")
+            None => None
+        }
+        let Some(tps) = tps else {
+            continue
+        }
+        // One label can carry several endpoints; the row is the provider's, so it takes its fastest.
+        let best = match map.get(&name) {
+            Some(cur) => {
+                if tps > *cur {
+                    tps
+                } else {
+                    *cur
+                }
+            }
+            None => tps
+        }
+        let _ = map.insert(name, best)
+    }
+    up.gw.store_stats(now, permaslug, &map)
+    Ok(map)
+}
+
+// ---- compliance ----
+/// Which upstreams may serve `model` under the route's policy. `Ok(None)`: nothing to narrow (unrestricted, exempt,
+/// or a single-backend provider), answered without a request. Zero retention is reported, never subtracted: the
+/// request's own `provider.zdr` enforces it at the gateway.
+pub fn compliant_upstreams(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    budget_ms: Option<u64>,
+) -> Result<Option<UpstreamCompliance>, String> {
+    let policy = up.data_policy()
+    if policy.is_unrestricted() || policy.exempts(&up.base_url) {
+        return Ok(None)
+    }
+    let b = Budget::start(clock, budget_ms)
+    match up.kind {
+        ProviderKind::OpenRouter => Ok(
+            Some(openrouter_compliance(ctx, up, model, cancel, clock, &b)?),
+        )
+        ProviderKind::EdenAi => Ok(Some(eden_compliance(ctx, up, model, cancel, clock, &b)?))
+        // Neither publishes an upstream location, and under a sovereignty rule "we cannot tell" is a refusal.
+        ProviderKind::ZenMux | ProviderKind::Cortecs => {
+            if !policy.data_sovereignty {
+                return Ok(None)
+            }
+            let names = list_inner(ctx, up, model, cancel, clock, &b)?
+            let mut out = UpstreamCompliance::empty()
+            for e in names.iter() {
+                out.refused.push(
+                    (
+                        e.provider_name.clone(),
+                        "this gateway publishes no upstream locations".to_string(),
+                    ),
+                )
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None)
+    }
+}
+
+fn openrouter_compliance(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<UpstreamCompliance, String> {
+    let policy = up.data_policy()
+    let endpoints = list_inner(ctx, up, model, cancel, clock, b)?
+    if endpoints.is_empty() {
+        return Ok(UpstreamCompliance::empty())
+    }
+    let origins = openrouter_origins(ctx, up, cancel, clock, b)?
+    let zdr: Vec<String> = if policy.zero_data_retention {
+        openrouter_zdr_upstreams(ctx, up, model, cancel, clock, b)?
+    } else {
+        Vec::new()
+    }
+    // An empty ZDR list for this id is no information, not "none of them": `/endpoints/zdr` keys on the RESOLVED id, so
+    // a published alias matches no row while every one of its endpoints is eligible.
+    let zdr_known = !zdr.is_empty()
+    let mut out = UpstreamCompliance::empty()
+    for e in endpoints.iter() {
+        if policy.zero_data_retention && zdr_known &&
+            !zdr.iter().any(fn(z) { z.eq_ignore_ascii_case(&e.provider_name) }) {
+            out.refused.push(
+                (
+                    e.provider_name.clone(),
+                    "not on OpenRouter's zero-data-retention list".to_string(),
+                ),
+            )
+            continue
+        }
+        if policy.data_sovereignty {
+            let verdict = match origins.get(&fold(&e.provider_name)) {
+                Some(o) => dp::sovereignty_verdict(o)
+                None => Verdict::Refused("not in OpenRouter's provider directory".to_string())
+            }
+            if let Verdict::Refused(why) = verdict {
+                out.refused.push((e.provider_name.clone(), why))
+                continue
+            }
+        }
+        out.allowed.push(e.provider_name.clone())
+    }
+    Ok(out)
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null"
+        Value::Bool(_) => "boolean"
+        Value::Array(_) => "sequence"
+        Value::Object(_) => "map"
+        _ => if v.as_str().is_some() {
+            "string"
+        } else {
+            "number"
+        }
+    }
+}
+
+/// `key` absent, null, or accepted by `ok` (serde `#[serde(default)] Option<T>`).
+fn opt_field(o: &Value, key: &str, want: &str, ok: fn(&Value) -> bool) -> Result<(), String> {
+    match o.get(key) {
+        None => Ok(())
+        Some(Value::Null) => Ok(())
+        Some(x) => if ok(x) {
+            Ok(())
+        } else {
+            Err(format("invalid type: {}, expected {want} (field `{key}`)", type_name(x)))
+        }
+    }
+}
+
+fn is_str(v: &Value) -> bool {
+    v.as_str().is_some()
+}
+
+fn is_num(v: &Value) -> bool {
+    v.as_f64().is_some()
+}
+
+fn is_u64(v: &Value) -> bool {
+    match v.as_i64() {
+        Some(n) => n >= 0
+        None => false
+    }
+}
+
+fn is_bool(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) => true
+        _ => false
+    }
+}
+
+/// `key` absent (default empty) or an array of `each`-valid items (serde `#[serde(default)] Vec<T>`: null is an error).
+fn vec_field(o: &Value, key: &str, each: fn(&Value) -> Result<(), String>) -> Result<(), String> {
+    let Some(x) = o.get(key) else {
+        return Ok(())
+    }
+    let Some(items) = x.as_array() else {
+        return Err(format("invalid type: {}, expected a sequence (field `{key}`)", type_name(x)))
+    }
+    for it in items.iter() {
+        each(it)?
+    }
+    Ok(())
+}
+
+fn want_map(v: &Value, what: &str) -> Result<(), String> {
+    if v.is_object() {
+        Ok(())
+    } else {
+        Err(format("invalid type: {}, expected struct {what}", type_name(v)))
+    }
+}
+
+fn check_eden_region(r: &Value) -> Result<(), String> {
+    want_map(r, "EdenRegion")?
+    opt_field(r, "code", "a string", is_str)
+}
+
+fn check_eden_endpoint(e: &Value) -> Result<(), String> {
+    want_map(e, "EdenGroupedEndpoint")?
+    opt_field(e, "owned_by", "a string", is_str)?
+    opt_field(e, "context_length", "u64", is_u64)?
+    if let Some(p) = e.get("pricing").filter(fn(p) { !p.is_null() }) {
+        want_map(p, "EdenPricing")?
+        for k in ["input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"] {
+            opt_field(p, k, "f64", is_num)?
+        }
+    }
+    if let Some(c) = e.get("capabilities").filter(fn(c) { !c.is_null() }) {
+        want_map(c, "EdenEndpointCapabilities")?
+        opt_field(c, "supports_tool_choice", "a boolean", is_bool)?
+    }
+    vec_field(e, "regions", check_eden_region)
+}
+
+fn check_eden_model(m: &Value) -> Result<(), String> {
+    want_map(m, "EdenGroupedModel")?
+    let Some(x) = m.get("id") else {
+        return Err("missing field `id`".to_string())
+    }
+    if !is_str(x) {
+        return Err(format("invalid type: {}, expected a string (field `id`)", type_name(x)))
+    }
+    vec_field(m, "endpoints", check_eden_endpoint)
+}
+
+/// Shape check of an Eden grouped catalog response (every row, not only the model's).
+pub fn check_eden_grouped(v: &Value) -> Result<(), String> {
+    want_map(v, "EdenGroupedResponse")?
+    match v.get("data") {
+        None => Err("missing field `data`".to_string())
+        Some(_) => vec_field(v, "data", check_eden_model)
+    }
+}
+
+/// Eden AI: the grouped catalog carries a region per endpoint (read raw: the verdict reads the codes as published).
+fn eden_compliance(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    model: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+    b: &Budget,
+) -> Result<UpstreamCompliance, String> {
+    let policy = up.data_policy()
+    let base = up.base_url.as_str()
+    let url = format("{}?view=models", catalog::models_url(ProviderKind::EdenAi, base, model))
+    let v = catalog_get(ctx, base, &url, cancel, clock, b)?
+    // The whole response is checked as typed rows: one mistyped field anywhere fails the narrowing closed.
+    if let Err(why) = check_eden_grouped(&v) {
+        return Err(format("parsing {url}: {why}"))
+    }
+    let Some(rows) = v.get("data").and_then(fn(d) { d.as_array() }) else {
+        return Err(format("parsing {url}: missing field `data`"))
+    }
+    let mut found: Option<&Value> = None
+    for m in rows.iter() {
+        if str_of(m, "id").as_deref() == Some(model) {
+            found = Some(m)
+            break
+        }
+    }
+    let Some(row) = found else {
+        return Ok(UpstreamCompliance::empty())
+    }
+    let mut out = UpstreamCompliance::empty()
+    if let Some(eps) = row.get("endpoints").and_then(fn(e) { e.as_array() }) {
+        for e in eps.iter() {
+            let name = str_of(e, "owned_by").unwrap_or_default()
+            if name.is_empty() {
+                continue
+            }
+            if policy.zero_data_retention {
+                out.refused.push(
+                    (name, "Eden AI publishes no retention policy per endpoint".to_string()),
+                )
+                continue
+            }
+            let mut regions: Vec<String> = Vec::new()
+            if let Some(rs) = e.get("regions").and_then(fn(r) { r.as_array() }) {
+                for r in rs.iter() {
+                    if let Some(code) = str_of(r, "code") {
+                        regions.push(code)
+                    }
+                }
+            }
+            match dp::eden_region_verdict(regions.as_slice()) {
+                Verdict::Refused(why) => out.refused.push((name, why))
+                Verdict::Allowed => out.allowed.push(name)
+            }
+        }
+    }
+    Ok(out)
+}

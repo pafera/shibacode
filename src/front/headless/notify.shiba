@@ -1,0 +1,294 @@
+//! Outbound webhook notifier for headless/`--every` run completion.
+//!
+//! Fires from the run's tail — the one place every headless shape (the stdin REPL,
+//! `-p`, `--json-events`) ends at, so a notifier attached there cannot be wired into
+//! one shape and forgotten in another, the divergence `verdict.shiba`'s own doc
+//! comment already calls out for the verdict line.
+//!
+//! **Never changes the run's exit code.** A webhook failure (bad URL, network error,
+//! non-2xx) is a warning only — the run has already finished by the time this fires,
+//! and a CI job must not fail because Slack was briefly down.
+//!
+//! **Redacted before it leaves the process.** `final_message`/`error` are already
+//! `redact_secrets`-passed by the verdict accumulator; the whole rendered body goes
+//! through it again here as a second, independent pass — the same defense-in-depth
+//! the session snapshot and the diag log both use, since this is a text sink at the
+//! process's edge.
+//!
+//! # Two security rules
+//!
+//! * **No redirects.** A webhook URL is a credential in its
+//!   own right — Slack and Discord put the token in the path — and a redirect is the
+//!   one way a correctly-configured URL can be made to deliver that token somewhere
+//!   else. `post` sets `max_redirects(0)`; a 3xx is an error naming the remedy.
+//! * **Error text names only scheme + host.** The path is
+//!   where the token lives, and this text goes to stderr, which in CI is a log anyone
+//!   with repository read access can see.
+//!
+//! `post` takes `(url, body)` because the chat bridge
+//! posts to Slack's `response_url` through it.
+use std::json::{Object, Value}
+use std::sync::CancelToken
+use std::time::Duration
+
+/// Discord truncates `content` at 2000 chars server-side; keep well under it so a
+/// truncated-mid-UTF8 body is never the thing that trips the 2000 cap.
+pub use pkg::base::limits::NOTIFY_MAX_BODY_CHARS as MAX_BODY_CHARS
+/// The final assistant message can be arbitrarily long; a notification is a pointer
+/// to the session, not a transcript.
+pub use pkg::base::limits::NOTIFY_MAX_FINAL_MESSAGE_CHARS as MAX_FINAL_MESSAGE_CHARS
+/// Total time one POST may take. A notification is advisory; a hung webhook must not
+/// hold a finished run open.
+pub use pkg::base::limits::NOTIFY_TIMEOUT_SECS as TIMEOUT_SECS
+use pkg::base::limits::{NOTIFY_MAX_BODY_CHARS, NOTIFY_MAX_FINAL_MESSAGE_CHARS, NOTIFY_TIMEOUT_SECS}
+use pkg::base::redact::redact_secrets
+use pkg::llm::transport::{ProxySource, client_builder}
+
+/// The three outcome buckets `[notify] events` filters on.
+///
+/// No dedicated "budget" signal survives to this layer (a budget stop is just an
+/// error event with a specific message), so `Budget` is detected by the same
+/// "cap reached" substring the budget check itself writes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NotifyEvent {
+    Done
+    Error
+    Budget
+}
+
+impl NotifyEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyEvent::Done => "done"
+            NotifyEvent::Error => "error"
+            NotifyEvent::Budget => "budget"
+        }
+    }
+    /// `ok` is the verdict's own flag — false whenever the exit code was non-zero OR
+    /// an error was observed — so this agrees with the verdict line by construction
+    /// rather than re-deriving success from the exit code alone.
+    pub fn classify(ok: bool, error: Option<&str>) -> NotifyEvent {
+        if ok {
+            return NotifyEvent::Done
+        }
+        match error {
+            Some(e) => {
+                if e.contains("cap reached") {
+                    NotifyEvent::Budget
+                } else {
+                    NotifyEvent::Error
+                }
+            }
+            None => NotifyEvent::Error
+        }
+    }
+}
+
+/// Compact run summary — the fields a notification names: verdict, cost, duration,
+/// cwd/branch, truncated final answer.
+pub struct RunSummary {
+    pub event: NotifyEvent
+    pub cost_millicents: u64
+    pub elapsed_ms: u64
+    pub cwd: String
+    pub branch: Option<String>
+    pub final_message: Option<String>
+    pub error: Option<String>
+}
+
+impl RunSummary {
+    pub fn headline(&self) -> String {
+        match self.event {
+            NotifyEvent::Done => format("shibacode run OK — {}", self.cwd)
+            NotifyEvent::Budget => format("shibacode run stopped by budget cap — {}", self.cwd)
+            NotifyEvent::Error => format("shibacode run FAILED — {}", self.cwd)
+        }
+    }
+    /// Human-readable body shared by the Slack/Discord formats.
+    ///
+    /// Truncated twice: the final message on its own (a long answer must not crowd
+    /// out the header or the error), then the whole body (belt-and-suspenders against
+    /// whatever else grows the string).
+    pub fn body(&self) -> String {
+        let mut lines: Vec<String> = vec![self.headline()]
+        if let Some(b) = &self.branch {
+            lines.push(format("branch: {b}"))
+        }
+        lines.push(
+            format(
+                "cost: {:.4}c, elapsed: {}ms",
+                self.cost_millicents as f64 / 1000.0,
+                self.elapsed_ms,
+            ),
+        )
+        if let Some(e) = &self.error {
+            lines.push(format("error: {e}"))
+        }
+        if let Some(m) = &self.final_message {
+            let truncated: String = m.chars().take(MAX_FINAL_MESSAGE_CHARS).collect()
+            if !truncated.is_empty() {
+                lines.push(truncated)
+            }
+        }
+        redact_secrets(&join_lines(lines.as_slice())).chars().take(MAX_BODY_CHARS).collect()
+    }
+}
+
+/// Build the JSON body for the wire, per format.
+///
+/// Public so tests can inspect the exact shape without a real HTTP round trip.
+pub fn build_payload(format: &str, summary: &RunSummary) -> Value {
+    let mut o = Object::new()
+    match format {
+        "discord" => {
+            let _ = o.insert("content", Value::text(&summary.body()))
+        }
+        "generic" => {
+            let _ = o.insert("event", Value::text(summary.event.as_str()))
+            let _ = o.insert("ok", Value::boolean(summary.event == NotifyEvent::Done))
+            let _ = o.insert("cost_millicents", summary.cost_millicents.to_json())
+            let _ = o.insert("elapsed_ms", summary.elapsed_ms.to_json())
+            let _ = o.insert("cwd", Value::text(&redact_secrets(&summary.cwd)))
+            match &summary.branch {
+                Some(b) => {
+                    let _ = o.insert("branch", Value::text(&redact_secrets(b)))
+                }
+                None => {
+                    let _ = o.insert("branch", Value::Null)
+                }
+            }
+            match &summary.final_message {
+                Some(m) => {
+                    let cut: String = m.chars().take(MAX_FINAL_MESSAGE_CHARS).collect()
+                    let _ = o.insert("final_message", Value::text(&redact_secrets(&cut)))
+                }
+                None => {
+                    let _ = o.insert("final_message", Value::Null)
+                }
+            }
+            match &summary.error {
+                Some(e) => {
+                    let _ = o.insert("error", Value::text(&redact_secrets(e)))
+                }
+                None => {
+                    let _ = o.insert("error", Value::Null)
+                }
+            }
+        }
+        // Slack is the default, and an unknown
+        // format string from a hand-edited config should degrade to the most common
+        // shape rather than silently send nothing.
+        _ => {
+            let _ = o.insert("text", Value::text(&summary.body()))
+        }
+    }
+    Value::object(o)
+}
+
+/// POST the summary if a webhook is configured and `summary.event` is one of
+/// `events`.
+///
+/// Every failure mode — no URL, event not subscribed, network error, non-2xx —
+/// resolves to "warn and return": there is nothing for a finished run to do
+/// differently, and it must not change the exit code.
+pub fn notify(webhook_url: Option<&str>, format: &str, events: &[String], summary: &RunSummary) {
+    let Some(url) = webhook_url else {
+        return
+    }
+    if url.is_empty() {
+        return
+    }
+    let kind = summary.event.as_str()
+    let mut subscribed = false
+    for e in events {
+        if e == kind {
+            subscribed = true
+        }
+    }
+    if !subscribed {
+        return
+    }
+    let payload = build_payload(format, summary)
+    let body = std::json::to_string(&payload)
+    if let Err(e) = post(url, &body) {
+        // The error text is already host-only; the URL itself never reaches the log.
+        eprintln("notify webhook to {} failed: {e}", host_only(url))
+    }
+}
+
+/// POST `body` to `url`. `Ok(())` once the message was accepted; `Err` with a message
+/// that never contains the URL's path, query or the body.
+///
+/// The chat bridge also posts to Slack's `response_url` through it.
+pub fn post(url: &str, body: &str) -> Result<(), String> {
+    // No redirects. A webhook URL carries a token in
+    // its path, and following a redirect is the one way a correctly-configured URL
+    // can be made to deliver that token somewhere else.
+    //
+    // `transport::client_builder`, not `http::Client::new()`: every client in `src/`
+    // goes through it (a test enforces that), so the proxy guard and the 10 s connect
+    // ceiling apply here too.
+    let client = client_builder(&ProxySource::Process).max_redirects(0).decode(
+        false,
+    ).no_first_byte_timeout().no_idle_timeout().build()
+    let headers: Vec<(String, String)> = vec![
+        ("content-type", "application/json"),
+        ("accept", "*/*"),
+    ]
+    let mut req = http::Request::new("POST", url).total_timeout(timeout())
+    for (k, v) in headers.iter() {
+        req = req.header(k, v)
+    }
+    req = req.body(body.as_bytes().to_vec())
+    // The underlying error may quote the URL; scrub it before it reaches the
+    // log, since the path is where the token lives.
+    let mut resp = client.send(&req, &CancelToken::new()).map_err(
+        fn(e) { scrub(url, &format("{e}")) },
+    )?
+    if resp.status >= 300 && resp.status < 400 {
+        return Err("webhook redirected; use the final URL")
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(format("webhook responded with {}", resp.status))
+    }
+    Ok(())
+}
+
+/// `scheme://host[:port]` — what an error may name, and nothing more.
+pub fn host_only(url: &str) -> String {
+    match pkg::base::url::parse(url) {
+        Ok(u) => {
+            let mut out = format("{}://{}", u.scheme, u.host)
+            if let Some(p) = u.port {
+                out.push_str(&format(":{p}"))
+            }
+            out
+        }
+        // Unparseable: name nothing rather than echoing something that might be a
+        // credential.
+        Err(_) => "<invalid webhook URL>"
+    }
+}
+
+/// Replace every occurrence of `url` in `msg` with its host-only form, so an
+/// underlying transport error cannot leak the path it was given.
+fn scrub(url: &str, msg: &str) -> String {
+    let host = host_only(url)
+    msg.replace(url, host.as_str())
+}
+
+fn join_lines(lines: &[String]) -> String {
+    let mut out = String::new()
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n')
+        }
+        out.push_str(l)
+    }
+    out
+}
+
+/// The timeout `post` uses, exposed so a caller can reason about its own budget.
+pub fn timeout() -> Duration {
+    Duration::from_secs(NOTIFY_TIMEOUT_SECS)
+}

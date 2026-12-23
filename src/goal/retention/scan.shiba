@@ -1,0 +1,634 @@
+//! Retention: read-only inspection of the data directory.
+//!
+//! Everything here either measures or classifies. The single exception is [`remove_index_for`] and
+//! its helpers, which live here because they are the janitor's chokepoint for one already-reclaimed
+//! worktree — the *sweep* is `apply`.
+//!
+//! Every root is passed in through [`Roots`] rather than read from the environment, so a test never
+//! mutates process state.
+use std::time::SystemTime
+
+use pkg::base::index_paths::{db_path_in, project_root_of}
+use pkg::base::paths::{data_dir, is_goal_name, sessions_dir, worktrees_scan_roots}
+use pkg::goal::retention::plan::{human_bytes, Usage}
+use pkg::goal::retention::policy::{Policy, DB_SIDECARS}
+
+/// Every root retention scans. Explicit so tests hand in temp dirs.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    /// `<data_dir>`; `None` when the platform has none.
+    pub data: Option<String>
+    /// The sessions dir, honouring `--session-dir`.
+    pub sessions: Option<String>
+    /// Every root that may hold goal worktrees, current then legacy.
+    pub worktrees: Vec<String>
+}
+
+impl Roots {
+    /// The roots this process would use (`--session-dir` unset).
+    pub fn current() -> Roots {
+        Roots::for_settings(None)
+    }
+    /// The roots a run with `settings` uses: `settings.session_dir` relocates the sessions dir.
+    pub fn for_settings(settings: Option<&pkg::config::settings::Settings>) -> Roots {
+        let override_dir = match settings {
+            Some(s) => s.session_dir.clone()
+            None => None
+        }
+        Roots {
+            data: data_dir().map(fn(p) { p.to_string_lossy() }),
+            sessions: match sessions_dir(override_dir.as_deref()) {
+                Ok(p) => Some(p.to_string_lossy())
+                Err(_) => None
+            },
+            worktrees: worktrees_scan_roots().iter().map(fn(p) { p.to_string_lossy() }).collect(),
+        }
+    }
+    /// The code-index directory, when there is a data dir.
+    pub fn code_index_dir(&self) -> Option<String> {
+        Some(format("{}/code_index", self.data.as_ref()?))
+    }
+    /// The build-cache directory, when there is a data dir.
+    pub fn build_cache_dir(&self) -> Option<String> {
+        Some(format("{}/build-cache", self.data.as_ref()?))
+    }
+}
+
+/// Why one path is a candidate for removal.
+///
+/// Carried through to the `/gc` report so the user sees the *reason*, not just a list of files —
+/// the difference between a command you can trust and one you cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The index's recorded project root no longer exists.
+    OrphanedIndex { root: String }
+    /// A `goal-*` index whose worktree directory is gone (pre-v4 file with no recorded root).
+    OrphanedGoalIndex
+    /// Index untouched for longer than `index_retention_days`.
+    ExpiredIndex { days: u64 }
+    /// Session untouched for longer than `session_retention_days`.
+    ExpiredSession { days: u64 }
+    /// A spill directory whose owning session file no longer exists.
+    OrphanedSpill
+    /// A build cache untouched past the fixed hard window.
+    ExpiredBuildCache { days: u64 }
+    /// A build cache past its size ceiling.
+    OversizedBuildCache {
+        bytes: u64
+        cap: u64
+    }
+    /// A cheaply-replaceable subdirectory of an over-cap cache, removed INSTEAD of the whole cache.
+    PrunableBuildCacheSubdir {
+        bytes: u64
+        what: &'static str
+    }
+    /// A goal worktree whose run is over and which nothing has touched for the window.
+    AbandonedWorktree { days: u64 }
+}
+
+impl Reason {
+    /// The user-facing line.
+    pub fn describe(&self) -> String {
+        match self {
+            Reason::OrphanedIndex { root } => format("indexed project {root} no longer exists")
+            Reason::OrphanedGoalIndex => "goal worktree no longer exists"
+            Reason::ExpiredIndex { days } => format("index untouched for {days} days")
+            Reason::ExpiredSession { days } => format("session untouched for {days} days")
+            Reason::OrphanedSpill => "session no longer exists"
+            Reason::ExpiredBuildCache { days } => format("build cache untouched for {days} days")
+            Reason::PrunableBuildCacheSubdir { bytes, what } => format(
+                "{} of {what} in an over-cap build cache (nothing reuses it)",
+                human_bytes(*bytes),
+            )
+            Reason::OversizedBuildCache { bytes, cap } => format(
+                "build cache is {} (ceiling {}); cargo rebuilds it",
+                human_bytes(*bytes),
+                human_bytes(*cap),
+            )
+            Reason::AbandonedWorktree { days } => format("goal worktree abandoned {days} days ago")
+        }
+    }
+}
+
+// ---- index reclamation -------------------------------------------------------------------------
+/// Delete the code index belonging to `cwd`, plus its WAL/SHM sidecars.
+///
+/// Called by the goal janitor immediately after a worktree directory is removed. Best-effort by
+/// design: a worktree that was successfully reclaimed must not be reported as a failure because its
+/// *cache* could not be deleted. The startup sweep catches whatever this misses.
+pub fn remove_index_for(cwd: &str) -> u64 {
+    let Some(d) = pkg::base::paths::data_dir() else {
+        return 0
+    }
+    let data = d.to_string_lossy()
+    remove_index_for_in(&data, cwd)
+}
+
+/// [`remove_index_for`] against an explicit data dir, so a test never touches the environment.
+pub fn remove_index_for_in(data_dir: &str, cwd: &str) -> u64 {
+    remove_db_and_sidecars(&db_path_in(data_dir, cwd))
+}
+
+/// Remove `db` and both sidecars, returning the bytes actually freed.
+pub fn remove_db_and_sidecars(db: &str) -> u64 {
+    let mut freed: u64 = 0
+    let mut all: Vec<String> = vec![db.to_string()]
+    for s in sidecars_of(db) {
+        all.push(s)
+    }
+    for p in all {
+        let size = match std::fs::metadata(p.as_str()) {
+            Ok(m) => m.len()
+            Err(_) => 0
+        }
+        if std::fs::remove_file(p.as_str()).is_ok() {
+            freed = freed.saturating_add(size)
+        }
+    }
+    freed
+}
+
+/// `foo.db` -> `foo.db-wal`, `foo.db-shm`.
+///
+/// Built by string suffix because that is literally how SQLite names them; `with_extension` would
+/// produce `foo.db-wal` only by accident and breaks on any dotted basename.
+pub fn sidecars_of(db: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for suffix in DB_SIDECARS {
+        out.push(format("{db}{suffix}"))
+    }
+    out
+}
+
+// ---- planning helpers --------------------------------------------------------------------------
+/// Every directory name that currently exists under any worktrees root.
+///
+/// Only directories: the `<branch>.goal-state.json` files that survive a reclaimed worktree are NOT
+/// evidence the worktree is still there, and treating them as such would make the sweep a permanent
+/// no-op on exactly the leak it exists for.
+pub fn live_worktree_names(roots: &Roots) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    for root in roots.worktrees.iter() {
+        let Ok(keys) = std::fs::read_dir(root.as_str()) else {
+            continue
+        }
+        // not a gate: candidate walk
+        for key in keys {
+            let Ok(key) = key else {
+                continue
+            }
+            let Ok(entries) = std::fs::read_dir(key.path().to_string_lossy().as_str()) else {
+                continue
+            }
+            for e in entries {
+                let Ok(e) = e else {
+                    continue
+                }
+                let is_dir = match e.file_type() {
+                    Ok(t) => t.is_dir()
+                    Err(_) => false
+                }
+                if is_dir {
+                    let n = e.file_name().to_string_lossy()
+                    if !names.iter().any(fn(x) { *x == n }) {
+                        names.push(n)
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The `basename` half of `{basename}-{hash:016x}.db`.
+///
+/// `None` when the name does not match that shape — an unclassifiable file we will not touch.
+pub fn index_basename(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".db")?
+    let at = stem.rfind('-')?
+    let base = &stem[..at]
+    let hash = &stem[at + 1..]
+    if hash.len() != 16 {
+        return None
+    }
+    for c in hash.chars() {
+        if !c.is_ascii_hexdigit() {
+            return None
+        }
+    }
+    Some(base.to_string())
+}
+
+/// Whole days since `path` was last modified; `None` when unreadable or in the future.
+///
+/// A future mtime reads as "unknown", which every caller skips — absence of evidence must never
+/// authorize a delete.
+pub fn age_days(path: &str) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?
+    let modified = m.modified()
+    let elapsed = SystemTime::now().duration_since(modified)?
+    Some(elapsed.as_secs() / 86400)
+}
+
+/// `db` plus whichever sidecars exist.
+pub fn size_with_sidecars(db: &str) -> (u64, Vec<String>) {
+    let mut bytes = match std::fs::metadata(db) {
+        Ok(m) => m.len()
+        Err(_) => 0
+    }
+    let mut present: Vec<String> = Vec::new()
+    for s in sidecars_of(db) {
+        if let Ok(m) = std::fs::metadata(s.as_str()) {
+            bytes = bytes.saturating_add(m.len())
+            present.push(s)
+        }
+    }
+    (bytes, present)
+}
+
+/// The spill directory belonging to one session file, when it exists.
+pub fn spill_dir_of(session: &str) -> Option<String> {
+    let p = std::path::Path::new(session)
+    let stem = p.file_stem()?
+    let parent = p.parent()?
+    let dir = parent.join("spill").join(stem).to_string_lossy()
+    if std::path::Path::new(dir.as_str()).is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Decide whether one index is removable; `None` keeps it.
+pub fn classify_index(
+    path: &str,
+    file_name: &str,
+    live_worktrees: &Vec<String>,
+    policy: &Policy,
+) -> Option<Reason> {
+    // 1. The index says which project it indexed (schema v4+).
+    let recorded = project_root_of(path)
+    match &recorded {
+        Some(root) => {
+            if !std::fs::exists(root.as_str()) {
+                return Some(Reason::OrphanedIndex { root: root.clone() })
+            }
+        }
+        None => {
+            // 2. Pre-v4 goal index whose worktree is gone. `is_goal_name` keeps this from firing on
+            //    a user project that happens to sit in a directory called `goal-something`.
+            if let Some(base) = index_basename(file_name) {
+                if is_goal_name(&base) && !live_worktrees.iter().any(fn(n) { *n == base }) {
+                    return Some(Reason::OrphanedGoalIndex)
+                }
+            }
+        }
+    }
+    // 3. Age, if the user configured a bound.
+    let Some(d) = policy.index_days else {
+        return None
+    }
+    let days = u64::saturating_from(d)
+    match age_days(path) {
+        Some(age) => {
+            if age >= days {
+                Some(Reason::ExpiredIndex { days: age })
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+}
+
+/// Measure the roots. Never fails: an unreadable root reports zero.
+pub fn measure_in(roots: &Roots) -> Usage {
+    let mut usage = Usage::default()
+    let Some(r) = &roots.data else {
+        return usage
+    }
+    let root = r.clone()
+    let index_dir = format("{root}/code_index")
+    let build_cache_dir = format("{root}/build-cache")
+    for (path, bytes) in walk_sizes(&root) {
+        let p = std::path::Path::new(path.as_str())
+        if p.starts_with(index_dir.as_str()) {
+            usage.code_index = usage.code_index.saturating_add(bytes)
+        } else if p.starts_with(build_cache_dir.as_str()) {
+            usage.build_cache = usage.build_cache.saturating_add(bytes)
+        } else if roots.worktrees.iter().any(fn(r) { p.starts_with(r.as_str()) }) {
+            usage.worktrees = usage.worktrees.saturating_add(bytes)
+        } else if roots.sessions.as_ref().is_some_and(fn(d) { p.starts_with(d.as_str()) }) {
+            usage.sessions = usage.sessions.saturating_add(bytes)
+        } else {
+            usage.other = usage.other.saturating_add(bytes)
+        }
+    }
+    // `--session-dir` puts sessions somewhere else entirely, in which case the walk above never saw
+    // them and `doctor` would print "0 sessions" for a user with gigabytes of them.
+    if let Some(dir) = &roots.sessions {
+        if !std::path::Path::new(dir.as_str()).starts_with(root.as_str()) {
+            for (_, b) in walk_sizes(dir) {
+                usage.sessions = usage.sessions.saturating_add(b)
+            }
+        }
+    }
+    // The same trap, second door: the goal-worktrees root can sit OUTSIDE the data dir.
+    for wt in roots.worktrees.iter() {
+        if !std::path::Path::new(wt.as_str()).starts_with(root.as_str()) {
+            for (_, b) in walk_sizes(wt) {
+                usage.worktrees = usage.worktrees.saturating_add(b)
+            }
+        }
+    }
+    usage
+}
+
+/// One reclaimable goal worktree, with everything that must go with it.
+pub struct AbandonedWorktree {
+    pub path: String
+    /// The `<branch>.goal-state.json` resume sidecar, when present. It is a *sibling* of the
+    /// worktree, so removing the directory would leave a resume record for a tree that is gone.
+    pub sidecars: Vec<String>
+    /// The owning repository's `.git/worktrees/<name>` administrative directory.
+    pub admin_dirs: Vec<String>
+    pub days: u64
+}
+
+/// The `.git/worktrees/<name>` directory registering `worktree`, but only when that registration
+/// points back at this exact worktree.
+///
+/// Requiring both halves to agree is what makes removing it safe: the check cannot be satisfied by
+/// an unrelated registration, a stale one, or a hand-written `.git` file pointing somewhere hostile.
+pub fn worktree_admin_dir(worktree: &str) -> Option<String> {
+    let dot_git = format("{worktree}/.git")
+    let text = std::fs::read_to_string(dot_git.as_str()).ok()?
+    let target = text.trim().strip_prefix("gitdir:")?.trim()
+    if !std::path::Path::new(target).is_dir() {
+        return None
+    }
+    let back = std::fs::read_to_string(format("{target}/gitdir")).ok()?
+    if back.trim() == dot_git {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
+/// Goal worktrees under every scan root that nothing has touched for `window` days and that no
+/// goal in THIS process owns.
+///
+/// Liveness is deliberately weak, and the weakness is the point: the registry is process-local, so
+/// a `/gc` in a fresh process sees no live goals at all. Idle time carries the decision instead;
+/// `is_live` is still consulted because within a process running a goal it is exact.
+///
+/// The cwd guard is not a nicety: deleting the worktree that is the live session's own working
+/// directory makes every later tool call ENOENT, which is unrecoverable, not degraded.
+pub fn abandoned_worktrees(window: u64, roots: &Roots) -> Vec<AbandonedWorktree> {
+    let cwd: Option<String> = match std::env::current_dir() {
+        Ok(p) => Some(p.to_string_lossy())
+        Err(_) => None
+    }
+    let mut out: Vec<AbandonedWorktree> = Vec::new()
+    for root in roots.worktrees.iter() {
+        let Ok(level1) = std::fs::read_dir(root.as_str()) else {
+            continue
+        }
+        // not a gate: candidate walk
+        for entry in level1 {
+            let p = match entry {
+                Ok(e) => e.path().to_string_lossy()
+                Err(_) => continue
+            }
+            if !std::path::Path::new(p.as_str()).is_dir() {
+                continue
+            }
+            // Two layouts coexist: keyed (`<root>/<repo-key>/<branch>`) and the legacy flat one
+            // (`<root>/<branch>`). A worktree has a `.git`; a repo-key directory does not.
+            if std::fs::exists(format("{p}/.git").as_str()) {
+                collect_worktree(&p, window, cwd.as_deref(), &mut out)
+            } else {
+                let Ok(level2) = std::fs::read_dir(p.as_str()) else {
+                    continue
+                }
+                for e in level2 {
+                    let q = match e {
+                        Ok(e) => e.path().to_string_lossy()
+                        Err(_) => continue
+                    }
+                    if std::path::Path::new(q.as_str()).is_dir() &&
+                        std::fs::exists(format("{q}/.git").as_str()) {
+                        collect_worktree(&q, window, cwd.as_deref(), &mut out)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decide whether one worktree directory is abandoned, appending it when it is.
+pub fn collect_worktree(
+    path: &str,
+    window: u64,
+    cwd: Option<&str>,
+    out: &mut Vec<AbandonedWorktree>,
+) {
+    let Some(n) = std::path::Path::new(path).file_name() else {
+        return
+    }
+    let name = n.to_string()
+    if pkg::goal::registry::is_live(&name) {
+        return
+    }
+    // Never remove the tree we are standing in, or any ancestor of it. A gate: `within_root`
+    // compares path components, so `/a/bc` is not under `/a/b`.
+    if let Some(c) = cwd {
+        if pkg::base::dir_grant::within_root(c, path) {
+            return
+        }
+    }
+    // Deepest-touch, not the directory node: a worktree's top-level mtime stops moving as soon as
+    // the file set stabilises, while edits inside it continue.
+    let Some(days) = newest_age_days(path) else {
+        return
+    }
+    if days < window {
+        return
+    }
+    if let Some(_) = worktree_holds_work(path, &name) {
+        return
+    }
+    let sidecar = std::path::Path::new(path).with_extension("goal-state.json").to_string_lossy()
+    let mut sidecars: Vec<String> = Vec::new()
+    if std::fs::exists(sidecar.as_str()) {
+        sidecars.push(sidecar)
+    }
+    let mut admin_dirs: Vec<String> = Vec::new()
+    if let Some(a) = worktree_admin_dir(path) {
+        admin_dirs.push(a)
+    }
+    out.push(AbandonedWorktree { path: path.to_string(), sidecars, admin_dirs, days })
+}
+
+/// `Some(why)` when removing the worktree would lose uncommitted work or commits its origin's HEAD
+/// lacks — the same predicate `halt` and the janitor use, failing closed.
+fn worktree_holds_work(path: &str, name: &str) -> Option<String> {
+    let pointer = std::fs::read_to_string(format("{path}/.git")).ok()
+    let admin: Option<String> = match &pointer {
+        Some(t) => match t.strip_prefix("gitdir:") {
+            Some(rest) => Some(rest.trim().to_string())
+            None => None
+        }
+        None => None
+    }
+    // A dangling `gitdir:` link (origin moved, renamed or deleted) leaves git unable to say
+    // what is committed, so only a tree holding nothing but the pointer and build output goes — and
+    // when it holds nothing, the answer is final: falling through would ask a git that cannot run.
+    if let Some(a) = &admin {
+        if !std::fs::exists(a.as_str()) {
+            if holds_any_file(path) {
+                return Some("its repository is missing (moved?); cannot verify its files")
+            }
+            return None
+        }
+    }
+    let Ok(o) = pkg::git::hardened::git_hardened(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return Some("git cannot read it")
+    }
+    if o.status != 0 {
+        return Some("git cannot read it")
+    }
+    let out = o
+    let common = out.stdout.trim().to_string()
+    let refs = pkg::goal::teardown::RunRefs {
+        repo: common,
+        base: Some("HEAD"),
+        goal_branch: name.to_string(),
+        task_branches: Vec::new(),
+        worktree: Some(path.to_string()),
+    }
+    let loss = pkg::goal::teardown::teardown_loss(&refs)
+    if loss.dirty {
+        return Some("uncommitted changes")
+    }
+    if !loss.committed.is_empty() {
+        let mut joined = String::new()
+        for c in &loss.committed {
+            if !joined.is_empty() {
+                joined.push_str(", ")
+            }
+            joined.push_str(c)
+        }
+        return Some(format("commits not in HEAD on {joined}"))
+    }
+    None
+}
+
+/// Whether `root` holds anything besides its `.git` pointer and `target/`.
+fn holds_any_file(root: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return true
+    }
+    // not a gate: candidate walk
+    for e in entries {
+        let Ok(e) = e else {
+            continue
+        }
+        let n = e.file_name().to_string_lossy()
+        if n != ".git" && n != "target" {
+            return true
+        }
+    }
+    false
+}
+
+/// Age in days of the most recently modified file anywhere beneath `root`.
+///
+/// `None` when the tree is empty or unreadable, which callers treat as "no evidence" and skip.
+pub fn newest_age_days(root: &str) -> Option<u64> {
+    let mut newest: Option<SystemTime> = None
+    for t in walk_mtimes(root) {
+        newest = match newest {
+            Some(prev) => {
+                if t.duration_since(prev).is_some() {
+                    Some(t)
+                } else {
+                    Some(prev)
+                }
+            }
+            None => Some(t)
+        }
+    }
+    let newest = newest?
+    let elapsed = SystemTime::now().duration_since(newest)?
+    Some(elapsed.as_secs() / 86400)
+}
+
+/// Every file mtime beneath `root`. Iterative, and symlinks are never followed.
+pub fn walk_mtimes(root: &str) -> Vec<SystemTime> {
+    let mut out: Vec<SystemTime> = Vec::new()
+    let mut stack: Vec<String> = vec![root.to_string()]
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.as_str()) else {
+            continue
+        }
+        for e in entries {
+            let Ok(e) = e else {
+                continue
+            }
+            let Ok(ft) = e.file_type() else {
+                continue
+            }
+            if ft.is_symlink() {
+                continue
+            }
+            if ft.is_dir() {
+                stack.push(e.path().to_string_lossy())
+            } else {
+                if let Ok(m) = e.metadata() {
+                    out.push(m.modified())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Iterative (not recursive) size walk.
+///
+/// The data dir holds user-created worktrees, and a recursive walk over an arbitrary checkout is how
+/// you blow the stack on a pathological tree. Symlinks are not followed, so a loop cannot make this
+/// run forever.
+pub fn walk_sizes(root: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new()
+    let mut stack: Vec<String> = vec![root.to_string()]
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.as_str()) else {
+            continue
+        }
+        for e in entries {
+            let Ok(e) = e else {
+                continue
+            }
+            let Ok(ft) = e.file_type() else {
+                continue
+            }
+            if ft.is_symlink() {
+                continue
+            }
+            let p = e.path().to_string_lossy()
+            if ft.is_dir() {
+                stack.push(p)
+            } else {
+                if let Ok(m) = e.metadata() {
+                    out.push((p, m.len()))
+                }
+            }
+        }
+    }
+    out
+}

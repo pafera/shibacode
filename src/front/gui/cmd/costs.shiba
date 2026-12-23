@@ -1,0 +1,799 @@
+//! The `costs` module -- the GUI cost panel's one command,
+//! `cost_summary`.
+//!
+//! Five ranges over the same ledger: `session` builds a per-session tree whose
+//! group totals cover the session's own rows *and* its subagents', `month` and
+//! `daily`/`weekly` insert a total row after each bucket, `all-time` is one row per
+//! route, and anything else is empty rows rather than an error -- the panel's own
+//! tabs are the only callers.
+//!
+//! `collapse` is the live per-process provider-cache figure, read after the cached
+//! half and never stored: a collapse is a fact about this run, not about a date
+//! bucket.
+use std::collections::Map
+use std::json::Object
+use std::json::Value
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::base::clock::Clock
+use pkg::base::limits::COSTS_DAILY_DAYS
+use pkg::base::limits::COSTS_WEEKLY_WEEKS
+use pkg::base::metrics
+use pkg::config::budget::UsageRow
+use pkg::front::gui::args::{opt_bool, opt_str, req_str}
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::llm::ledger::db_path
+use pkg::llm::ledger_costs::Bucket
+use pkg::llm::ledger_costs::PeriodKind
+use pkg::llm::ledger_costs::SessionFirstRoute
+use pkg::llm::ledger_costs::SessionHeader
+use pkg::llm::ledger_costs::SessionSpend
+use pkg::llm::ledger_costs::has_sessions_before_at
+use pkg::llm::ledger_costs::period_rows_at
+use pkg::llm::ledger_costs::period_sessions_at
+use pkg::llm::ledger_costs::session_data_at_month
+use pkg::llm::ledger_costs::session_first_routes_in
+use pkg::llm::ledger_costs::today_utc
+use pkg::llm::pricing::blend_recorded_cost
+use pkg::llm::pricing::cost_label_for
+use pkg::session::listing
+use pkg::session::meta
+
+/// One `(year_month, server_url, model)` row of the panel's table. A bucket's total
+/// row has an empty `server_url` and `model`, and its label is `$x.xx` of the cents.
+#[derive(Clone)]
+pub struct CostSummaryRow {
+    pub year_month: Option<String>
+    pub server_url: String
+    pub model: String
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    /// Cache-hit subset of `prompt_tokens`: the two are priced at different rates.
+    pub cached_prompt_tokens: u64
+    pub cost_cents: u64
+    pub cost_label: String
+    /// Session files with spend in this row's bucket -- set only on a bucket's
+    /// total row, and only for sessions still on disk. These are `delete_sessions`
+    /// paths: checking the total row selects every session the bucket names.
+    pub session_paths: Vec<String>
+}
+
+/// One subagent's spend inside a session, as the expanded session row lists it.
+#[derive(Clone)]
+pub struct SubagentCostRow {
+    /// The run id the transcript labels this subagent with.
+    pub subagent_id: u64
+    pub server_url: String
+    pub model: String
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_prompt_tokens: u64
+    pub cost_cents: u64
+    pub cost_label: String
+}
+
+/// One session in the Session range: which project it ran in, when it started, the
+/// prompt that began it, its own `(provider, model)` rows, and one row per subagent.
+///
+/// The token and cost totals cover both -- that is what the session cost -- while the
+/// expanded rows break the two apart, so the merge is visible rather than silent.
+#[derive(Clone)]
+pub struct SessionCostGroup {
+    pub session_id: String
+    /// The session file, for `delete_sessions`; empty when the file is gone.
+    pub session_path: String
+    /// Last path component of `cwd`, for the row's label.
+    pub project: String
+    /// Full path, for the label's tooltip; empty when the session's file is gone.
+    pub cwd: String
+    /// First usage row's timestamp; empty for a session with no rows yet.
+    pub started_at: String
+    /// The session file's start time; 0 when there is no sidecar.
+    pub started_unix: u64
+    /// The session the panel is open in.
+    pub is_current: bool
+    pub initial_prompt: Option<String>
+    /// The route the session's **first turn** ran on -- what the row's Provider and
+    /// Model cells name, which the totals above cannot: a session runs on many routes.
+    pub first_turn_server_url: String
+    pub first_turn_model: String
+    pub rows: Vec<CostSummaryRow>
+    pub subagents: Vec<SubagentCostRow>
+    pub total_cost_cents: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_prompt_tokens: u64
+}
+
+/// What a session's sidecar knows and its usage rows do not: the project it ran in,
+/// when it started, and the prompt that began it -- `sessions.shiba` owns the
+/// struct and the directory read; this module only consumes them.
+use pkg::front::gui::cmd::sessions
+pub use pkg::front::gui::cmd::sessions::SessionFact
+
+/// `costs`'s commands. `None` means "not mine".
+// Answers synchronously on the connection's own thread.
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    let _ = ctx
+    match cmd {
+        "cost_summary" => Some(cost_summary(args))
+        _ => None
+    }
+}
+
+fn cost_summary(args: &Value) -> CmdResult {
+    let cmd = "cost_summary"
+    let range = req_str(args, cmd, "range")?
+    let session_id = req_str(args, cmd, "sessionId")?
+    let raw_month = opt_str(args, "month")
+    let month = match raw_month {
+        Some(m) if !m.is_empty() => Some(m)
+        _ => None
+    }
+    let refresh = opt_bool(args, "refresh").unwrap_or(false)
+    get(&range, &session_id, month, refresh)
+}
+
+// ------------------------------------------------------------------ the cache
+/// `(mtime in ms, len)` of one file; `None` when it cannot be stat'ed.
+type FileStamp = Option<(u64, u64)>
+
+/// What a summary depends on: any usage write, a day (hence month) rollover for the
+/// rolling ranges, and the sidecar generation for the tree those labels come from.
+///
+/// The sidecar half is the process-wide write generation (`session::meta`) rather than
+/// a directory scan: every sidecar write/delete bumps it, so a directory read on each
+/// panel open is not needed to notice that the tree's inputs changed.
+type Stamp = (FileStamp, FileStamp, u64, u64)
+
+struct Cached {
+    stamp: Stamp
+    value: Value
+}
+
+static CACHE: LazyLock<Mutex<Map<String, Cached>>> = LazyLock::new(fn() { Mutex::new(Map::new()) })
+
+fn file_stamp(path: &str) -> FileStamp {
+    let m = std::fs::metadata(path).ok()?
+    Some((m.modified().duration_since_epoch().as_millis_u64(), m.len()))
+}
+
+fn stamp_of(range: &str) -> Stamp {
+    let db = match pkg::base::paths::data_dir() {
+        Some(d) => d.join("shibacode.db").to_string_lossy()
+        None => String::new()
+    }
+    let wal = format("{db}-wal")
+    // `daily`/`weekly` cut off at `DATE('now')` (UTC), so they age at midnight UTC.
+    let day = match range {
+        "daily" | "weekly" => Clock::real().now_unix() / 86_400
+        _ => 0
+    }
+    // The session tree's labels come from sidecars; every write/delete bumps the
+    // process generation, which is cheap where a directory scan is not.
+    let facts = match range {
+        "session" | "daily" | "weekly" | "month" => meta::generation()
+        _ => 0
+    }
+    (file_stamp(&db), file_stamp(&wal), day, facts)
+}
+
+/// The summary for `(range, session_id, month)`, computed once per state of its inputs. The
+/// lock is released across the query so a burst of refreshes cannot deadlock on it;
+/// the second of a racing pair just recomputes.
+fn get(range: &str, session_id: &str, month: Option<String>, refresh: bool) -> Result<
+    Value,
+    CmdError,
+> {
+    if refresh {
+        let _ = pkg::llm::ledger::flush(
+            std::time::Duration::from_millis(pkg::base::limits::LEDGER_BUSY_TIMEOUT_MS),
+        )
+    }
+    let stamp = stamp_of(range)
+    let key = format("{range}\u{0}{session_id}\u{0}{}", month.clone().unwrap_or_default())
+    let hit = CACHE.with(
+        fn(c) {
+            match c.get(&key) {
+                Some(e) => if e.stamp == stamp {
+                    Some(e.value.clone())
+                } else {
+                    None
+                }
+                None => None
+            }
+        },
+    )
+    let mut value = match hit {
+        Some(v) => v
+        None => {
+            let v = compute(range, session_id, month)?
+            CACHE.with_mut(
+                fn(c) {
+                    let _ = c.insert(key, Cached { stamp, value: v.clone() })
+                },
+            )
+            v
+        }
+    }
+    // Live per-process figure, cheap; never cached.
+    if let Value::Object(o) = &mut value {
+        let _ = o.insert("collapse".to_string(), collapse_summary())
+    }
+    Ok(value)
+}
+
+fn collapse_summary() -> Value {
+    let clock = Clock::real()
+    let Some(report) = metrics::global().snapshot(&clock).collapse_report() else {
+        return Value::Null
+    }
+    let share = match report.miss_share_pct() {
+        Some(p) => Value::float(p)
+        None => Value::Null
+    }
+    let mut o = Object::new()
+    let _ = o.insert("episodes".to_string(), report.episodes.to_json())
+    let _ = o.insert("tokens".to_string(), report.tokens.to_json())
+    let _ = o.insert("round_trips".to_string(), report.round_trips.to_json())
+    let _ = o.insert("miss_share_pct".to_string(), share)
+    let _ = o.insert("line".to_string(), Value::text(&report.line()))
+    Value::object(o)
+}
+
+// ---------------------------------------------------------------- the pricing
+/// Price one usage row for the table: rows priced at record time keep their stored
+/// millicents, and only the remainder is estimated at today's rate.
+fn price_row(u: &UsageRow, year_month: Option<String>) -> CostSummaryRow {
+    let legacy = cost_label_for(
+        &u.server_url,
+        &u.model,
+        u.prompt_tokens.saturating_sub(u.rec_prompt_tokens),
+        u.completion_tokens.saturating_sub(u.rec_completion_tokens),
+        u.request_count.saturating_sub(u.rec_request_count),
+        u.cached_prompt_tokens.saturating_sub(u.rec_cached_prompt_tokens),
+        &Clock::real(),
+    )
+    let info = blend_recorded_cost(u.rec_millicents, legacy)
+    CostSummaryRow {
+        year_month,
+        server_url: u.server_url.clone(),
+        model: u.model.clone(),
+        prompt_tokens: u.prompt_tokens,
+        completion_tokens: u.completion_tokens,
+        cached_prompt_tokens: u.cached_prompt_tokens,
+        cost_cents: info.cents.unwrap_or(0),
+        cost_label: info.label,
+        session_paths: Vec::new(),
+    }
+}
+
+fn month_key(r: &CostSummaryRow) -> String {
+    match &r.year_month {
+        Some(s) => s.clone()
+        None => String::new()
+    }
+}
+
+/// Convert bucket rows into `CostSummaryRow`s preserving the bucket label as
+/// `year_month`, one total row after each bucket.
+pub fn rows_with_month(
+    rows: &Vec<Bucket>,
+    bucket_paths: &Map<String, Vec<String>>,
+) -> Vec<CostSummaryRow> {
+    let mut out: Vec<CostSummaryRow> = Vec::new()
+    for r in rows.iter() {
+        out.push(price_row(&r.usage, Some(r.label.clone())))
+    }
+    out.sort_by(
+        fn(a, b) {
+            month_key(b).cmp(&month_key(a)).then(a.server_url.cmp(&b.server_url)).then(
+                a.model.cmp(&b.model),
+            )
+        },
+    )
+    // Insert a total row after each bucket's rows.
+    let mut grouped: Vec<CostSummaryRow> = Vec::new()
+    let mut i = 0
+    while i < out.len() {
+        let ym = month_key(&out[i])
+        let mut sum_prompt = 0u64
+        let mut sum_completion = 0u64
+        let mut sum_cached = 0u64
+        let mut sum_cents = 0u64
+        while i < out.len() && month_key(&out[i]) == ym {
+            sum_prompt = sum_prompt.saturating_add(out[i].prompt_tokens)
+            sum_completion = sum_completion.saturating_add(out[i].completion_tokens)
+            sum_cached = sum_cached.saturating_add(out[i].cached_prompt_tokens)
+            sum_cents = sum_cents.saturating_add(out[i].cost_cents)
+            grouped.push(out[i].clone())
+            i += 1
+        }
+        let session_paths = match bucket_paths.get(&ym) {
+            Some(p) => p.clone()
+            None => Vec::new()
+        }
+        grouped.push(
+            CostSummaryRow {
+                year_month: Some(ym),
+                server_url: String::new(),
+                model: String::new(),
+                prompt_tokens: sum_prompt,
+                completion_tokens: sum_completion,
+                cached_prompt_tokens: sum_cached,
+                cost_cents: sum_cents,
+                cost_label: format("${:.2}", sum_cents as f64 / 100.0),
+                session_paths,
+            },
+        )
+    }
+    grouped
+}
+
+/// One route's totals and their recorded (priced at record time) subset, merging
+/// across buckets.
+struct Merged {
+    server_url: String
+    model: String
+    prompt_tokens: u64
+    completion_tokens: u64
+    request_count: u64
+    cached_prompt_tokens: u64
+    rec_millicents: u64
+    rec_prompt_tokens: u64
+    rec_completion_tokens: u64
+    rec_request_count: u64
+    rec_cached_prompt_tokens: u64
+}
+
+impl Merged {
+    fn usage(&self) -> UsageRow {
+        UsageRow {
+            server_url: self.server_url.clone(),
+            model: self.model.clone(),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.prompt_tokens.saturating_add(self.completion_tokens),
+            request_count: self.request_count,
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            rec_millicents: self.rec_millicents,
+            rec_prompt_tokens: self.rec_prompt_tokens,
+            rec_completion_tokens: self.rec_completion_tokens,
+            rec_request_count: self.rec_request_count,
+            rec_cached_prompt_tokens: self.rec_cached_prompt_tokens,
+        }
+    }
+}
+
+/// All-time rows: merge every bucket by `(server_url, model)`, pricing only the
+/// unrecorded remainder of the merged totals.
+pub fn rows_from_aggregated(rows: &Vec<Bucket>) -> Vec<CostSummaryRow> {
+    let mut merged: Map<String, Merged> = Map::new()
+    for row in rows.iter() {
+        let u = &row.usage
+        let key = format("{}\u{0}{}", u.server_url, u.model)
+        match merged.get_mut(&key) {
+            Some(e) => {
+                e.prompt_tokens = e.prompt_tokens.saturating_add(u.prompt_tokens)
+                e.completion_tokens = e.completion_tokens.saturating_add(u.completion_tokens)
+                e.request_count = e.request_count.saturating_add(u.request_count)
+                e.cached_prompt_tokens = e.cached_prompt_tokens.saturating_add(
+                    u.cached_prompt_tokens,
+                )
+                e.rec_millicents = e.rec_millicents.saturating_add(u.rec_millicents)
+                e.rec_prompt_tokens = e.rec_prompt_tokens.saturating_add(u.rec_prompt_tokens)
+                e.rec_completion_tokens = e.rec_completion_tokens.saturating_add(
+                    u.rec_completion_tokens,
+                )
+                e.rec_request_count = e.rec_request_count.saturating_add(u.rec_request_count)
+                e.rec_cached_prompt_tokens = e.rec_cached_prompt_tokens.saturating_add(
+                    u.rec_cached_prompt_tokens,
+                )
+            }
+            None => {
+                let _ = merged.insert(
+                    key,
+                    Merged {
+                        server_url: u.server_url.clone(),
+                        model: u.model.clone(),
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                        request_count: u.request_count,
+                        cached_prompt_tokens: u.cached_prompt_tokens,
+                        rec_millicents: u.rec_millicents,
+                        rec_prompt_tokens: u.rec_prompt_tokens,
+                        rec_completion_tokens: u.rec_completion_tokens,
+                        rec_request_count: u.rec_request_count,
+                        rec_cached_prompt_tokens: u.rec_cached_prompt_tokens,
+                    },
+                )
+            }
+        }
+    }
+    let mut out: Vec<CostSummaryRow> = Vec::new()
+    for e in merged.values() {
+        out.push(price_row(&e.usage(), None))
+    }
+    out.sort_by(fn(a, b) { a.server_url.cmp(&b.server_url).then(a.model.cmp(&b.model)) })
+    out
+}
+
+/// The subagent's row in the flat view, where it is just another
+/// `(provider, model)` cell of the range.
+fn as_cost_row(s: &SubagentCostRow) -> CostSummaryRow {
+    CostSummaryRow {
+        year_month: None,
+        server_url: s.server_url.clone(),
+        model: s.model.clone(),
+        prompt_tokens: s.prompt_tokens,
+        completion_tokens: s.completion_tokens,
+        cached_prompt_tokens: s.cached_prompt_tokens,
+        cost_cents: s.cost_cents,
+        cost_label: s.cost_label.clone(),
+        session_paths: Vec::new(),
+    }
+}
+
+/// Last path component of a project directory, for a row's label.
+pub fn project_name(cwd: &str) -> String {
+    if cwd.is_empty() {
+        return String::new()
+    }
+    match std::path::Path::new(cwd).file_name() {
+        Some(n) => n.to_string()
+        None => cwd.to_string()
+    }
+}
+
+/// Fold the session queries into the panel's tree: one group per session, its own
+/// rows and the subagents it spawned underneath.
+pub fn session_groups(
+    current_session_id: &str,
+    headers: &Vec<SessionHeader>,
+    spend: &Vec<SessionSpend>,
+    first_routes: &Vec<SessionFirstRoute>,
+    facts: &Map<String, SessionFact>,
+) -> Vec<SessionCostGroup> {
+    let mut groups: Vec<SessionCostGroup> = Vec::new()
+    let mut index: Map<String, usize> = Map::new()
+    // Consumed as the groups are built: a session's first turn belongs to the group
+    // it names, and nothing else asks for it.
+    let mut routes: Map<String, (String, String)> = Map::new()
+    for r in first_routes.iter() {
+        let _ = routes.insert(r.session_id.clone(), (r.server_url.clone(), r.model.clone()))
+    }
+    for h in headers.iter() {
+        let fact = facts.get(&h.session_id)
+        // The sidecar's cwd is the project the session actually ran in; the row's own
+        // column is the fallback for a session whose file is gone.
+        let cwd = match fact {
+            Some(f) => f.cwd.clone()
+            None => h.project_cwd.clone()
+        }
+        let (first_turn_server_url, first_turn_model) = routes.remove(&h.session_id).unwrap_or_else(
+            fn() { (String::new(), String::new()) },
+        )
+        let _ = index.insert(h.session_id.clone(), groups.len())
+        groups.push(
+            SessionCostGroup {
+                session_id: h.session_id.clone(),
+                session_path: match fact {
+                    Some(f) => f.path.clone()
+                    None => String::new()
+                },
+                project: project_name(&cwd),
+                cwd,
+                started_at: h.first_at.clone(),
+                started_unix: match fact {
+                    Some(f) => f.created_unix
+                    None => 0
+                },
+                is_current: false,
+                initial_prompt: match fact {
+                    Some(f) => f.first_user_preview.clone()
+                    None => None
+                },
+                first_turn_server_url,
+                first_turn_model,
+                rows: Vec::new(),
+                subagents: Vec::new(),
+                total_cost_cents: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_prompt_tokens: 0,
+            },
+        )
+    }
+    for s in spend.iter() {
+        let Some(&i) = index.get(&s.session_id) else {
+            continue
+        }
+        let row = price_row(&s.usage, None)
+        let g = &mut groups[i]
+        g.prompt_tokens = g.prompt_tokens.saturating_add(row.prompt_tokens)
+        g.completion_tokens = g.completion_tokens.saturating_add(row.completion_tokens)
+        g.cached_prompt_tokens = g.cached_prompt_tokens.saturating_add(row.cached_prompt_tokens)
+        g.total_cost_cents = g.total_cost_cents.saturating_add(row.cost_cents)
+        if s.delegated {
+            g.subagents.push(
+                SubagentCostRow {
+                    subagent_id: s.subagent_id,
+                    server_url: row.server_url,
+                    model: row.model,
+                    prompt_tokens: row.prompt_tokens,
+                    completion_tokens: row.completion_tokens,
+                    cached_prompt_tokens: row.cached_prompt_tokens,
+                    cost_cents: row.cost_cents,
+                    cost_label: row.cost_label,
+                },
+            )
+        } else {
+            g.rows.push(row)
+        }
+    }
+    // The session the panel is open in is listed even before it has recorded a round
+    // trip, so "which of these am I" has an answer on a fresh session.
+    if !current_session_id.is_empty() && !index.contains_key(current_session_id) {
+        let fact = facts.get(current_session_id)
+        let cwd = match fact {
+            Some(f) => f.cwd.clone()
+            None => String::new()
+        }
+        groups.push(
+            SessionCostGroup {
+                session_id: current_session_id.to_string(),
+                session_path: match fact {
+                    Some(f) => f.path.clone()
+                    None => String::new()
+                },
+                project: project_name(&cwd),
+                cwd,
+                started_at: String::new(),
+                started_unix: match fact {
+                    Some(f) => f.created_unix
+                    None => 0
+                },
+                is_current: true,
+                initial_prompt: match fact {
+                    Some(f) => f.first_user_preview.clone()
+                    None => None
+                },
+                first_turn_server_url: String::new(),
+                first_turn_model: String::new(),
+                rows: Vec::new(),
+                subagents: Vec::new(),
+                total_cost_cents: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_prompt_tokens: 0,
+            },
+        )
+    } else if let Some(&i) = index.get(current_session_id) {
+        groups[i].is_current = true
+    }
+    // Newest-started first, except that the session the panel is in leads: it is the
+    // one the reader came for.
+    groups.sort_by(
+        fn(a, b) {
+            let ka = if a.is_current {
+                0
+            } else {
+                1
+            }
+            let kb = if b.is_current {
+                0
+            } else {
+                1
+            }
+            ka.cmp(&kb).then(b.started_at.cmp(&a.started_at))
+        },
+    )
+    groups
+}
+
+// ------------------------------------------------------------------- the scan
+// ---------------------------------------------------------------- the response
+fn row_json(r: &CostSummaryRow) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert(
+        "year_month".to_string(),
+        match &r.year_month {
+            Some(s) => Value::text(s)
+            None => Value::Null
+        },
+    )
+    let _ = o.insert("server_url".to_string(), Value::text(&r.server_url))
+    let _ = o.insert("model".to_string(), Value::text(&r.model))
+    let _ = o.insert("prompt_tokens".to_string(), r.prompt_tokens.to_json())
+    let _ = o.insert("completion_tokens".to_string(), r.completion_tokens.to_json())
+    let _ = o.insert("cached_prompt_tokens".to_string(), r.cached_prompt_tokens.to_json())
+    let _ = o.insert("cost_cents".to_string(), r.cost_cents.to_json())
+    let _ = o.insert("cost_label".to_string(), Value::text(&r.cost_label))
+    let _ = o.insert("session_paths".to_string(), strings_json(&r.session_paths))
+    Value::object(o)
+}
+
+/// The session paths as a JSON array.
+fn strings_json(values: &Vec<String>) -> Value {
+    let mut out: Vec<Value> = Vec::new()
+    for v in values.iter() {
+        out.push(Value::text(v))
+    }
+    Value::array(out)
+}
+
+fn rows_json(rows: &Vec<CostSummaryRow>) -> Value {
+    let mut out: Vec<Value> = Vec::new()
+    for r in rows.iter() {
+        out.push(row_json(r))
+    }
+    Value::array(out)
+}
+
+fn subagent_json(s: &SubagentCostRow) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("subagent_id".to_string(), s.subagent_id.to_json())
+    let _ = o.insert("server_url".to_string(), Value::text(&s.server_url))
+    let _ = o.insert("model".to_string(), Value::text(&s.model))
+    let _ = o.insert("prompt_tokens".to_string(), s.prompt_tokens.to_json())
+    let _ = o.insert("completion_tokens".to_string(), s.completion_tokens.to_json())
+    let _ = o.insert("cached_prompt_tokens".to_string(), s.cached_prompt_tokens.to_json())
+    let _ = o.insert("cost_cents".to_string(), s.cost_cents.to_json())
+    let _ = o.insert("cost_label".to_string(), Value::text(&s.cost_label))
+    Value::object(o)
+}
+
+fn group_json(g: &SessionCostGroup) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("session_id".to_string(), Value::text(&g.session_id))
+    let _ = o.insert("session_path".to_string(), Value::text(&g.session_path))
+    let _ = o.insert("project".to_string(), Value::text(&g.project))
+    let _ = o.insert("cwd".to_string(), Value::text(&g.cwd))
+    let _ = o.insert("started_at".to_string(), Value::text(&g.started_at))
+    let _ = o.insert("started_unix".to_string(), g.started_unix.to_json())
+    let _ = o.insert("is_current".to_string(), Value::boolean(g.is_current))
+    let _ = o.insert(
+        "initial_prompt".to_string(),
+        match &g.initial_prompt {
+            Some(p) => Value::text(p)
+            None => Value::Null
+        },
+    )
+    let _ = o.insert("first_turn_server_url".to_string(), Value::text(&g.first_turn_server_url))
+    let _ = o.insert("first_turn_model".to_string(), Value::text(&g.first_turn_model))
+    let _ = o.insert("rows".to_string(), rows_json(&g.rows))
+    let mut subs: Vec<Value> = Vec::new()
+    for s in g.subagents.iter() {
+        subs.push(subagent_json(s))
+    }
+    let _ = o.insert("subagents".to_string(), Value::array(subs))
+    let _ = o.insert("total_cost_cents".to_string(), g.total_cost_cents.to_json())
+    let _ = o.insert("prompt_tokens".to_string(), g.prompt_tokens.to_json())
+    let _ = o.insert("completion_tokens".to_string(), g.completion_tokens.to_json())
+    let _ = o.insert("cached_prompt_tokens".to_string(), g.cached_prompt_tokens.to_json())
+    Value::object(o)
+}
+
+fn empty_buckets(kind: PeriodKind) -> Result<Vec<Bucket>, CmdError> {
+    let db = db_path().map_err(CmdError::Text)?
+    let clock = Clock::real()
+    period_rows_at(&db, kind, &today_utc(&clock), COSTS_DAILY_DAYS, COSTS_WEEKLY_WEEKS).map_err(
+        CmdError::Text,
+    )
+}
+
+/// Every session on disk, keyed by id, from the cached sidecar map.
+fn all_facts() -> Map<String, SessionFact> {
+    let (facts, _) = sessions::session_facts()
+    (*facts).clone()
+}
+
+/// Bucket label -> the session files with spend in it, for the total rows'
+/// checkboxes. A session whose file is gone contributes nothing: there is no
+/// file to delete, and `delete_sessions` would only report the failure.
+fn bucket_paths(kind: PeriodKind, facts: &Map<String, SessionFact>) -> Result<
+    Map<String, Vec<String>>,
+    CmdError,
+> {
+    let db = db_path().map_err(CmdError::Text)?
+    let clock = Clock::real()
+    let found = period_sessions_at(
+        &db,
+        kind,
+        &today_utc(&clock),
+        COSTS_DAILY_DAYS,
+        COSTS_WEEKLY_WEEKS,
+    ).map_err(CmdError::Text)?
+    let mut out: Map<String, Vec<String>> = Map::new()
+    for s in found.iter() {
+        let path = match facts.get(&s.session_id) {
+            Some(f) => f.path.clone()
+            None => String::new()
+        }
+        if path.is_empty() {
+            continue
+        }
+        match out.get_mut(&s.label) {
+            Some(paths) => paths.push(path)
+            None => {
+                let _ = out.insert(s.label.clone(), vec![path])
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The cached half: rows, the header total and the session tree. `collapse` is added
+/// by `get`, after the cache.
+fn compute(range: &str, session_id: &str, month: Option<String>) -> Result<Value, CmdError> {
+    let mut sessions: Vec<SessionCostGroup> = Vec::new()
+    let mut has_older = false
+    let rows: Vec<CostSummaryRow> = match range {
+        // The Session tree is month-scoped in SQL: only sessions whose first
+        // usage lands in the requested UTC window reach the panel, and the
+        // flat `rows` copy is omitted because the panel's header totals now
+        // come from the tree itself.
+        "session" => {
+            let db = db_path().map_err(CmdError::Text)?
+            let month_ref = month.as_deref()
+            let (headers, spend) = session_data_at_month(&db, month_ref).map_err(CmdError::Text)?
+            let first_routes = session_first_routes_in(&db, month_ref).map_err(CmdError::Text)?
+            let facts = all_facts()
+            sessions = session_groups(session_id, &headers, &spend, &first_routes, &facts)
+            if let Some(m) = month_ref {
+                has_older = has_sessions_before_at(&db, m).map_err(CmdError::Text)?
+            }
+            Vec::new()
+        }
+        "month" => {
+            let facts = all_facts()
+            rows_with_month(
+                &empty_buckets(PeriodKind::Monthly)?,
+                &bucket_paths(PeriodKind::Monthly, &facts)?,
+            )
+        }
+        "all-time" => rows_from_aggregated(&empty_buckets(PeriodKind::AllTime)?)
+        "daily" => {
+            let facts = all_facts()
+            rows_with_month(
+                &empty_buckets(PeriodKind::Daily)?,
+                &bucket_paths(PeriodKind::Daily, &facts)?,
+            )
+        }
+        "weekly" => {
+            let facts = all_facts()
+            rows_with_month(
+                &empty_buckets(PeriodKind::Weekly)?,
+                &bucket_paths(PeriodKind::Weekly, &facts)?,
+            )
+        }
+        // An unknown range is empty rows, not a rejection: the front end's tabs are
+        // the only callers, and a stale one must not blank the panel.
+        _ => Vec::new()
+    }
+    let mut total_cost_cents = 0u64
+    for r in rows.iter() {
+        // A bucket's total row is not a route, so it is not counted twice.
+        if !r.server_url.is_empty() {
+            total_cost_cents = total_cost_cents.saturating_add(r.cost_cents)
+        }
+    }
+    if range == "session" {
+        for g in sessions.iter() {
+            total_cost_cents = total_cost_cents.saturating_add(g.total_cost_cents)
+        }
+    }
+    let mut out = Object::new()
+    let _ = out.insert("rows".to_string(), rows_json(&rows))
+    let _ = out.insert("total_cost_cents".to_string(), total_cost_cents.to_json())
+    let mut groups: Vec<Value> = Vec::new()
+    for g in sessions.iter() {
+        groups.push(group_json(g))
+    }
+    let _ = out.insert("sessions".to_string(), Value::array(groups))
+    let _ = out.insert("has_older".to_string(), Value::boolean(has_older))
+    Ok(Value::object(out))
+}

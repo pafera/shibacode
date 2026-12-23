@@ -1,0 +1,271 @@
+//! Truncation floor: model-free, drops oldest context to fit.
+//! Kept messages are the input's `Arc`s; only the head (notice, checkpoints) and clipped tool results are new.
+use std::sync::Arc
+
+use pkg::agent::checkpoint::{Checkpoint, render_within}
+use pkg::base::limits
+use pkg::base::text
+use pkg::llm::tokens::{estimate_message_tokens, estimate_messages_tokens, message_units, tokens_from_units}
+use pkg::model::history::reconcile_tool_pairs
+use pkg::model::message::{Content, Message, Role, TRUNCATION_MARKER}
+
+/// Real (non-synthetic) user messages: turn starts.
+pub fn user_turn_boundaries(msgs: &[Arc<Message>]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new()
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role == Role::User && !m.is_synthetic_turn() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Assistant messages not preceded by another assistant: round starts.
+pub fn assistant_round_boundaries(msgs: &[Arc<Message>]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new()
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role == Role::Assistant && (i == 0 || msgs[i - 1].role != Role::Assistant) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+pub fn truncation_notice(turns: usize, rounds: usize) -> String {
+    if rounds == 0 {
+        return format("{TRUNCATION_MARKER}: {turns} earlier turn{} dropped]", plural(turns))
+    }
+    format(
+        "{TRUNCATION_MARKER}: {turns} earlier turn{} and {rounds} earlier round{} of the current task dropped]",
+        plural(turns),
+        plural(rounds),
+    )
+}
+
+/// Head and tail of `s` around an elision marker, within `budget` bytes of kept text.
+pub fn clip_middle(s: &str, budget: usize) -> String {
+    if s.len() <= budget {
+        return s.to_string()
+    }
+    let half = budget / 2
+    let head = text::head(s, half)
+    let tail = text::tail(s, half)
+    format(
+        "{head}\n[… {} bytes elided to fit the context window …]\n{tail}",
+        s.len() - head.len() - tail.len(),
+    )
+}
+
+fn tool_content(m: &Message) -> Option<&str> {
+    if m.role != Role::Tool {
+        return None
+    }
+    match &m.content {
+        Content::Text(s) => Some(s.as_str())
+        _ => None
+    }
+}
+
+fn with_content(m: &Message, s: String) -> Message {
+    let mut c = m.clone()
+    c.content = Content::Text(s)
+    c
+}
+
+/// Suffix estimates as if every long tool result were already at the clip floor (skip test only).
+fn floor_tail_estimates(msgs: &[Arc<Message>]) -> Vec<u64> {
+    let mut out = vec![0u64; msgs.len() + 1]
+    let mut total = 0u64
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        let t = match tool_content(&msgs[i]) {
+            Some(c) => {
+                if c.len() > limits::MIN_CLIPPED_TOOL_RESULT_BYTES {
+                    let floored = with_content(
+                        &msgs[i],
+                        clip_middle(c, limits::MIN_CLIPPED_TOOL_RESULT_BYTES),
+                    )
+                    estimate_message_tokens(&floored)
+                } else {
+                    estimate_message_tokens(&msgs[i])
+                }
+            }
+            None => estimate_message_tokens(&msgs[i])
+        }
+        total = total.saturating_add(t)
+        out[i] = total
+    }
+    out
+}
+
+fn head_at(
+    msgs: &[Arc<Message>],
+    users: &[usize],
+    live: Option<usize>,
+    cut: usize,
+    checkpoint_block: &str,
+) -> Vec<Arc<Message>> {
+    let keep_prompt = match live {
+        Some(l) => {
+            if cut > l {
+                Some(l)
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+    let removed = cut -
+        1 -
+        if keep_prompt.is_some() {
+            1
+        } else {
+            0
+        }
+    let mut out: Vec<Arc<Message>> = vec![msgs[0].clone()]
+    if removed > 0 {
+        if !checkpoint_block.is_empty() {
+            out.push(Arc::new(Message::user(checkpoint_block)))
+        }
+        let turns = users.iter().filter(fn(u) { **u < cut && Some(**u) != keep_prompt }).count()
+        let rounds = match keep_prompt {
+            Some(l) => assistant_round_boundaries(&msgs[l + 1..cut]).len()
+            None => 0
+        }
+        out.push(Arc::new(Message::user(&truncation_notice(turns, rounds))))
+    }
+    if let Some(l) = keep_prompt {
+        out.push(msgs[l].clone())
+    }
+    out
+}
+
+/// Halve every over-floor tool result each round until the list fits; `false` when the floor is reached.
+fn clip_tail_to_fit(msgs: &mut Vec<Arc<Message>>, target: u64) -> bool {
+    let originals: Vec<Option<String>> = msgs.iter().map(
+        fn(m) {
+            match tool_content(m) {
+                Some(c) => {
+                    if c.len() > limits::MIN_CLIPPED_TOOL_RESULT_BYTES {
+                        Some(c.to_string())
+                    } else {
+                        None
+                    }
+                }
+                None => None
+            }
+        },
+    ).collect()
+    let mut budget: Vec<usize> = originals.iter().map(
+        fn(o) { o.as_ref().map_or(0, fn(s) { s.len() }) },
+    ).collect()
+    let mut per: Vec<u64> = msgs.iter().map(fn(m) { estimate_message_tokens(m) }).collect()
+    let mut total: u64 = per.iter().sum()
+    for round in 0..limits::MAX_CLIP_ROUNDS {
+        if total <= target {
+            return true
+        }
+        let mut any = false
+        for i in 0..msgs.len() {
+            let Some(orig) = &originals[i] else {
+                continue
+            }
+            if budget[i] <= limits::MIN_CLIPPED_TOOL_RESULT_BYTES {
+                continue
+            }
+            budget[i] = (budget[i] / 2).max(limits::MIN_CLIPPED_TOOL_RESULT_BYTES)
+            let m = with_content(&msgs[i], clip_middle(orig, budget[i]))
+            let t = estimate_message_tokens(&m)
+            msgs[i] = Arc::new(m)
+            any = true
+            total = total - per[i] + t
+            per[i] = t
+        }
+        if !any {
+            return false
+        }
+    }
+    total <= target
+}
+
+/// Drop the oldest context until `msgs` estimate at most `target` tokens. `None` when it already fits or
+/// cannot be made to fit. Loss order: earlier turns, then the live turn's tool results clipped, then its
+/// oldest rounds; the system prompt and the live prompt always survive.
+pub fn truncate_history_to_fit(
+    msgs: &[Arc<Message>],
+    target: u64,
+    checkpoints: &[Checkpoint],
+) -> Option<Vec<Arc<Message>>> {
+    if msgs.is_empty() || estimate_messages_tokens(msgs) <= target {
+        return None
+    }
+    let users = user_turn_boundaries(msgs)
+    let live = users.last().copied()
+    let mut cuts: Vec<usize> = vec![1]
+    cuts.extend(users.iter().skip(1).copied())
+    for r in assistant_round_boundaries(msgs) {
+        if live.map_or(true, fn(l) { r > l }) {
+            cuts.push(r)
+        }
+    }
+    cuts.dedup()
+    let mut clip_from = 0
+    for (k, c) in cuts.iter().enumerate() {
+        if live.map_or(true, fn(l) { *c <= l }) {
+            clip_from = k
+        }
+    }
+    let block = render_within(
+        checkpoints,
+        target.saturating_mul(u64::from(limits::TRUNCATION_CHECKPOINT_PCT)) / 100,
+    )
+    // Units suffix: one pass, shared by every candidate cut.
+    let mut suffix = vec![0u64; msgs.len() + 1]
+    let mut units = 0u64
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        units = units.saturating_add(message_units(&msgs[i]))
+        suffix[i] = tokens_from_units(units)
+    }
+    let floor_suffix = floor_tail_estimates(msgs)
+    for (k, cut) in cuts.iter().enumerate() {
+        let cut = *cut
+        let mut out = head_at(msgs, users.as_slice(), live, cut, &block)
+        let head_cost = estimate_messages_tokens(out.as_slice())
+        let rest = if k < clip_from {
+            suffix[cut]
+        } else {
+            floor_suffix[cut]
+        }
+        if head_cost.saturating_add(rest) > target {
+            continue
+        }
+        out.extend(msgs[cut..].iter().cloned())
+        let mut out = match reconcile_tool_pairs(out.as_slice()) {
+            Some(r) => r
+            None => out
+        }
+        if clip_tail_to_fit(&mut out, target) {
+            return Some(out)
+        }
+    }
+    None
+}
+
+/// 60% of the window, or half the current estimate without one.
+pub fn truncation_target_tokens(context_length: Option<u64>, current_estimate: u64) -> u64 {
+    match context_length {
+        Some(c) => c.saturating_mul(u64::from(limits::TRUNCATION_TARGET_PCT)) / 100
+        None => current_estimate / 2
+    }
+}

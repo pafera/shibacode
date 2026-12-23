@@ -1,0 +1,761 @@
+//! Tests: finalize's pure builders (record, event, cost, cards, attribution).
+use std::json::Value
+
+use pkg::agent::compact_run::CompactionOutcome
+use pkg::agent::outcome::{ToolTally, TurnCarry}
+use pkg::agent::round_accounting::RoundTripCache
+use pkg::agent::run::{charge, fold_abandoned}
+use pkg::agent::turn_record::{build_event, build_record, collect_price_cards, dominant_upstream, elapsed_since, observed_tool_errors, persisted_cost, stash_growth_notice, suspended_ms, wire_cost, Basis, Ending, LiveCard, RoundTrip, SlowCall, SubagentLedger, TurnExtras}
+use pkg::base::clock::Clock
+use pkg::llm::pricing::ModelPrices
+use pkg::llm::spec::ProviderKind
+use pkg::model::turn::TurnEndReason
+use pkg::model::usage::Usage
+
+#[cfg(test)]
+fn basis(url: &str, model: &str, kind: ProviderKind) -> Basis {
+    Basis {
+        model: model.to_string(),
+        server_url: url.to_string(),
+        origin: "headless",
+        placement: "tail",
+        reasoning_echo: false,
+        retain_reasoning: true,
+        kind,
+        serving_upstream: None,
+        clock: Clock::manual(1_700_000_000_000),
+    }
+}
+
+#[cfg(test)]
+fn plain() -> Basis {
+    basis("http://127.0.0.1:1", "model", ProviderKind::Standard)
+}
+
+#[cfg(test)]
+fn ending(reason: TurnEndReason, normal: bool) -> Ending {
+    Ending {
+        prompt: "go",
+        started_at: "2026-08-01T00:00:00Z",
+        elapsed_ms: 5,
+        suspended_ms: 0,
+        reason,
+        error: None,
+        normal,
+        net_retries: (0, 0),
+        quality_tool_errors: 0,
+        price_cards: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn sample(p: u64, up: &str) -> RoundTripCache {
+    let mut r = RoundTripCache::partial(1)
+    r.p = p
+    r.up = up.to_string()
+    r
+}
+
+#[cfg(test)]
+fn u64_of(v: &Value, k: &str) -> u64 {
+    v.get_u64(k).unwrap_or(9999999)
+}
+
+// ---- abnormal turns --------------------------------------------------------------------------------
+#[test]
+fn an_abnormal_turn_records_the_metrics_it_accumulated() {
+    let mut c = TurnCarry::new()
+    c.llm_wait_ms = 98_406
+    c.tool_exec_ms = 12_345
+    c.round_trips = 37
+    c.completion_tokens = 10_907
+    c.context_peak_tokens = 36_223
+    c.no_progress = 2
+    c.last_prompt_tokens = 36_223
+    c.billed_prompt_tokens = 1_200_000
+    c.last_cache_hit_tokens = Some(30_000)
+    c.billed_cache_hit_tokens = 900_000
+    let mut x = TurnExtras::zero()
+    x.subagent.wait_ms = 4_000
+    x.cross_turn_hits = 3
+    x.compaction_count = 1
+    let r = build_record(&plain(), &c, &x, &ending(TurnEndReason::Interrupted, false))
+    assert(r.end_reason == Some(TurnEndReason::Interrupted), "reason")
+    let j = r.to_json()
+    assert_eq(u64_of(&j, "llm_wait_ms"), 98_406)
+    assert_eq(u64_of(&j, "tool_exec_ms"), 12_345)
+    assert_eq(u64_of(&j, "subagent_wait_ms"), 4_000)
+    assert_eq(u64_of(&j, "round_trip_count"), 37)
+    assert_eq(u64_of(&j, "completion_tokens"), 10_907)
+    assert_eq(u64_of(&j, "context_peak_tokens"), 36_223)
+    assert_eq(u64_of(&j, "cross_turn_cache_hits"), 3)
+    assert_eq(u64_of(&j, "compaction_count"), 1)
+    assert_eq(u64_of(&j, "no_progress_round_trips"), 2)
+    // The last round's occupancy, not the billed sum.
+    assert_eq(u64_of(&j, "prompt_tokens"), 36_223)
+    assert_eq(u64_of(&j, "prompt_cache_hit_tokens"), 30_000)
+    assert_eq(u64_of(&j, "billed_prompt_tokens"), 1_200_000)
+    assert_eq(u64_of(&j, "billed_cache_hit_tokens"), 900_000)
+    assert(j.get("error").is_none(), "no error text")
+}
+
+#[test]
+fn an_abnormal_turn_records_its_error_text_and_retry_count() {
+    let c = TurnCarry::new()
+    let mut e = ending(TurnEndReason::Error, false)
+    e.net_retries = (2, 750)
+    e.error = Some("HTTP 401 Unauthorized from https://api.example/v3")
+    let j = build_record(&plain(), &c, &TurnExtras::zero(), &e).to_json()
+    assert_eq(j.get_str("error"), Some("HTTP 401 Unauthorized from https://api.example/v3"))
+    assert_eq(u64_of(&j, "retry_count"), 2)
+    assert_eq(u64_of(&j, "retry_wait_ms"), 750)
+    assert_eq(j.get_str("turn_end_reason"), Some("error"))
+}
+
+#[test]
+fn a_huge_error_is_truncated_on_a_char_boundary() {
+    let mut e = ending(TurnEndReason::Error, false)
+    e.error = Some("é".repeat(pkg::base::limits::TURN_ERROR_STORE_BYTES * 2))
+    let j = build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json()
+    let got = j.get_str("error").unwrap()
+    assert(got.len() <= pkg::base::limits::TURN_ERROR_STORE_BYTES, "capped")
+    assert(got.starts_with("é"), "char boundary")
+}
+
+#[test]
+fn a_long_prompt_is_cut_at_512_bytes_on_a_boundary() {
+    let mut e = ending(TurnEndReason::Completed, true)
+    e.prompt = "é".repeat(400)
+    let j = build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json()
+    assert_eq(j.get_str("prompt").unwrap().len(), 512)
+}
+
+#[test]
+fn the_abnormal_path_keeps_main_loop_tool_errors_and_no_cards() {
+    let mut c = TurnCarry::new()
+    c.tool_errors = 1
+    let mut e = ending(TurnEndReason::Error, false)
+    e.quality_tool_errors = 7
+    let j = build_record(&plain(), &c, &TurnExtras::zero(), &e).to_json()
+    assert_eq(u64_of(&j, "tool_errors"), 1)
+    assert(j.get("price_cards").is_none(), "no cards")
+}
+
+// ---- normal turns ----------------------------------------------------------------------------------
+#[test]
+fn subagent_tool_errors_surface_in_the_record_and_the_event() {
+    let c = TurnCarry::new()
+    let mut e = ending(TurnEndReason::Completed, true)
+    e.quality_tool_errors = 3
+    let b = plain()
+    let x = TurnExtras::zero()
+    let j = build_record(&b, &c, &x, &e).to_json()
+    assert_eq(u64_of(&j, "tool_errors"), 3)
+    assert_eq(build_event(&b, &c, &x, &e).tool_errors, 3)
+    assert_eq(observed_tool_errors(5, 3), 5)
+    assert_eq(observed_tool_errors(0, 9_999_999_999), u32::MAX)
+}
+
+#[test]
+fn finalized_turn_keeps_last_round_and_billed_sum_figures_apart() {
+    let mut c = TurnCarry::new()
+    c.last_prompt_tokens = 4_000
+    c.billed_prompt_tokens = 90_000
+    c.last_cache_hit_tokens = Some(3_000)
+    c.billed_cache_hit_tokens = 70_000
+    c.completion_tokens = 500
+    c.reasoning_tokens = Some(40)
+    c.round_trips = 6
+    c.tool_calls = 5
+    c.tool_timeouts = 1
+    c.retry_attempts = 2
+    c.json_repairs = 1
+    c.json_repair_passes = vec![("trailing_comma".to_string(), 1)]
+    let e = ending(TurnEndReason::Completed, true)
+    let b = plain()
+    let x = TurnExtras::zero()
+    let j = build_record(&b, &c, &x, &e).to_json()
+    let ev = build_event(&b, &c, &x, &e)
+    assert_eq(u64_of(&j, "prompt_tokens"), 4_000)
+    assert_eq(ev.prompt_tokens, 4_000)
+    assert_eq(u64_of(&j, "billed_prompt_tokens"), 90_000)
+    assert_eq(ev.billed_prompt_tokens, 90_000)
+    assert_eq(u64_of(&j, "prompt_cache_hit_tokens"), 3_000)
+    assert_eq(ev.prompt_cache_hit_tokens, Some(3_000))
+    assert_eq(u64_of(&j, "billed_cache_hit_tokens"), 70_000)
+    assert_eq(ev.billed_cache_hit_tokens, 70_000)
+    assert_eq(u64_of(&j, "reasoning_tokens"), 40)
+    assert_eq(u64_of(&j, "retry_attempts"), 2)
+    assert_eq(ev.retry_attempts, 2)
+    assert_eq(u64_of(&j, "retry_count"), 2)
+    assert_eq(u64_of(&j, "tool_timeouts"), 1)
+    assert_eq(j.get_array("json_repair_passes").unwrap().len(), 1)
+    assert(j.get("error").is_none(), "normal ends never store an error")
+}
+
+#[test]
+fn approval_wait_rides_the_extras_without_touching_tool_exec_ms() {
+    let mut c = TurnCarry::new()
+    c.tool_exec_ms = 1_000
+    let mut x = TurnExtras::zero()
+    x.approval_wait_ms = 45_000
+    let e = ending(TurnEndReason::Completed, true)
+    let j = build_record(&plain(), &c, &x, &e).to_json()
+    assert_eq(u64_of(&j, "approval_wait_ms"), 45_000)
+    assert_eq(u64_of(&j, "tool_exec_ms"), 1_000)
+    assert_eq(build_event(&plain(), &c, &x, &e).approval_wait_ms, 45_000)
+}
+
+#[test]
+fn subagent_tokens_are_attributed_to_the_turn_and_priced_in() {
+    let mut c = TurnCarry::new()
+    c.round_trips = 1
+    c.billed_prompt_tokens = 1_000
+    c.completion_tokens = 1
+    let ledger = SubagentLedger::new()
+    ledger.add_tokens(1_000_000, 900_000, 10)
+    ledger.add_tokens(5, 0, 0)
+    let mut x = TurnExtras::zero()
+    x.subagent = ledger.totals()
+    let b = basis("https://api.deepseek.com", "deepseek-chat", ProviderKind::DeepSeek)
+    let e = ending(TurnEndReason::Completed, true)
+    let j = build_record(&b, &c, &x, &e).to_json()
+    assert_eq(u64_of(&j, "subagent_prompt_tokens"), 1_000_005)
+    assert_eq(u64_of(&j, "subagent_cached_prompt_tokens"), 900_000)
+    assert_eq(u64_of(&j, "subagent_completion_tokens"), 10)
+    let ev = build_event(&b, &c, &x, &e)
+    assert_eq(ev.subagent_prompt_tokens, 1_000_005)
+    assert_eq(ev.subagent_cached_prompt_tokens, 900_000)
+    // Delegated cache hits price at the hit rate: the same tokens all-miss cost more.
+    let mut miss = x.clone()
+    miss.subagent.cached_prompt_tokens = 0
+    let hit_cost = wire_cost(&b, &c, &x).cents.unwrap()
+    let miss_cost = wire_cost(&b, &c, &miss).cents.unwrap()
+    assert(hit_cost < miss_cost, "900k cache hits priced like misses")
+    assert(
+        persisted_cost(&b, &c, &x).millicents.unwrap() < persisted_cost(
+            &b,
+            &c,
+            &miss,
+        ).millicents.unwrap(),
+        "persisted too",
+    )
+    // The stored cost is the one the record carries.
+    assert_eq(j.get_u64("cost_millicents"), persisted_cost(&b, &c, &x).millicents)
+}
+
+#[test]
+fn the_ledger_accumulates_and_resets() {
+    let l = SubagentLedger::new()
+    l.add_tokens(10, 4, 2)
+    l.add_tokens(5, 1, 3)
+    l.add_wait_ms(7)
+    l.add_reported_cost(0.25, 2, 1)
+    l.add_reported_cost(f64::NAN, 1, 0)
+    l.add_reported_cost(-1.0, 0, 0)
+    let t = l.totals()
+    assert_eq(
+        (t.prompt_tokens, t.cached_prompt_tokens, t.completion_tokens, t.wait_ms),
+        (15, 5, 5, 7),
+    )
+    assert_eq(t.reported_cost_nano_usd, 250_000_000)
+    assert_eq((t.reported_cost_requests, t.reported_cost_byok_requests), (3, 1))
+    assert_eq(t.reported_cost_usd(), 0.25)
+    l.reset()
+    assert_eq(l.totals().prompt_tokens, 0)
+}
+
+#[test]
+fn elapsed_and_suspended_follow_the_two_clocks() {
+    assert_eq(elapsed_since(10_500, 10_000), 500)
+    assert_eq(elapsed_since(9_000, 10_000), 0)
+    // Wall 600 s, monotonic 540 s: the process was suspended for 60 s.
+    assert_eq(suspended_ms(600_000, Some(540_000)), 60_000)
+    assert_eq(suspended_ms(600_000, Some(600_000)), 0)
+    assert_eq(suspended_ms(600_000, Some(700_000)), 0)
+    assert_eq(suspended_ms(600_000, None), 0)
+}
+
+#[test]
+fn suspended_ms_is_written_only_when_nonzero_on_both_paths() {
+    for normal in [true, false] {
+        let mut e = ending(TurnEndReason::Completed, normal)
+        let j0 = build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json()
+        assert(j0.get("suspended_ms").is_none(), "zero stays absent")
+        e.suspended_ms = 60_000
+        let j1 = build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json()
+        assert_eq(u64_of(&j1, "suspended_ms"), 60_000)
+    }
+}
+
+#[test]
+fn elapsed_ms_is_not_rounded_to_whole_seconds() {
+    let mut e = ending(TurnEndReason::Completed, true)
+    e.elapsed_ms = 1_234
+    assert_eq(
+        u64_of(
+            &build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json(),
+            "elapsed_ms",
+        ),
+        1_234,
+    )
+}
+
+// ---- upstream, cost, cards ---------------------------------------------------------------------------
+#[test]
+fn dominant_upstream_picks_the_machine_that_billed_most() {
+    let rt = fn(p: u64, up: &str) -> RoundTrip { RoundTrip::from_cache(&sample(p, up)) }
+    let two = vec![rt(100, "A"), rt(40_000, "B"), rt(300, "A"), rt(100, "")]
+    assert_eq(dominant_upstream(two.as_slice()), Some("B".to_string()))
+    // A tie names nobody; so does a turn that never named an upstream.
+    assert_eq(dominant_upstream(vec![rt(5, "A"), rt(5, "B")].as_slice()), None)
+    assert_eq(dominant_upstream(vec![rt(5, "")].as_slice()), None)
+    assert_eq(dominant_upstream(&[]), None)
+    assert_eq(dominant_upstream(vec![rt(1, "A")].as_slice()), Some("A".to_string()))
+}
+
+#[cfg(test)]
+fn billed_carry(rts: u32, usd: f64, reported: u64, byok: u64) -> TurnCarry {
+    let mut c = TurnCarry::new()
+    c.round_trips = rts
+    c.billed_prompt_tokens = 1_000_000
+    c.completion_tokens = 100_000
+    c.reported_cost_usd = usd
+    c.reported_cost_requests = reported
+    c.reported_cost_byok_requests = byok
+    c
+}
+
+#[test]
+fn a_fully_reported_turn_costs_what_the_provider_billed() {
+    let b = basis("https://openrouter.ai/api", "z-ai/glm-5.3-flash", ProviderKind::OpenRouter)
+    let x = TurnExtras::zero()
+    let c = billed_carry(3, 0.0123, 3, 0)
+    assert_eq(persisted_cost(&b, &c, &x).millicents, Some(1_230))
+    // Compactions are billed requests too: 3 round trips + 1 compaction needs 4 reports.
+    let mut x2 = TurnExtras::zero()
+    x2.compaction_count = 1
+    assert(
+        persisted_cost(&b, &c, &x2).millicents != Some(1_230),
+        "3 of 4 requests reported keeps the estimate",
+    )
+    let c4 = billed_carry(3, 0.0123, 4, 0)
+    assert_eq(persisted_cost(&b, &c4, &x2).millicents, Some(1_230))
+}
+
+#[test]
+fn a_reported_compaction_keeps_the_turn_on_the_providers_bill() {
+    let b = basis("https://openrouter.ai/api", "z-ai/glm-5.3-flash", ProviderKind::OpenRouter)
+    let mut c = billed_carry(3, 0.5, 3, 0)
+    let co = CompactionOutcome {
+        ran: true,
+        tokens_reclaimed: 10_000,
+        llm_wait_ms: 1_000,
+        billed_prompt_tokens: 200_000,
+        billed_cache_hit_tokens: 0,
+        completion_tokens: 2_000,
+        reported_cost_usd: Some(0.25),
+        reported_cost_byok: false,
+    }
+    charge(&mut c, &co)
+    let mut x = TurnExtras::zero()
+    x.compaction_count = 1
+    assert_eq(c.reported_cost_requests, 4)
+    assert_eq(persisted_cost(&b, &c, &x).millicents, Some(75_000))
+}
+
+#[test]
+fn an_abandoned_attempts_reported_cost_is_billed_to_the_turn() {
+    let b = basis("https://openrouter.ai/api", "z-ai/glm-5.3-flash", ProviderKind::OpenRouter)
+    let mut c = billed_carry(1, 0.001, 1, 0)
+    let mut u = Usage::zero()
+    u.prompt_tokens = 80_000
+    u.total_tokens = 80_000
+    u.cost_usd = Some(0.08)
+    fold_abandoned(&mut c, &u)
+    assert_eq(c.reported_cost_requests, 2)
+    assert(c.reported_cost_usd > 0.080999 && c.reported_cost_usd < 0.081001, "cost 0.081")
+    assert_eq(persisted_cost(&b, &c, &TurnExtras::zero()).millicents, Some(8_100))
+}
+
+#[test]
+fn an_incomplete_or_byok_bill_keeps_the_table_estimate() {
+    let b = basis("https://openrouter.ai/api", "z-ai/glm-5.3-flash", ProviderKind::OpenRouter)
+    let x = TurnExtras::zero()
+    assert(
+        persisted_cost(&b, &billed_carry(3, 0.0123, 2, 0), &x).millicents != Some(1_230),
+        "incomplete",
+    )
+    assert(persisted_cost(&b, &billed_carry(3, 0.0123, 3, 1), &x).millicents != Some(1_230), "byok")
+}
+
+#[test]
+fn reported_cost_reaches_the_record_with_its_coverage() {
+    let c = billed_carry(3, 0.0123, 3, 0)
+    let ledger = SubagentLedger::new()
+    ledger.add_reported_cost(0.002, 2, 1)
+    let mut x = TurnExtras::zero()
+    x.subagent = ledger.totals()
+    let j = build_record(&plain(), &c, &x, &ending(TurnEndReason::Completed, true)).to_json()
+    assert_eq(j.get("reported_cost_usd").and_then(fn(v) { v.as_f64() }), Some(0.0143))
+    assert_eq(u64_of(&j, "reported_cost_requests"), 5)
+    assert_eq(u64_of(&j, "reported_cost_byok_requests"), 1)
+}
+
+#[test]
+fn an_unmeasured_turn_omits_the_reported_cost_keys() {
+    let j = build_record(
+        &plain(),
+        &TurnCarry::new(),
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::Completed, true),
+    ).to_json()
+    for k in ["reported_cost_usd", "reported_cost_requests", "reported_cost_byok_requests"] {
+        assert(j.get(k).is_none(), k)
+    }
+}
+
+#[cfg(test)]
+fn prices(i: f64, o: f64, c: Option<f64>) -> ModelPrices {
+    ModelPrices { input_per_mtok: Some(i), output_per_mtok: Some(o), cache_read_per_mtok: c }
+}
+
+#[test]
+fn a_table_priced_turn_records_one_card() {
+    let cards = collect_price_cards(
+        &[],
+        &fn(_u: &str) -> Option<LiveCard> { None },
+        &fn(_u: &str) -> ModelPrices { prices(0.27, 1.10, Some(0.07)) },
+        false,
+        1_700_000_000,
+    )
+    assert_eq(cards.len(), 1)
+    assert_eq(cards[0].src.as_str(), "table")
+    assert(cards[0].up.is_empty(), "model-level card")
+    assert_eq(cards[0].input, 0.27 / 1e6)
+    assert_eq(cards[0].cache_read, Some(0.07 / 1e6))
+    let mut e = ending(TurnEndReason::Completed, true)
+    e.price_cards = cards
+    let j = build_record(&plain(), &TurnCarry::new(), &TurnExtras::zero(), &e).to_json()
+    let card = j.get_array("price_cards").unwrap()[0].clone()
+    assert(
+        card.get("up").is_none() && card.get("peak").is_none(),
+        "empty up and false peak are skipped",
+    )
+    assert_eq(card.get_str("src"), Some("table"))
+    assert_eq(card.get_u64("at"), Some(1_700_000_000))
+}
+
+#[test]
+fn an_unpriced_route_records_no_card() {
+    let none = ModelPrices {
+        input_per_mtok: None,
+        output_per_mtok: None,
+        cache_read_per_mtok: None,
+    }
+    let cards = collect_price_cards(
+        &[],
+        &fn(_u: &str) -> Option<LiveCard> { None },
+        &fn(_u: &str) -> ModelPrices {
+            ModelPrices { input_per_mtok: None, output_per_mtok: None, cache_read_per_mtok: None }
+        },
+        false,
+        1,
+    )
+    assert(cards.is_empty(), "no card invented")
+    let _ = none
+}
+
+#[test]
+fn one_card_per_upstream_live_first_and_variable_rates_dropped() {
+    let ups = vec!["B".to_string(), "A".to_string(), "B".to_string(), "V".to_string()]
+    let live = fn(u: &str) -> Option<LiveCard> {
+        match u {
+            "A" => Some(
+                LiveCard {
+                    prompt: Some("0.0000005".to_string()),
+                    completion: Some("0.000002".to_string()),
+                    cache_read: Some("-1".to_string()),
+                },
+            )
+            "V" => Some(
+                LiveCard {
+                    prompt: Some("-1".to_string()),
+                    completion: Some("-1".to_string()),
+                    cache_read: None,
+                },
+            )
+            _ => None
+        }
+    }
+    let table = fn(_u: &str) -> ModelPrices { prices(1.0, 2.0, None) }
+    let cards = collect_price_cards(ups.as_slice(), &live, &table, true, 9)
+    // A (live), B (table); V is a variable-rate live card: no card and no table fallback.
+    assert_eq(cards.len(), 2)
+    assert_eq((cards[0].up.as_str(), cards[0].src.as_str()), ("A", "live"))
+    assert_eq(cards[0].cache_read, None)
+    assert(!cards[0].peak, "live cards carry no peak flag")
+    assert_eq((cards[1].up.as_str(), cards[1].src.as_str()), ("B", "table"))
+    assert(cards[1].peak, "table card records the peak multiplier")
+}
+
+// ---- the whole record --------------------------------------------------------------------------------
+#[test]
+fn a_full_record_carries_every_field_in_order() {
+    let mut c = TurnCarry::new()
+    c.round_trips = 2
+    c.tool_calls = 2
+    c.billed_prompt_tokens = 10
+    c.tools = vec![ToolTally { name: "bash".to_string(), n: 2, bytes: 9, ms: 3, err: 1 }]
+    c.gates.rows = vec![sample(10, "up1")]
+    c.gate_events = vec![("refused.edit_file.stale".to_string(), 2)]
+    let mut x = TurnExtras::zero()
+    x.slow_tool_calls = vec![
+        SlowCall {
+            tool: "bash".to_string(),
+            ms: 99,
+            args: "{}".to_string(),
+            id: "c1".to_string(),
+            run_ms: 90,
+            approval_ms: 0,
+            post_ms: 9,
+            load_x100: None,
+        },
+    ]
+    x.background_suite_greens = 1
+    x.prune_min_index = Some(3)
+    x.prune_history_len = 40
+    x.prefix_break = pkg::agent::turn_record::PrefixBreak {
+        miss_tokens: 7,
+        min_index: Some(0),
+        cause: Some("tools".to_string()),
+        shrink_source: None,
+    }
+    x.salvage_round_trip = Some(1)
+    x.break_prune_bytes = 12
+    x.provider_cache_collapses = 1
+    x.cache_stall_tokens = 5
+    x.cache_stall_episodes = 1
+    x.route_switch_miss_tokens = 3
+    let mut rt = RoundTrip::from_cache(&sample(10, "up1"))
+    rt.bi = Some(0)
+    rt.bc = Some("tools".to_string())
+    rt.bt = vec!["+web_search".to_string()]
+    rt.gap = 4
+    x.round_trips = vec![rt]
+    let j = build_record(&plain(), &c, &x, &ending(TurnEndReason::Completed, true)).to_json()
+    let keys: Vec<String> = j.as_object().unwrap().keys().map(fn(k) { k.to_string() }).collect()
+    let want = [
+        "prompt",
+        "elapsed_ms",
+        "tool_call_count",
+        "prompt_tokens",
+        "billed_prompt_tokens",
+        "billed_cache_hit_tokens",
+        "completion_tokens",
+        "llm_wait_ms",
+        "tool_exec_ms",
+        "subagent_wait_ms",
+        "subagent_prompt_tokens",
+        "subagent_cached_prompt_tokens",
+        "subagent_completion_tokens",
+        "approval_wait_ms",
+        "round_trip_count",
+        "stale_bytes_reclaimed",
+        "prune_min_index",
+        "prune_history_len",
+        "prefix_break_miss_tokens",
+        "prefix_break_index",
+        "prefix_break_cause",
+        "provider_cache_collapse_tokens",
+        "provider_cache_collapses",
+        "cache_stall_tokens",
+        "cache_stall_episodes",
+        "route_switch_miss_tokens",
+        "round_trip_cache",
+        "prefix_shape",
+        "cross_turn_cache_hits",
+        "cross_turn_bytes_saved",
+        "compaction_count",
+        "compaction_tokens_saved",
+        "retry_count",
+        "retry_wait_ms",
+        "retry_attempts",
+        "model",
+        "started_at",
+        "server_url",
+        "origin",
+        "edit_tolerant_recoveries",
+        "json_repairs_applied",
+        "json_repair_passes",
+        "tool_timeouts",
+        "tool_errors",
+        "no_progress_round_trips",
+        "context_peak_tokens",
+        "tool_stats",
+        "slow_tool_calls",
+        "gate_events",
+        "salvage_round_trip",
+        "break_prune_bytes",
+        "turn_end_reason",
+    ]
+    assert_eq(keys, want.iter().map(fn(k) { k.to_string() }).collect::<Vec<String>>())
+    let ge = j.get_object("gate_events").unwrap()
+    assert_eq(
+        ge.keys().map(fn(k) { k.to_string() }).collect::<Vec<String>>(),
+        vec!["refused.edit_file.stale".to_string(), "test.full_suite_green".to_string()],
+    )
+    let r0 = j.get_array("round_trip_cache").unwrap()[0].clone()
+    assert_eq(
+        std::json::to_string(&r0),
+        "{\"p\":10,\"h\":0,\"ms\":1,\"up\":\"up1\",\"gap\":4,\"bi\":0,\"bc\":\"tools\",\"bt\":[\"+web_search\"]}".to_string(),
+    )
+    let sc = j.get_array("slow_tool_calls").unwrap()[0].clone()
+    assert_eq(
+        std::json::to_string(&sc),
+        "{\"tool\":\"bash\",\"ms\":99,\"args\":\"{}\",\"id\":\"c1\",\"run_ms\":90,\"post_ms\":9}".to_string(),
+    )
+    let ts = j.get_object("tool_stats").unwrap()
+    assert_eq(
+        std::json::to_string(ts.get("bash").unwrap()),
+        "{\"n\":2,\"bytes\":9,\"ms\":3,\"err\":1}".to_string(),
+    )
+}
+
+#[test]
+fn the_record_round_trips_through_from_json() {
+    let mut c = TurnCarry::new()
+    c.round_trips = 1
+    c.gates.rows = vec![sample(10, "")]
+    let r = build_record(
+        &plain(),
+        &c,
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::LoopBroken, true),
+    )
+    let text = std::json::to_string(&r.to_json())
+    let back = pkg::model::turn::TurnRecord::from_json(&std::json::parse(&text).unwrap()).unwrap()
+    assert_eq(std::json::to_string(&back.to_json()), text)
+}
+
+#[test]
+fn stash_growth_is_named_and_shrinkage_is_not() {
+    assert_eq(
+        stash_growth_notice(1, 3),
+        Some(
+            "git stash grew by 2 during this turn (3 total) — review with `git stash list`".to_string(),
+        ),
+    )
+    assert_eq(stash_growth_notice(3, 3), None)
+    assert_eq(stash_growth_notice(3, 1), None)
+}
+
+#[test]
+fn the_wire_price_counts_round_trips_not_compactions() {
+    let b = basis("https://api.deepseek.com", "deepseek-chat", ProviderKind::DeepSeek)
+    let mut c = TurnCarry::new()
+    c.round_trips = 2
+    c.billed_prompt_tokens = 1_000
+    c.completion_tokens = 10
+    let mut x = TurnExtras::zero()
+    let a = wire_cost(&b, &c, &x).millicents
+    x.compaction_count = 3
+    // Compactions change no table rate here (token priced): the wire path never adds them to the count.
+    assert_eq(wire_cost(&b, &c, &x).millicents, a)
+}
+
+#[cfg(test)]
+fn slow(tool: &str, ms: u64, load: Option<u64>) -> SlowCall {
+    SlowCall {
+        tool: tool.to_string(),
+        ms,
+        args: "{}".to_string(),
+        id: String::new(),
+        run_ms: ms,
+        approval_ms: 0,
+        post_ms: 0,
+        load_x100: load,
+    }
+}
+
+#[test]
+fn a_slow_call_records_its_start_load_and_the_event_shows_it() {
+    let mut x = TurnExtras::zero()
+    x.slow_tool_calls = vec![slow("bash", 61000, Some(820)), slow("git_commit", 62000, None)]
+    let c = TurnCarry::new()
+    let end = ending(TurnEndReason::Completed, true)
+    let j = build_record(&plain(), &c, &x, &end).to_json()
+    let sc = j.get_array("slow_tool_calls").unwrap()
+    assert_eq(sc[0].get_u64("load_x100"), Some(820))
+    assert_eq(sc[1].get_u64("load_x100"), None)
+    assert_eq(
+        build_event(&plain(), &c, &x, &end).slow_tools,
+        "bash 61s (run 61s, load 8.20); git_commit 62s (run 62s)".to_string(),
+    )
+}
+
+#[test]
+fn old_slow_entries_without_load_read_back_and_summarise() {
+    let old = "{\"tool\":\"bash\",\"ms\":99,\"args\":\"{}\",\"id\":\"c1\",\"run_ms\":90,\"post_ms\":9}"
+    let v = std::json::parse(old).unwrap()
+    assert_eq(v.get_u64("load_x100"), None)
+    assert_eq(pkg::agent::turn_record::slow_summary(&[v]), "bash 99ms (run 90ms)".to_string())
+    let mut x = TurnExtras::zero()
+    x.slow_tool_calls = vec![slow("bash", 5000, Some(150))]
+    let r = build_record(&plain(), &TurnCarry::new(), &x, &ending(TurnEndReason::Completed, true))
+    assert_eq(
+        pkg::agent::turn_record::slow_summary_of(&r),
+        "bash 5s (run 5s, load 1.50)".to_string(),
+    )
+    let none = build_record(
+        &plain(),
+        &TurnCarry::new(),
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::Completed, true),
+    )
+    assert_eq(pkg::agent::turn_record::slow_summary_of(&none), String::new())
+}
+
+#[test]
+fn note_slow_keeps_only_the_slowest_few_in_order() {
+    let mut c = TurnCarry::new()
+    for ms in [30000u64, 90000, 10000, 70000, 50000, 20000, 80000] {
+        c.note_slow(slow("bash", ms, None))
+    }
+    let got: Vec<u64> = c.slow_calls.iter().map(fn(k) { k.ms }).collect()
+    assert_eq(got, vec![90000u64, 80000, 70000, 50000, 30000])
+}
+
+#[test]
+fn a_loop_broken_turn_stores_its_reason_as_turn_end_detail() {
+    let mut c = TurnCarry::new()
+    c.loop_reason = Some("repeated content".to_string())
+    let j = build_record(
+        &plain(),
+        &c,
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::LoopBroken, false),
+    ).to_json()
+    assert_eq(j.get_str("turn_end_detail"), Some("repeated content"))
+    let j2 = build_record(
+        &plain(),
+        &c,
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::Completed, true),
+    ).to_json()
+    assert(j2.get("turn_end_detail").is_none(), "only on loop_broken")
+}
+
+#[test]
+fn the_final_loop_cause_replaces_a_carried_reason() {
+    let mut c = TurnCarry::new()
+    c.loop_reason = Some("attempt 1 cause".to_string())
+    let c2 = pkg::agent::finalize::with_loop_detail(&c, "window repeat")
+    let j = build_record(
+        &plain(),
+        &c2,
+        &TurnExtras::zero(),
+        &ending(TurnEndReason::LoopBroken, false),
+    ).to_json()
+    assert_eq(j.get_str("turn_end_detail"), Some("window repeat"))
+}

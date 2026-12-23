@@ -1,0 +1,806 @@
+//! cred_proxy tests (scrub ones in scrub_tests), proxy
+//! tests, and the server subset. Loopback fake upstreams on threads.
+use std::encoding::base64::Engine
+use std::io::Read
+use std::io::Write
+use std::net::TcpListener
+use std::net::TcpStream
+use std::sync::Arc
+use std::sync::CancelToken
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::mpsc
+use std::thread
+use std::time::Duration
+
+use http::Request
+use http::v2::Client
+
+use pkg::base::redact::MARKER
+use pkg::config::grants::types::{Injection, ProxyBinding}
+use pkg::llm::transport::{ProxyConfig, ProxySource, client_builder}
+use pkg::tools::exec::cred_proxy::forward::{ct_eq, encoding_refusal}
+use pkg::tools::exec::cred_proxy::scrub::form_parse
+use pkg::tools::exec::cred_proxy::server::{HeadRead, Inbound, ReqHead, framing}
+use pkg::tools::exec::cred_proxy::{ProxyHandle, mint_token, start, start_with, upstream_allows_injection}
+
+/// The credential the proxy spends.
+const SECRET: &str = "sk-live-0123456789abcdef"
+
+/// One request the fake upstream served.
+#[derive(Clone)]
+struct Rec {
+    method: String
+    path: String
+    query: Option<String>
+    /// Lowercased names.
+    headers: Vec<(String, String)>
+    body: Vec<u8>
+}
+
+impl Rec {
+    fn header(&self, name: &str) -> Option<String> {
+        for (n, v) in &self.headers {
+            if n == name {
+                return Some(v.clone())
+            }
+        }
+        None
+    }
+}
+
+/// Builds the whole raw response for a request.
+pub type Handler = fn(&ReqHead) -> Vec<u8>
+
+fn respond(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut out = format("HTTP/1.1 {status}\r\n").into_bytes()
+    for (n, v) in headers {
+        out.extend_from_slice(format("{n}: {v}\r\n").as_bytes())
+    }
+    out.extend_from_slice(
+        format("content-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes(),
+    )
+    out.extend_from_slice(body)
+    out
+}
+
+fn ok_empty(_h: &ReqHead) -> Vec<u8> {
+    respond("200 OK", &[], b"")
+}
+
+struct Upstream {
+    base: String
+    seen: Arc<Mutex<Vec<Rec>>>
+}
+
+impl Upstream {
+    fn last(&self) -> Rec {
+        let g = self.seen.lock()
+        g.last().expect("the fake upstream has not seen a request").clone()
+    }
+    fn count(&self) -> usize {
+        self.seen.lock().len()
+    }
+    fn authority(&self) -> String {
+        self.base.strip_prefix("http://").unwrap().to_string()
+    }
+}
+
+/// A loopback upstream serving up to `conns` connections, one request each, recording before it responds.
+fn fake_upstream(conns: usize, handler: Handler) -> Upstream {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let base = format("http://{}", l.local_addr().unwrap())
+    let seen: Arc<Mutex<Vec<Rec>>> = Arc::new(Mutex::new(Vec::new()))
+    let rec = seen.clone()
+    let _ = thread::spawn(
+        move fn() {
+            for _ in 0..conns {
+                // A bound, not an assertion: a test that sends fewer requests lets this thread go.
+                let Ok(Some((s, _))) = l.accept_timeout(Duration::from_secs(30)) else {
+                    return
+                }
+                let Ok(mut w) = s.try_clone() else {
+                    return
+                }
+                let mut inb = Inbound::new(s, Arc::new(AtomicBool::new(false)))
+                let HeadRead::Head(head) = inb.read_head() else {
+                    continue
+                }
+                let Some(kind) = framing(&head) else {
+                    continue
+                }
+                inb.begin_body(kind, None)
+                let mut body: Vec<u8> = Vec::new()
+                let mut buf = [0u8; 4096]
+                loop {
+                    match inb.read_body(&mut buf) {
+                        Ok(0) => break
+                        Ok(n) => body.extend_from_slice(&buf[..n])
+                        Err(_) => break
+                    }
+                }
+                let (path, query) = head.path_and_query()
+                let r = Rec {
+                    method: head.method.clone(),
+                    path,
+                    query,
+                    headers: head.headers.iter().map(
+                        fn(h) { (h.0.to_ascii_lowercase(), h.1.clone()) },
+                    ).collect(),
+                    body,
+                }
+                rec.lock().push(r)
+                let _ = w.write_all(&handler(&head))
+            }
+        },
+    )
+    Upstream { base, seen }
+}
+
+fn binding(upstream: &str, var: &str, inject: Injection) -> ProxyBinding {
+    ProxyBinding {
+        upstream: upstream.to_string(),
+        var: var.to_string(),
+        inject,
+    }
+}
+
+fn proxy(upstream: &str, inject: Injection, secret: &str) -> ProxyHandle {
+    start_with(
+        vec![(binding(upstream, "TEST_BASE", inject), secret.to_string())],
+        &ProxySource::Fixed(ProxyConfig::none()),
+    ).unwrap()
+}
+
+fn base_of(h: &ProxyHandle) -> String {
+    h.env_vars()[0].1.clone()
+}
+
+/// `(base, host:port, token)`.
+fn parts(h: &ProxyHandle) -> (String, String, String) {
+    let base = base_of(h)
+    let (auth, token) = base.strip_prefix("http://").unwrap().rsplit_once("/").unwrap()
+    (base.clone(), auth.to_string(), token.to_string())
+}
+
+/// The child: no proxy, no redirects, no decoding (reqwest without gzip).
+fn child() -> Client {
+    client_builder(&ProxySource::Fixed(ProxyConfig::none())).decode(false).idle_timeout(
+        Duration::from_secs(10),
+    ).build()
+}
+
+struct Got {
+    status: u16
+    headers: Vec<(String, String)>
+    body: Vec<u8>
+}
+
+impl Got {
+    fn header(&self, name: &str) -> Option<String> {
+        for (n, v) in &self.headers {
+            if n.eq_ignore_ascii_case(name) {
+                return Some(v.clone())
+            }
+        }
+        None
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+fn get_with(url: &str, headers: &[(&str, &str)]) -> Got {
+    let mut req = Request::get(url)
+    for (n, v) in headers {
+        req = req.header(n, v)
+    }
+    let mut r = child().send(&req, &CancelToken::new()).unwrap()
+    let body = r.body.read_all(1 << 20).unwrap()
+    Got {
+        status: r.status,
+        headers: r.headers.entries(),
+        body,
+    }
+}
+
+fn get(url: &str) -> Got {
+    get_with(url, &[])
+}
+
+/// Raw bytes to `addr`; the whole reply until the proxy closes (30 s read bound).
+fn send_raw(addr: &str, request: &[u8]) -> String {
+    let mut s = TcpStream::connect(addr).unwrap()
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)))
+    let _ = s.write_all(request)
+    let mut buf: Vec<u8> = Vec::new()
+    let _ = s.read_to_end(&mut buf)
+    String::from_utf8_lossy(&buf)
+}
+
+// ---- proxy ----
+#[test]
+fn https_and_loopback_upstreams_allow_injection() {
+    assert(upstream_allows_injection("https://api.stripe.com"), "https")
+    assert(upstream_allows_injection("http://127.0.0.1:8080"), "v4 loopback")
+    assert(upstream_allows_injection("http://localhost:8080"), "localhost")
+    // `url` normalises the host first; `host_str` of an IPv6 literal is bracketed.
+    assert(upstream_allows_injection("http://LOCALHOST"), "case")
+    assert(upstream_allows_injection("http://127.1:9"), "ipv4 shorthand")
+    assert(!upstream_allows_injection("http://[::1]:8080"), "[::1] is refused")
+    assert(!upstream_allows_injection("not a url"), "unparsable")
+}
+
+#[test]
+fn plain_http_non_loopback_upstream_is_refused() {
+    assert(!upstream_allows_injection("http://api.stripe.com"), "plain http")
+    assert(!upstream_allows_injection("http://127.0.0.2"), "other loopback address")
+}
+
+#[test]
+fn start_refuses_non_https_non_loopback_binding() {
+    let b = vec![
+        (binding("http://evil.example", "TEST_BASE", Injection::Bearer), "sk-secret".to_string()),
+    ]
+    let Err(e) = start(b) else {
+        panic("started")
+    }
+    assert_eq(
+        e,
+        "credential proxy: refusing to inject a secret into non-https upstream http://evil.example".to_string(),
+    )
+    assert(!e.contains("sk-secret"), "the error names no value")
+}
+
+fn echo_location(h: &ReqHead) -> Vec<u8> {
+    let (_, q) = h.path_and_query()
+    let loc = format("https://x/cb?{}", q.unwrap_or_default())
+    respond("302 Found", &[("location", &loc)], b"")
+}
+
+#[test]
+fn end_to_end_redirect_location_is_scrubbed() {
+    let up = fake_upstream(1, echo_location)
+    let h = proxy(&up.base, Injection::Query("key".to_string()), "sk-live-secret")
+    let r = get(&format("{}/cb", base_of(&h)))
+    assert_eq(r.status, 302u16)
+    let loc = r.header("location").unwrap()
+    assert(!loc.contains("sk-live-secret"), "secret leaked in Location")
+    assert(loc.contains(MARKER), loc.as_str())
+    // The upstream did get it, as the last query pair.
+    assert_eq(up.last().query, Some("key=sk-live-secret".to_string()))
+}
+
+/// `Reflect`: the raw query in Location and in the body; 302 on `/redir`, else 400.
+fn reflect(h: &ReqHead) -> Vec<u8> {
+    let (path, q) = h.path_and_query()
+    let q = q.unwrap_or_default()
+    let status = if path == "/redir" {
+        "302 Found"
+    } else {
+        "400 Bad Request"
+    }
+    let loc = format("https://x/cb?{q}")
+    let body = format("{{\"error\":\"bad request\",\"request\":\"/v1?{q}\"}}")
+    respond(status, &[("location", &loc)], body.as_bytes())
+}
+
+#[test]
+fn location_scrub_misses_urlencoded_secret() {
+    let secret = "AbC/dEf+GhI=jKl0123456789"
+    let up = fake_upstream(1, reflect)
+    let h = proxy(&up.base, Injection::Query("key".to_string()), secret)
+    let r = get(&format("{}/redir", base_of(&h)))
+    let loc = r.header("location").unwrap()
+    let (_, q) = loc.split_once("?").unwrap()
+    let decoded: String = form_parse(q.as_bytes()).iter().map(
+        fn(p) { format("{}={}", p.0, p.1) },
+    ).collect()
+    assert(!decoded.contains(secret), "child recovered the injected secret from Location")
+    assert(
+        up.last().query.unwrap().contains("AbC%2FdEf%2BGhI%3DjKl0123456789"),
+        "sent form-encoded",
+    )
+}
+
+#[test]
+fn response_body_is_not_scrubbed() {
+    let secret = "sk-live-plainalnum0123456789"
+    let up = fake_upstream(1, reflect)
+    let h = proxy(&up.base, Injection::Query("key".to_string()), secret)
+    let r = get(&format("{}/v1", base_of(&h)))
+    assert_eq(r.status, 400u16)
+    assert(!r.text().contains(secret), "child received the injected secret in the response body")
+    assert_eq(r.text(), format("{{\"error\":\"bad request\",\"request\":\"/v1?key={MARKER}\"}}"))
+}
+
+/// `GzipReflect`: compresses the echo when the request asks for gzip.
+fn gzip_reflect(h: &ReqHead) -> Vec<u8> {
+    let (_, q) = h.path_and_query()
+    let plain = format(
+        "{{\"error\":\"bad request\",\"request\":\"/v1?{}\"}}",
+        q.unwrap_or_default(),
+    )
+    let wants = h.all("accept-encoding").iter().any(fn(v) { v.contains("gzip") })
+    if wants {
+        let gz = flate::gzip::compress(plain.as_bytes(), 6)
+        return respond("400 Bad Request", &[("content-encoding", "gzip")], &gz)
+    }
+    respond("400 Bad Request", &[], plain.as_bytes())
+}
+
+#[test]
+fn gzip_encoded_echo_does_not_reach_the_child() {
+    let secret = "sk-live-gzip0123456789abcdef"
+    let up = fake_upstream(1, gzip_reflect)
+    let h = proxy(&up.base, Injection::Query("key".to_string()), secret)
+    let r = get_with(&format("{}/v1", base_of(&h)), &[("accept-encoding", "gzip")])
+    let recovered = match r.header("content-encoding") {
+        Some(enc) if enc.contains("gzip") => flate::gzip::decompress(&r.body, 1 << 20).expect(
+            "proxy relayed an undecodable gzip body",
+        )
+        _ => r.body.clone()
+    }
+    let text = String::from_utf8_lossy(&recovered)
+    assert(!text.contains(secret), "child recovered the injected secret from a gzip-encoded echo")
+    assert_eq(up.last().header("accept-encoding"), Some("identity".to_string()))
+}
+
+fn always_gzip(_h: &ReqHead) -> Vec<u8> {
+    respond("200 OK", &[("content-encoding", "gzip")], b"\x1f\x8b\x08\x00")
+}
+
+#[test]
+fn non_identity_content_encoding_is_refused() {
+    let up = fake_upstream(1, always_gzip)
+    let h = proxy(&up.base, Injection::Bearer, "sk-secret")
+    let r = get(&format("{}/v1", base_of(&h)))
+    assert_eq(r.status, 502u16)
+    assert(r.text().contains("Content-Encoding"), "refusal must name the reason")
+    assert_eq(
+        r.text(),
+        "credential proxy: upstream returned unsupported Content-Encoding `gzip`; refusing to relay a body the scrubber cannot inspect".to_string(),
+    )
+    assert_eq(
+        encoding_refusal("br"),
+        "credential proxy: upstream returned unsupported Content-Encoding `br`; refusing to relay a body the scrubber cannot inspect".to_string(),
+    )
+    assert_eq(h.hits(), 1usize)
+}
+
+// ---- proxy through bash secrets (proxy-only) ----
+#[test]
+fn the_child_gets_a_base_url_and_upstream_gets_the_header() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (var, base) = h.env_vars()[0].clone()
+    assert_eq(var, "TEST_BASE".to_string())
+    assert(base.starts_with("http://127.0.0.1:"), base.as_str())
+    assert(!base.contains("sk-live"), "the base URL leaked the credential")
+    let r = get(&format("{base}/v1/charges"))
+    assert_eq(r.status, 200u16)
+    let seen = up.last()
+    assert_eq(seen.path, "/v1/charges".to_string())
+    assert_eq(seen.header("authorization"), Some("Bearer sk-live-0123456789abcdef".to_string()))
+    assert_eq(h.hits(), 1usize)
+}
+
+#[test]
+fn an_inbound_authorization_header_is_dropped() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let r = get_with(
+        &format("{}/v1/charges", base_of(&h)),
+        &[("authorization", "Bearer sk-live-IMPOSTOR"), ("cookie", "a=b"), ("x-keep", "1")],
+    )
+    assert_eq(r.status, 200u16)
+    let seen = up.last()
+    let auth: Vec<&(String, String)> = seen.headers.iter().filter(
+        fn(h) { h.0 == "authorization" },
+    ).collect()
+    assert_eq(auth.len(), 1usize)
+    assert_eq(auth[0].1.clone(), "Bearer sk-live-0123456789abcdef".to_string())
+    assert(seen.header("cookie").is_none(), "cookie forwarded")
+    assert_eq(seen.header("x-keep"), Some("1".to_string()))
+    assert_eq(h.hits(), 1usize)
+}
+
+#[test]
+fn a_request_without_the_path_token_is_404() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let near = format("/{}", &token[..63])
+    for path in ["/", "/v1/charges", "/deadbeef", &near] {
+        let r = get(&format("http://{addr}{path}"))
+        assert_eq(r.status, 404u16)
+        assert(r.body.is_empty(), path)
+    }
+    assert_eq(h.hits(), 0usize)
+    assert_eq(up.count(), 0usize)
+}
+
+#[test]
+fn an_absolute_uri_or_host_header_cannot_redirect_upstream() {
+    let up = fake_upstream(2, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let raw = send_raw(
+        &addr,
+        format(
+            "GET http://evil.example/{token}/v1/charges HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        ).as_bytes(),
+    )
+    assert(raw.starts_with("HTTP/1.1 200"), raw.as_str())
+    let seen = up.last()
+    assert_eq(seen.path, "/v1/charges".to_string())
+    assert_eq(seen.header("host"), Some(up.authority()))
+    let raw = send_raw(
+        &addr,
+        format(
+            "GET /{token}/v1/charges HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        ).as_bytes(),
+    )
+    assert(raw.starts_with("HTTP/1.1 200"), raw.as_str())
+    let seen = up.last()
+    assert_eq(seen.path, "/v1/charges".to_string())
+    assert_eq(seen.header("host"), Some(up.authority()))
+    assert_eq(h.hits(), 2usize)
+}
+
+#[test]
+fn dropping_the_handle_closes_the_listener() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, _) = parts(&h)
+    assert_eq(get(&format("http://{addr}/nope")).status, 404u16)
+    drop(h)
+    // `drop` returns after the accept loop closed the listener.
+    assert(
+        TcpStream::connect(&addr).is_err(),
+        "the listener still accepts after the handle dropped",
+    )
+}
+
+// ---- new: injection shapes, summary, server subset ----
+#[test]
+fn basic_token_and_header_injection_bytes() {
+    let up = fake_upstream(2, ok_empty)
+    let h = proxy(&up.base, Injection::BasicToken, SECRET)
+    let _ = get(&format("{}/a", base_of(&h)))
+    let want = format("Basic {}", Engine::Standard.encode(format("{SECRET}:").as_bytes()))
+    assert_eq(up.last().header("authorization"), Some(want))
+    let h2 = proxy(&up.base, Injection::Header("X-Api-Key".to_string()), SECRET)
+    let _ = get_with(&format("{}/b", base_of(&h2)), &[("x-api-key", "child-chosen")])
+    let seen = up.last()
+    let keys: Vec<&(String, String)> = seen.headers.iter().filter(
+        fn(h) { h.0 == "x-api-key" },
+    ).collect()
+    assert_eq(keys.len(), 1usize)
+    assert_eq(keys[0].1.clone(), SECRET.to_string())
+    assert(seen.header("authorization").is_none(), "no authorization with a header injection")
+}
+
+#[test]
+fn an_invalid_header_injection_name_is_a_bodiless_502() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Header("bad name".to_string()), SECRET)
+    let r = get(&format("{}/a", base_of(&h)))
+    assert_eq(r.status, 502u16)
+    assert(r.body.is_empty(), "bodiless")
+    assert_eq(h.hits(), 0usize)
+}
+
+#[test]
+fn an_unreachable_upstream_is_a_bodiless_502() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap()
+        l.local_addr().unwrap().port()
+    }
+    let h = proxy(&format("http://127.0.0.1:{port}"), Injection::Bearer, SECRET)
+    let r = get(&format("{}/a", base_of(&h)))
+    assert_eq(r.status, 502u16)
+    assert(r.body.is_empty(), "bodiless")
+    assert_eq(h.hits(), 0usize)
+}
+
+#[test]
+fn query_injection_is_appended_after_existing_pairs() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&format("{}/", up.base), Injection::Query("api key".to_string()), "s+cret/=")
+    let _ = get(&format("{}/v1/x?b=2&a=x+y&c=%41&&d", base_of(&h)))
+    let seen = up.last()
+    assert_eq(seen.path, "/v1/x".to_string())
+    assert_eq(seen.query, Some("b=2&a=x+y&c=A&d=&api+key=s%2Bcret%2F%3D".to_string()))
+}
+
+#[test]
+fn summary_names_every_upstream_and_counts_hits() {
+    let up = fake_upstream(2, ok_empty)
+    let h = start_with(
+        vec![
+            (binding(&up.base, "A_BASE", Injection::Bearer), "one".to_string()),
+            (binding("https://api.example.com", "B_BASE", Injection::Bearer), "two".to_string()),
+        ],
+        &ProxySource::Fixed(ProxyConfig::none()),
+    ).unwrap()
+    let vars = h.env_vars()
+    assert_eq(vars.len(), 2usize)
+    assert_eq(vars[0].0.clone(), "A_BASE".to_string())
+    assert_eq(vars[1].0.clone(), "B_BASE".to_string())
+    assert(vars[0].1 != vars[1].1, "distinct tokens")
+    let _ = get(&format("{}/x", vars[0].1))
+    let _ = get(&format("{}/y", vars[0].1))
+    assert_eq(
+        h.summary(),
+        format("credential proxy: 2 request(s) to {}, https://api.example.com", up.base),
+    )
+    for (_, v) in &vars {
+        assert(!v.contains("one") && !v.contains("two"), "no value in a base URL")
+    }
+}
+
+#[test]
+fn a_chunked_request_body_is_streamed_upstream() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let raw = send_raw(
+        &addr,
+        format(
+            "POST /{token}/up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\n",
+        ).as_bytes(),
+    )
+    assert(raw.starts_with("HTTP/1.1 200 OK\r\n"), raw.as_str())
+    let seen = up.last()
+    assert_eq(seen.method, "POST".to_string())
+    assert_eq(seen.body, b"hello world".to_vec())
+    assert_eq(seen.header("transfer-encoding"), Some("chunked".to_string()))
+}
+
+#[test]
+fn expect_100_continue_gets_continue_before_the_body() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let mut s = TcpStream::connect(&addr).unwrap()
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)))
+    s.write_all(
+        format(
+            "PUT /{token}/up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        ).as_bytes(),
+    ).unwrap()
+    let want = b"HTTP/1.1 100 Continue\r\n\r\n"
+    let mut got = vec![0u8; want.len()]
+    let mut have = 0
+    while have < got.len() {
+        let n = s.read(&mut got[have..]).unwrap()
+        assert(n > 0, "closed before 100 Continue")
+        have += n
+    }
+    assert(got == want.to_vec(), String::from_utf8_lossy(&got).as_str())
+    s.write_all(b"hello").unwrap()
+    let mut rest: Vec<u8> = Vec::new()
+    let _ = s.read_to_end(&mut rest)
+    let text = String::from_utf8_lossy(&rest)
+    assert(text.starts_with("HTTP/1.1 200 OK\r\n"), text.as_str())
+    assert_eq(up.last().body, b"hello".to_vec())
+    assert_eq(up.last().header("content-length"), Some("5".to_string()))
+}
+
+#[test]
+fn keep_alive_serves_two_requests_one_hit_each() {
+    let up = fake_upstream(2, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let raw = send_raw(
+        &addr,
+        format(
+            "GET /{token}/a HTTP/1.1\r\nHost: x\r\n\r\nGET /{token}/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        ).as_bytes(),
+    )
+    assert_eq(raw.matches("HTTP/1.1 200 OK\r\n").count(), 2usize)
+    assert_eq(raw.matches("connection: close\r\n").count(), 1usize)
+    assert_eq(h.hits(), 2usize)
+    assert_eq(up.last().path, "/b".to_string())
+}
+
+#[test]
+fn a_malformed_request_gets_a_bodiless_400() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    for bad in [
+        "GARBAGE\r\n\r\n".to_string(),
+        format("GET /{token}/a HTTP/2.0\r\n\r\n"),
+        format("GET /{token}/a HTTP/1.1\r\nbad header\r\n\r\n"),
+        format(
+            "POST /{token}/a HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ),
+        format("POST /{token}/a HTTP/1.1\r\nContent-Length: x\r\n\r\n"),
+    ] {
+        let raw = send_raw(&addr, bad.as_bytes())
+        assert(raw.starts_with("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n"), raw.as_str())
+    }
+    assert_eq(h.hits(), 0usize)
+}
+
+#[test]
+fn an_oversized_head_closes_without_a_response() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let mut req = format("GET /{token}/a HTTP/1.1\r\nX-Big: ")
+    req.push_str(&"a".repeat(70000))
+    req.push_str("\r\n\r\n")
+    let raw = send_raw(&addr, req.as_bytes())
+    assert(!raw.starts_with("HTTP"), raw.as_str())
+    let mut many = format("GET /{token}/a HTTP/1.1\r\n")
+    for i in 0..101 {
+        many.push_str(&format("x-{i}: 1\r\n"))
+    }
+    many.push_str("\r\n")
+    let raw = send_raw(&addr, many.as_bytes())
+    assert(!raw.starts_with("HTTP"), raw.as_str())
+    assert_eq(h.hits(), 0usize)
+}
+
+#[test]
+fn the_proxy_relays_a_chunk_before_upstream_finishes() {
+    let secret = "sk-live-relay0123456789"
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let base = format("http://{}", l.local_addr().unwrap())
+    let (go_tx, go_rx) = mpsc::channel::<bool>()
+    let _ = thread::spawn(
+        move fn() {
+            let Ok(Some((s, _))) = l.accept_timeout(Duration::from_secs(30)) else {
+                return
+            }
+            let Ok(mut w) = s.try_clone() else {
+                return
+            }
+            let mut inb = Inbound::new(s, Arc::new(AtomicBool::new(false)))
+            let _ = inb.read_head()
+            let first = format("data: {secret}\n\n{}", "x".repeat(200))
+            let mut head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec()
+            head.extend_from_slice(format("{:x}\r\n{first}\r\n", first.len()).as_bytes())
+            let _ = w.write_all(&head)
+            // Hold chunk 2 until the child has seen chunk 1 (bounded).
+            let _ = go_rx.recv_timeout(Duration::from_secs(30))
+            let _ = w.write_all(b"c\r\ndata: done\n\n\r\n0\r\n\r\n")
+        },
+    )
+    let h = proxy(&base, Injection::Bearer, secret)
+    let mut r = child().send(
+        &Request::get(&format("{}/s", base_of(&h))),
+        &CancelToken::new(),
+    ).unwrap()
+    let mut buf = [0u8; 4096]
+    let n = r.body.read_some(&mut buf).unwrap()
+    assert(n > 0, "chunk 1 relayed before upstream finished")
+    let mut all = buf[..n].to_vec()
+    let _ = go_tx.send(true)
+    all.extend_from_slice(&r.body.read_all(1 << 20).unwrap())
+    let text = String::from_utf8_lossy(&all)
+    assert_eq(text, format("data: {MARKER}\n\n{}data: done\n\n", "x".repeat(200)))
+}
+
+#[test]
+fn tokens_are_64_lowercase_hex_and_compared_in_full() {
+    let t = mint_token()
+    assert_eq(t.len(), 64usize)
+    assert(t.bytes().all(fn(b) { b.is_ascii_digit() || (b >= b'a' && b <= b'f') }), t.as_str())
+    assert(t != mint_token(), "fresh per call")
+    assert(ct_eq(b"abc", b"abc"), "equal")
+    assert(!ct_eq(b"abc", b"abd"), "last byte")
+    assert(!ct_eq(b"abc", b"ab"), "length")
+}
+
+#[test]
+fn the_listener_binds_loopback_only() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, _) = parts(&h)
+    assert(addr.starts_with("127.0.0.1:"), addr.as_str())
+}
+
+// ---- a kept-alive client gets no injection after the call ended ----
+#[test]
+fn a_buffered_request_after_the_handle_dropped_is_not_forwarded() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let base = format("http://{}", l.local_addr().unwrap())
+    let (got_tx, got_rx) = mpsc::channel::<bool>()
+    let (go_tx, go_rx) = mpsc::channel::<bool>()
+    let _ = thread::spawn(
+        move fn() {
+            for i in 0..2 {
+                let Ok(Some((s, _))) = l.accept_timeout(Duration::from_secs(30)) else {
+                    return
+                }
+                let Ok(mut w) = s.try_clone() else {
+                    return
+                }
+                let mut inb = Inbound::new(s, Arc::new(AtomicBool::new(false)))
+                let _ = inb.read_head()
+                if i == 0 {
+                    let _ = got_tx.send(true)
+                    let _ = go_rx.recv_timeout(Duration::from_secs(30))
+                }
+                let _ = w.write_all(
+                    &ok_empty(
+                        &ReqHead {
+                            method: String::new(),
+                            target: String::new(),
+                            minor: 1,
+                            headers: Vec::new(),
+                        },
+                    ),
+                )
+            }
+        },
+    )
+    let h = proxy(&base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let mut s = TcpStream::connect(&addr).unwrap()
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)))
+    let two = format(
+        "GET /{token}/a HTTP/1.1\r\nHost: x\r\n\r\nGET /{token}/b HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    s.write_all(two.as_bytes()).unwrap()
+    assert(got_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "first request reached upstream")
+    drop(h)
+    let _ = go_tx.send(true)
+    let mut buf: Vec<u8> = Vec::new()
+    let _ = s.read_to_end(&mut buf)
+    let raw = String::from_utf8_lossy(&buf)
+    assert_eq(raw.matches("HTTP/1.1 200 OK\r\n").count(), 1usize)
+}
+
+// ---- connection threads are capped ----
+#[test]
+fn connections_past_the_cap_are_closed_unserved() {
+    let up = fake_upstream(1, ok_empty)
+    let h = proxy(&up.base, Injection::Bearer, SECRET)
+    let (_, addr, token) = parts(&h)
+    let mut held: Vec<TcpStream> = Vec::new()
+    for _ in 0..pkg::base::limits::CRED_PROXY_MAX_CONNECTIONS {
+        held.push(TcpStream::connect(&addr).unwrap())
+    }
+    let mut over = TcpStream::connect(&addr).unwrap()
+    let _ = over.set_read_timeout(Some(Duration::from_secs(30)))
+    let _ = over.write_all(format("GET /{token}/a HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+    let mut buf: Vec<u8> = Vec::new()
+    let _ = over.read_to_end(&mut buf)
+    assert(buf.is_empty(), "over-cap connection got a response")
+    assert_eq(h.hits(), 0usize)
+    assert_eq(held.len(), pkg::base::limits::CRED_PROXY_MAX_CONNECTIONS)
+}
+
+// ---- Content-Encoding refusal is scrubbed and checks every header ----
+fn secret_encoding(_h: &ReqHead) -> Vec<u8> {
+    respond("200 OK", &[("content-encoding", "zz-sk-live-enc0123456789")], b"")
+}
+
+fn second_encoding(_h: &ReqHead) -> Vec<u8> {
+    respond("200 OK", &[("content-encoding", "identity"), ("content-encoding", "br")], b"")
+}
+
+#[test]
+fn the_content_encoding_refusal_never_echoes_the_secret() {
+    let secret = "sk-live-enc0123456789"
+    let up = fake_upstream(1, secret_encoding)
+    let h = proxy(&up.base, Injection::Bearer, secret)
+    let r = get(&format("{}/v1", base_of(&h)))
+    assert_eq(r.status, 502u16)
+    assert(!r.text().contains(secret), r.text().as_str())
+    assert(r.text().contains(MARKER), r.text().as_str())
+}
+
+#[test]
+fn a_later_content_encoding_header_is_refused_too() {
+    let up = fake_upstream(1, second_encoding)
+    let h = proxy(&up.base, Injection::Bearer, "sk-secret")
+    let r = get(&format("{}/v1", base_of(&h)))
+    assert_eq(r.status, 502u16)
+    assert_eq(r.text(), encoding_refusal("br"))
+}

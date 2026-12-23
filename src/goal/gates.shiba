@@ -1,0 +1,664 @@
+//! Goal: the two mechanical checks that bracket a goal's implementation.
+//!
+//! The `## Acceptance` script that decides whether the run is finished, and the integration of a run
+//! that passed it. The load-bearing distinction, relied on by [`GoalSession::integrate`]:
+//! [`GoalSession::acceptance_gate`] reports *clear* both when the script passed and when there was no
+//! script to run, so "the gate was clear" is NOT evidence the run is done. `acceptance_hash.is_some()`
+//! is what separates them.
+use std::sync::CancelToken
+
+use pkg::goal::acceptance::{base_tree_commands, criteria_commands, extract_acceptance_script, run_acceptance_script}
+use pkg::goal::plan::{acceptance_script_hash, legacy_acceptance_script_hash, legacy_plan_hash, plan_acceptance_hash, plan_acceptance_script}
+use pkg::goal::prompts::{acceptance_failed_section, acceptance_required_prompt, acceptance_tampered_section}
+use pkg::goal::state::{AcceptanceBaseProbe, GoalSession, HASH_ALGO_LEGACY}
+
+/// Max attempts to add a missing `## Acceptance` before the loop gives up.
+pub const ACCEPTANCE_DEMAND_MAX: u32 = pkg::base::limits::GOAL_ACCEPTANCE_DEMAND_MAX
+
+/// Bytes of a failed re-gate's section quoted into the merge refusal.
+const GATED_TIP_SECTION_HEAD: usize = pkg::base::limits::GOAL_GATED_TIP_SECTION_HEAD
+
+/// Sentinel when the run was abandoned in planning — no `## Acceptance` section
+/// Distinct from `ACCEPTANCE_FAILED_MARKER`.
+pub const ACCEPTANCE_MISSING_MARKER: &str = "goal ABANDONED — no acceptance criteria"
+
+/// The outcome of [`GoalSession::require_acceptance_section`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcceptanceDemand {
+    /// The plan has an `## Acceptance` script; the run may leave planning.
+    Present
+    /// Not present; inject the prompt and stay in the planning stage.
+    Demand(String)
+    /// Still absent after the max attempts; finish rather than implement ungated.
+    Exhausted(String)
+}
+
+/// Whether the run may probe the acceptance script's `# base` commands
+/// (per-project over global, defaulting to true).
+///
+/// Read fresh on every call, never plumbed through `start`: one bool times three drivers is the shape
+/// that ends up honoured by one front-end and ignored by another.
+pub fn acceptance_probe_enabled(repo: &str) -> bool {
+    let store = pkg::config::project::Store::from_env().unwrap_or_else(
+        fn(_) { pkg::config::project::Store::new("") },
+    )
+    let global = pkg::config::persist::global_path().unwrap_or_default()
+    acceptance_probe_enabled_in(&store, &global, repo)
+}
+
+/// [`acceptance_probe_enabled`] over an explicit store and global path, so a test needs no env
+/// override.
+pub fn acceptance_probe_enabled_in(
+    store: &pkg::config::project::Store,
+    global_path: &str,
+    repo: &str,
+) -> bool {
+    if let Some(m) = store.load(repo) {
+        if let Some(v) = m.get("goal_acceptance_probe").and_then(fn(v) { v.as_bool() }) {
+            return v
+        }
+    }
+    match pkg::config::service::load_global_at(global_path) {
+        Some(m) => {
+            m.get("goal_acceptance_probe").and_then(fn(v) { v.as_bool() }).unwrap_or(true)
+        }
+        None => true
+    }
+}
+
+impl GoalSession {
+    /// The directory this run's plan lives in: the goal worktree, else the main repo.
+    pub fn effective_cwd(&self) -> Option<String> {
+        match &self.worktree_path {
+            Some(wt) => Some(wt.clone())
+            None => {
+                if self.main_repo_path.is_empty() {
+                    None
+                } else {
+                    Some(self.main_repo_path.clone())
+                }
+            }
+        }
+    }
+    /// Probe the acceptance script's `# base`-marked commands against the tree as it stands at the
+    /// planning exit — before any implementation edit.
+    ///
+    /// Runs at most once per run, only when the plan marked something, so a plan that marks nothing
+    /// costs exactly what it did before. Deliberately does NOT excuse a failing gate later: a goal may
+    /// exist precisely to fix a red build, and auto-excusing every pre-failing command would let a
+    /// model neuter its own gate by annotating the plan it wrote.
+    pub fn probe_acceptance_base(&mut self) {
+        if self.acceptance_base != AcceptanceBaseProbe::NotRun {
+            return
+        }
+        let Some(cwd) = self.effective_cwd() else {
+            return
+        }
+        let Ok(text) = std::fs::read_to_string(format("{cwd}/{}", self.plan_path).as_str()) else {
+            return
+        }
+        let Some(script) = extract_acceptance_script(&text) else {
+            return
+        }
+        let Some(base) = base_tree_commands(&script) else {
+            return
+        }
+        // Resolved where it is consumed, not plumbed through `start` — same reason as
+        // `auto_merge_enabled`.
+        if !acceptance_probe_enabled(&cwd) {
+            return
+        }
+        // A fresh token is never cancelled, so the probe is bounded only by its own budget.
+        let token = CancelToken::new()
+        self.acceptance_base = match run_acceptance_script(&cwd, &base, &token) {
+            Ok(()) => AcceptanceBaseProbe::Passed
+            Err(detail) => AcceptanceBaseProbe::Failed(detail)
+        }
+    }
+    /// Freeze the plan's `## Acceptance` script, idempotently and one-way.
+    ///
+    /// No section leaves `None`; a later addition is picked up lazily by `acceptance_gate`.
+    pub fn arm_acceptance_gate(&mut self) {
+        if self.acceptance_hash.is_some() {
+            return
+        }
+        self.acceptance_hash = match self.effective_cwd() {
+            Some(cwd) => plan_acceptance_hash(&cwd, &self.plan_path)
+            None => None
+        }
+    }
+    /// Land this run's goal branch in the checkout it was started from, and return the sentence the
+    /// terminal summary appends to describe what happened.
+    ///
+    /// Auto-merge is attempted only when the run produced *mechanical* evidence that it is finished —
+    /// a frozen `## Acceptance` script that passed at the review → commit gate, or one whose failure
+    /// was measured as inherited-only. Every failure is non-fatal and degrades to the imperative
+    /// `merge_goal` instruction: a merge that could not happen must never turn a successful run into a
+    /// failed one.
+    ///
+    /// It deliberately does NOT clean up the worktree afterwards. During an interactive `/goal` the
+    /// session's cwd IS this worktree until the front-end restores it on the terminal action — which
+    /// happens *after* this returns — so deleting it here would leave every subsequent tool resolving
+    /// paths under a directory that no longer exists.
+    pub fn integrate(&mut self) -> String {
+        let Some(wt) = self.worktree_path.clone() else {
+            // No worktree: the run operated directly in the user's checkout (the in-repo
+            // fallback), so there is nothing to merge.
+            return String::new()
+        }
+        let repo = self.main_repo_path.clone()
+        if repo.is_empty() {
+            return String::new()
+        }
+        let branch = self.goal_branch.clone()
+        // An "already merged" goal whose task work never reached it.
+        let stranded = pkg::goal::merge::stranded_task_branches(&repo, &branch)
+        if let Some(note) = pkg::goal::merge::stranded_note(&branch, &stranded) {
+            return format(" — not integrated: {note}.")
+        }
+        if pkg::git::branch::is_ancestor(&repo, &branch, "HEAD").unwrap_or(false) {
+            // Already in the working tree — nothing left to *do*, but not nothing to say. An empty
+            // return here is indistinguishable from "no worktree" and from "auto-merge never ran", so
+            // the one state the user most wants confirmed was the one the summary stayed silent about.
+            let wt_note = match self.worktree_path.clone() {
+                Some(w) => {
+                    format(
+                        " The goal worktree at {w} is still on disk; reclaim it with `merge_goal` mode \"cleanup\".",
+                    )
+                }
+                None => String::new()
+            }
+            return format(
+                " — branch `{branch}` is already merged into {repo}, so nothing was left to integrate.{wt_note}",
+            )
+        }
+        // The one case where merging would be incoherent rather than merely blocked: the run's "main
+        // repo" is its own goal worktree, so the branch would be merged into the tree it was authored
+        // in and the work would still be absent from every other checkout.
+        if repo == wt {
+            return self.unmerged_note(
+                &wt,
+                Some("auto-merge was skipped: this run's repo path IS its goal worktree"),
+            )
+        }
+        // An `/autoreview` run exists to *propose* fixes, so it never lands them: the whole point is
+        // that the user reads the branch and confirms the merge.
+        if self.review_mode {
+            return self.unmerged_note(
+                &wt,
+                Some(
+                    "this is an /autoreview run, which never merges its own fixes — they stay on the branch until you have read them and confirmed the merge",
+                ),
+            )
+        }
+        // `/task` is no exception — with no script, the only gate left is the user
+        // confirming `merge_goal`'s approval prompt.
+        if self.acceptance_hash.is_none() {
+            let why = if self.task_mode {
+                "a /task run has no `## Acceptance` script, so it is never auto-merged — review the branch and merge it yourself (`merge_goal` asks you to confirm)"
+            } else {
+                "auto-merge was skipped: this run had no `## Acceptance` script, so nothing mechanically verified that it is finished"
+            }
+            return self.unmerged_note(&wt, Some(why))
+        }
+        let Some(target) = self.origin_branch.clone() else {
+            return self.unmerged_note(
+                &wt,
+                Some(
+                    "auto-merge was skipped: the branch this run started from is unknown (a detached HEAD, or a run saved by an older build)",
+                ),
+            )
+        }
+        // An opt-in alternative to the merge below — push the branch and open a PR instead. Checked
+        // before `auto_merge_enabled` because the two are alternatives, not a fallback chain: a PR
+        // should still open even if `goal_auto_merge` happens to be off. Deliberately never falls
+        // through to auto-merge on any failure of its own.
+        if pkg::goal::merge::open_pr_enabled(&repo) {
+            if let Err(why) = self.confirm_gated_tip(&repo, &wt) {
+                let note = format("PR was not opened: {why}")
+                return self.unmerged_note(&wt, Some(note.as_str()))
+            }
+            return self.open_pr(&wt, &target)
+        }
+        if !pkg::goal::merge::auto_merge_enabled(&repo) {
+            return self.unmerged_note(&wt, Some("auto-merge is disabled (`goal_auto_merge`)"))
+        }
+        if let Err(why) = self.confirm_gated_tip(&repo, &wt) {
+            let note = format("auto-merge was skipped: {why}")
+            return self.unmerged_note(&wt, Some(note.as_str()))
+        }
+        match pkg::goal::merge::merge_onto(&repo, &branch, Some(target.as_str())) {
+            Ok(report) => {
+                let stat = if report.stat.is_empty() {
+                    String::new()
+                } else {
+                    format("\n{}", report.stat)
+                }
+                // The gate can clear on an inherited failure: the branch still merges, but the
+                // summary must not imply the base tree is green, or the user will rediscover the red
+                // build later.
+                let cleared_clause = if self.acceptance_inherited.is_some() {
+                    "its acceptance gate cleared on an inherited base-tree failure"
+                } else {
+                    "its `## Acceptance` script passed"
+                }
+                format(
+                    " — {cleared_clause}, so branch `{branch}` was merged into `{target}` in {repo}.{stat} The goal worktree at {wt} is still on disk; reclaim it with `merge_goal` mode \"cleanup\".",
+                )
+            }
+            Err(pkg::goal::merge::MergeRefusal::Blocked(blockers)) => {
+                let why = format("auto-merge was blocked: {}", blockers.join("; "))
+                self.unmerged_note(&wt, Some(why.as_str()))
+            }
+            Err(pkg::goal::merge::MergeRefusal::Conflict { files, .. }) => {
+                let why = format(
+                    "auto-merge conflicted and was aborted (your tree is unchanged); conflicting files: {}",
+                    files.replace('\n', ", "),
+                )
+                self.unmerged_note(&wt, Some(why.as_str()))
+            }
+            Err(pkg::goal::merge::MergeRefusal::Git(e)) => {
+                let why = format("auto-merge could not run: {e}")
+                self.unmerged_note(&wt, Some(why.as_str()))
+            }
+        }
+    }
+    /// The commit `refs/heads/<goal_branch>` points at.
+    fn branch_tip(&self, repo: &str) -> Option<String> {
+        let r = pkg::goal::merge::branch_ref(&self.goal_branch)
+        pkg::git::query::rev_parse(repo, &r).ok().flatten()
+    }
+    /// The Commit stage runs after the gate and can still edit and commit, so merge only
+    /// the tip the gate passed on. A moved tip gets the frozen script re-run on it
+    /// first; a dirty worktree is refused.
+    pub fn confirm_gated_tip(&mut self, repo: &str, wt: &str) -> Result<(), String> {
+        if pkg::git::query::worktree_is_dirty(wt) != Some(false) {
+            return Err(
+                "the goal worktree has uncommitted changes made after the acceptance gate ran, so what would merge is not what was checked",
+            )
+        }
+        let tip = self.branch_tip(repo)
+        if tip.is_some() && tip == self.acceptance_gated_tip {
+            return Ok(())
+        }
+        // A fresh token is never cancelled.
+        let token = CancelToken::new()
+        if let Some(section) = self.acceptance_gate(&token) {
+            let head = pkg::base::text::head(&section, GATED_TIP_SECTION_HEAD)
+            return Err(
+                format(
+                    "the branch moved after its acceptance gate passed, and the frozen script does not pass on the new tip:\n{head}",
+                ),
+            )
+        }
+        let tip = self.branch_tip(repo)
+        if tip.is_some() && tip == self.acceptance_gated_tip {
+            Ok(())
+        } else {
+            Err("the goal branch's tip is not the commit the acceptance gate passed on")
+        }
+    }
+    /// Land this run's goal branch in the checkout it was started from, and return the sentence the
+    /// terminal summary appends. See [`GoalSession::integrate`].
+    ///
+    /// "Not in your tree yet" instruction with why auto-merge failed, grounded rather than advisory.
+    pub fn unmerged_note(&self, wt: &str, why: Option<&str>) -> String {
+        pkg::goal::registry::mark_merge_pending(&self.main_repo_path)
+        let why_text = match why {
+            Some(w) => format(" ({w})")
+            None => String::new()
+        }
+        format(
+            " — the work is committed on branch `{}` in {wt}, but is NOT in your working tree{why_text}: nothing you build or run will include it until you merge. Integrate it now with `merge_goal` (mode \"diff\" to preview, then mode \"merge\"), then `merge_goal` mode \"cleanup\". Until merged the goal is effectively unshipped.",
+            self.goal_branch,
+        )
+    }
+    /// The `goal_open_pr` path: push the goal branch and open a pull request against `target` instead
+    /// of merging.
+    ///
+    /// Every failure here is non-fatal and reported the same way `unmerged_note` reports a skipped
+    /// merge — the branch and its worktree are always left in place; nothing this method does can lose
+    /// the run's work.
+    pub fn open_pr(&mut self, wt: &str, target: &str) -> String {
+        self.open_pr_with(wt, target, &pkg::git::gh::program())
+    }
+    /// [`open_pr`] against an explicit `gh` program, so a test can point at a fake script without a
+    /// `PATH` mutation.
+    pub fn open_pr_with(&mut self, wt: &str, target: &str, program: &str) -> String {
+        let branch = self.goal_branch.clone()
+        let status = pkg::git::gh::status_with(program, wt)
+        if let Some(remedy) = status.remedy() {
+            return format(
+                " — the acceptance gate passed, so goal_open_pr would push branch `{branch}` and open a pull request against `{target}`, but {remedy}. The branch is untouched at {wt}; fix `gh` and re-run `/goal`, or merge it yourself with `merge_goal`.",
+            )
+        }
+        let mut prctx = match pkg::git::pr::gather_against_with(
+            program,
+            wt,
+            target.to_string(),
+            String::new(),
+        ) {
+            Ok(c) => c
+            Err(e) => {
+                return format(
+                    " — the acceptance gate passed, but gathering the pull-request context for branch `{branch}` failed: {e}. The branch is untouched at {wt}.",
+                )
+            }
+        }
+        if let Some(existing) = &prctx.existing {
+            let url = existing.url.clone()
+            return format(
+                " — branch `{branch}` already has an open pull request: {url} — nothing new was opened.",
+            )
+        }
+        if let Some(blocker) = prctx.blocker() {
+            return format(
+                " — the acceptance gate passed, but a pull request could not be opened for branch `{branch}`: {blocker}. The branch is untouched at {wt}.",
+            )
+        }
+        if prctx.needs_push {
+            if let Err(e) = pkg::git::pr::push(wt, &prctx.remote, &prctx.head) {
+                return format(
+                    " — the acceptance gate passed, but pushing branch `{branch}` failed: {e}. The branch is untouched at {wt}.",
+                )
+            }
+        }
+        let plan_text = std::fs::read_to_string(
+            format("{wt}/{}", self.plan_path).as_str(),
+        ).unwrap_or_default()
+        let draft = pkg::git::pr::draft_from_plan(&plan_text, &prctx)
+        match pkg::git::pr::create_with(program, wt, &prctx, &draft, false) {
+            Ok(url) => {
+                format(
+                    " — its acceptance gate passed, so branch `{branch}` was pushed and a pull request opened against `{target}`: {url}. It was NOT merged or cleaned up — the branch and its worktree at {wt} stay in place until the PR is reviewed.",
+                )
+            }
+            Err(e) => {
+                format(
+                    " — the acceptance gate passed and branch `{branch}` was pushed, but `gh pr create` failed: {e}. The branch is untouched at {wt}; open the pull request by hand.",
+                )
+            }
+        }
+    }
+    /// Whether the plan currently carries an `## Acceptance` script, and what to do when it does not.
+    ///
+    /// Consulted at both planning exits. Deliberately reads the plan rather than trusting
+    /// `acceptance_hash`: at the `Clarifying` exit the gate has not been armed yet, and at the
+    /// `Verifying` exit the verify pass may have just deleted the section it was about to be armed on.
+    pub fn require_acceptance_section(&mut self) -> AcceptanceDemand {
+        // No tree to read. This USED to return `Present` — the permissive answer — which meant a run
+        // in that state sailed past the demand at both planning exits and was later reported "goal
+        // complete" having had nothing checked. A gate that cannot see the thing it gates must not
+        // report clear, so this ends the run instead.
+        let Some(cwd) = self.effective_cwd() else {
+            return AcceptanceDemand::Exhausted(
+                format(
+                    "{ACCEPTANCE_MISSING_MARKER} — this run has no working tree to read {} from (no goal worktree, and no main repository path), so the `## Acceptance` section could not be checked and there is no mechanical test that could tell a finished goal from an unfinished one. Nothing was implemented and no branch was merged. Start the goal again from the repository you want it to work in.",
+                    self.plan_path,
+                ),
+            )
+        }
+        let plan = std::fs::read_to_string(format("{cwd}/{}", self.plan_path).as_str()).ok()
+        let has_section = match plan {
+            Some(p) => extract_acceptance_script(&p).is_some()
+            None => false
+        }
+        if has_section {
+            self.acceptance_demands = 0
+            return AcceptanceDemand::Present
+        }
+        self.acceptance_demands = self.acceptance_demands.saturating_add(1)
+        if self.acceptance_demands > ACCEPTANCE_DEMAND_MAX {
+            return AcceptanceDemand::Exhausted(
+                format(
+                    "{ACCEPTANCE_MISSING_MARKER} — after {ACCEPTANCE_DEMAND_MAX} attempts, {} still has no `## Acceptance` section, so there is no mechanical check that could tell a finished goal from an unfinished one. Nothing was implemented and no branch was merged. Re-run the goal with a narrower brief, or write the acceptance commands into the plan yourself.",
+                    self.plan_path,
+                ),
+            )
+        }
+        AcceptanceDemand::Demand(acceptance_required_prompt(&self.plan_path))
+    }
+    /// Run the plan's mechanical acceptance gate.
+    ///
+    /// `None` means the gate is clear — the script passed, there is no plan/section to check, or the
+    /// failure was measured as inherited-only. `Some` carries the formatted hard-finding section for
+    /// the review prompt. "No directory to read the plan from" is **not** in the clear list: it is an
+    /// unverifiable run, and unverifiable fails.
+    ///
+    /// Before executing anything it enforces the tamper freeze: the script is re-hashed and compared
+    /// with [`GoalSession::acceptance_hash`], and a mismatch (or a section that has been removed
+    /// outright) fails the gate *without running it*. This closes the loop's biggest hole — the gate
+    /// was previously satisfiable by editing the gate.
+    pub fn acceptance_gate(&mut self, cancel: &CancelToken) -> Option<String> {
+        let Some(cwd) = self.effective_cwd() else {
+            return Some(
+                "Mechanical acceptance check — COULD NOT RUN. This run has no working tree (no goal worktree, and no main repository path), so the `## Acceptance` script could not be read or executed. Nothing here has been verified. Do not report the goal complete; stop and say that the run lost track of its repository.",
+            )
+        }
+        // Read the plan and extract the script as one fallible step: once a gate is frozen, "the plan
+        // is unreadable" and "the plan has no `## Acceptance` section" are the same tamper, and
+        // reading them separately would let a run clear the gate by deleting the whole plan file.
+        let plan = std::fs::read_to_string(format("{cwd}/{}", self.plan_path).as_str()).ok()
+        let script = match plan {
+            Some(p) => extract_acceptance_script(&p)
+            None => None
+        }
+        // Tamper check first — a rewritten gate must not get to run at all, or "make the script pass"
+        // and "make the script agreeable" stay interchangeable from the model's point of view.
+        if let Some(frozen) = self.acceptance_hash {
+            let Some(s) = &script else {
+                return Some(
+                    acceptance_tampered_section(
+                        &format(
+                            "the `## Acceptance` section is gone — the plan no longer carries the script this run was gated on (the section, or {} itself, was removed)",
+                            self.plan_path,
+                        ),
+                        &self.plan_path,
+                    ),
+                )
+            }
+            if acceptance_script_hash(s) != frozen {
+                return Some(
+                    acceptance_tampered_section(
+                        "its contents changed since the gate was armed (checks were edited, weakened, or removed)",
+                        &self.plan_path,
+                    ),
+                )
+            }
+        }
+        let script = script?
+        // Lazy freeze: reached when the plan gained an `## Acceptance` section only after this run left
+        // planning, or when resuming a state saved before the field existed. Adding a gate is never
+        // tampering, so the first observation becomes the baseline.
+        if self.acceptance_hash.is_none() {
+            self.acceptance_hash = Some(acceptance_script_hash(&script))
+        }
+        let pre_tip = Self::clean_tip(&cwd)
+        let result = self.run_gate(&cwd, &script, cancel)
+        // A script that itself moved HEAD or dirtied the tree pins nothing.
+        let gated_tip = match pre_tip {
+            Some(t) => {
+                if Self::clean_tip(&cwd) == Some(t.clone()) {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+        match result {
+            None => {
+                self.acceptance_gated_tip = gated_tip
+                None
+            }
+            Some(detail) => {
+                Some(
+                    acceptance_failed_section(
+                        &detail,
+                        &self.plan_path,
+                        pkg::goal::registry::base_errors(&self.goal_branch),
+                        &self.acceptance_base,
+                    ),
+                )
+            }
+        }
+    }
+    /// Run the frozen acceptance script in `cwd`; `None` when it passed, `Some(detail)` when it failed.
+    ///
+    /// A failing gate is not always this run's work: when the probe measured the `# base` half already
+    /// failing and this failure repeats it exactly, the gate clears with an attribution rather than a
+    /// demand.
+    pub fn run_gate(&mut self, cwd: &str, script: &str, cancel: &CancelToken) -> Option<String> {
+        match run_acceptance_script(cwd, script, cancel) {
+            Ok(()) => None
+            Err(detail) => match self.inherited_only_verdict(cwd, script) {
+                Some(verdict) => {
+                    self.acceptance_inherited = Some(verdict)
+                    None
+                }
+                None => Some(detail)
+            }
+        }
+    }
+    /// The measurable signature of an *inherited* gate failure: this goal's own criteria pass, while
+    /// the `# base` half fails exactly as it did before the run started — same commands, same exit
+    /// status.
+    ///
+    /// Cost note: reaching this verdict runs up to TWO additional hardened spawns (the criteria half,
+    /// then the base half) after the full script already failed. Each takes the build permit only
+    /// around its own child.
+    ///
+    /// Guards, in order — each is a cheap refusal, and a failure at any one of them means the failure
+    /// is this run's to fix:
+    /// 1. the probe ran and recorded `Failed` — only that state has a baseline to compare against;
+    /// 2. the script has a criteria half with a *meaningful* command;
+    /// 3. the criteria half passes now (a failing criterion is this goal's own unfinished work);
+    /// 4. the base half fails now (a base half that passes has nothing to attribute);
+    /// 5. the base half fails with the probe's *same* failure — both the exit status and the failing
+    ///    command's output tail match, and neither tail is empty. Real failure codes are coarse, so
+    ///    status equality alone would let a run that broke a DIFFERENT base command clear the gate as
+    ///    inherited; an EMPTY tail carries no evidence of sameness either, so a silent failure is never
+    ///    inherited.
+    pub fn inherited_only_verdict(&self, cwd: &str, script: &str) -> Option<String> {
+        let AcceptanceBaseProbe::Failed(d) = &self.acceptance_base else {
+            return None
+        }
+        let probe_detail = d.clone()
+        let criteria = criteria_commands(script)?
+        // Guard 2b: a criteria half with no meaningful command — only blank or comment lines — is not
+        // a half at all. It runs to exit 0 without executing anything, so its "pass" evidences
+        // nothing.
+        let mut meaningful = false
+        for l in criteria.lines() {
+            let t = l.trim()
+            if !t.is_empty() && !t.starts_with('#') {
+                meaningful = true
+            }
+        }
+        if !meaningful {
+            return None
+        }
+        // A fresh token is never cancelled.
+        let token = CancelToken::new()
+        if run_acceptance_script(cwd, &criteria, &token).is_err() {
+            return None
+        }
+        let base = base_tree_commands(script)?
+        let Err(now_detail) = run_acceptance_script(cwd, &base, &token) else {
+            return None
+        }
+        let probe_status = exit_status_of(&probe_detail)?
+        let now_status = exit_status_of(&now_detail)?
+        // Guard 5b: the base half must fail with the SAME failure, not just the same exit status.
+        // `set -e` aborts at its first failing command, so the text after the `exit status: N` line —
+        // the failing command's output — identifies which command failed and how. Trimmed so a
+        // trailing-newline difference between the recorded probe detail and the fresh one is not a
+        // "changed failure".
+        let probe_tail = failure_tail_of(&probe_detail).trim()
+        let now_tail = failure_tail_of(&now_detail).trim()
+        if probe_status != now_status || probe_tail.is_empty() || now_tail.is_empty() ||
+            probe_tail != now_tail {
+            return None
+        }
+        Some(
+            format(
+                "the `# base` commands in this acceptance script were already failing when the run started (exit status {probe_status}) and still fail identically now, while every command this goal is responsible for passes — the gate failure is inherited from the base tree, not this goal's work.",
+            ),
+        )
+    }
+    /// The worktree HEAD when the tree is clean — the only state a gate result can be pinned to.
+    fn clean_tip(cwd: &str) -> Option<String> {
+        if pkg::git::query::worktree_is_dirty(cwd) != Some(false) {
+            return None
+        }
+        pkg::git::query::rev_parse(cwd, "HEAD").unwrap_or(None)
+    }
+    /// Re-express a legacy sidecar's `DefaultHasher` hashes in FNV-1a.
+    ///
+    /// A frozen script whose legacy hash no longer matches cannot be told apart from a toolchain
+    /// change, so it is re-frozen with a notice rather than reported as tampering.
+    pub fn migrate_legacy_hashes(&mut self) {
+        if self.hash_algo != HASH_ALGO_LEGACY {
+            return
+        }
+        self.hash_algo = pkg::goal::state::HASH_ALGO_FNV1A
+        let Some(cwd) = self.effective_cwd() else {
+            self.plan_hash = None
+            return
+        }
+        if let Some(old) = self.plan_hash {
+            self.plan_hash = if legacy_plan_hash(&cwd, &self.plan_path) == Some(old) {
+                pkg::goal::plan::plan_hash(&cwd, &self.plan_path)
+            } else {
+                None
+            }
+        }
+        let Some(old) = self.acceptance_hash else {
+            return
+        }
+        let Some(script) = plan_acceptance_script(&cwd, &self.plan_path) else {
+            // Section gone: the gate reports that whatever the hash says.
+            return
+        }
+        if legacy_acceptance_script_hash(&script) != old {
+            self.note(
+                format(
+                    "the `## Acceptance` script in {} could not be checked against its frozen hash (saved by an older build with an unstable hash); it was re-frozen as it stands now",
+                    self.plan_path,
+                ),
+            )
+        }
+        self.acceptance_hash = Some(acceptance_script_hash(&script))
+    }
+}
+
+/// The `exit status: N` first line of a failure detail from [`run_acceptance_script`], when it is one.
+///
+/// For an ordinary nonzero exit the detail's first line is always `exit status: {code}` (numeric, or
+/// `terminated by signal`); a timeout or a spawn failure starts with something else entirely. Returning
+/// `Option<String>` — and having the comparison match only two `Some`s — is what makes an unparseable
+/// detail never match.
+fn exit_status_of(detail: &str) -> Option<String> {
+    let Some(l) = detail.lines().next() else {
+        return None
+    }
+    let first = l.trim()
+    if first.starts_with("exit status: ") {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
+
+/// The part of a failure detail after its `exit status: N` first line — the failing command's output,
+/// which identifies WHICH command failed and how.
+///
+/// An empty tail — a failure that produced no output, so `run_acceptance_script` emitted no
+/// `stdout tail:`/`stderr tail:` section — is refused by the caller: no output, no evidence of
+/// sameness.
+fn failure_tail_of(detail: &str) -> &str {
+    match detail.split_once('\n') {
+        Some((_, rest)) => rest
+        None => ""
+    }
+}

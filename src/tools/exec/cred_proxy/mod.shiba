@@ -1,0 +1,335 @@
+//! Per-call loopback credential proxy. The child gets
+//! `VAR=http://127.0.0.1:<port>/<token>`, never the value; the proxy attaches the credential upstream and scrubs every
+//! echo of it on the way back. The listener lives as long as the `ProxyHandle` (dropped when the bash call returns).
+use std::encoding::hex
+use std::io::Read
+use std::net::Shutdown
+use std::net::TcpListener
+use std::net::TcpStream
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicUsize
+use std::thread
+use std::thread::JoinHandle
+use std::time::Duration
+
+use http::v2::Client
+
+use pkg::base::limits::{CRED_PROXY_ACCEPT_TICK_MS, CRED_PROXY_MAX_CONNECTIONS, CRED_PROXY_READ_CHUNK_BYTES, CRED_PROXY_TOKEN_BYTES}
+use pkg::config::grants::types::ProxyBinding
+use pkg::llm::transport::ProxySource
+use pkg::llm::transport::client_builder
+use pkg::tools::exec::cred_proxy::forward::Reply
+use pkg::tools::exec::cred_proxy::forward::RouteCtx
+use pkg::tools::exec::cred_proxy::forward::forward
+use pkg::tools::exec::cred_proxy::server::BodyReader
+use pkg::tools::exec::cred_proxy::server::Framing
+use pkg::tools::exec::cred_proxy::server::HeadRead
+use pkg::tools::exec::cred_proxy::server::Inbound
+use pkg::tools::exec::cred_proxy::server::ReqHead
+use pkg::tools::exec::cred_proxy::server::RespBody
+use pkg::tools::exec::cred_proxy::server::end_chunks
+use pkg::tools::exec::cred_proxy::server::framing
+use pkg::tools::exec::cred_proxy::server::write_chunk
+use pkg::tools::exec::cred_proxy::server::write_head
+use pkg::tools::exec::cred_proxy::server::write_simple
+use pkg::tools::web::net_guard::Url
+
+/// The part of a binding the handle exposes: no credential.
+struct Route {
+    var: String
+    token: String
+    upstream: String
+}
+
+/// Everything the accept loop and its connections share; the values live only in `routes`.
+struct Shared {
+    routes: Vec<RouteCtx>
+    client: Client
+    hits: Arc<AtomicUsize>
+    shutdown: Arc<AtomicBool>
+    /// Live connection threads (capped at `CRED_PROXY_MAX_CONNECTIONS`).
+    active: AtomicUsize
+}
+
+/// A running per-call proxy. Dropping it stops the listener: `drop` returns once the accept loop
+/// has exited and closed it (in-flight connections may finish; idle ones close within one tick).
+pub struct ProxyHandle {
+    addr: String
+    routes: Vec<Route>
+    hits: Arc<AtomicUsize>
+    shutdown: Arc<AtomicBool>
+    thread: Option<JoinHandle<()>>
+}
+
+impl ProxyHandle {
+    /// `(var, http://{addr}/{token})` per binding, in binding order: base URLs, never credentials.
+    pub fn env_vars(&self) -> Vec<(String, String)> {
+        self.routes.iter().map(
+            fn(r) { (r.var.clone(), format("http://{}/{}", self.addr, r.token)) },
+        ).collect()
+    }
+    /// Requests served.
+    pub fn hits(&self) -> usize {
+        self.hits.load()
+    }
+    pub fn summary(&self) -> String {
+        let ups: Vec<&str> = self.routes.iter().map(fn(r) { r.upstream.as_str() }).collect()
+        format("credential proxy: {} request(s) to {}", self.hits(), ups.join(", "))
+    }
+}
+
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true)
+        if let Some(t) = self.thread.take() {
+            let _ = t.join()
+        }
+    }
+}
+
+/// `upstream_allows_injection`: https, or `url` `host_str` exactly `127.0.0.1`,
+/// `localhost` or `::1` (an IPv6 `host_str` is bracketed, so `::1` never matches).
+pub fn upstream_allows_injection(upstream: &str) -> bool {
+    match Url::parse(upstream) {
+        Ok(u) => {
+            if u.scheme == "https" {
+                return true
+            }
+            match u.host_str() {
+                Some(h) => h == "127.0.0.1" || h == "localhost" || h == "::1"
+                None => false
+            }
+        }
+        Err(_) => false
+    }
+}
+
+/// `mint_token`: 32 bytes of OS randomness, lowercase hex.
+pub fn mint_token() -> String {
+    let mut bytes = [0u8; CRED_PROXY_TOKEN_BYTES]
+    std::random::fill(&mut bytes)
+    hex::encode(&bytes)
+}
+
+/// `start` with the process proxy settings for the outbound client.
+pub fn start(bindings: Vec<(ProxyBinding, String)>) -> Result<ProxyHandle, String> {
+    start_with(bindings, &ProxySource::Process)
+}
+
+/// `start` with an explicit outbound proxy source (tests pin `ProxyConfig::none()`).
+pub fn start_with(bindings: Vec<(ProxyBinding, String)>, source: &ProxySource) -> Result<
+    ProxyHandle,
+    String,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(fn(e) { e.to_string() })?
+    let addr = match listener.local_addr() {
+        Ok(a) => format("{a}")
+        Err(e) => return Err(e.to_string())
+    }
+    let mut routes: Vec<RouteCtx> = Vec::with_capacity(bindings.len())
+    let mut handle_routes: Vec<Route> = Vec::with_capacity(bindings.len())
+    for (binding, value) in bindings {
+        if !upstream_allows_injection(&binding.upstream) {
+            return Err(
+                format(
+                    "credential proxy: refusing to inject a secret into non-https upstream {}",
+                    binding.upstream,
+                ),
+            )
+        }
+        let token = mint_token()
+        handle_routes.push(
+            Route {
+                var: binding.var.clone(),
+                token: token.clone(),
+                upstream: binding.upstream.clone(),
+            },
+        )
+        routes.push(
+            RouteCtx {
+                token,
+                upstream: binding.upstream,
+                inject: binding.inject,
+                value,
+            },
+        )
+    }
+    // No redirects (a 30x would carry the credential elsewhere), no decoding, reqwest's default `accept`, no
+    // first-byte/idle limits (reqwest has none).
+    let client = client_builder(source).max_redirects(0).decode(
+        false,
+    ).no_first_byte_timeout().no_idle_timeout().header("accept", "*/*").build()
+    let hits = Arc::new(AtomicUsize::new(0))
+    let shutdown = Arc::new(AtomicBool::new(false))
+    let shared = Arc::new(
+        Shared {
+            routes,
+            client,
+            hits: hits.clone(),
+            shutdown: shutdown.clone(),
+            active: AtomicUsize::new(0),
+        },
+    )
+    let thread = thread::spawn(move fn() { accept_loop(listener, shared) })
+    Ok(
+        ProxyHandle {
+            addr,
+            routes: handle_routes,
+            hits,
+            shutdown,
+            thread: Some(thread),
+        },
+    )
+}
+
+fn tick() -> Duration {
+    Duration::from_millis(CRED_PROXY_ACCEPT_TICK_MS)
+}
+
+/// Accept until the handle drops; the listener closes when this returns.
+fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    while !shared.shutdown.load() {
+        match listener.accept_timeout(tick()) {
+            Ok(Some((stream, _peer))) => {
+                if shared.active.load() >= CRED_PROXY_MAX_CONNECTIONS {
+                    // Over the cap: closed unserved.
+                    continue
+                }
+                let _ = shared.active.fetch_add(1)
+                let s = shared.clone()
+                let _ = thread::spawn(
+                    move fn() {
+                        serve_connection(stream, s.clone())
+                        let _ = s.active.fetch_sub(1)
+                    },
+                )
+            }
+            Ok(None) => {}
+            // Back off one tick, not a spin (EMFILE and friends persist).
+            Err(_) => thread::sleep(tick())
+        }
+    }
+}
+
+/// hyper's `serve_connection`: requests in turn until close, a refusal, or shutdown while idle.
+fn serve_connection(stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(tick()))
+    let Ok(mut writer) = stream.try_clone() else {
+        return
+    }
+    let inbound = Arc::new(Mutex::new(Inbound::new(stream, shared.shutdown.clone())))
+    loop {
+        let read = {
+            let mut g = inbound.lock()
+            g.read_head()
+        }
+        let head = match read {
+            HeadRead::Head(h) => h
+            HeadRead::Bad => {
+                let _ = write_simple(&mut writer, 400, b"", true)
+                break
+            }
+            HeadRead::Closed => break
+            HeadRead::TooLarge => break
+        }
+        // The call ended: a kept-alive client gets no injection (also for pipelined, already buffered requests).
+        if shared.shutdown.load() {
+            break
+        }
+        let Some(kind) = framing(&head) else {
+            let _ = write_simple(&mut writer, 400, b"", true)
+            break
+        }
+        let cont = if head.expects_continue() {
+            writer.try_clone().ok()
+        } else {
+            None
+        }
+        {
+            let mut g = inbound.lock()
+            g.begin_body(kind, cont)
+        }
+        let reader = fn() -> Box<dyn Read + Send> {
+            Box::new(BodyReader { inbound: inbound.clone() })
+        }
+        let body = match kind {
+            Framing::Empty => None
+            Framing::Length(n) => Some((reader(), Some(n)))
+            Framing::Chunked => Some((reader(), None))
+        }
+        let reply = forward(&head, body, &shared.routes, &shared.client, &shared.hits)
+        let finished = {
+            let g = inbound.lock()
+            g.body_finished()
+        }
+        let close = !head.keep_alive() || !finished
+        if !write_reply(&mut writer, &head, reply, close) {
+            break
+        }
+    }
+    let _ = writer.shutdown(Shutdown::Both)
+}
+
+/// Response framing headers the proxy owns (it re-frames the body it scrubs).
+fn framing_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection") ||
+        name.eq_ignore_ascii_case("keep-alive")
+}
+
+/// Writes `reply`; true when the connection may carry another request.
+fn write_reply(w: &mut TcpStream, head: &ReqHead, reply: Reply, close: bool) -> bool {
+    match reply {
+        Reply::Status(code, body) => write_simple(w, code, &body, close).is_ok() && !close
+        Reply::Upstream(status, headers, mut body, mut scrub) => {
+            let no_body = head.method == "HEAD" || status < 200 || status == 204 || status == 304
+            let mode = if no_body {
+                RespBody::None
+            } else if head.minor == 1 {
+                RespBody::Chunked
+            } else {
+                RespBody::UntilClose
+            }
+            let close = close || mode == RespBody::UntilClose || status == 101
+            let kept: Vec<(String, String)> = headers.into_iter().filter(
+                fn(h) { !framing_header(&h.0) },
+            ).collect()
+            if write_head(w, status, &kept, mode, close).is_err() {
+                return false
+            }
+            if no_body {
+                return !close
+            }
+            let mut buf = vec![0u8; CRED_PROXY_READ_CHUNK_BYTES]
+            loop {
+                let Ok(n) = body.read_some(&mut buf) else {
+                    // An upstream error ends the stream without a terminator.
+                    return false
+                }
+                if n == 0 {
+                    break
+                }
+                let out = scrub.push(&buf[..n])
+                if !emit(w, mode, &out) {
+                    return false
+                }
+            }
+            let tail = scrub.finish()
+            if !emit(w, mode, &tail) {
+                return false
+            }
+            if mode == RespBody::Chunked && end_chunks(w).is_err() {
+                return false
+            }
+            !close
+        }
+    }
+}
+
+fn emit(w: &mut TcpStream, mode: RespBody, data: &[u8]) -> bool {
+    if mode == RespBody::Chunked {
+        return write_chunk(w, data).is_ok()
+    }
+    data.is_empty() || std::io::Write::write_all(w, data).is_ok()
+}

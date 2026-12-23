@@ -1,0 +1,772 @@
+//! The `scopes` module -- the gear panel's four *secondary* provider
+//! scopes (fallback, secondary fallback, subagent, vision proxy), the compaction
+//! scope with its two knobs, and the per-model options dialog.
+//!
+//! `save_autocompact_threshold` is a helper here rather than a command.
+//!
+//! **Project only.** Every scope is read through the project settings alone, not
+//! the project-then-global chain `src/slash/exec/roles.shiba` `role_pair`
+//! walks, so a scope with no per-project file answers the local-first default
+//! even when the global config names a provider. The two compaction knobs are the
+//! one exception: they *are* layered (project > global > built-in), which is what
+//! their `_source` labels report.
+use std::json::Object
+use std::json::Value
+
+use pkg::base::limits::PRUNE_ABS_FLOOR_TOKENS
+use pkg::config::budget::parse_token_amount
+use pkg::config::knobs
+use pkg::config::model_options::DEFAULT_AUTOCOMPACT_THRESHOLD_PCT
+use pkg::config::model_options::ModelOptions
+use pkg::config::model_options::ModelOptionsPatch
+use pkg::config::model_options::apply_model_options
+use pkg::config::model_options::model_options
+use pkg::config::persist
+use pkg::config::persist::Model
+use pkg::config::project::Store
+use pkg::config::service
+use pkg::config::service::LayerSource
+use pkg::config::service::Paths
+use pkg::config::service::SaveReport
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::settings_cache
+use pkg::llm::pricing::prices_for
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+
+/// The local-first default a scope
+/// answers when the project has no settings file at all.
+const DEFAULT_URL: &str = "http://localhost:8080"
+
+/// The labels the reasoning wire accepts (`ReasoningEffort::as_label`).
+const EFFORT_LABELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// `scopes`'s commands. `None` means "not mine".
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    Some(
+        match cmd {
+            "get_subagent_settings" => get_scope(args, "get_subagent_settings", "subagent")
+            "get_fallback_settings" => get_scope(args, "get_fallback_settings", "fallback")
+            "get_secondary_fallback_settings" => get_scope(
+                args,
+                "get_secondary_fallback_settings",
+                "secondary_fallback",
+            )
+            "get_vision_proxy_settings" => get_scope(
+                args,
+                "get_vision_proxy_settings",
+                "vision_proxy",
+            )
+            "get_compact_settings" => get_compact_settings(args)
+            "apply_fallback_provider" => apply_scope(ctx, args, "fallback")
+            "apply_secondary_fallback_provider" => apply_scope(ctx, args, "secondary_fallback")
+            "apply_subagent_provider" => apply_scope(ctx, args, "subagent")
+            "apply_vision_proxy_provider" => apply_scope(ctx, args, "vision_proxy")
+            "apply_compact_provider" => apply_compact_provider(ctx, args)
+            "get_model_options" => get_model_options(args)
+            "apply_model_options" => apply_options(ctx, args)
+            _ => return None
+        },
+    )
+}
+
+// --------------------------------------------------------------------- shared
+/// A `CommandOutcome` as it crosses the wire.
+fn outcome(text: &str, level: &str) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("text".to_string(), Value::text(text))
+    let _ = o.insert("level".to_string(), Value::text(level))
+    Value::object(o)
+}
+
+/// The global `config.toml`, or `""` when it cannot be resolved (a read then
+/// finds nothing, which is what an unresolvable config means).
+fn global_path() -> String {
+    persist::global_path().unwrap_or(String::new())
+}
+
+fn store() -> Result<Store, CmdError> {
+    Store::from_env().map_err(CmdError::Internal)
+}
+
+/// `Option<u8>` as the front end reads it: a number, or an explicit `null`.
+fn opt_num_u8(v: Option<u8>) -> Value {
+    match v {
+        Some(n) => u64::from(n).to_json()
+        None => Value::Null
+    }
+}
+
+fn opt_num_u64(v: Option<u64>) -> Value {
+    match v {
+        Some(n) => n.to_json()
+        None => Value::Null
+    }
+}
+
+fn opt_text(v: Option<String>) -> Value {
+    match v {
+        Some(s) => Value::text(&s)
+        None => Value::Null
+    }
+}
+
+/// The project's value for `key`, as text.
+fn project_text(ps: &Option<Model>, key: &str) -> Option<String> {
+    Some(ps.as_ref()?.get(key)?.as_str()?.to_string())
+}
+
+fn project_u8(ps: &Option<Model>, key: &str) -> Option<u8> {
+    Some(u8::saturating_from(ps.as_ref()?.get(key)?.as_u64()?))
+}
+
+fn project_u64(ps: &Option<Model>, key: &str) -> Option<u64> {
+    Some(ps.as_ref()?.get(key)?.as_u64()?)
+}
+
+// ---------------------------------------------------------- the four scopes
+/// One scope's four keys (`fallback_server_url`, `fallback_model`, …).
+struct Scope {
+    /// The field prefix: `fallback`, `secondary_fallback`, `subagent`, `vision_proxy`.
+    prefix: &'static str
+    /// The noun the outcome texts use (`switched fallback to …`).
+    noun: &'static str
+    /// `applies on next message`, except vision's `… next image`.
+    defer: &'static str
+    /// `true` only for the subagent scope, whose `record_auxiliary_provider`
+    /// call carries the model as well as the URL.
+    records_model: bool
+}
+
+fn scope_of(prefix: &str) -> Option<Scope> {
+    match prefix {
+        "fallback" => Some(
+            Scope {
+                prefix: "fallback",
+                noun: "fallback",
+                defer: "message",
+                records_model: false,
+            },
+        )
+        "secondary_fallback" => Some(
+            Scope {
+                prefix: "secondary_fallback",
+                noun: "secondary fallback",
+                defer: "message",
+                records_model: false,
+            },
+        )
+        "subagent" => Some(
+            Scope {
+                prefix: "subagent",
+                noun: "subagent",
+                defer: "message",
+                records_model: true,
+            },
+        )
+        "vision_proxy" => Some(
+            Scope {
+                prefix: "vision_proxy",
+                noun: "vision proxy",
+                defer: "image",
+                records_model: false,
+            },
+        )
+        _ => None
+    }
+}
+
+fn url_key(scope: &Scope) -> String {
+    format("{}_server_url", scope.prefix)
+}
+
+fn model_key(scope: &Scope) -> String {
+    format("{}_model", scope.prefix)
+}
+
+/// A `ProviderSettings` for one scope, with the four
+/// compaction-only fields left null.
+fn scope_settings(
+    url: Option<String>,
+    model: Option<String>,
+    source: &str,
+    last_error: Option<String>,
+) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("server_url".to_string(), Value::text(url.as_deref().unwrap_or(DEFAULT_URL)))
+    let _ = o.insert("model".to_string(), Value::text(model.as_deref().unwrap_or("")))
+    let _ = o.insert("source".to_string(), Value::text(source))
+    let _ = o.insert("autocompact_threshold".to_string(), Value::Null)
+    let _ = o.insert("prune_floor_tokens".to_string(), Value::Null)
+    let _ = o.insert("autocompact_source".to_string(), Value::Null)
+    let _ = o.insert("prune_floor_source".to_string(), Value::Null)
+    let _ = o.insert("vision_last_error".to_string(), opt_text(last_error))
+    Value::object(o)
+}
+
+/// Current provider/model for one scope, for the panel to show on open.
+///
+/// The guard differs per scope and the difference is load-bearing: the two
+/// fallbacks and the subagent scope take `Some(ps)` (any project file reports
+/// `"project"`, its url field defaulting to `DEFAULT_URL`), while the vision and
+/// compaction scopes also require their own url field to be set.
+fn get_scope(args: &Value, cmd: &str, prefix: &str) -> CmdResult {
+    let Some(scope) = scope_of(prefix) else {
+        return Err(CmdError::Internal(format("unknown scope `{prefix}`")))
+    }
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let ps = store()?.load(&cwd)
+    let guarded = prefix == "vision_proxy"
+    let url = project_text(&ps, &url_key(&scope))
+    let last_error = if guarded {
+        pkg::tools::media::vision::last_error()
+    } else {
+        None
+    }
+    if guarded && url.is_none() {
+        return Ok(scope_settings(None, None, "default", last_error))
+    }
+    match ps {
+        Some(_) => Ok(
+            scope_settings(url, project_text(&ps, &model_key(&scope)), "project", last_error),
+        )
+        None => Ok(scope_settings(None, None, "default", last_error))
+    }
+}
+
+/// The live-session patch a scope apply implies, or `None` when the scope has no
+/// `SettingsPatch` field (every one of the four does).
+fn provider_patch(scope: &Scope, url: &str, model: &str) -> SettingsPatch {
+    let pair = if url.trim().is_empty() && model.trim().is_empty() {
+        (None, None)
+    } else {
+        (Some(url.to_string()), Some(model.to_string()))
+    }
+    let mut p = SettingsPatch::empty()
+    match scope.prefix {
+        "subagent" => p.subagent_provider = Some(pair)
+        "fallback" => p.fallback_provider = Some(pair)
+        "secondary_fallback" => p.secondary_fallback_provider = Some(pair)
+        _ => p.vision_proxy_provider = Some(pair)
+    }
+    p
+}
+
+/// Persist one scope's pair as the project default **and** apply it to the live
+/// session when one is running.
+fn apply_scope(ctx: &GuiCtx, args: &Value, prefix: &str) -> CmdResult {
+    let cmd = match prefix {
+        "fallback" => "apply_fallback_provider"
+        "secondary_fallback" => "apply_secondary_fallback_provider"
+        "subagent" => "apply_subagent_provider"
+        _ => "apply_vision_proxy_provider"
+    }
+    let Some(scope) = scope_of(prefix) else {
+        return Err(CmdError::Internal(format("unknown scope `{prefix}`")))
+    }
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let server_url = args::req_str(args, cmd, "serverUrl")?
+    let model = args::req_str(args, cmd, "model")?
+    let cleared = server_url.trim().is_empty() && model.trim().is_empty()
+    if server_url.trim().is_empty() && !model.trim().is_empty() {
+        return Err(CmdError::BadArguments("server_url must not be empty".to_string()))
+    }
+    let uk = url_key(&scope)
+    let mk = model_key(&scope)
+    let url_for_ps = server_url.clone()
+    let model_for_ps = model.clone()
+    store()?.update(
+        cwd.as_str(),
+        fn(ps) {
+            if cleared {
+                ps.remove(&uk)
+                ps.remove(&mk)
+                return Ok(())
+            }
+            ps.set(&uk, Value::text(&url_for_ps))?
+            if model_for_ps.is_empty() {
+                ps.remove(&mk)
+                return Ok(())
+            }
+            ps.set(&mk, Value::text(&model_for_ps))
+        },
+    ).map_err(CmdError::Internal)?
+    settings_cache::invalidate_project(&cwd)
+    // Global record, best-effort: the failure goes to stderr and the apply carries on,
+    // because the project write above is the one the panel reads back.
+    let g = global_path()
+    let model_ref = if model.is_empty() {
+        None
+    } else {
+        Some(model.as_str())
+    }
+    let url_ref = if cleared {
+        None
+    } else {
+        Some(server_url.as_str())
+    }
+    let saved = match prefix {
+        "fallback" => service::save_fallback_provider(&g, url_ref, model_ref)
+        "secondary_fallback" => service::save_secondary_fallback_provider(&g, url_ref, model_ref)
+        "subagent" => service::save_subagent_provider(&g, url_ref, model_ref)
+        _ => service::save_vision_proxy_provider(&g, url_ref, model_ref)
+    }
+    if let Err(e) = saved {
+        pkg::base::log::warn(
+            "provider_panel",
+            &format("failed to save {} provider: {e}", scope.noun),
+        )
+    }
+    if !cleared {
+        let aux_model = if scope.records_model {
+            Some(model.as_str())
+        } else {
+            None
+        }
+        if let Some(msg) = service::record_auxiliary_provider(
+            &g,
+            &server_url,
+            aux_model,
+        ).message() {
+            pkg::base::log::warn("provider_panel", &msg)
+        }
+    }
+    if scope.prefix == "vision_proxy" {
+        pkg::tools::media::vision::clear_last_error()
+    }
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(
+            &session_id,
+            Command::Settings(provider_patch(&scope, &server_url, &model)),
+        )
+    Ok(
+        if cleared {
+            outcome(&format("{} reset to default", scope.noun), "success")
+        } else if applied {
+            outcome(&format("switched {} to {model} @ {server_url}", scope.noun), "success")
+        } else {
+            outcome(
+                &format(
+                    "saved {} {model} @ {server_url} — applies on next {}",
+                    scope.noun,
+                    scope.defer,
+                ),
+                "info",
+            )
+        },
+    )
+}
+
+// ------------------------------------------------------------------- compact
+/// The prune floor's parse, as
+/// `context_length::parse_context_arg` reads it: blank and the clear words clear,
+/// a `k`/`m` suffix multiplies by 1024/1024², and anything else is the one
+/// rejection text.
+pub fn parse_prune_floor(raw: &str) -> Result<Option<u64>, String> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return Ok(None)
+    }
+    let lower = s.to_ascii_lowercase()
+    if matches_clear_word(&lower) {
+        return Ok(None)
+    }
+    match parse_token_amount(s) {
+        Some(n) => Ok(Some(n))
+        None => Err(format("prune floor: expected e.g. 150000, 150k, or 'off', got '{s}'"))
+    }
+}
+
+fn matches_clear_word(lower: &str) -> bool {
+    for w in ["auto", "clear", "reset", "none", "off"].iter() {
+        if *w == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// The compaction scope's pair plus the two
+/// effective knobs and the layer each came from.
+fn get_compact_settings(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_compact_settings", "cwd")?
+    let ps = store()?.load(&cwd)
+    let g = global_path()
+    let (autocompact, autocompact_layer) = match project_u8(&ps, "autocompact_threshold") {
+        Some(v) => (v, LayerSource::Project)
+        None => match knobs::load_autocompact_threshold(&g) {
+            Some(v) => (v, LayerSource::Global)
+            None => (DEFAULT_AUTOCOMPACT_THRESHOLD_PCT, LayerSource::BuiltIn)
+        }
+    }
+    let (floor, floor_layer) = match project_u64(&ps, "prune_floor_tokens") {
+        Some(v) => (v, LayerSource::Project)
+        None => match service::load_global_at(&g).and_then(
+            fn(m) { m.get("prune_floor_tokens")?.as_u64() },
+        ) {
+            Some(v) => (v, LayerSource::Global)
+            None => (PRUNE_ABS_FLOOR_TOKENS, LayerSource::BuiltIn)
+        }
+    }
+    let url = project_text(&ps, "compact_server_url")
+    let source = if url.is_some() {
+        "project"
+    } else {
+        "default"
+    }
+    let mut o = Object::new()
+    let _ = o.insert("server_url".to_string(), Value::text(url.as_deref().unwrap_or(DEFAULT_URL)))
+    let _ = o.insert(
+        "model".to_string(),
+        Value::text(project_text(&ps, "compact_model").as_deref().unwrap_or("")),
+    )
+    let _ = o.insert("source".to_string(), Value::text(source))
+    let _ = o.insert("autocompact_threshold".to_string(), opt_num_u8(Some(autocompact)))
+    let _ = o.insert("prune_floor_tokens".to_string(), opt_num_u64(Some(floor)))
+    let _ = o.insert("autocompact_source".to_string(), Value::text(autocompact_layer.label()))
+    let _ = o.insert("prune_floor_source".to_string(), Value::text(floor_layer.label()))
+    Ok(Value::object(o))
+}
+
+/// The per-project setting **and** the global default, then the cache drop. A
+/// helper, not a command.
+fn save_autocompact_threshold(cwd: &str, threshold: Option<u8>) -> Result<(), CmdError> {
+    store()?.update(
+        cwd,
+        fn(ps) {
+            match threshold {
+                Some(n) => ps.set("autocompact_threshold", u64::from(n).to_json())
+                None => {
+                    ps.remove("autocompact_threshold")
+                    Ok(())
+                }
+            }
+        },
+    ).map_err(CmdError::Internal)?
+    knobs::save_autocompact_threshold(&global_path(), threshold).map_err(CmdError::Internal)?
+    settings_cache::invalidate_project(cwd)
+    Ok(())
+}
+
+/// The `autocompactThreshold` argument: absent and `null` both clear, and
+/// anything that is not 0..=255 is a wrong type rather than a
+/// silent clear.
+fn threshold_arg(args: &Value, cmd: &str) -> Result<Option<u8>, CmdError> {
+    match args.get("autocompactThreshold") {
+        None => Ok(None)
+        Some(Value::Null) => Ok(None)
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(u8::saturating_from(n)))
+            None => Err(
+                args::wrong_type(cmd, "autocompactThreshold", "an unsigned integer or null"),
+            )
+        }
+    }
+}
+
+/// The compact pair, the threshold and the prune
+/// floor, all persisted, then all three sent to the live session when one runs.
+fn apply_compact_provider(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "apply_compact_provider"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let server_url = args::req_str(args, cmd, "serverUrl")?
+    let model = args::req_str(args, cmd, "model")?
+    let threshold = threshold_arg(args, cmd)?
+    let prune_floor = args::req_str(args, cmd, "pruneFloor")?
+    let cleared = server_url.trim().is_empty() && model.trim().is_empty()
+    if server_url.trim().is_empty() && !model.trim().is_empty() {
+        return Err(CmdError::BadArguments("server_url must not be empty".to_string()))
+    }
+    let floor = parse_prune_floor(&prune_floor).map_err(CmdError::BadArguments)?
+    let url_for_ps = server_url.clone()
+    let model_for_ps = model.clone()
+    store()?.update(
+        cwd.as_str(),
+        fn(ps) {
+            if cleared {
+                ps.remove("compact_server_url")
+                ps.remove("compact_model")
+            } else {
+                ps.set("compact_server_url", Value::text(&url_for_ps))?
+                if !model_for_ps.is_empty() {
+                    ps.set("compact_model", Value::text(&model_for_ps))?
+                } else {
+                    ps.remove("compact_model")
+                }
+            }
+            match floor {
+                Some(n) => ps.set("prune_floor_tokens", n.to_json())
+                None => {
+                    ps.remove("prune_floor_tokens")
+                    Ok(())
+                }
+            }
+        },
+    ).map_err(CmdError::Internal)?
+    settings_cache::invalidate_project(&cwd)
+    let g = global_path()
+    let model_ref = if model.is_empty() {
+        None
+    } else {
+        Some(model.as_str())
+    }
+    let url_ref = if cleared {
+        None
+    } else {
+        Some(server_url.as_str())
+    }
+    if let Err(e) = service::save_compact_provider(&g, url_ref, model_ref) {
+        pkg::base::log::warn("provider_panel", &format("failed to save compact provider: {e}"))
+    }
+    if let Err(e) = knobs::save_prune_floor(&g, floor) {
+        pkg::base::log::warn("provider_panel", &format("failed to save prune floor: {e}"))
+    }
+    if !cleared {
+        if let Some(msg) = service::record_auxiliary_provider(&g, &server_url, None).message() {
+            pkg::base::log::warn("provider_panel", &msg)
+        }
+    }
+    // After the project update above, never before: its own load-modify-write
+    // would clobber the threshold with a stale in-memory copy.
+    save_autocompact_threshold(&cwd, threshold)?
+    let compact_model = if model.is_empty() {
+        None
+    } else {
+        Some(model.clone())
+    }
+    let mut patch = SettingsPatch::empty()
+    patch.compact_provider = if cleared {
+        Some((None, None))
+    } else {
+        Some((Some(server_url.clone()), compact_model))
+    }
+    patch.autocompact_threshold = Some(threshold.map(fn(n) { u32::from(n) }))
+    patch.prune_floor_tokens = Some(floor)
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(&session_id, Command::Settings(patch))
+    Ok(
+        if cleared {
+            outcome("compact reset to default", "success")
+        } else if applied {
+            outcome(&format("switched compact to {model} @ {server_url}"), "success")
+        } else {
+            outcome(
+                &format("saved compact model {model} @ {server_url} — applies on next message"),
+                "info",
+            )
+        },
+    )
+}
+
+// ------------------------------------------------------------ model options
+/// An effort label the wire accepts, or `None` for an empty or unknown one --
+/// which is how the dialog clears the entry.
+fn parse_effort(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None
+    }
+    for l in EFFORT_LABELS.iter() {
+        if *l == s {
+            return Some(s.to_string())
+        }
+    }
+    None
+}
+
+/// One double-option field: absent leaves it alone, `null` clears it, a value
+/// sets it. `convert` maps the wire value; an unparseable label clears.
+pub fn patch_of(patch: &Value, cmd: &str) -> Result<ModelOptionsPatch, CmdError> {
+    let Some(obj) = patch.as_object() else {
+        return Err(args::wrong_type(cmd, "patch", "an object"))
+    }
+    let mut p = ModelOptionsPatch::empty()
+    if let Some(v) = obj.get("reasoning") {
+        p.reasoning = Some(
+            match v.as_str() {
+                Some(s) => parse_effort(s)
+                None => None
+            },
+        )
+    }
+    if let Some(v) = obj.get("temperature") {
+        p.temperature = Some(double_f64(v, cmd, "temperature")?)
+    }
+    if let Some(v) = obj.get("top_p") {
+        p.top_p = Some(double_f64(v, cmd, "top_p")?)
+    }
+    if let Some(v) = obj.get("autocompact_threshold") {
+        p.autocompact_threshold = Some(
+            match v.as_u64() {
+                Some(n) => Some(u8::saturating_from(n))
+                None => if v.is_null() {
+                    None
+                } else {
+                    return Err(args::wrong_type(cmd, "autocompact_threshold", "a number or null"))
+                }
+            },
+        )
+    }
+    if let Some(v) = obj.get("show_thinking") {
+        p.show_thinking = Some(
+            match v.as_bool() {
+                Some(b) => Some(b)
+                None => if v.is_null() {
+                    None
+                } else {
+                    return Err(args::wrong_type(cmd, "show_thinking", "a boolean or null"))
+                }
+            },
+        )
+    }
+    if let Some(v) = obj.get("vision_override") {
+        p.vision_override = Some(
+            match v.as_bool() {
+                Some(b) => Some(b)
+                None => if v.is_null() {
+                    None
+                } else {
+                    return Err(args::wrong_type(cmd, "vision_override", "a boolean or null"))
+                }
+            },
+        )
+    }
+    Ok(p)
+}
+
+/// `Some(x)` for a number, `Some(None)` for `null`; anything else is a rejection.
+fn double_f64(v: &Value, cmd: &str, key: &str) -> Result<Option<f64>, CmdError> {
+    match v.as_f64() {
+        Some(x) => Ok(Some(x))
+        None => if v.is_null() {
+            Ok(None)
+        } else {
+            Err(args::wrong_type(cmd, key, "a number or null"))
+        }
+    }
+}
+
+/// One `ModelOptionsDto`.
+fn model_options_dto(o: &ModelOptions) -> Value {
+    let prices = prices_for(&o.server_url, &o.model, None)
+    let mut d = Object::new()
+    let _ = d.insert("server_url".to_string(), Value::text(&o.server_url))
+    let _ = d.insert("model".to_string(), Value::text(&o.model))
+    let _ = d.insert("reasoning".to_string(), opt_text(o.reasoning.value.clone()))
+    let _ = d.insert("reasoning_source".to_string(), Value::text(o.reasoning.source.as_str()))
+    let _ = d.insert("reasoning_sent_as".to_string(), opt_text(o.reasoning_sent_as.clone()))
+    let _ = d.insert("reasoning_supported".to_string(), Value::boolean(o.reasoning_supported))
+    let _ = d.insert("temperature".to_string(), Value::float(o.temperature.value))
+    let _ = d.insert("temperature_source".to_string(), Value::text(o.temperature.source.as_str()))
+    let _ = d.insert("top_p".to_string(), Value::float(o.top_p.value))
+    let _ = d.insert("top_p_source".to_string(), Value::text(o.top_p.source.as_str()))
+    let _ = d.insert(
+        "autocompact_threshold".to_string(),
+        opt_num_u8(Some(o.autocompact_threshold.value)),
+    )
+    let _ = d.insert(
+        "autocompact_source".to_string(),
+        Value::text(o.autocompact_threshold.source.as_str()),
+    )
+    let _ = d.insert("context_length".to_string(), opt_num_u64(o.context_length.value))
+    let _ = d.insert(
+        "context_length_source".to_string(),
+        Value::text(o.context_length.source.as_str()),
+    )
+    let _ = d.insert(
+        "show_thinking".to_string(),
+        match o.show_thinking {
+            Some(b) => Value::boolean(b)
+            None => Value::Null
+        },
+    )
+    let _ = d.insert(
+        "cache_price_ratio".to_string(),
+        match o.cache_price_ratio {
+            Some(n) => u64::from(n).to_json()
+            None => Value::Null
+        },
+    )
+    let _ = d.insert("vision_supported".to_string(), Value::boolean(o.vision_supported))
+    let _ = d.insert(
+        "vision_override".to_string(),
+        match o.vision_override {
+            Some(b) => Value::boolean(b)
+            None => Value::Null
+        },
+    )
+    let _ = d.insert("input_per_mtok".to_string(), opt_f64(prices.input_per_mtok))
+    let _ = d.insert("output_per_mtok".to_string(), opt_f64(prices.output_per_mtok))
+    let _ = d.insert("cache_read_per_mtok".to_string(), opt_f64(prices.cache_read_per_mtok))
+    Value::object(d)
+}
+
+fn opt_f64(v: Option<f64>) -> Value {
+    match v {
+        Some(x) => Value::float(x)
+        None => Value::Null
+    }
+}
+
+/// The files one front end reads and writes for `cwd`; an empty `cwd` is the
+/// GUI's first run, which has no project tier at all.
+fn paths_for(cwd: &str) -> Result<Paths, CmdError> {
+    let project = if cwd.is_empty() {
+        None
+    } else {
+        Some(cwd)
+    }
+    Paths::real(project).map_err(CmdError::Internal)
+}
+
+/// The options in force for `(url, model)`. Pure
+/// read, works before a session is opened.
+fn get_model_options(args: &Value) -> CmdResult {
+    let cmd = "get_model_options"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let server_url = args::req_str(args, cmd, "serverUrl")?
+    let model = args::req_str(args, cmd, "model")?
+    Ok(model_options_dto(&model_options(&paths_for(&cwd)?, &server_url, &model)))
+}
+
+/// Persist the patch and forward the live inputs it
+/// implies. Core has no channel, so the inputs come back here; a front end that
+/// dropped one would leave disk and session disagreeing.
+fn apply_options(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "apply_model_options"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let server_url = args::req_str(args, cmd, "serverUrl")?
+    let model = args::req_str(args, cmd, "model")?
+    let patch = patch_of(&args::req_value(args, cmd, "patch")?, cmd)?
+    let paths = paths_for(&cwd)?
+    let out = apply_model_options(&paths, &server_url, &model, &patch)
+    // Surfaced, not swallowed: a dialog that says "saved" over a write that never
+    // landed is the failure this whole hoist is about.
+    if let Some(msg) = out.report.message() {
+        return Err(CmdError::Internal(msg))
+    }
+    if !cwd.is_empty() {
+        settings_cache::invalidate_project(&cwd)
+    }
+    let changed = out.inputs.len()
+    // `Command` has no variant to set a model input on the live session, so the
+    // inputs are persisted and reported as "applies on next message". Saying
+    // "saved" over an input that never reached the actor is the failure this
+    // whole hoist exists to prevent, so `applied` stays false.
+    let _ = (&ctx, &session_id)
+    let applied = false
+    Ok(
+        if changed == 0 {
+            outcome(&format("{model}: no changes"), "success")
+        } else if applied {
+            outcome(&format("{model}: options saved"), "success")
+        } else {
+            outcome(&format("{model}: options saved — applies on next message"), "info")
+        },
+    )
+}

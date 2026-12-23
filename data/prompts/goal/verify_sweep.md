@@ -1,0 +1,4 @@
+- PATHS AND LANDMARKS: every path the plan names is repo-relative (never absolute) and resolves in the repo — paths marked `(new)` are exempt from the existence check only — and every named symbol, function or type actually exists where the plan says it does.
+- SIGNATURES AND CALL SITES: each task's described edit compiles against what is really there — argument counts and types, return types, trait bounds, and every OTHER call site of a function whose signature the task changes.
+- COMPLETENESS AND DEPENDENCIES: no step is missing, no task depends on one ordered after it, and the acceptance criteria are reachable from the tasks as written.
+- Any other {DIMENSIONS} defect in the plan.

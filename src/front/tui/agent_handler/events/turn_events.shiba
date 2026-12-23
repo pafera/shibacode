@@ -1,0 +1,699 @@
+//! Turn events: streaming, the turn's end, and the three ways it can fail.
+//!
+//! The rule that shapes this file: **every turn-terminal event seals the diff
+//! tracker and clears the tool-call preview**. A round that ends without ever
+//! firing `ToolCall` — an error, a cancel, a panic, an auth prompt mid-stream —
+//! would otherwise leave a stale argument preview on screen into the next turn.
+//! Four arms repeat those two lines for that reason; they are not incidental.
+//!
+//! The second: a turn that never completed prints no receipt. `TurnComplete`
+//! builds `pending_turn_summary` and `TurnDone` prints it, so the failure arms
+//! clear it — a receipt under a failed turn would price something that did not
+//! happen.
+use std::string::String
+use std::vec::Vec
+
+use term::Backend
+use term::Terminal
+
+use pkg::base::clock::Clock
+use pkg::config::tts
+use pkg::front::audio::player::TurnPhase
+use pkg::front::goal::GoalStepInFlight
+use pkg::front::goal::landing
+use pkg::front::tui::agent_handler::events::lifecycle_events::flush_pending_if_any
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::agent_handler::scrollback::flush_pending_entry
+use pkg::front::tui::agent_handler::scrollback::spill_if_overflow
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::notify
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::AwaitingKeyReason
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::input_mode::ServerStatus
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::Modal
+use pkg::front::tui::state::session_metrics::TurnInfo
+use pkg::front::tui::turn_summary::TurnSummary
+use pkg::goal::driver::GoalDriverConfig
+use pkg::goal::driver::GoalStep
+use pkg::goal::driver::HaltReason
+use pkg::goal::driver::halt
+use pkg::goal::registry
+use pkg::llm::pricing::cost_label_for
+use pkg::llm::tokens
+use pkg::model::command::Command
+use pkg::model::event::Event
+use pkg::model::event::TurnComplete
+use pkg::model::turn::TurnEndReason
+
+/// TUI's half of the shared `/goal` config. Halts do not persist — that is the
+/// GUI's, which can resume them.
+pub fn goal_cfg() -> GoalDriverConfig {
+    GoalDriverConfig::tui()
+}
+
+/// Session id the goal driver persists under: the current session file's stem.
+pub fn goal_session_id(app: &App) -> String {
+    let Some(path) = app.current_session.as_ref() else {
+        return String::new()
+    }
+    let sp = std::path::Path::new(path.as_str())
+    match sp.file_stem() {
+        Some(s) => String::from(s)
+        None => String::new()
+    }
+}
+
+/// Apply one driver step; on run end (`Some` → `None`), unregister the branch
+/// and restore the cwd.
+pub fn apply_goal_step(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+    branch_before: Option<String>,
+    step: Option<GoalStep>,
+) -> Result<(), String> {
+    if app.goal.is_none() {
+        if let Some(branch) = branch_before {
+            registry::unregister(&branch)
+            let cwd = app.cwd.clone()
+            let _ = link.send(Command::SetCwd(cwd))
+        }
+    }
+    match step {
+        Some(GoalStep::Inject { label, prompt }) => {
+            flush_entry(app, terminal, &LogEntry::System(label))?
+            app.start_pending_user(prompt.clone())
+            app.set_status(ServerStatus::Thinking)
+            let _ = link.send(Command::Message(prompt))
+        }
+        Some(GoalStep::System(lines)) => {
+            for line in lines {
+                flush_entry(app, terminal, &LogEntry::System(line))?
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Dispatch the next queued prompt, one per finished turn. A no-op during a
+/// `/goal`, whose driver injects its own prompts.
+pub fn drain_prompt_queue(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.redirecting = false
+    if app.goal_running() {
+        return Ok(())
+    }
+    let Some(prompt) = app.prompt_queue.pop_front() else {
+        return Ok(())
+    }
+    let remaining = app.prompt_queue.len()
+    let note = if remaining == 0 {
+        String::from("running the queued prompt")
+    } else {
+        format("running the queued prompt ({remaining} still waiting)")
+    }
+    flush_entry(app, terminal, &LogEntry::System(note))?
+    app.last_user_message = Some(prompt.clone())
+    app.start_pending_user(prompt.clone())
+    app.set_status(ServerStatus::Thinking)
+    app.turn_phase = TurnPhase::Idle
+    let _ = link.send(Command::Message(prompt))
+    Ok(())
+}
+
+/// Discard queued prompts on a turn failure. Loudly: a silently emptied queue
+/// is indistinguishable from one that ran.
+pub fn discard_prompt_queue(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    why: &str,
+) -> Result<(), String> {
+    app.redirecting = false
+    let n = app.prompt_queue.len()
+    if n == 0 {
+        return Ok(())
+    }
+    app.prompt_queue.clear()
+    let plural = if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("discarded {n} queued prompt{plural} — {why}")),
+    )
+}
+
+/// Halt a running goal on a turn-terminal event.
+pub fn halt_goal(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+    reason: HaltReason,
+) -> Result<(), String> {
+    // The session is on the in-flight step; it halts when that lands.
+    let mut cancelled = false
+    if let Some(step) = app.goal_step.as_mut() {
+        step.cancel(reason)
+        cancelled = true
+    }
+    if cancelled {
+        return Ok(())
+    }
+    let branch_before = match app.goal.as_ref() {
+        Some(g) => Some(g.goal_branch.clone())
+        None => None
+    }
+    let session_id = goal_session_id(app)
+    let step = halt(&mut app.goal, reason, &session_id, goal_cfg())
+    apply_goal_step(app, terminal, link, branch_before, step)
+}
+
+pub fn handle_turn_event(
+    evt: Event,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    match evt {
+        Event::Token(t) => handle_token(&t, app, terminal)
+        Event::Thinking(t) => handle_thinking(&t, app, terminal)
+        Event::TurnDone => handle_turn_done(app, terminal, link)
+        Event::TurnCancelled { message } => handle_turn_cancelled(&message, app, terminal, link)
+        Event::TurnComplete(done) => handle_turn_complete(&done, app)
+        Event::Error(e) => handle_error(e, app, terminal, link)
+        Event::TurnPanicked { message } => handle_panicked(&message, app, terminal, link)
+        Event::ApiKeyRequired { server_url, last_message } => {
+            handle_api_key_required(server_url, last_message, app, terminal, link)
+        }
+        Event::RewindDone { turns_rewound } => handle_rewind_done(turns_rewound, app, terminal)
+        Event::UndoDone { report } => {
+            flush_entry(app, terminal, &LogEntry::System(report))?
+            app.set_status(ServerStatus::Idle)
+            Ok(())
+        }
+        Event::RedoDone { report } => {
+            flush_entry(app, terminal, &LogEntry::System(report))?
+            app.set_status(ServerStatus::Idle)
+            Ok(())
+        }
+        Event::ContextExhausted { compacted } => {
+            flush_pending_if_any(app, terminal)?
+            if compacted {
+                flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("context full — auto-compacted and retrying"),
+                )
+            } else {
+                flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("context full — compaction did not free enough space"),
+                )
+            }
+        }
+        Event::RecoveredToolCall { from_pattern, tool } => {
+            flush_pending_if_any(app, terminal)?
+            flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(
+                    format("recovered tool call '{tool}' from {from_pattern} fallback"),
+                ),
+            )
+        }
+        _ => Ok(())
+    }
+}
+
+fn handle_token(t: &str, app: &mut App, terminal: &mut Terminal<impl Backend>) -> Result<
+    (),
+    String,
+> {
+    // A final `Thinking` fragment is flushed as a continuation if it spilled.
+    let flush_user = match app.pending.as_ref() {
+        Some(LogEntry::User(_)) => true
+        Some(LogEntry::Thinking(_)) => true
+        _ => false
+    }
+    if flush_user {
+        if let Some(entry) = app.take_pending() {
+            flush_pending_entry(app, terminal, &entry)?
+        }
+    }
+    if app.status_state.first_output_time.is_none() {
+        app.status_state.first_output_time = Some(std::time::Instant::now())
+    }
+    app.status_state.record_output_tokens(approx_tokens(t))
+    app.append_assistant_token(t)
+    app.current_assistant_reply.push_str(t)
+    spill_if_overflow(app, terminal)
+}
+
+fn handle_thinking(t: &str, app: &mut App, terminal: &mut Terminal<impl Backend>) -> Result<
+    (),
+    String,
+> {
+    if app.status_state.first_output_time.is_none() {
+        app.status_state.first_output_time = Some(std::time::Instant::now())
+    }
+    // Reasoning gets its own rate window: it must not read as content
+    // throughput, and OUT/S must not sit at 0 through a long think.
+    app.status_state.record_reasoning_tokens(approx_tokens(t))
+    if !app.show_thinking {
+        return Ok(())
+    }
+    let flush_user = match app.pending.as_ref() {
+        Some(LogEntry::User(_)) => true
+        _ => false
+    }
+    if flush_user {
+        if let Some(entry) = app.take_pending() {
+            flush_pending_entry(app, terminal, &entry)?
+        }
+    }
+    app.append_thinking_token(t)
+    spill_if_overflow(app, terminal)
+}
+
+fn approx_tokens(text: &str) -> u64 {
+    u64::saturating_from(text.len()).saturating_add(3) / 4
+}
+
+fn handle_turn_done(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.diff_tracker.seal_turn()
+    // Defensive: a round that ends without ever firing `ToolCall` must not
+    // leave a stale argument preview visible into the next turn.
+    app.clear_tool_call_preview()
+    if app.last_submit_was_voice {
+        let spoken = tts::strip_markdown(&app.current_assistant_reply)
+        let gate = tts::should_speak(&spoken, app.speak_enabled, true)
+        if gate {
+            let prior = app.tts_handle.take()
+            if let Some(handle) = prior {
+                handle.cancel()
+            }
+            app.tts_handle = tts::speak(&spoken)
+        }
+    }
+    app.last_submit_was_voice = false
+    app.current_assistant_reply.clear()
+    flush_pending_if_any(app, terminal)?
+    // Built at `TurnComplete`, printed here: the reply is only now out of the
+    // live area, so the receipt lands under the answer it prices.
+    let summary = app.pending_turn_summary.take()
+    if let Some(s) = summary {
+        flush_entry(app, terminal, &LogEntry::TurnSummary(s))?
+    }
+    app.set_status(ServerStatus::Idle)
+    let usage = app.last_usage.as_ref()
+    let total = usage.map(fn(u) { u.total_tokens }).unwrap_or(0)
+    let prompt = usage.map(fn(u) { u.prompt_tokens }).unwrap_or(0)
+    let completion = usage.map(fn(u) { u.completion_tokens }).unwrap_or(0)
+    // The cache-hit subset travels with its prompt total: the session and
+    // month pills price the two at different rates on DeepSeek.
+    let cached = usage.and_then(fn(u) { u.prompt_cache_hit_tokens }).unwrap_or(0)
+    app.accumulate_session_tokens(total)
+    app.accumulate_session_usage(prompt, completion, 1, cached)
+    // The turn pushed at `TurnComplete` already carries its stored price — pass
+    // it through instead of letting the status bar re-derive it from tokens at
+    // the current rate.
+    let turn_cost = match app.session_metrics.turn_history.last() {
+        Some(t) => t.cost_millicents
+        None => None
+    }
+    app.accumulate_monthly_usage(prompt, completion, 1, cached, turn_cost)
+    let usage_total = match app.last_usage.as_ref() {
+        Some(u) => Some(u.total_tokens)
+        None => None
+    }
+    let threshold: Option<u32> = match app.autocompact_threshold {
+        Some(t) => Some(u32::saturating_from(t))
+        None => None
+    }
+    if tokens::should_autocompact(usage_total, app.context_length, threshold) {
+        let pct = tokens::autocompact_pct(usage_total, app.context_length).unwrap_or(0)
+        let threshold = match app.autocompact_threshold {
+            Some(t) => t
+            None => 0
+        }
+        flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(format("auto-compacting (context at {pct}%, threshold {threshold}%)")),
+        )?
+        let _ = link.send(Command::Compact { focus: None })
+    }
+    // Autocompact and goal advance are independent, so they run as siblings —
+    // not `else if`. The compact is queued first, then the stage prompt.
+    if app.goal.is_some() {
+        let branch_before = match app.goal.as_ref() {
+            Some(g) => Some(g.goal_branch.clone())
+            None => None
+        }
+        let cwd = app.cwd.clone()
+        app.goal_step = Some(
+            GoalStepInFlight::spawn(app.goal.take(), &cwd, branch_before, goal_cfg()),
+        )
+        Ok(())
+    } else {
+        drain_prompt_queue(app, terminal, link)
+    }
+}
+
+fn handle_turn_cancelled(
+    message: &str,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.diff_tracker.seal_turn()
+    app.clear_tool_call_preview()
+    let approval_open = match app.modal.as_ref() {
+        Some(Modal::ToolApproval(_)) => true
+        _ => false
+    }
+    if approval_open {
+        app.modal = None
+    }
+    // Background rows stay: those runs survive a cancel (double Esc clears).
+    app.drop_cancelled_foreground_subagents()
+    let redirect = app.redirecting
+    app.redirecting = false
+    app.plan_tracker.plans.clear()
+    app.plan_tracker.plan_panel.clear()
+    app.save_last_tasks_md()
+    halt_goal(app, terminal, link, HaltReason::Cancelled)?
+    flush_pending_if_any(app, terminal)?
+    flush_entry(app, terminal, &LogEntry::System(String::from(message)))?
+    app.set_status(ServerStatus::Idle)
+    app.last_submit_was_voice = false
+    app.current_assistant_reply.clear()
+    // No receipt for a turn that never completed.
+    app.pending_turn_summary = None
+    if redirect {
+        drain_prompt_queue(app, terminal, link)
+    } else {
+        discard_prompt_queue(app, terminal, "cancelled")
+    }
+}
+
+fn handle_turn_complete(done: &TurnComplete, app: &mut App) -> Result<(), String> {
+    if notify::should_notify(done.elapsed_ms, app.sound_enabled) {
+        notify::emit(
+            &format(
+                "shibacode: turn finished in {}s ({} tool calls)",
+                done.elapsed_ms / 1000,
+                done.tool_call_count,
+            ),
+        )
+    }
+    let index = app.session_metrics.turn_history.len()
+    // Price from `billed_prompt_tokens` (all round-trips), not `prompt_tokens`
+    // (the last one only), with the subagent spend folded in to match the
+    // persisted `TurnMetadata`. The CACHED subset is folded in too: omitting it
+    // prices every delegated cache hit as a miss.
+    let billed_prompt = done.billed_prompt_tokens.saturating_add(done.subagent_prompt_tokens)
+    let billed_completion = done.completion_tokens.saturating_add(done.subagent_completion_tokens)
+    let billed_cached = done.billed_cache_hit_tokens.saturating_add(
+        done.subagent_cached_prompt_tokens,
+    )
+    let cost = cost_label_for(
+        &app.server_url,
+        &done.model,
+        billed_prompt,
+        billed_completion,
+        u64::saturating_from(done.round_trip_count),
+        billed_cached,
+        &Clock::real(),
+    )
+    // The receipt for the line `TurnDone` prints, from the same billed inputs
+    // the price came from: a footer whose tokens do not explain its cost reads
+    // as a pricing bug.
+    let summary = TurnSummary {
+        elapsed_ms: done.elapsed_ms,
+        prompt_tokens: billed_prompt,
+        cached_prompt_tokens: billed_cached,
+        completion_tokens: billed_completion,
+        cost: match cost.cents {
+            Some(_) => Some(cost.label.clone())
+            None => None
+        },
+    }
+    app.pending_turn_summary = Some(summary.line())
+    app.session_metrics.turn_history.push(
+        TurnInfo {
+            index,
+            prompt: done.prompt.clone(),
+            elapsed_ms: done.elapsed_ms,
+            tool_call_count: done.tool_call_count,
+            prompt_tokens: done.prompt_tokens,
+            completion_tokens: done.completion_tokens,
+            prompt_cache_hit_tokens: done.prompt_cache_hit_tokens,
+            llm_wait_ms: done.llm_wait_ms,
+            tool_exec_ms: done.tool_exec_ms,
+            subagent_wait_ms: done.subagent_wait_ms,
+            subagent_prompt_tokens: done.subagent_prompt_tokens,
+            subagent_completion_tokens: done.subagent_completion_tokens,
+            approval_wait_ms: done.approval_wait_ms,
+            slow_tools: done.slow_tools.clone(),
+            round_trip_count: done.round_trip_count,
+            stale_bytes_reclaimed: done.stale_bytes_reclaimed,
+            cross_turn_cache_hits: done.cross_turn_cache_hits,
+            cross_turn_bytes_saved: done.cross_turn_bytes_saved,
+            compaction_count: done.compaction_count,
+            compaction_tokens_saved: done.compaction_tokens_saved,
+            provider_cache_collapse_tokens: done.provider_cache_collapse_tokens,
+            provider_cache_collapses: done.provider_cache_collapses,
+            retry_count: done.retry_count,
+            retry_wait_ms: done.retry_wait_ms,
+            retry_attempts: done.retry_attempts,
+            edit_tolerant_recoveries: done.edit_tolerant_recoveries,
+            json_repairs_applied: done.json_repairs_applied,
+            json_repair_passes: done.json_repair_passes.clone(),
+            tool_timeouts: done.tool_timeouts,
+            tool_errors: done.tool_errors,
+            no_progress_round_trips: done.no_progress_round_trips,
+            context_peak_tokens: done.context_peak_tokens,
+            turn_end_reason: to_turn_end_reason(done.turn_end_reason.as_ref()),
+            model: Some(done.model.clone()),
+            started_at: done.started_at.clone(),
+            server_url: app.server_url.clone(),
+            cost_cents: cost.cents,
+            cost_millicents: cost.millicents,
+        },
+    )
+    Ok(())
+}
+
+/// The MCP-error prefix that routes to the picker modal rather than the banner.
+const MCP_ERROR_PREFIX: &str = "failed to enable MCP server "
+
+fn handle_error(
+    e: String,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.diff_tracker.seal_turn()
+    app.clear_tool_call_preview()
+    // An MCP enable failure belongs in the picker's own error line, not a
+    // fleeting banner: it is long, it names a fix, and the picker is still open.
+    let is_mcp = e.starts_with(MCP_ERROR_PREFIX)
+    let mut picker_open = false
+    if is_mcp {
+        let rest = &e[MCP_ERROR_PREFIX.len()..]
+        let detail = match rest.find(": ") {
+            Some(colon) => String::from(&rest[colon + 2..])
+            None => String::from(rest)
+        }
+        let mut set = false
+        if let Some(Modal::McpServers(picker)) = app.modal.as_mut() {
+            picker.revert_last_toggle()
+            picker.set_error(
+                format(
+                    "Connection failed. Ensure the required runtime is installed (npx → Node.js, uvx → Python/uv) and the server name is correct.\n\n{detail}",
+                ),
+            )
+            set = true
+        }
+        picker_open = set
+    }
+    let _ = picker_open
+    flush_pending_if_any(app, terminal)?
+    flush_entry(app, terminal, &LogEntry::Error(e))?
+    halt_goal(app, terminal, link, HaltReason::Error)?
+    app.set_status(ServerStatus::Idle)
+    app.last_submit_was_voice = false
+    app.current_assistant_reply.clear()
+    app.pending_turn_summary = None
+    discard_prompt_queue(app, terminal, "the turn failed")
+}
+
+fn handle_panicked(
+    message: &str,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.diff_tracker.seal_turn()
+    app.clear_tool_call_preview()
+    // The safety net kept the completed rounds and the session is alive; tag it
+    // as an internal bug so it is not read as a model failure.
+    flush_pending_if_any(app, terminal)?
+    flush_entry(app, terminal, &LogEntry::Error(format("internal error (recovered): {message}")))?
+    halt_goal(app, terminal, link, HaltReason::Panicked)?
+    app.set_status(ServerStatus::Idle)
+    app.last_submit_was_voice = false
+    app.current_assistant_reply.clear()
+    app.pending_turn_summary = None
+    discard_prompt_queue(app, terminal, "the turn panicked")
+}
+
+fn handle_api_key_required(
+    server_url: String,
+    last_message: String,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    app.diff_tracker.seal_turn()
+    app.clear_tool_call_preview()
+    // The user's message is restored into the input box after the key is saved,
+    // so the pending user entry is dropped rather than flushed — flushing it
+    // would print a prompt that never ran.
+    let mut drop_pending = false
+    match app.pending.as_ref() {
+        Some(LogEntry::User(_)) => drop_pending = true
+        Some(_) => flush_pending_if_any(app, terminal)?
+        None => {}
+    }
+    if drop_pending {
+        app.clear_pending()
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            format(
+                "{server_url} rejected the request — API key required. Type it below and press Enter to save; your message will be restored so you can resend.",
+            ),
+        ),
+    )?
+    app.mode = InputMode::AwaitingApiKey {
+        server_url,
+        reason: AwaitingKeyReason::Chat { last_message },
+    }
+    // Halt the goal: it cannot proceed without a key, and resuming an unrelated
+    // turn would hijack the input box the user is about to type a key into.
+    halt_goal(app, terminal, link, HaltReason::ApiKeyRequired)?
+    app.set_status(ServerStatus::Idle)
+    app.last_submit_was_voice = false
+    app.current_assistant_reply.clear()
+    Ok(())
+}
+
+fn handle_rewind_done(
+    turns_rewound: usize,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let keep = app.session_metrics.turn_history.len().saturating_sub(turns_rewound)
+    app.session_metrics.turn_history.truncate(keep)
+    // Recomputed from the surviving turns rather than decremented: a rewind can
+    // land on a turn whose recorded usage never made it into the totals.
+    let mut tokens_total = 0
+    let mut prompt_total = 0
+    let mut completion_total = 0
+    for t in &app.session_metrics.turn_history {
+        tokens_total += t.prompt_tokens + t.completion_tokens
+        prompt_total += t.prompt_tokens
+        completion_total += t.completion_tokens
+    }
+    app.session_metrics.session_tokens = tokens_total
+    app.session_metrics.session_prompt_tokens = prompt_total
+    app.session_metrics.session_completion_tokens = completion_total
+    let what = if turns_rewound == 1 {
+        "turn"
+    } else {
+        "turns"
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            format("rewound {turns_rewound} {what} — context restored to prior state"),
+        ),
+    )?
+    app.set_status(ServerStatus::Idle)
+    Ok(())
+}
+
+/// The event-layer `TurnEnd` and the record-layer `TurnEndReason` carry the same
+/// nine cases; the record layer is what `/turns` and the persisted metadata
+/// speak, so the wire value is translated rather than stored.
+fn to_turn_end_reason(end: Option<&pkg::model::event::TurnEnd>) -> Option<TurnEndReason> {
+    match end {
+        None => None
+        Some(e) => Some(
+            match e {
+                pkg::model::event::TurnEnd::Completed => TurnEndReason::Completed
+                pkg::model::event::TurnEnd::EmptyFinal => TurnEndReason::EmptyFinal
+                pkg::model::event::TurnEnd::RoundTripCap => TurnEndReason::RoundTripCap
+                pkg::model::event::TurnEnd::InvestigationCheckpoint => {
+                    TurnEndReason::InvestigationCheckpoint
+                }
+                pkg::model::event::TurnEnd::MaxToolCalls => TurnEndReason::MaxToolCalls
+                pkg::model::event::TurnEnd::LoopBroken => TurnEndReason::LoopBroken
+                pkg::model::event::TurnEnd::ContextExhausted => TurnEndReason::ContextExhausted
+                pkg::model::event::TurnEnd::Interrupted => TurnEndReason::Interrupted
+                pkg::model::event::TurnEnd::Error => TurnEndReason::Error
+            },
+        )
+    }
+}
+
+/// The `TurnDone` path used to do this inline, which is what made a long
+/// acceptance script freeze the redraw and swallow Esc.
+pub fn finish_goal_step(
+    done: pkg::front::goal::GoalStepDone,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    link: &AgentLink,
+) -> Result<(), String> {
+    let mut branch_before: Option<String> = None
+    let mut halt_reason: Option<HaltReason> = None
+    if let Some(f) = app.goal_step.take() {
+        branch_before = f.branch_before()
+        halt_reason = f.remembered_halt()
+    }
+    let reason = landing(&done, halt_reason)
+    app.goal = done.slot
+    let mut halt_now = false
+    if let Some(_) = reason {
+        if app.goal.is_some() {
+            halt_now = true
+        }
+    }
+    if halt_now {
+        if let Some(r) = reason {
+            halt_goal(app, terminal, link, r)?
+            return discard_prompt_queue(app, terminal, "the goal halted")
+        }
+    }
+    apply_goal_step(app, terminal, link, branch_before, done.step)?
+    drain_prompt_queue(app, terminal, link)
+}

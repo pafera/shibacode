@@ -1,0 +1,546 @@
+//! Tools: `read_notebook` / `edit_notebook` — cell-level access to `.ipynb` files.
+//!
+//! An `.ipynb` is JSON, so `read_text_file`/`edit_file` technically work on one, and in practice
+//! they do not: `source` is an array of strings with the newlines inside them, and executed cells
+//! carry base64 images inline. Hence a pair of tools that speak cells.
+//!
+//! `nb::apply` rewrites only the cell it was asked to: `raw` is carried verbatim so kernel
+//! metadata, widget state and any nbformat field this build has never heard of stay put.
+use std::json::{Object, Value}
+
+use pkg::base::limits::{NOTEBOOK_MAX_BYTES, NOTEBOOK_MAX_CELL_CHARS, NOTEBOOK_MAX_OUTPUT_CHARS}
+use pkg::tools::args::{Args, missing_field}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard
+use pkg::tools::fs::notebook_json
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// One cell, as the tools speak about it.
+#[derive(Clone)]
+pub struct Cell {
+    pub kind: String
+    pub source: String
+    pub execution_count: Option<u64>
+    /// Rendered, already-bounded summary of this cell's outputs.
+    pub outputs: Vec<String>
+}
+
+/// A parsed notebook. `raw` is kept verbatim so an edit rewrites only the cell it was asked to.
+#[derive(Clone)]
+pub struct Notebook {
+    pub raw: Value
+    pub cells: Vec<Cell>
+}
+
+/// Which cell operation to perform.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Op {
+    Replace
+    Insert
+    Delete
+}
+
+// ---- parsing --------------------------------------------------------------------------------
+/// Parse notebook JSON.
+pub fn parse(text: &str) -> Result<Notebook, String> {
+    let raw = std::json::parse(text).map_err(
+        fn(e) { format("not valid JSON, so not a notebook: {e}") },
+    )?
+    let items = raw.get_array("cells").ok_or_else(
+        fn() { "no `cells` array — this is JSON but not an nbformat notebook".to_string() },
+    )?
+    let mut cells: Vec<Cell> = Vec::new()
+    for it in items {
+        cells.push(parse_cell(it))
+    }
+    Ok(
+        Notebook {
+            raw,
+            cells,
+        },
+    )
+}
+
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct CellRaw {
+    cell_type: Option<String>
+    outputs: Option<Vec<Value>>
+    source: Option<Value>
+    execution_count: Option<u64>
+}
+
+fn parse_cell(v: &Value) -> Cell {
+    let r: CellRaw = std::json::from_value(v).unwrap_or_default()
+    let mut outputs: Vec<String> = Vec::new()
+    if let Some(a) = &r.outputs {
+        for it in a {
+            outputs.push(render_output(it))
+        }
+    }
+    Cell {
+        kind: r.cell_type.unwrap_or("code".to_string()),
+        source: join_source(r.source.as_ref()),
+        execution_count: r.execution_count,
+        outputs,
+    }
+}
+
+/// `source` is a string in some writers and an array of lines in others; both are legal nbformat
+/// and both appear in the wild.
+pub fn join_source(v: Option<&Value>) -> String {
+    let Some(v) = v else {
+        return String::new()
+    }
+    if let Some(s) = v.as_str() {
+        return s.to_string()
+    }
+    let mut out = String::new()
+    if let Some(items) = v.as_array() {
+        for it in items {
+            if let Some(s) = it.as_str() {
+                out.push_str(s)
+            }
+        }
+    }
+    out
+}
+
+/// Split source back into the line array nbformat writes, newlines retained.
+pub fn split_source(src: &str) -> Value {
+    let mut lines: Vec<Value> = Vec::new()
+    if src.is_empty() {
+        return Value::array(lines)
+    }
+    for line in src.split_inclusive("\n") {
+        lines.push(Value::text(line))
+    }
+    Value::array(lines)
+}
+
+// ---- rendering ------------------------------------------------------------------------------
+/// One output, summarized: images and other binary MIME parts are named and sized, never
+/// reproduced.
+fn render_output(v: &Value) -> String {
+    let kind = v.get_str("output_type").unwrap_or("output")
+    match kind {
+        "stream" => {
+            let name = v.get_str("name").unwrap_or("stdout")
+            format("[{name}] {}", bound(&join_source(v.get("text"))))
+        }
+        "error" => {
+            let ename = v.get_str("ename").unwrap_or("Error")
+            let evalue = v.get_str("evalue").unwrap_or("")
+            let mut tb = String::new()
+            if let Some(a) = v.get_array("traceback") {
+                let mut first = true
+                for it in a {
+                    if let Some(s) = it.as_str() {
+                        if !first {
+                            tb.push('\n')
+                        }
+                        first = false
+                        tb.push_str(s)
+                    }
+                }
+            }
+            format("[error] {ename}: {evalue}\n{}", bound(&tb))
+        }
+        "execute_result" | "display_data" => match v.get_object("data") {
+            Some(data) => format("[{kind}] {}", render_mime_bundle(data))
+            None => format("[{kind}]")
+        }
+        other => format("[{other}]")
+    }
+}
+
+/// Prefer `text/plain`; name every other part rather than inlining it.
+fn render_mime_bundle(data: &Object) -> String {
+    if let Some(t) = data.get("text/plain") {
+        let text = bound(&join_source(Some(t)))
+        let mut extra: Vec<String> = Vec::new()
+        for k in data.keys() {
+            if k.as_str() != "text/plain" {
+                extra.push(k.to_string())
+            }
+        }
+        if extra.is_empty() {
+            return text
+        }
+        extra.sort()
+        return format("{text}\n(also {})", extra.join(", "))
+    }
+    // No text form at all — a plot, a widget. Name the types and their size.
+    let mut parts: Vec<String> = Vec::new()
+    for (k, v) in data.iter() {
+        let n = match v {
+            Value::String(s) => s.len()
+            Value::Array(a) => {
+                let mut total = 0usize
+                for it in a {
+                    if let Some(s) = it.as_str() {
+                        total = total.saturating_add(s.len())
+                    }
+                }
+                total
+            }
+            other => other.to_string().len()
+        }
+        parts.push(format("{k}, {n} bytes"))
+    }
+    parts.sort()
+    format("<{}>", parts.join("; "))
+}
+
+fn bound(s: &str) -> String {
+    if s.chars().count() <= NOTEBOOK_MAX_OUTPUT_CHARS {
+        return s.trim_end().to_string()
+    }
+    let head: String = s.chars().take(NOTEBOOK_MAX_OUTPUT_CHARS).collect()
+    format("{head}\n… (output truncated)")
+}
+
+/// Render the notebook for the model: one header per cell, then its source, then a bounded view
+/// of its outputs.
+pub fn render(nb: &Notebook, only: Option<usize>, with_outputs: bool) -> String {
+    let mut out = String::new()
+    let total = nb.cells.len()
+    match only {
+        Some(i) => out.push_str(&format("cell {i} of {total}\n\n"))
+        None => {
+            out.push_str(
+                &format(
+                    "{total} cell(s){}\n\n",
+                    if with_outputs {
+                        ""
+                    } else {
+                        " (outputs omitted — pass include_outputs to see them)"
+                    },
+                ),
+            )
+        }
+    }
+    let mut at = 0usize
+    for c in &nb.cells {
+        let index = at
+        at += 1
+        if let Some(o) = only {
+            if o != index {
+                continue
+            }
+        }
+        let exec = match c.execution_count {
+            Some(n) => format(" [{n}]")
+            None => String::new()
+        }
+        out.push_str(&format("── cell {index} ({}{exec}) ──\n", c.kind))
+        let src = if c.source.chars().count() > NOTEBOOK_MAX_CELL_CHARS {
+            let head: String = c.source.chars().take(NOTEBOOK_MAX_CELL_CHARS).collect()
+            format("{head}\n… (cell truncated; read this cell alone for the rest)")
+        } else {
+            c.source.clone()
+        }
+        out.push_str(src.trim_end())
+        out.push('\n')
+        if with_outputs && !c.outputs.is_empty() {
+            for o in &c.outputs {
+                out.push_str(&format("  {}\n", o.replace("\n", "\n  ")))
+            }
+        } else if !with_outputs && !c.outputs.is_empty() {
+            out.push_str(&format("  ({} output(s) omitted)\n", c.outputs.len()))
+        }
+        out.push('\n')
+    }
+    out.trim_end().to_string()
+}
+
+// ---- editing --------------------------------------------------------------------------------
+fn cells_of(raw: &Value) -> Option<&Vec<Value>> {
+    raw.get_array("cells")
+}
+
+fn cells_of_mut(raw: &mut Value) -> Result<&mut Vec<Value>, String> {
+    match raw.get_mut("cells") {
+        Some(v) => match v.as_array_mut() {
+            Some(a) => Ok(a)
+            None => Err("notebook has no `cells` array".to_string())
+        }
+        None => Err("notebook has no `cells` array".to_string())
+    }
+}
+
+/// Apply one cell operation, returning the rewritten notebook JSON.
+pub fn apply(
+    nb: &Notebook,
+    op: Op,
+    index: usize,
+    source: Option<&str>,
+    kind: Option<&str>,
+) -> Result<Value, String> {
+    let mut raw = nb.raw.clone()
+    let Some(a) = cells_of(&raw) else {
+        return Err("notebook has no `cells` array".to_string())
+    }
+    let len = a.len()
+    match op {
+        Op::Delete => {
+            if index >= len {
+                return Err(oob(index, len, "delete"))
+            }
+            let cells = cells_of_mut(&mut raw)?
+            cells.remove(index)
+        }
+        Op::Insert => {
+            // `index == len` appends, which is the ordinary way to add a cell at the end.
+            if index > len {
+                return Err(oob(index, len, "insert"))
+            }
+            let k = match kind {
+                Some(k) => k
+                None => "code"
+            }
+            check_kind(k)?
+            let src = match source {
+                Some(s) => s
+                None => ""
+            }
+            let cell = new_cell(k, src)
+            let cells = cells_of_mut(&mut raw)?
+            cells.insert(index, cell)
+        }
+        Op::Replace => {
+            if index >= len {
+                return Err(oob(index, len, "replace"))
+            }
+            let Some(src) = source else {
+                return Err(
+                    "replace needs `source` — to remove a cell use mode `delete`".to_string(),
+                )
+            }
+            let existing = nb.cells[index].kind.clone()
+            let k = match kind {
+                Some(k) => k
+                None => existing.as_str()
+            }
+            check_kind(k)?
+            let cells = cells_of_mut(&mut raw)?
+            let obj = cells[index].as_object_mut().ok_or_else(
+                fn() { format("cell {index} is not a JSON object") },
+            )?
+            obj.insert("cell_type".to_string(), Value::text(k))
+            obj.insert("source".to_string(), split_source(src))
+            // The outputs described the *old* source; leaving them attached would make the
+            // notebook display a result for code that never produced it.
+            reset_execution(obj, k)
+        }
+    }
+    Ok(raw)
+}
+
+fn oob(index: usize, len: usize, what: &str) -> String {
+    if len == 0 {
+        return format("cannot {what} cell {index}: the notebook has no cells")
+    }
+    format("cannot {what} cell {index}: the notebook has {len} cell(s), numbered 0..{}", len - 1)
+}
+
+fn check_kind(kind: &str) -> Result<(), String> {
+    if kind == "code" || kind == "markdown" || kind == "raw" {
+        return Ok(())
+    }
+    Err(format("`{kind}` is not a cell type — use code, markdown, or raw"))
+}
+
+fn new_cell(kind: &str, source: &str) -> Value {
+    let mut obj = Object::new()
+    obj.insert("cell_type".to_string(), Value::text(kind))
+    obj.insert("metadata".to_string(), json!({}))
+    obj.insert("source".to_string(), split_source(source))
+    reset_execution(&mut obj, kind)
+    Value::object(obj)
+}
+
+/// nbformat requires `outputs` and `execution_count` on a code cell and forbids them on any other
+/// kind — a markdown cell carrying `outputs` fails validation in Jupyter itself.
+fn reset_execution(obj: &mut Object, kind: &str) {
+    if kind == "code" {
+        obj.insert("outputs".to_string(), Value::array(Vec::new()))
+        obj.insert("execution_count".to_string(), Value::Null)
+    } else {
+        obj.remove("outputs")
+        obj.remove("execution_count")
+    }
+}
+
+// ---- shared ---------------------------------------------------------------------------------
+/// The notebook text, or the reason it cannot be loaded.
+fn read_notebook_text(path: &str) -> Result<String, ToolError> {
+    let meta = std::fs::metadata(path).map_err(fn(e) { ToolError::Other(format("{e}")) })?
+    if meta.len() > NOTEBOOK_MAX_BYTES {
+        return Err(
+            ToolError::Other(
+                format(
+                    "{path} is {} bytes — too large to load as a notebook (limit {NOTEBOOK_MAX_BYTES})",
+                    meta.len(),
+                ),
+            ),
+        )
+    }
+    match guard::read_regular(path, NOTEBOOK_MAX_BYTES) {
+        Ok(b) => String::from_utf8(b).map_err(
+            fn(_) { ToolError::Other("file is not valid UTF-8".to_string()) },
+        )
+        Err(guard::ReadFail::Io(e)) => Err(ToolError::Other(format("{e}")))
+        Err(guard::ReadFail::TooLarge(n)) => Err(
+            ToolError::Other(
+                format(
+                    "{path} is {n} bytes — too large to load as a notebook (limit {NOTEBOOK_MAX_BYTES})",
+                ),
+            ),
+        )
+        Err(guard::ReadFail::NotRegular) => Err(
+            ToolError::Other(format("{path} is not a regular file")),
+        )
+    }
+}
+
+/// The parse failure, phrased with the remedy: a file that is not a notebook is still perfectly
+/// readable by the ordinary text tool.
+fn bad(path: &str, cwd: &str, why: &str) -> String {
+    format(
+        "{} is not a Jupyter notebook: {why}. Read it with read_text_file instead.",
+        guard::display_rel(cwd, path),
+    )
+}
+
+fn receipt(text: String) -> ToolResult {
+    ToolResult {
+        text,
+        attachments: Vec::new(),
+        display: None,
+    }
+}
+
+// ---- read_notebook --------------------------------------------------------------------------
+pub fn read_call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    args.validate("read_notebook")?
+    let rel = args.require_str("path")?
+    let path = ctx.resolve(rel)
+    let text = read_notebook_text(&path)?
+    let notebook = match parse(&text) {
+        Ok(n) => n
+        Err(e) => return Err(ToolError::Other(bad(&path, &ctx.cwd, &e)))
+    }
+    let only = match args.u64("cell") {
+        Some(n) => Some(usize::saturating_from(n))
+        None => None
+    }
+    if let Some(i) = only {
+        if i >= notebook.cells.len() {
+            return Err(
+                ToolError::Other(
+                    format(
+                        "read_notebook: {} has {} cell(s); there is no cell {i}",
+                        guard::display_rel(&ctx.cwd, &path),
+                        notebook.cells.len(),
+                    ),
+                ),
+            )
+        }
+    }
+    // Mark it read for the turn, exactly as `read_text_file` does, so the unread-guard on the
+    // write path is satisfiable by the read a model would naturally perform.
+    guard::mark_read(ctx, &guard::canon_for_access(&path))
+    let body = render(&notebook, only, args.bool("include_outputs").unwrap_or(false))
+    Ok(receipt(format("{}\n{body}", guard::display_rel(&ctx.cwd, &path))))
+}
+
+// ---- edit_notebook --------------------------------------------------------------------------
+pub fn edit_call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    args.validate("edit_notebook")?
+    let rel = args.require_str("path")?
+    let Some(n) = args.u64("cell") else {
+        return Err(ToolError::BadArguments(missing_field("cell")))
+    }
+    let cell = usize::saturating_from(n)
+    let mode = args.str("mode").unwrap_or("replace")
+    let op = match mode {
+        "replace" => Op::Replace
+        "insert" => Op::Insert
+        "delete" => Op::Delete
+        other => {
+            return Err(
+                ToolError::Other(
+                    format(
+                        "edit_notebook: `{other}` is not a mode — use replace, insert, or delete",
+                    ),
+                ),
+            )
+        }
+    }
+    let source = args.str("source")
+    if let Some(src) = source {
+        file_ops::reject_control_bytes(src, "edit_notebook: source")?
+    }
+    let mut path = ctx.resolve(rel)
+    let mut reroute_banner = String::new()
+    if let Some((rerouted, banner)) = guard::reroute_origin_write(&ctx.cwd, &path) {
+        path = rerouted
+        reroute_banner = format("{banner}\n")
+    }
+    guard::check_toctou(&path, &ctx.cwd, "write")?
+    let before = read_notebook_text(&path)?
+    let notebook = match parse(&before) {
+        Ok(n) => n
+        Err(e) => return Err(ToolError::Other(bad(&path, &ctx.cwd, &e)))
+    }
+    // The same unread-guard `write_file` and `edit_file` apply: rewriting a cell you have not
+    // looked at this turn is a blind write, and a notebook is the file type where "I know what
+    // cell 4 is" ages worst.
+    let canon = guard::canon_for_access(&path)
+    if guard::is_file(&path) && !guard::is_read(ctx, &canon) {
+        return Err(
+            ToolError::Other(
+                format(
+                    "edit_notebook: {} was not read this turn — read it with read_notebook first so you are editing the cell you think you are. (Cell indices shift with every insert and delete.)",
+                    guard::display_rel(&ctx.cwd, &path),
+                ),
+            ),
+        )
+    }
+    let updated = apply(&notebook, op, cell, source, args.str("cell_type")).map_err(
+        fn(e) { ToolError::Other(format("edit_notebook: {e}")) },
+    )?
+    let after = notebook_json::to_text(&updated)
+    let _ = pkg::git::stash::auto_stash(&ctx.cwd, &path)
+    // Temp file + atomic rename onto the symlink-resolved target, keeping the file's mode, for the
+    // reasons `write_file` gives.
+    guard::guarded_write(ctx, &path, &after, "write")?
+    guard::mark_read(ctx, &canon)
+    {
+        let mut g = ctx.files_changed.lock()
+        g.push(path.clone())
+    }
+    if let Some(u) = &ctx.undo {
+        u.record(path.clone(), before, after.clone())
+    }
+    let cells_after = match updated.get_array("cells") {
+        Some(a) => a.len()
+        None => 0
+    }
+    let verb = match op {
+        Op::Replace => "replaced"
+        Op::Insert => "inserted"
+        Op::Delete => "deleted"
+    }
+    let mut result = format(
+        "{reroute_banner}{verb} cell {cell} in {} ({cells_after} cell(s) now)",
+        guard::display_rel(&ctx.cwd, &path),
+    )
+    if op != Op::Delete {
+        // Stated because it is a real change to the file the model did not ask for.
+        result.push_str("; the cell's outputs and execution count were cleared")
+    }
+    Ok(receipt(file_ops::finalize_file_write(ctx, &path, &result, "write", true)))
+}

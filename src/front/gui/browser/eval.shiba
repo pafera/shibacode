@@ -1,0 +1,276 @@
+//! How a script gets into the browser pane's page, and what comes back.
+//!
+//! Everything here is a pure function of a script's text — no webview, no locks — which is why all
+//! of it is unit-testable without a window.
+use std::json::Value
+
+use pkg::base::limits
+
+/// How a script's source reaches the page.
+///
+/// Three forms because no single one works everywhere:
+/// * `IndirectEval` is the original and stays the default. It preserves the completion-value
+///   semantics of a bare statement list while giving each call its own lexical scope.
+/// * The two inline forms exist because `eval` is not always available: a page served with a
+///   `script-src` CSP that omits `'unsafe-eval'` refuses **every** `eval` call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inject {
+    /// `(0, eval)(\"src\")` — completion-value semantics, own lexical scope.
+    IndirectEval
+    /// `(async function () { src })()` — a statement list that `return`s. Also the only form in
+    /// which a top-level `await` is legal.
+    InlineBody
+    /// `(async function () { return ( src ); })()` — a bare expression.
+    InlineExpression
+}
+
+impl Inject {
+    /// The order to try, given the script's shape and whether this page has already been caught
+    /// refusing `eval`.
+    ///
+    /// A statement list and an expression are not both valid in the same wrapper, and the one that
+    /// is wrong is a *syntax* error raised when the injected string is compiled — before any `try`
+    /// in it can run. The fallback is driven by the outcome: a form that fails to parse produces no
+    /// envelope at all, which is the signal to try the other one.
+    pub fn order(js: &str, eval_refused: bool) -> Vec<Inject> {
+        let mut order: Vec<Inject> = Vec::new()
+        if !eval_refused {
+            order.push(Inject::IndirectEval)
+        }
+        // `return` at the top level is illegal in an expression *and* in an eval'd script, and is
+        // how models most often write a multi-statement probe.
+        if has_top_level_return(js) {
+            order.push(Inject::InlineBody)
+            order.push(Inject::InlineExpression)
+        } else {
+            order.push(Inject::InlineExpression)
+            order.push(Inject::InlineBody)
+        }
+        order
+    }
+}
+
+/// Whether `js` has a `return` outside any function body.
+///
+/// Deliberately approximate: being wrong costs one extra injection, because the wrong form fails
+/// to parse and the other is tried.
+pub fn has_top_level_return(js: &str) -> bool {
+    let mut depth = 0i32
+    let bytes = js.as_bytes()
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            depth += 1
+        } else if b == b'}' {
+            depth -= 1
+        } else if b == b'r' && depth <= 0 {
+            let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1])
+            let after = if i + 6 < bytes.len() {
+                bytes[i + 6]
+            } else {
+                0
+            }
+            let at_word_end = i + 6 >= bytes.len() || !is_ident_byte(after)
+            if at_word_start && at_word_end && bytes[i..].starts_with("return".as_bytes()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+/// What the page's wrapper reported back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Envelope {
+    /// The script finished. Payload is its result, JSON-serialized once.
+    Ok(String)
+    /// The script returned a thenable, parked under this slot id.
+    Pending(String)
+    /// The script (or `eval` itself) threw.
+    Threw {
+        name: String
+        message: String
+        stack: String
+    }
+}
+
+impl Envelope {
+    /// Whether this is the page refusing `eval` rather than the script failing — the signal to stop
+    /// using `Inject::IndirectEval` here.
+    pub fn is_eval_refusal(&self) -> bool {
+        match self {
+            Envelope::Threw { name, message, stack: _ } => {
+                name == "EvalError" || message.contains("unsafe-eval") ||
+                    (message.contains("Refused to evaluate") && message.contains("script"))
+            }
+            _ => false
+        }
+    }
+    /// The error text the model sees. Leads with `name: message`
+    /// because JavaScriptCore's `stack` omits both.
+    pub fn error_text(&self) -> String {
+        let (name, message, stack) = match self {
+            Envelope::Threw { name, message, stack } => (name, message, stack)
+            _ => return String::new()
+        }
+        let head = if !name.is_empty() && !message.is_empty() {
+            format("{name}: {message}")
+        } else if !name.is_empty() {
+            name.clone()
+        } else if !message.is_empty() {
+            message.clone()
+        } else {
+            "the page threw a value that is not an Error".to_string()
+        }
+        if stack.is_empty() {
+            format("the script threw — {head}")
+        } else {
+            format("the script threw — {head}\n{stack}")
+        }
+    }
+}
+
+/// Parse the wrapper's envelope. `None` when the text is not one, which
+/// is how a form that failed to *compile* is told from one that ran and threw.
+pub fn parse_envelope(raw: &str) -> Option<Envelope> {
+    let v = std::json::parse(raw).ok()?
+    if !v.is_object() {
+        return None
+    }
+    let ok = v.get_bool("ok")?
+    if ok {
+        if let Some(id) = v.get_str("pending") {
+            return Some(Envelope::Pending(id.to_string()))
+        }
+        return Some(Envelope::Ok(v.get_str("v")?.to_string()))
+    }
+    let s = fn(k: &str) -> String {
+        match v.get_str(k) {
+            Some(t) => t.to_string()
+            None => String::new()
+        }
+    }
+    Some(Envelope::Threw { name: s("name"), message: s("message"), stack: s("stack") })
+}
+
+/// The page-side wrapper. `__EVALUATOR__` is replaced last, so a script
+/// that happens to contain another placeholder's text cannot be rewritten.
+///
+/// Everything it returns is a JSON *string* built in the page: wry serializes the raw completion
+/// value with `NSJSONSerialization`, which aborts the process for a NaN anywhere in the result.
+pub const WRAPPER: &str = "(function () {
+  var CAP = __CAP__;
+  function str(x) { var s = JSON.stringify(x); return typeof s === 'string' ? s : 'null'; }
+  function capped(s) {
+    if (typeof s !== 'string') return 'null';
+    if (s.length <= CAP) return s;
+    var t = JSON.stringify(s.slice(0, CAP) + ' …[+' + (s.length - CAP) + ' chars]');
+    return typeof t === 'string' ? t : 'null';
+  }
+  function ok(v) { return str({ ok: true, v: capped(str(v)) }); }
+  function fail(e) {
+    var name = '', msg = '', stack = '';
+    try { name = (e && e.name) ? String(e.name) : ''; } catch (x) {}
+    try { msg = (e && e.message) ? String(e.message) : String(e); } catch (x) {}
+    try { stack = (e && e.stack) ? String(e.stack) : ''; } catch (x) {}
+    var s = str({ ok: false, name: name, message: msg, stack: stack });
+    return typeof s === 'string' ? s : '{\"ok\":false,\"name\":\"\",\"message\":\"the page threw, and its error could not be serialized\",\"stack\":\"\"}';
+  }
+  try {
+    var v = __EVALUATOR__;
+    if (v && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function') {
+      if (!window.__shibaEval) { window.__shibaEval = { n: 0, slots: {} }; }
+      var box = window.__shibaEval;
+      var id = 'p' + (++box.n);
+      box.slots[id] = { done: false };
+      try {
+        v.then(
+          function (r) { box.slots[id] = { done: true, body: ok(r) }; },
+          function (e) { box.slots[id] = { done: true, body: fail(e) }; }
+        );
+      } catch (e) { return fail(e); }
+      return str({ ok: true, pending: id });
+    }
+    return ok(v);
+  } catch (e) { return fail(e); }
+})()"
+
+/// Read one parked promise slot, consuming it once it has settled.
+///
+/// Returns the settled envelope verbatim, `{\"pending\":1}` while it has not, or an envelope naming
+/// the loss if the page navigated out from under it. A plain function with no `eval` in it, so it
+/// works on a CSP page too.
+pub fn poll_script(id: &str) -> String {
+    let lit = json_str(id)
+    let mut s = String::new()
+    s.push_str("(function () {\n")
+    s.push_str("  var box = window.__shibaEval;\n")
+    s.push_str("  var slot = box && box.slots ? box.slots[")
+    s.push_str(&lit)
+    s.push_str("] : null;\n")
+    s.push_str("  if (!slot) return '")
+    s.push_str(LOST_SLOT_ENVELOPE)
+    s.push_str("';\n")
+    s.push_str("  if (!slot.done) return '")
+    s.push_str(PENDING_ENVELOPE)
+    s.push_str("';\n")
+    s.push_str("  delete box.slots[")
+    s.push_str(&lit)
+    s.push_str("];\n")
+    s.push_str("  return slot.body;\n")
+    s.push_str("})()")
+    s
+}
+
+/// The envelope `poll_script` returns while a parked promise has not settled.
+const PENDING_ENVELOPE: &str = "{\"pending\":1}"
+
+/// The envelope `poll_script` returns when the page navigated and lost the slot.
+const LOST_SLOT_ENVELOPE: &str = "{\"ok\":false,\"name\":\"\",\"message\":\"the page navigated while this script was still running, so its result was lost\",\"stack\":\"\"}"
+
+/// Build the injected string for one strategy.
+pub fn wrap(js: &str, how: Inject) -> String {
+    let evaluator = match how {
+        Inject::IndirectEval => format("(0, eval)({})", json_str(js))
+        // The newlines matter: a script ending in a `//` comment would otherwise swallow the
+        // wrapper's own closing punctuation.
+        Inject::InlineBody => format("(async function () {{\n{js}\n}})()")
+        Inject::InlineExpression => format("(async function () {{ return (\n{js}\n); }})()")
+    }
+    let cap = format("{}", limits::BROWSER_EVAL_RESULT_CAP_CHARS)
+    WRAPPER.replace("__CAP__", cap.as_str()).replace("__EVALUATOR__", evaluator.as_str())
+}
+
+/// First `n` bytes of `s` on a char boundary, with an ellipsis if cut.
+pub fn head(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string()
+    }
+    let mut cut = n
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1
+    }
+    format("{}…", &s[..cut])
+}
+
+/// Peel the quoting wry added on top of the page's own JSON text.
+///
+/// `WRAPPER` makes the page return a *string* whose content is already JSON, and wry then
+/// JSON-serializes that string — quoting and escaping it a second time.
+pub fn unquote_once(raw: String) -> String {
+    match std::json::parse(&raw) {
+        Ok(v) => match v.as_str() {
+            Some(s) => s.to_string()
+            None => raw
+        }
+        Err(_) => raw
+    }
+}
+
+/// The JSON string literal for `s`, quotes and backslashes escaped.
+pub fn json_str(s: &str) -> String {
+    std::json::to_string(&Value::text(s))
+}

@@ -1,0 +1,581 @@
+//! Agent: the per-call gate pipeline, split around execution:
+//! `prepare` runs the gates on the dispatcher thread (it owns `TurnIo` for approvals), the tool
+//! runs on a worker (`dispatch_exec`), `finish` post-processes. Stage order is a contract.
+use std::json::Value
+use std::sync::{Arc, CancelToken}
+use std::time::Duration
+
+use pkg::agent::dispatch_seams::{Ask, CacheHit, Decision, GateCall, Hunks, Seams}
+use pkg::agent::outcome::TurnCarry
+use pkg::agent::run::RunCtx
+use pkg::agent::turn_io::TurnIo
+use pkg::base::limits::CACHE_REPLAY_LIMIT_BYTES
+use pkg::base::redact::redact_known_secrets
+use pkg::index::embed::LlmEmbedder
+use pkg::session::undo::UndoSink
+use pkg::tools::args
+use pkg::tools::args::Args
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::fs::guard
+use pkg::tools::fs::write_file::{canon_for_access, mark_read}
+use pkg::tools::registry
+use pkg::tools::registry::{ToolError, ToolSpec}
+
+pub const CACHE_POINTER_MARKER: &str = "identical to the result shown above"
+
+/// All that runs once the tool-call budget is spent.
+const SALVAGE_TOOLS: [&str; 2] = ["write_file", "edit_file"]
+
+pub fn salvage_allows(name: &str) -> bool {
+    SALVAGE_TOOLS.contains(&name)
+}
+
+pub fn tool_ctx(
+    ctx: &RunCtx,
+    cwd: &str,
+    id: &str,
+    cancel: &CancelToken,
+    undo: &Option<UndoSink>,
+    hunks: &Option<Arc<Hunks>>,
+) -> ToolCtx {
+    ToolCtx {
+        cwd: cwd.to_string(),
+        settings: ctx.settings.clone(),
+        cancel: cancel.clone(),
+        clock: ctx.clock.clone(),
+        events: Some(ctx.events.clone()),
+        tool_call_id: id.to_string(),
+        in_subagent: ctx.in_subagent,
+        read_times: ctx.read_times.clone(),
+        files_changed: ctx.files_changed.clone(),
+        seen_output: ctx.seen_output.clone(),
+        undo: undo.clone(),
+        disclosure: if ctx.settings.defer_tools {
+            Some(ctx.disclosure.clone())
+        } else {
+            None
+        },
+        hunks: hunks.clone(),
+        plan: Some(ctx.plan.clone()),
+        jobs: Some(ctx.bg.jobs.clone()),
+        terminals: Some(ctx.bg.terminals.clone()),
+        agent: ctx.host.clone(),
+        turn_number: u64::from(ctx.turn_index),
+        session_path: ctx.session_path.clone(),
+        git_integration: true,
+        signals: ctx.signals.clone(),
+        sandbox_perms: Some(ctx.settings.sandbox_permissions.clone()),
+        approver: match ctx.approver.gate() {
+            Some(g) => Some(g.clone())
+            None => None
+        },
+        check_gate: ctx.check_gate.clone(),
+        vision: ctx.vision.clone(),
+        bg_writes: ctx.bg_writes.clone(),
+        // The live goal branch the call's cwd belongs to.
+        active_goal_branch: pkg::tools::fs::file_ops::active_goal_branch(cwd),
+        mcp_servers_config: ctx.mcp_servers_config.clone(),
+        embedder: Some(
+            Arc::new(
+                LlmEmbedder::new(
+                    ctx.llm.clone(),
+                    &ctx.settings.server_url,
+                    &ctx.settings.model,
+                    ctx.llm_cfg.provider_kinds.clone(),
+                ),
+            ),
+        ),
+        browser: ctx.browser.clone(),
+    }
+}
+
+/// Within-turn hits over the replay limit become a pointer.
+pub fn cache_hit_message(cached: &str, cross_turn: bool) -> String {
+    let prefix = if cross_turn {
+        "(cached from an earlier turn)"
+    } else {
+        "(cached from earlier this turn)"
+    }
+    if cross_turn || cached.len() <= CACHE_REPLAY_LIMIT_BYTES {
+        format("{prefix}\n{cached}")
+    } else {
+        format(
+            "{prefix} — {CACHE_POINTER_MARKER}; {} bytes of unchanged content omitted to save context",
+            cached.len(),
+        )
+    }
+}
+
+/// Cross-turn hit: always the full body; only the label follows the turn.
+pub fn cross_turn_hit_message(hit: &CacheHit) -> String {
+    if hit.cross_turn {
+        cache_hit_message(hit.body.as_str(), true)
+    } else {
+        format("(cached from earlier this turn)\n{}", hit.body)
+    }
+}
+
+/// What a call carries from `prepare` to `finish`.
+pub struct Prep {
+    pub key: Option<String>
+    pub gen_before: u64
+    /// Amended arguments the user approved (what ran).
+    pub edited: Option<String>
+    pub hunks: Option<Arc<Hunks>>
+    pub cache_hit: bool
+    pub cross_turn_hit: bool
+    pub cross_turn_bytes: u64
+    pub approval_ms: u64
+    /// 1-minute load x100 at call start.
+    pub load_x100: Option<u64>
+}
+
+impl Prep {
+    fn new() -> Prep {
+        Prep {
+            key: None,
+            gen_before: 0,
+            edited: None,
+            hunks: None,
+            cache_hit: false,
+            cross_turn_hit: false,
+            cross_turn_bytes: 0,
+            approval_ms: 0,
+            load_x100: pkg::base::load::load1_centi(),
+        }
+    }
+}
+
+/// Execution order for a call that passed every gate.
+pub struct Job {
+    pub spec: &'static ToolSpec
+    pub args: Args
+    pub budget: Duration
+}
+
+pub enum Pre {
+    /// Refused before the policy gates passed (plan, salvage, keys, deny, hook): no post stage.
+    Refused(ToolError)
+    /// Answered without a worker (cache hit, approval refusal, NotFound, bad args): `finish` it.
+    Answered(Result<String, ToolError>, Prep)
+    Run(Job, Prep)
+}
+
+fn plan_rejection(name: &str) -> ToolError {
+    ToolError::Rejected(pkg::agent::plan::plan_refusal(name))
+}
+
+fn salvage_rejection(name: &str) -> ToolError {
+    ToolError::Rejected(
+        format(
+            "the turn's tool-call budget is spent — '{name}' is refused. Only write_file and edit_file run now: write down the work in progress, then state what you established and the exact next step.",
+        ),
+    )
+}
+
+/// Ask for approval if the tool wants it; the time blocked is banked in `prep.approval_ms`.
+fn approval_gate(
+    gc: &GateCall,
+    seams: &Seams,
+    ctx: &RunCtx,
+    prep: &mut Prep,
+    carry: &mut TurnCarry,
+    io: &mut TurnIo,
+    cancel: &CancelToken,
+) -> Result<(Decision, Option<Ask>), ToolError> {
+    let Some(ask) = (seams.needs_approval)(gc, ctx)? else {
+        network_grant(gc, seams, ctx, prep, io, cancel)
+        return Ok((Decision::Approved, None))
+    }
+    let t0 = ctx.clock.mono_ms()
+    let d = (seams.decide)(&ask, gc, ctx, io, cancel)
+    prep.approval_ms = prep.approval_ms.saturating_add(ctx.clock.mono_ms().saturating_sub(t0))
+    let d = d?
+    match d {
+        Decision::Denied => {}
+        _ => {
+            agent_mode_audit(gc, seams, ctx, &ask, carry)
+            network_grant(gc, seams, ctx, prep, io, cancel)
+        }
+    }
+    Ok((d, Some(ask)))
+}
+
+/// After an approved ask. An unconfined call (agent mode on, no sandbox backend) is recorded as an
+/// `AUTO_APPROVED_UNSANDBOXED` gate event and logged; a subagent's also goes to the top-level
+/// run's signals, which its turn record folds in (`auto_approved.….subagent.<tool>`). The first
+/// approval of a session whose agent mode runs with no backend shows
+/// `AGENT_MODE_UNSANDBOXED_NOTICE` once (top level only: a subagent's `System` events do not reach
+/// the front end, so it leaves the latch for its parent).
+fn agent_mode_audit(gc: &GateCall, seams: &Seams, ctx: &RunCtx, ask: &Ask, carry: &mut TurnCarry) {
+    use pkg::exec::sandbox::notes
+    let name = gc.call.name.as_str()
+    let bypassed = pkg::agent::dispatch_defaults::approvals_bypassed(ctx)
+    let no_backend = notes::agent_mode_unsandboxed_notice(bypassed).is_some()
+    // Judged now, not when the ask was built: agent mode turned on mid-turn approved it, and a
+    // mode turned off since was a person's answer.
+    let unconfined = no_backend &&
+        (ask.unconfined ||
+            match (seams.needs_approval)(gc, ctx) {
+                Ok(Some(a)) => a.unconfined
+                _ => false
+            })
+    if unconfined {
+        carry.gate_event(&format("{}.{name}", notes::AUTO_APPROVED_UNSANDBOXED))
+        if ctx.in_subagent {
+            // Accepted: the root's signals are read when its turn record is built, so a
+            // background subagent's call approved after that lands in the next turn's record.
+            if let Some(s) = &ctx.signals {
+                s.add_gate_event_to_root(
+                    &format("{}.subagent.{name}", notes::AUTO_APPROVED_UNSANDBOXED),
+                )
+            }
+        }
+        pkg::base::log::info(
+            "approval",
+            &format(
+                "agent mode auto-approved an unsandboxed `{name}` call (no sandbox backend): {}",
+                ask.reason.replace("\n", " · "),
+            ),
+        )
+    }
+    if ctx.in_subagent {
+        return
+    }
+    let Some(text) = notes::agent_mode_unsandboxed_notice(bypassed) else {
+        return
+    }
+    let first = match ctx.approver.gate() {
+        Some(g) => g.take_unsandboxed_notice()
+        None => notes::take_process_unsandboxed_notice()
+    }
+    if first {
+        pkg::agent::run::emit(ctx, pkg::model::event::Event::System(text.to_string()))
+    }
+}
+
+/// S11: after the call's own approval, the once-per-session sandbox network grant. Any
+/// answer but approval (refusal, cancel, error) stores `false`.
+// Sandbox network grant raised at the approval gate, after the call's own approval.
+fn network_grant(
+    gc: &GateCall,
+    seams: &Seams,
+    ctx: &RunCtx,
+    prep: &mut Prep,
+    io: &mut TurnIo,
+    cancel: &CancelToken,
+) {
+    let Some(ask) = pkg::agent::dispatch_defaults::network_grant_ask(gc, ctx) else {
+        return
+    }
+    let Some(g) = ctx.approver.gate() else {
+        return
+    }
+    let t0 = ctx.clock.mono_ms()
+    let granted = match (seams.decide)(&ask, gc, ctx, io, cancel) {
+        Ok(Decision::Denied) => false
+        Ok(_) => true
+        Err(_) => false
+    }
+    prep.approval_ms = prep.approval_ms.saturating_add(ctx.clock.mono_ms().saturating_sub(t0))
+    g.set_network_grant(granted)
+}
+
+fn refusal(gc: &GateCall, ask: &Option<Ask>, carry: &mut TurnCarry) -> ToolError {
+    let (reason, text) = match ask {
+        Some(a) => {
+            // A missing leading `cd` target is the reported reason.
+            let r = pkg::tools::approval::refusal::denied_reason(
+                gc.cwd,
+                &gc.call.name,
+                &gc.call.arguments,
+                a.reason.clone(),
+            )
+            let text = match &a.refusal {
+                Some(t) if r == a.reason => t.clone()
+                _ => guard::refusal_message(&r)
+            }
+            (r, text)
+        }
+        None => (String::new(), guard::refusal_message(""))
+    }
+    carry.gate_event(
+        &format("refused.{}.{}", gc.call.name, pkg::agent::dispatch::refusal_class(&reason)),
+    )
+    ToolError::Rejected(text)
+}
+
+/// Stages 1-8: everything before the tool body.
+pub fn prepare(
+    gc: &GateCall,
+    seams: &mut Seams,
+    salvage_only: bool,
+    ctx: &RunCtx,
+    carry: &mut TurnCarry,
+    io: &mut TurnIo,
+    cancel: &CancelToken,
+) -> Pre {
+    let name = gc.call.name.as_str()
+    if !(seams.plan_allows)(gc, ctx) {
+        return Pre::Refused(plan_rejection(name))
+    }
+    // Before any approval prompt: a tool disabled mid-turn stays declared (`ToolSnapshot`).
+    if let Some(b) = pkg::tools::registry::disabled_blocker(
+        ctx.settings.disabled_tools.as_slice(),
+        gc.spec,
+        name,
+    ) {
+        let why = if b == name {
+            String::new()
+        } else {
+            format(" (requires '{b}')")
+        }
+        return Pre::Refused(
+            ToolError::Rejected(format("tool '{name}' is disabled for this project{why}")),
+        )
+    }
+    if salvage_only && !salvage_allows(name) {
+        return Pre::Refused(salvage_rejection(name))
+    }
+    // Strictly parsed arguments only (a repaired call's keys are checked by `args::parse`).
+    if let (Some(spec), Some(v)) = (gc.spec, gc.value) {
+        if let Err(msg) = args::check_unknown_keys(spec, v) {
+            return Pre::Refused(ToolError::BadArguments(msg))
+        }
+    }
+    if let Some(reason) = (seams.deny)(gc, ctx) {
+        return Pre::Refused(
+            ToolError::Rejected(format("blocked by a configured deny rule — {reason}")),
+        )
+    }
+    if let Some(msg) = (seams.pre_hook)(gc, ctx) {
+        return Pre::Refused(ToolError::Rejected(msg))
+    }
+    let mut prep = Prep::new()
+    prep.gen_before = seams.cache.generation()
+    prep.key = seams.cache.key(gc, ctx)
+    let mut decided: Option<(Decision, Option<Ask>)> = None
+    // Cross-turn hit: still approved (a grant can be revoked since the entry was stored).
+    let hit = match &prep.key {
+        Some(k) => seams.cache.cross_lookup(gc, k, ctx)
+        None => None
+    }
+    if let Some(hit) = hit {
+        match approval_gate(gc, seams, ctx, &mut prep, carry, io, cancel) {
+            Err(e) => return Pre::Answered(Err(e), prep)
+            Ok((Decision::Denied, ask)) => return Pre::Answered(Err(refusal(gc, &ask, carry)), prep)
+            Ok((Decision::Approved, _)) => {
+                if let Some(k) = &prep.key {
+                    seams.cache.insert_within(k, hit.body.clone())
+                }
+                prep.cache_hit = true
+                prep.cross_turn_hit = true
+                prep.cross_turn_bytes = u64::saturating_from(hit.body.len())
+                return Pre::Answered(Ok(cross_turn_hit_message(&hit)), prep)
+            }
+            // An amended call is a different call: it runs live, no re-prompt.
+            Ok(d) => decided = Some(d)
+        }
+    }
+    if decided.is_none() {
+        let within = match &prep.key {
+            Some(k) => seams.cache.within_lookup(gc, k)
+            None => None
+        }
+        if let Some(body) = within {
+            prep.cache_hit = true
+            return Pre::Answered(Ok(cache_hit_message(body.as_str(), false)), prep)
+        }
+    }
+    let d = match decided {
+        Some(d) => d
+        None => match approval_gate(gc, seams, ctx, &mut prep, carry, io, cancel) {
+            Ok(d) => d
+            Err(e) => return Pre::Answered(Err(e), prep)
+        }
+    }
+    match d {
+        (Decision::Denied, ask) => return Pre::Answered(Err(refusal(gc, &ask, carry)), prep)
+        (Decision::ApprovedEdited(a), _) => prep.edited = Some(a)
+        (Decision::ApprovedHunks(h), _) => prep.hunks = Some(h)
+        (Decision::Approved, _) => {}
+    }
+    // Registry dispatch: parse (repairs counted), lookup.
+    let raw = match &prep.edited {
+        Some(e) => e.clone()
+        None => gc.call.arguments.clone()
+    }
+    if let Ok((_, Some(p))) = args::parse_raw_args_reporting(name, &raw) {
+        carry.repair(p.as_str())
+    }
+    let spec: &'static ToolSpec = match gc.spec {
+        Some(s) => s
+        None => return Pre::Answered(Err(ToolError::NotFound(format("unknown tool: {name}"))), prep)
+    }
+    let a = match args::parse(spec, &raw) {
+        Ok(a) => a
+        Err(e) => return Pre::Answered(Err(e), prep)
+    }
+    // `plan_task_subagents`: the executing create_plan, one subagent budget (+90 s) per task.
+    if spec.name == "create_plan" && pkg::agent::plan::executing(&ctx.settings) {
+        let budget = pkg::agent::plan::executor_timeout(
+            &a.value,
+            pkg::agent::subagent_spawn::configured_budget(&ctx.settings),
+        )
+        return Pre::Run(Job { spec: pkg::agent::plan::executor(), args: a, budget }, prep)
+    }
+    let mut budget = (spec.timeout)(&a).unwrap_or_else(fn() { ctx.settings.tool_timeout })
+    // `git_commit` may run the whole suite: sized from the configured `[timeouts] test`.
+    if spec.name == "git_commit" {
+        if let Some(b) = pkg::tools::git::git_commit::dispatch_budget(&a, &ctx.settings) {
+            budget = b
+        }
+    }
+    Pre::Run(
+        Job {
+            spec,
+            args: a,
+            budget,
+        },
+        prep,
+    )
+}
+
+/// `e` with its model-facing message mapped (kind preserved).
+fn map_message<F>(e: ToolError, f: F) -> ToolError where F: Fn(String) -> String {
+    match e {
+        ToolError::Timeout(m) => ToolError::Timeout(f(m))
+        ToolError::Rejected(m) => ToolError::Rejected(f(m))
+        ToolError::Gated(m) => ToolError::Gated(f(m))
+        ToolError::NotFound(m) => ToolError::NotFound(f(m))
+        ToolError::PermissionDenied(m) => ToolError::PermissionDenied(f(m))
+        ToolError::BadArguments(m) => ToolError::BadArguments(f(m))
+        ToolError::Cancelled => ToolError::Cancelled
+        ToolError::Panicked(m) => ToolError::Panicked(f(m))
+        ToolError::Other(m) => ToolError::Other(f(m))
+    }
+}
+
+/// Record the files a successful read returned, under the key `edit_file` checks.
+/// Bash arms the gate through its narrow classifiers.
+fn register_read(spec: &ToolSpec, a: &Args, ctx: &RunCtx, cwd: &str, text: &str) {
+    if spec.name == "bash" {
+        let Some(command) = a.str("command") else {
+            return
+        }
+        let tctx = pkg::agent::dispatch_defaults::gate_ctx(ctx, cwd)
+        for canon in pkg::shell::api::contiguous_read_paths(cwd, command) {
+            mark_read(&tctx, &canon)
+        }
+        // A rename carries the read: only a path already read moves.
+        for (from, to) in pkg::shell::api::renamed_read_paths(cwd, command) {
+            let stamp = tctx.read_times.with(
+                fn(g) {
+                    for e in g.iter() {
+                        if e.0 == from {
+                            return Some(e.1)
+                        }
+                    }
+                    None
+                },
+            )
+            if let Some(ms) = stamp {
+                tctx.read_times.with_mut(
+                    fn(g) {
+                        for e in g.iter_mut() {
+                            if e.0 == to {
+                                e.1 = ms
+                                return
+                            }
+                        }
+                        g.push((to.clone(), ms))
+                    },
+                )
+            }
+        }
+        for canon in pkg::shell::api::heredoc_written_paths(cwd, command) {
+            mark_read(&tctx, &canon)
+        }
+        return
+    }
+    if !spec.registers_read {
+        return
+    }
+    let tctx = pkg::agent::dispatch_defaults::gate_ctx(ctx, cwd)
+    for rel in (spec.targets)(a) {
+        // A multi-path read reports per-file failures inline.
+        if text.contains(format("error: cannot read {rel}").as_str()) {
+            continue
+        }
+        let canon = canon_for_access(&resolve_path(cwd, &rel))
+        mark_read(&tctx, &canon)
+    }
+}
+
+/// Stages 10-13 for a call that passed the policy gates.
+pub fn finish(
+    gc: &GateCall,
+    prep: &Prep,
+    result: Result<String, ToolError>,
+    seams: &mut Seams,
+    ctx: &RunCtx,
+    carry: &mut TurnCarry,
+) -> Result<String, ToolError> {
+    let mut result = result
+    // PostToolUse: only for calls that ran; appended, never substituted.
+    if !prep.cache_hit {
+        let (body, ok) = match &result {
+            Ok(s) => (s.clone(), true)
+            Err(e) => (e.message(), false)
+        }
+        let notes = (seams.post_hook)(gc, ctx, body.as_str(), ok)
+        if !notes.is_empty() {
+            if let Ok(s) = &mut result {
+                s.push_str("\n\n")
+                s.push_str(&notes.join("\n"))
+            }
+        }
+    }
+    // Credential redaction before any consumer of the result.
+    pkg::tools::exec::secret_read::register_for_result()
+    result = match result {
+        Ok(t) => Ok(redact_known_secrets(&t))
+        Err(e) => Err(map_message(e, fn(m) { redact_known_secrets(&m) }))
+    }
+    if let Some(edited) = &prep.edited {
+        if let Some(cmd) = (seams.edited_value)(gc.call.name.as_str(), edited.as_str()) {
+            let notice = format(
+                "[the user edited this call before approving it — what actually ran was: {}]\n",
+                redact_known_secrets(&cmd),
+            )
+            result = match result {
+                Ok(t) => Ok(format("{notice}{t}"))
+                Err(e) => {
+                    let n = notice.clone()
+                    Err(map_message(e, move fn(m) { format("{n}{m}") }))
+                }
+            }
+        }
+    }
+    if let (Ok(text), Some(spec), Some(v)) = (&result, gc.spec, gc.value) {
+        register_read(spec, &Args::new(v.clone()), ctx, gc.cwd, text)
+    }
+    seams.cache.after_call(gc, ctx)
+    if !prep.cache_hit && prep.edited.is_none() && prep.hunks.is_none() {
+        if let (Ok(s), Some(k)) = (&result, &prep.key) {
+            seams.cache.store(gc, k, s, prep.gen_before, ctx)
+        }
+    }
+    // Spill last: caches hold the full text, so a replay re-spills byte-identically.
+    if let Ok(text) = &result {
+        if let Some(r) = (seams.spill)(gc.call.name.as_str(), text.as_str(), ctx) {
+            result = Ok(r)
+        }
+    }
+    result
+}
+
+/// Strict parse of the raw arguments (the gates' view).
+pub fn strict_value(raw: &str) -> Option<Value> {
+    std::json::parse(raw).ok()
+}

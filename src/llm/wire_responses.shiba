@@ -1,0 +1,403 @@
+//! Llm Responses encode: the `POST /v1/responses` body, written straight into bytes (decode is
+//! `wire_responses_decode`). Item keys are sorted; top-level keys follow
+//! the request struct; a reasoning-floor retry re-serialises the whole body through a sorted `Value`.
+use std::json::{Object, Value, Writer}
+use std::sync::{Arc, LazyLock, Mutex}
+
+use pkg::base::limits::RESPONSES_MAX_OUTPUT_TOKENS_DEFAULT
+use pkg::llm::outbound::{Outbound, ToolForce}
+use pkg::llm::spec::{clamp_effort, ProviderSpec}
+use pkg::llm::wire::WireOpts
+use pkg::llm::wire_responses_decode::unpack_reasoning
+use pkg::model::message::{Content, ContentPart, Message, Role}
+
+// Top-level field ids.
+const F_MODEL: u8 = 0
+
+const F_INPUT: u8 = 1
+
+const F_STREAM: u8 = 2
+
+const F_STORE: u8 = 3
+
+const F_INSTRUCTIONS: u8 = 4
+
+const F_TOOLS: u8 = 5
+
+const F_CHOICE: u8 = 6
+
+const F_REASONING: u8 = 7
+
+const F_MAX_OUTPUT: u8 = 8
+
+const F_INCLUDE: u8 = 9
+
+/// Struct order (the plain body).
+const ORDER_STRUCT: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+/// Key-sorted order (the body after a `Value` round trip).
+const ORDER_SORTED: [u8; 10] = [9, 1, 4, 8, 0, 7, 3, 2, 6, 5]
+
+/// Text of a system/developer/tool content: text parts joined by a newline, images dropped.
+fn text_of(c: &Content) -> String {
+    match c {
+        Content::Null => String::new()
+        Content::Text(s) => s.clone()
+        Content::Parts(parts) => {
+            let mut out = String::new()
+            let mut first = true
+            for p in parts.iter() {
+                if let ContentPart::Text { text, .. } = p {
+                    if !first {
+                        out.push('\n')
+                    }
+                    first = false
+                    out.push_str(text)
+                }
+            }
+            out
+        }
+    }
+}
+
+/// `{"text":..,"type":kind}`.
+fn write_text_part(w: &mut Writer, text: &str, kind: &str) {
+    w.begin_object()
+    w.key("text")
+    w.string(text)
+    w.key("type")
+    w.string(kind)
+    w.end_object()
+}
+
+/// `{"content":[{text part}],"role":role}`.
+fn write_role_text(w: &mut Writer, role: &str, part_kind: &str, text: &str) {
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    write_text_part(w, text, part_kind)
+    w.end_array()
+    w.key("role")
+    w.string(role)
+    w.end_object()
+}
+
+fn write_user(w: &mut Writer, c: &Content) {
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    match c {
+        Content::Null => write_text_part(w, "", "input_text")
+        Content::Text(s) => write_text_part(w, s, "input_text")
+        Content::Parts(parts) => {
+            for p in parts.iter() {
+                match p {
+                    ContentPart::Text { text, .. } => write_text_part(w, text, "input_text")
+                    ContentPart::ImageUrl { url, .. } => {
+                        w.begin_object()
+                        w.key("image_url")
+                        w.string(url)
+                        w.key("type")
+                        w.string("input_image")
+                        w.end_object()
+                    }
+                }
+            }
+        }
+    }
+    w.end_array()
+    w.key("role")
+    w.string("user")
+    w.end_object()
+}
+
+/// The opaque reasoning item, only when the signature is this dialect's packed blob.
+fn write_reasoning_item(w: &mut Writer, summary: Option<&str>, sig: Option<&str>) {
+    let Some(s) = sig else {
+        return
+    }
+    let Some((id, enc)) = unpack_reasoning(s) else {
+        return
+    }
+    w.begin_object()
+    w.key("encrypted_content")
+    w.string(&enc)
+    w.key("id")
+    w.string(&id)
+    w.key("summary")
+    w.begin_array()
+    if let Some(s) = summary {
+        if !s.is_empty() {
+            write_text_part(w, s, "summary_text")
+        }
+    }
+    w.end_array()
+    w.key("type")
+    w.string("reasoning")
+    w.end_object()
+}
+
+fn write_item(w: &mut Writer, m: &Message) {
+    match m.role {
+        // A system message past the leading run is a mid-conversation operator instruction.
+        Role::System => write_role_text(w, "developer", "input_text", &text_of(&m.content))
+        Role::User => write_user(w, &m.content)
+        Role::Assistant => {
+            // Order is load-bearing: reasoning, then the output it explains.
+            write_reasoning_item(w, m.reasoning.as_deref(), m.reasoning_signature.as_deref())
+            let t = text_of(&m.content)
+            if !t.is_empty() {
+                write_role_text(w, "assistant", "output_text", &t)
+            }
+            for tc in m.tool_calls.iter() {
+                w.begin_object()
+                w.key("arguments")
+                w.string(&tc.arguments)
+                w.key("call_id")
+                w.string(&tc.id)
+                w.key("name")
+                w.string(&tc.name)
+                w.key("type")
+                w.string("function_call")
+                w.end_object()
+            }
+        }
+        Role::Tool => {
+            w.begin_object()
+            w.key("call_id")
+            w.string(m.tool_call_id.as_deref().unwrap_or(""))
+            w.key("output")
+            w.string(&text_of(&m.content))
+            w.key("type")
+            w.string("function_call_output")
+            w.end_object()
+        }
+    }
+}
+
+/// History with the notes spliced in before `messages[note.at]`.
+fn spliced(req: &Outbound) -> Vec<&Message> {
+    let mut seq: Vec<&Message> = Vec::with_capacity(req.messages.len() + req.notes.len())
+    let mut n = 0
+    for (i, message) in req.messages.iter().enumerate() {
+        while n < req.notes.len() && req.notes[n].at <= i {
+            seq.push(&req.notes[n].message)
+            n += 1
+        }
+        seq.push(&**message)
+    }
+    while n < req.notes.len() {
+        seq.push(&req.notes[n].message)
+        n += 1
+    }
+    seq
+}
+
+fn is_system(m: &Message) -> bool {
+    match m.role {
+        Role::System => true
+        _ => false
+    }
+}
+
+/// The leading system run joined by blank lines, and the index where the conversation starts.
+fn instructions(req: &Outbound, seq: &Vec<&Message>) -> (Option<String>, usize) {
+    let mut parts: Vec<String> = Vec::new()
+    if let Some(s) = &req.system {
+        parts.push(s.clone())
+    }
+    let mut i = 0
+    while i < seq.len() && is_system(seq[i]) {
+        parts.push(text_of(&seq[i].content))
+        i += 1
+    }
+    if parts.is_empty() {
+        return (None, 0)
+    }
+    (Some(parts.join("\n\n")), i)
+}
+
+fn has_tools(req: &Outbound) -> bool {
+    match &req.tools {
+        Some(t) => t.trim() != "[]" && !t.is_empty()
+        None => false
+    }
+}
+
+/// Reshaped tool arrays, remembered by the advertised `Arc` (stable for a session).
+static TOOLS_FLAT: LazyLock<Mutex<Vec<(Arc<String>, Arc<String>)>>> = LazyLock::new(new_flat_cache)
+
+fn new_flat_cache() -> Mutex<Vec<(Arc<String>, Arc<String>)>> {
+    Mutex::new(Vec::new())
+}
+
+/// `{"function":{name,description,parameters},"type":"function"}` -> the flat
+/// `{description,name,parameters,strict:false,type}`; keys sorted at every level.
+fn flatten_tools(raw: &str) -> Option<Arc<String>> {
+    let v = std::json::parse(raw).ok()?
+    let tools = v.as_array()?
+    let mut flat: Vec<Value> = Vec::with_capacity(tools.len())
+    for t in tools.iter() {
+        // A tool always has all three fields: a thin definition keeps its slots
+        // ("" and null) rather than losing the tool or the whole array.
+        let f = t.get("function")
+        let name = f.and_then(fn(f) { f.get_str("name") }).unwrap_or("")
+        let desc = f.and_then(fn(f) { f.get_str("description") }).unwrap_or("")
+        let params = match f.and_then(fn(f) { f.get("parameters") }) {
+            Some(p) => p.clone()
+            None => Value::Null
+        }
+        let mut o = Object::new()
+        let _ = o.insert("type".to_string(), Value::text("function"))
+        let _ = o.insert("name".to_string(), Value::text(name))
+        let _ = o.insert("description".to_string(), Value::text(desc))
+        let _ = o.insert("parameters".to_string(), params)
+        let _ = o.insert("strict".to_string(), Value::boolean(false))
+        flat.push(Value::object(o))
+    }
+    let mut arr = Value::array(flat)
+    arr.sort_keys()
+    Some(Arc::new(std::json::to_string(&arr)))
+}
+
+fn flat_tools(adv: &Arc<String>) -> Option<Arc<String>> {
+    let hit = TOOLS_FLAT.force().with(
+        fn(c) {
+            for e in c.iter() {
+                if Arc::ptr_eq(&e.0, adv) || e.0.get() == adv.get() {
+                    return Some(e.1.clone())
+                }
+            }
+            None
+        },
+    )
+    if hit.is_some() {
+        return hit
+    }
+    let out = flatten_tools(adv.as_str())?
+    let key = adv.clone()
+    let keep = out.clone()
+    TOOLS_FLAT.force().with_mut(
+        fn(c) {
+            if c.len() >= 4 {
+                c.remove(0)
+            }
+            c.push((key.clone(), keep.clone()))
+        },
+    )
+    Some(out)
+}
+
+/// Reasoning label after the provider's scale (`off` floors to the scale's first level).
+fn effort_of(req: &Outbound, spec: &ProviderSpec) -> Option<&'static str> {
+    match &req.opts.reasoning_effort {
+        Some(e) => clamp_effort(e, spec.caps.effort_scale)
+        None => None
+    }
+}
+
+fn write_body(req: &Outbound, spec: &ProviderSpec, floor: bool) -> Vec<u8> {
+    let seq = spliced(req)
+    let (instr, from) = instructions(req, &seq)
+    let effort = effort_of(req, spec)
+    let tools = if has_tools(req) {
+        match &req.tools {
+            Some(t) => flat_tools(t)
+            None => None
+        }
+    } else {
+        None
+    }
+    let max_out = match req.opts.max_tokens {
+        Some(m) => m
+        None => RESPONSES_MAX_OUTPUT_TOKENS_DEFAULT
+    }
+    let mut w = Writer::with_capacity(2048 + seq.len() * 256)
+    w.begin_object()
+    let order = if floor && effort.is_some() {
+        ORDER_SORTED
+    } else {
+        ORDER_STRUCT
+    }
+    for f in order.iter() {
+        match *f {
+            F_MODEL => {
+                w.key("model")
+                w.string(&req.opts.model)
+            }
+            F_INPUT => {
+                w.key("input")
+                w.begin_array()
+                for i in from..seq.len() {
+                    write_item(&mut w, seq[i])
+                }
+                w.end_array()
+            }
+            F_STREAM => {
+                w.key("stream")
+                w.value(&true)
+            }
+            // Never true: the API's own default retains the conversation server-side.
+            F_STORE => {
+                w.key("store")
+                w.value(&false)
+            }
+            F_INSTRUCTIONS => {
+                if let Some(s) = &instr {
+                    w.key("instructions")
+                    w.string(s)
+                }
+            }
+            F_TOOLS => {
+                if let Some(t) = &tools {
+                    w.key("tools")
+                    w.raw(t.as_bytes())
+                }
+            }
+            F_CHOICE => {
+                if req.opts.force_tool == ToolForce::Required {
+                    w.key("tool_choice")
+                    w.string("required")
+                }
+            }
+            F_REASONING => {
+                if let Some(e) = effort {
+                    w.key("reasoning")
+                    w.begin_object()
+                    if floor {
+                        w.key("effort")
+                        w.string(spec.caps.effort_scale[0])
+                    } else {
+                        w.key("effort")
+                        w.string(e)
+                        w.key("summary")
+                        w.string("auto")
+                    }
+                    w.end_object()
+                }
+            }
+            F_MAX_OUTPUT => {
+                w.key("max_output_tokens")
+                w.value(&max_out)
+            }
+            F_INCLUDE => {
+                // Without it the encrypted reasoning blob never comes back (`store: false`).
+                if effort.is_some() {
+                    w.key("include")
+                    w.begin_array()
+                    w.string("reasoning.encrypted_content")
+                    w.end_array()
+                }
+            }
+            _ => {}
+        }
+    }
+    w.end_object()
+    w.into_bytes()
+}
+
+/// Encode the request body into `out`. Only the reasoning-floor latch changes the body (the stream
+/// options, echo backfill and gateway-routing latches have nothing to patch here).
+pub fn encode_responses(req: &Outbound, spec: &ProviderSpec, opts: &WireOpts, out: &mut Vec<u8>) {
+    out.extend_from_slice(write_body(req, spec, opts.reasoning_floor).as_slice())
+}

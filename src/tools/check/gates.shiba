@@ -1,0 +1,733 @@
+//! Project-declared gate commands, run as part of `check`.
+//! Format: a `## Gates` heading in SHIBACODE.md, followed by a fenced sh block.
+use std::hash::Hash
+use std::path::Path
+use std::sync::OnceLock
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{CHECK_GATE_FAILURE_TAIL_LINES, CHECK_GATE_MAX_SECS, CHECK_GATE_MIN_SECS}
+use pkg::base::path_access as pa
+use pkg::config::context::{context_root, walk_paths}
+use pkg::config::policy::expand_tilde
+use pkg::config::project::Store
+use pkg::exec::env::{isolate_data_dir, scrub_env}
+use pkg::exec::sandbox::wrap
+use pkg::git::tree_id::working_tree_id
+use pkg::goal::acceptance::extract_acceptance_script
+use pkg::shell::api::{UNPARSED_SENTINEL, extract_commands, without_harmless_redirects}
+use pkg::tools::check::confine::{policy_at, run_build}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard::Approval
+
+/// Heading a project puts its gate commands under in `SHIBACODE.md`.
+const GATES_HEADING: &str = "## Gates"
+
+/// What the gate pass concluded.
+#[derive(Default)]
+pub struct GateReport {
+    /// Rendered block appended to tool output; empty if no gates declared.
+    pub note: String
+    /// Any declared gate exited nonzero; blocks the done-gate reset.
+    pub failed: bool
+    /// Every gate that didn't pass was SKIPPED (never ran), none FAILED.
+    pub pending: bool
+}
+
+/// Commands of the first fenced block after the heading; blank and `#` lines dropped.
+pub fn parse_gates(body: &str) -> Vec<String> {
+    parse_block(body, GATES_HEADING)
+}
+
+/// Heading for doc globs the project says no test reads.
+const SUITE_INERT_HEADING: &str = "## Suite-inert docs"
+
+/// Lines of the first fenced block under `heading`.
+fn parse_block(body: &str, heading: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().collect()
+    let mut i = 0
+    let mut found = false
+    while i < lines.len() {
+        i += 1
+        if lines[i - 1].trim() == heading {
+            found = true
+            break
+        }
+    }
+    let mut out: Vec<String> = Vec::new()
+    if !found {
+        return out
+    }
+    let mut in_block = false
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        i += 1
+        if trimmed.starts_with("```") {
+            if in_block {
+                break
+            }
+            in_block = true
+            continue
+        }
+        if !in_block && trimmed.starts_with('#') {
+            return Vec::new()
+        }
+        if !in_block {
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue
+        }
+        out.push(trimmed.to_string())
+    }
+    out
+}
+
+/// A symlinked candidate is ignored (a hostile repo could aim it anywhere).
+fn read_gate_file(path: &str) -> Option<String> {
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() {
+            return None
+        }
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Candidates outermost first; the LAST file declaring gates wins.
+pub fn declared_gates_in(target: &str, home: Option<&str>) -> Vec<String> {
+    let root = context_root(target, home)
+    let mut found: Vec<String> = Vec::new()
+    for p in walk_paths(&root, target) {
+        let Some(body) = read_gate_file(&p) else {
+            continue
+        }
+        let g = parse_gates(&body)
+        if !g.is_empty() {
+            found = g
+        }
+    }
+    found
+}
+
+/// Globs under `## Suite-inert docs` for `target`; nearest declaration wins.
+pub fn declared_suite_inert(target: &str) -> Vec<String> {
+    let root = context_root(target, pa::home_dir().as_deref())
+    let mut found: Vec<String> = Vec::new()
+    for p in walk_paths(&root, target) {
+        let Some(body) = read_gate_file(&p) else {
+            continue
+        }
+        let g = parse_block(&body, SUITE_INERT_HEADING)
+        if !g.is_empty() {
+            found = g
+        }
+    }
+    found
+}
+
+/// The commands `target` declares under `## Gates`.
+pub fn declared_gates_sync(target: &str) -> Vec<String> {
+    declared_gates_in(target, pa::home_dir().as_deref())
+}
+
+fn canon(p: &str) -> Option<String> {
+    // Forward-slashed: the dir is printed to the model and compared with the recorded passes
+    // (`gate_credit::canon_dir`); a backslashed dir joined with `/` never names SHIBACODE.md.
+    match std::fs::canonicalize(p) {
+        Ok(c) => Some(pa::slashed(&c.to_string_lossy()))
+        Err(_) => None
+    }
+}
+
+/// Declared gates that `command` runs as whole stages, in a shape whose exit status is
+/// theirs: an `&&` chain, no `;`/`||`/`&`/newline, no substitution. A `|` is allowed here.
+pub fn gates_in_command(cwd: &str, command: &str) -> Vec<String> {
+    match gate_run(cwd, command) {
+        Some((_, g)) => g
+        None => Vec::new()
+    }
+}
+
+/// [`gates_in_command`] plus the directory the gates ran in: `cwd` after the
+/// command's leading `cd`s. `None` when no declared gate ran.
+pub fn gate_run(cwd: &str, command: &str) -> Option<(String, Vec<String>)> {
+    let (dir, gates) = gate_run_inner(cwd, command)
+    if gates.is_empty() {
+        return None
+    }
+    Some((dir?, gates))
+}
+
+/// Every `cd` in `stripped` is a whole top-level `&&` link: one in a pipeline or group
+/// runs in a subshell and moves nothing after it.
+fn cds_are_top_level(stripped: &str) -> bool {
+    if has_any_of(stripped, &["(", ")", "{", "}"]) {
+        return false
+    }
+    for link in stripped.split("&&") {
+        let l = link.trim_start()
+        if (l == "cd" || l.starts_with("cd ") || l.starts_with("cd\t")) && l.contains("|") {
+            return false
+        }
+    }
+    true
+}
+
+fn has_any_of(s: &str, pats: &[&str]) -> bool {
+    for p in pats {
+        if s.contains(*p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Where the non-`cd` stages run; `None` if a `cd` is unresolvable or moves after one
+/// of them.
+fn run_dir(cwd: &str, stages: &Vec<Vec<String>>, top_level: bool) -> Option<String> {
+    let mut dir = canon(cwd)?
+    let mut ran = false
+    for a in stages.iter() {
+        if a.first().map(fn(s) -> &str { s.as_str() }) != Some("cd") {
+            ran = true
+            continue
+        }
+        if a.len() != 2 {
+            return None
+        }
+        let to = canon(&pa::resolve(&dir, &expand_tilde(&a[1])))?
+        if to != dir && (ran || !top_level) {
+            return None
+        }
+        dir = to
+    }
+    Some(dir)
+}
+
+/// Where `command`'s non-`cd` stages run, `None` when unresolvable
+/// (a remedy named the session cwd for a `cd <worktree> && …` run).
+pub fn command_dir(cwd: &str, command: &str) -> Option<String> {
+    let stripped = without_harmless_redirects(command)
+    let stages = extract_commands(&stripped)
+    run_dir(cwd, &stages, cds_are_top_level(&stripped))
+}
+
+fn gate_run_inner(cwd: &str, command: &str) -> (Option<String>, Vec<String>) {
+    if command.contains("$(") || command.contains("`") || command.contains("<(") {
+        return (None, Vec::new())
+    }
+    let stripped = without_harmless_redirects(command)
+    if stripped.contains(";") || stripped.contains("\n") || stripped.contains("||") ||
+        stripped.replace("&&", "").contains("&") {
+        return (None, Vec::new())
+    }
+    let stages = extract_commands(&stripped)
+    for a in stages.iter() {
+        if a.iter().any(fn(t) { t == UNPARSED_SENTINEL }) {
+            return (None, Vec::new())
+        }
+    }
+    let Some(dir) = run_dir(cwd, &stages, cds_are_top_level(&stripped)) else {
+        return (None, Vec::new())
+    }
+    let mut out: Vec<String> = Vec::new()
+    for g in declared_gates_sync(&dir) {
+        let want = extract_commands(&without_harmless_redirects(&g))
+        if want.is_empty() {
+            continue
+        }
+        let mut all = true
+        for w in want.iter() {
+            if !stages.iter().any(fn(h) { covers(h, w) }) {
+                all = false
+                break
+            }
+        }
+        if all {
+            out.push(g)
+        }
+    }
+    (Some(dir), out)
+}
+
+fn env_len(argv: &[String]) -> usize {
+    let mut n = 0
+    while n < argv.len() && argv[n].contains("=") && !argv[n].starts_with("-") {
+        n += 1
+    }
+    n
+}
+
+fn is_cargo_test(argv: &[String], env: usize) -> bool {
+    argv.len() >= env + 2 && argv[env] == "cargo" && argv[env + 1] == "test"
+}
+
+/// `argv` without `--no-fail-fast`, which bash adds to every `cargo test`.
+fn without_no_fail_fast(argv: &[String]) -> Vec<String> {
+    let cargo_test = is_cargo_test(argv, env_len(argv))
+    argv.iter().filter(fn(t) { !(cargo_test && t.as_str() == "--no-fail-fast") }).map(
+        fn(t) -> String { t.clone() },
+    ).collect()
+}
+
+/// `argv` without the leading assignments `drop` picks.
+fn without_env(argv: &[String], drop: fn(&str) -> bool) -> Vec<String> {
+    let env = env_len(argv)
+    let mut out: Vec<String> = Vec::new()
+    for (i, t) in argv.iter().enumerate() {
+        if i >= env || !drop(t.as_str()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// An assignment that says where or how loudly a build runs, never what it checks.
+/// Not `PATH` or a project's own variables: those can make a gate skip work.
+fn benign_env(token: &str) -> bool {
+    let name = token.split('=').next().unwrap_or(token)
+    match name {
+        "CARGO_TARGET_DIR" | "CARGO_BUILD_JOBS" | "RUST_BACKTRACE" | "NO_COLOR" => true
+        _ => name.starts_with("CARGO_TERM_") ||
+            (name.starts_with("LLVM_SYS_") && name.ends_with("_PREFIX"))
+    }
+}
+
+fn drop_all(_t: &str) -> bool {
+    true
+}
+
+/// The env assignments that alone keep `command` from being a run of `gate`.
+pub fn blocking_env(command: &str, gate: &str) -> Vec<String> {
+    let want = extract_commands(&without_harmless_redirects(gate))
+    let mut out: Vec<String> = Vec::new()
+    for h in extract_commands(&without_harmless_redirects(command)) {
+        let bare = without_env(h.as_slice(), drop_all)
+        if !want.iter().any(
+            fn(w) { covers(bare.as_slice(), without_env(w.as_slice(), drop_all).as_slice()) },
+        ) {
+            continue
+        }
+        for t in h[..env_len(h.as_slice())].iter() {
+            if !benign_env(t) {
+                out.push(t.split('=').next().unwrap_or("").to_string())
+            }
+        }
+    }
+    out
+}
+
+fn has(v: &Vec<String>, x: &String) -> bool {
+    v.iter().any(fn(y) { y == x })
+}
+
+/// `have` runs at least what `want` does: equal, or the same `cargo test` with more
+/// `-p` packages and features (qualified `pkg/feat` when exactly one `-p`). Other tokens match in order.
+pub fn covers(have: &[String], want: &[String]) -> bool {
+    let mut h_env: Vec<String> = Vec::new()
+    let env = env_len(have)
+    for (i, t) in have.iter().enumerate() {
+        // A benign assignment the gate does not itself name is dropped.
+        if i >= env || !(benign_env(t) && !want.iter().any(fn(w) { w == t })) {
+            h_env.push(t.clone())
+        }
+    }
+    let h0 = without_no_fail_fast(h_env.as_slice())
+    let w0 = without_no_fail_fast(want)
+    if h0 == w0 {
+        return true
+    }
+    let (Some(h), Some(w)) = (
+        cargo_test_parts(h0.as_slice()),
+        cargo_test_parts(w0.as_slice()),
+    ) else {
+        return false
+    }
+    if h.head != w.head || h.rest != w.rest || w.pkgs.is_empty() {
+        return false
+    }
+    w.pkgs.iter().all(fn(p) { has(&h.pkgs, p) }) &&
+        w.features.iter().all(fn(f) { has(&h.features, f) })
+}
+
+struct CargoTest {
+    /// Env assignments, `cargo`, `test`.
+    head: Vec<String>
+    pkgs: Vec<String>
+    /// Package-qualified when exactly one `-p` names the package.
+    features: Vec<String>
+    rest: Vec<String>
+}
+
+fn cargo_test_parts(argv: &[String]) -> Option<CargoTest> {
+    let env = env_len(argv)
+    if !is_cargo_test(argv, env) {
+        return None
+    }
+    let mut pkgs: Vec<String> = Vec::new()
+    let mut feats: Vec<String> = Vec::new()
+    let mut rest: Vec<String> = Vec::new()
+    let mut i = env + 2
+    while i < argv.len() {
+        let t = argv[i].as_str()
+        i += 1
+        if t == "--" {
+            rest.push(t.to_string())
+            while i < argv.len() {
+                rest.push(argv[i].clone())
+                i += 1
+            }
+        } else if t == "-p" || t == "--package" {
+            if i >= argv.len() {
+                return None
+            }
+            pkgs.push(argv[i].clone())
+            i += 1
+        } else if t == "-F" || t == "--features" {
+            if i >= argv.len() {
+                return None
+            }
+            feats.push(argv[i].clone())
+            i += 1
+        } else if let Some(p) = t.strip_prefix("--package=") {
+            pkgs.push(p.to_string())
+        } else if let Some(f) = t.strip_prefix("--features=") {
+            feats.push(f.to_string())
+        } else {
+            rest.push(t.to_string())
+        }
+    }
+    let mut features: Vec<String> = Vec::new()
+    for f in feats.iter() {
+        for one in f.replace(" ", ",").split(',') {
+            if one.is_empty() {
+                continue
+            }
+            if !one.contains("/") && pkgs.len() == 1 {
+                features.push(format("{}/{one}", pkgs[0]))
+            } else {
+                features.push(one.to_string())
+            }
+        }
+    }
+    Some(CargoTest { head: argv[..env + 2].to_vec(), pkgs, features, rest })
+}
+
+/// Whether a green run's exit status is genuinely every stage's: no pipe, or a pipe
+/// under `pipefail` on a `sh` that honours it.
+pub fn run_is_creditable(command: &str, script: &str) -> bool {
+    let piped = without_harmless_redirects(command).contains("|")
+    !piped || (script.starts_with("(set -o pipefail)") && sh_has_pipefail())
+}
+
+static PIPEFAIL: OnceLock<bool> = OnceLock::new()
+
+/// `sh` accepts `set -o pipefail` (old dash does not). Probed once per process.
+fn sh_has_pipefail() -> bool {
+    let v = PIPEFAIL.get_or_init(
+        fn() {
+            let mut c = std::process::Command::new(&pkg::exec::host_shell::program("sh"))
+            c.arg("-c")
+            c.arg("set -o pipefail")
+            c.stdin(std::process::Stdio::null())
+            c.stdout(std::process::Stdio::null())
+            c.stderr(std::process::Stdio::null())
+            match c.status() {
+                Ok(s) => s.success()
+                Err(_) => false
+            }
+        },
+    )
+    *v
+}
+
+/// Nobody to ask: bypassed approvals, or no approver at all.
+fn unattended(ctx: &ToolCtx) -> bool {
+    match &ctx.approver {
+        Some(a) => a.approvals_bypassed()
+        None => true
+    }
+}
+
+fn env_store() -> Option<Store> {
+    Store::from_env().ok()
+}
+
+fn trusted(store: Option<&Store>, dir: &str) -> bool {
+    match store {
+        Some(s) => s.repo_commands_trusted(dir)
+        None => false
+    }
+}
+
+/// Internal only (never shown, never persisted): `DefaultHasher` over a `str`.
+fn scope_hash(text: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new()
+    text.hash(&mut h)
+    format("{:x}", h.finish())
+}
+
+/// An in-project plan's `## Acceptance` script sits on the Gates trust
+/// tier. `Some` = prompt, keyed on the script text so an edit re-prompts.
+pub fn acceptance_approval(cwd: &str, plan_rel: &str) -> Option<Approval> {
+    acceptance_approval_in(env_store().as_ref(), cwd, plan_rel)
+}
+
+pub fn acceptance_approval_in(
+    store: Option<&Store>,
+    cwd: &str,
+    plan_rel: &str,
+) -> Option<Approval> {
+    if trusted(store, cwd) {
+        return None
+    }
+    let text = std::fs::read_to_string(pa::resolve(cwd, plan_rel).as_str()).ok()?
+    let script = extract_acceptance_script(&text)?
+    Some(
+        Approval {
+            reason: format(
+                "`check` will run the `## Acceptance` script in {plan_rel} as a shell in {cwd}:\n\n{script}\n\nApproving lets it run. `/commands trust on` trusts this project's repo-declared commands permanently.",
+            ),
+            scope_key: Some(format("acceptance:{}", scope_hash(&script))),
+        },
+    )
+}
+
+/// The unattended half of [`acceptance_approval`]: nothing will prompt, so an untrusted
+/// project's script is not run. Names the route the agent has.
+pub fn acceptance_refusal(cwd: &str, plan_rel: &str, ctx: &ToolCtx) -> Option<String> {
+    acceptance_refusal_in(env_store().as_ref(), cwd, plan_rel, ctx)
+}
+
+pub fn acceptance_refusal_in(
+    store: Option<&Store>,
+    cwd: &str,
+    plan_rel: &str,
+    ctx: &ToolCtx,
+) -> Option<String> {
+    if !unattended(ctx) || acceptance_approval_in(store, cwd, plan_rel).is_none() {
+        return None
+    }
+    Some(
+        format(
+            "acceptance rehearsal for {plan_rel}: NOT RUN — this project does not trust repo-declared commands, and `check` does not run a plan's script unattended. Read the plan's `## Acceptance` block and run its commands yourself with `bash` to rehearse it.",
+        ),
+    )
+}
+
+/// The prompt for a declared `## Gates` block of an untrusted project, keyed
+/// `gates:{hash:x}` on the gate text. `None` when `gates` is empty or the project is trusted.
+pub fn declared_gates_approval(target: &str, gates: &Vec<String>) -> Option<Approval> {
+    declared_gates_approval_in(env_store().as_ref(), target, gates)
+}
+
+pub fn declared_gates_approval_in(
+    store: Option<&Store>,
+    target: &str,
+    gates: &Vec<String>,
+) -> Option<Approval> {
+    if gates.is_empty() || trusted(store, target) {
+        return None
+    }
+    let joined = gates.join("\n")
+    Some(
+        Approval {
+            reason: format(
+                "This project's SHIBACODE.md declares gate commands under `## Gates`, and `check` will run them as a shell in {target}:\n\n{joined}\n\nApproving lets `check` run these commands here. `/commands trust on` grants the same access permanently — the same tier this project's own slash-command templates use.",
+            ),
+            scope_key: Some(format("gates:{}", scope_hash(&joined))),
+        },
+    )
+}
+
+/// Remaining budget for one gate; `None` if less than the floor.
+pub fn gate_budget_s(timeout_s: u64, elapsed_s: u64) -> Option<u64> {
+    let mut remaining = timeout_s.saturating_sub(elapsed_s)
+    if remaining > CHECK_GATE_MAX_SECS {
+        remaining = CHECK_GATE_MAX_SECS
+    }
+    if remaining >= CHECK_GATE_MIN_SECS {
+        Some(remaining)
+    } else {
+        None
+    }
+}
+
+/// Run every declared gate within the remaining budget. Gates out of budget are
+/// reported skipped (NOT passing). Same confinement as the `bash` tool.
+pub fn run_declared_gates(
+    target: &str,
+    timeout_s: u64,
+    started: Instant,
+    ctx: &ToolCtx,
+) -> GateReport {
+    run_declared_gates_in(env_store().as_ref(), target, timeout_s, started, ctx)
+}
+
+pub fn run_declared_gates_in(
+    store: Option<&Store>,
+    target: &str,
+    timeout_s: u64,
+    started: Instant,
+    ctx: &ToolCtx,
+) -> GateReport {
+    let gates = declared_gates_sync(target)
+    if gates.is_empty() {
+        return GateReport::default()
+    }
+    // A repo-declared gate is a shell command a cloned repository wrote. Unattended and
+    // untrusted: run NOTHING; credit only a current green `bash` run.
+    if !trusted(store, target) && unattended(ctx) {
+        let tree = match &ctx.check_gate {
+            Some(_) => working_tree_id(target)
+            None => None
+        }
+        let dir = canon(target).unwrap_or_else(fn() { target.to_string() })
+        let mut failed = false
+        let mut blocks: Vec<String> = Vec::new()
+        for gate in gates.iter() {
+            let ok = match &ctx.check_gate {
+                Some(g) => g.gate_passed(gate, &dir, tree.as_deref())
+                None => false
+            }
+            if ok {
+                blocks.push(
+                    format(
+                        "gate `{gate}`: ok — verified by your own green `bash` run, with no edit since.",
+                    ),
+                )
+                continue
+            }
+            failed = true
+            blocks.push(
+                format(
+                    "gate `{gate}`: SKIPPED — this gate has NOT passed. This project's SHIBACODE.md declares this as a shell command, and `check` does not run repo-declared commands unattended. Run it yourself with `bash` in `{dir}` (chained only with `&&`, piped only into a filter like `tail`); a green run counts here until the next edit. A wrapper script that runs it among other steps earns nothing.",
+                ),
+            )
+        }
+        let heading = if failed {
+            "This project declares gate commands in SHIBACODE.md, but they are not trusted and not all have a current green run:"
+        } else {
+            "Project-declared gates (SHIBACODE.md), verified by your own `bash` runs:"
+        }
+        return GateReport {
+            note: format("{heading}\n{}", blocks.join("\n")),
+            failed,
+            pending: failed,
+        }
+    }
+    // Attended and approved (`check`'s `approval` gated getting here), or trusted: run.
+    let mut blocks: Vec<String> = Vec::new()
+    let mut failed = false
+    // A gate that ran and did not pass (vs. one SKIPPED before running).
+    let mut ran_red = false
+    for gate in gates.iter() {
+        let Some(budget_s) = gate_budget_s(timeout_s, started.elapsed().as_secs()) else {
+            blocks.push(
+                format(
+                    "gate `{gate}`: SKIPPED — the typecheck used the whole time budget. This gate has NOT passed; re-run `check` with a higher `timeout_seconds` before treating the tree as green.",
+                ),
+            )
+            failed = true
+            break
+        }
+        let policy = policy_at(ctx, target)
+        let args = vec!["-c".to_string(), gate.clone()]
+        let mut cmd = wrap::command("sh", &args, policy.as_ref())
+        // Scrub the parent env (API keys), then pin an isolated data dir; failing CLOSED.
+        scrub_env(&mut cmd)
+        let _iso = match isolate_data_dir(&mut cmd, "shibacode-gate-data-") {
+            Ok(d) => d
+            Err(e) => {
+                failed = true
+                blocks.push(isolation_failure_note(gate, &e.to_string()))
+                continue
+            }
+        }
+        cmd.current_dir(target)
+        match run_build(cmd, target, Duration::from_secs(budget_s), ctx, None) {
+            Ok(out) => {
+                if out.cancelled {
+                    failed = true
+                    blocks.push(format("gate `{gate}`: could not be run (cancelled)"))
+                    break
+                }
+                if out.timed_out {
+                    ctx.note_self_timeout()
+                    failed = true
+                    ran_red = true
+                    blocks.push(
+                        format(
+                            "gate `{gate}`: timed out after {budget_s}s and was killed. This gate has NOT passed.",
+                        ),
+                    )
+                } else if out.exit_code == Some(0) {
+                    blocks.push(format("gate `{gate}`: ok"))
+                } else {
+                    failed = true
+                    ran_red = true
+                    let detail = gate_failure_detail(
+                        &String::from_utf8_lossy(out.stdout.as_slice()),
+                        &String::from_utf8_lossy(out.stderr.as_slice()),
+                    )
+                    let code = match out.exit_code {
+                        Some(c) => c
+                        None => -1
+                    }
+                    blocks.push(format("gate `{gate}`: FAILED (exit {code})\n{detail}"))
+                }
+            }
+            Err(e) => {
+                failed = true
+                ran_red = true
+                blocks.push(format("gate `{gate}`: could not be run ({e})"))
+            }
+        }
+    }
+    let heading = if failed {
+        "This project declares gate commands in SHIBACODE.md, and not all of them pass. A green typecheck is NOT a green gate here:"
+    } else {
+        "Project-declared gates (SHIBACODE.md):"
+    }
+    GateReport {
+        note: format("{heading}\n{}", blocks.join("\n")),
+        failed,
+        pending: failed && !ran_red,
+    }
+}
+
+/// Tail of failed gate output (stderr then stdout, non-blank), capped.
+pub fn gate_failure_detail(stdout: &str, stderr: &str) -> String {
+    let mut combined: Vec<&str> = Vec::new()
+    for l in stderr.lines() {
+        if !l.trim().is_empty() {
+            combined.push(l)
+        }
+    }
+    for l in stdout.lines() {
+        if !l.trim().is_empty() {
+            combined.push(l)
+        }
+    }
+    if combined.is_empty() {
+        return "  (no output)".to_string()
+    }
+    let skipped = combined.len().saturating_sub(CHECK_GATE_FAILURE_TAIL_LINES)
+    let mut s = String::new()
+    if skipped > 0 {
+        s.push_str(&format("  …{skipped} earlier line(s) omitted\n"))
+    }
+    for i in skipped..combined.len() {
+        s.push_str("  ")
+        s.push_str(combined[i])
+        s.push('\n')
+    }
+    s.trim_end().to_string()
+}
+
+/// The literal has two runs of 22 spaces (a line break inside it, no `\`): reproduced.
+pub fn isolation_failure_note(gate: &str, e: &str) -> String {
+    let sp = "                      "
+    format(
+        "gate `{gate}`: SKIPPED — could not create an isolated data directory{sp}for it ({e}), and running it against the real one would expose this{sp}machine's stored credentials. This gate has NOT passed.",
+    )
+}

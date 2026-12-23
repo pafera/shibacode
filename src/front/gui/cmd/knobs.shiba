@@ -1,0 +1,926 @@
+//! The `knobs` module -- the parallel, budget, time-limit, tools and
+//! extra-instruction panels.
+//!
+//! Every apply writes the
+//! global config **and** the project settings, invalidates the project cache,
+//! then sends the live patch when the session runs -- with no live session the
+//! write on disk is the whole of what happened, and the outcome says so.
+use std::json::Object
+use std::json::Value
+
+use pkg::base::limits
+use pkg::config::budget
+use pkg::config::context
+use pkg::config::knobs
+use pkg::config::persist
+use pkg::config::persist::Model
+use pkg::config::project::Store
+use pkg::config::service
+use pkg::config::settings::ParallelSource
+use pkg::config::settings::max_parallel_cap
+use pkg::config::timeouts
+use pkg::config::timeouts::ResolvedTimeouts
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::settings_cache
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+
+/// `[timeouts]` field name to the DTO's camelCase key, in `TimeoutConfig` order.
+const TIMEOUT_FIELDS: [(&str, &str); 19] = [
+    ("bash", "bash"),
+    ("check", "check"),
+    ("test", "test"),
+    ("run_code", "runCode"),
+    ("run_recipe", "runRecipe"),
+    ("terminal", "terminal"),
+    ("tool_call", "toolCall"),
+    ("subagent_budget", "subagentBudget"),
+    ("mcp", "mcp"),
+    ("hooks", "hooks"),
+    ("web_fetch", "webFetch"),
+    ("tavily", "tavily"),
+    ("searxng", "searxng"),
+    ("remote_search", "remoteSearch"),
+    ("openrouter", "openrouter"),
+    ("doctor", "doctor"),
+    ("git_probe", "gitProbe"),
+    ("mcp_init", "mcpInit"),
+    ("lsp_init", "lspInit"),
+]
+
+/// The four flat turn-limit keys and their DTO names: `maxToolCallsPerTurn` and
+/// friends are top-level keys, not `[timeouts]` fields.
+const FLAT_FIELDS: [(&str, &str); 4] = [
+    ("lsp_request_timeout_secs", "lspRequestTimeoutSecs"),
+    ("max_round_trips_per_turn", "maxRoundTripsPerTurn"),
+    ("max_tool_calls_per_turn", "maxToolCallsPerTurn"),
+    ("goal_max_iter", "goalMaxIter"),
+]
+
+/// `knobs`'s commands. `None` means "not mine".
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    Some(
+        match cmd {
+            "get_parallel_settings" => get_parallel_settings(args)
+            "apply_parallel_setting" => apply_parallel_setting(ctx, args)
+            "get_budget_settings" => get_budget_settings(args)
+            "apply_budget_settings" => apply_budget_settings(ctx, args)
+            "get_time_limit_settings" => get_time_limit_settings(args)
+            "apply_time_limits" => apply_time_limits(ctx, args)
+            "get_disabled_tools" => get_disabled_tools(args)
+            "save_disabled_tools" => save_disabled_tools(ctx, args)
+            "get_max_tool_calls_per_turn" => get_max_tool_calls_per_turn(args)
+            "save_max_tool_calls_per_turn" => save_max_tool_calls_per_turn(ctx, args)
+            "get_extra_instruction_files" => get_extra_instruction_files(args)
+            "save_extra_instruction_files" => save_extra_instruction_files(args)
+            _ => return None
+        },
+    )
+}
+
+// --------------------------------------------------------------------- shared
+/// A `CommandOutcome` as it crosses the wire.
+fn outcome(text: &str, level: &str) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("text".to_string(), Value::text(text))
+    let _ = o.insert("level".to_string(), Value::text(level))
+    Value::object(o)
+}
+
+fn num(n: u64) -> Value {
+    n.to_json()
+}
+
+/// `key: "<n>"` into `o` -- every DTO timeout field is a decimal string.
+fn put_secs(o: &mut Object, key: &str, v: u64) {
+    let _ = o.insert(key.to_string(), Value::text(&v.to_string()))
+}
+
+/// `Option<u64>` as the front end reads it: a number, or an explicit `null`.
+fn opt_num(v: Option<u64>) -> Value {
+    match v {
+        Some(n) => num(n)
+        None => Value::Null
+    }
+}
+
+/// The global `config.toml`, or `""` when it cannot be resolved (a read then
+/// finds nothing, which is what an unresolvable config means).
+fn global_path() -> String {
+    persist::global_path().unwrap_or(String::new())
+}
+
+fn global_model() -> Option<Model> {
+    service::load_global_at(&global_path())
+}
+
+/// The project settings for `cwd`, through the cached, revalidated reader.
+fn project_model(cwd: &str) -> Option<Model> {
+    settings_cache::project(cwd)
+}
+
+/// The string list under `key`, or `None` when the key is absent -- the
+/// difference `settings_cache::resolve` needs to fall through to the next layer.
+fn list_at(m: &Model, key: &str) -> Option<Vec<String>> {
+    let items = m.get(key)?.as_array()?
+    let mut out: Vec<String> = Vec::new()
+    for item in items.iter() {
+        out.push(item.as_str()?.to_string())
+    }
+    Some(out)
+}
+
+fn strings(items: &Vec<String>) -> Value {
+    let mut out: Vec<Value> = Vec::new()
+    for s in items.iter() {
+        out.push(Value::text(s))
+    }
+    Value::array(out)
+}
+
+/// One locked read-modify-write of `cwd`'s project settings, then the cache drop
+/// that makes the next read see it (`settings_cache::invalidate_project`).
+fn update_project<F>(cwd: &str, f: F) -> Result<
+    (),
+    String,
+> where F: FnOnce(&mut Model) -> Result<(), String> {
+    let store = Store::from_env()?
+    store.update(cwd, f)?
+    settings_cache::invalidate_project(cwd)
+    Ok(())
+}
+
+/// An `Option<u64>` argument: absent and `null` are both `None`, anything else
+/// that is not a non-negative integer is a wrong type rather than a silent clear.
+fn optional_u64(args: &Value, cmd: &str, key: &str) -> Result<Option<u64>, CmdError> {
+    match args.get(key) {
+        None => Ok(None)
+        Some(Value::Null) => Ok(None)
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(n))
+            None => Err(args::wrong_type(cmd, key, "an unsigned integer or null"))
+        }
+    }
+}
+
+// --------------------------------------------------------------------- budget
+/// Parse a money cap with `/budget`'s own parser, so the panel accepts and
+/// rejects exactly what `/budget` does. Blank -- or whitespace-only -- clears.
+pub fn parse_amount(key: &str, raw: &str) -> Result<Option<u64>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None)
+    }
+    budget::parse_amount(key, raw).map(fn(v) { Some(v) })
+}
+
+/// The token cap, likewise (`500000`, `500k`, `2M`). `auto`/`off` is a parse
+/// error here, not a clear: the panel's clear channel is the blank field.
+pub fn parse_tokens(raw: &str) -> Result<Option<u64>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None)
+    }
+    budget::parse_amount("tokens", raw).map(fn(v) { Some(v) })
+}
+
+fn budget_for(cwd: &str) -> budget::BudgetConfig {
+    knobs::resolve_budget(&global_path(), project_model(cwd).as_ref())
+}
+
+fn get_budget_settings(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_budget_settings", "cwd")?
+    let cfg = budget_for(&cwd)
+    let mut o = Object::new()
+    let _ = o.insert("daily_tokens".to_string(), opt_num(cfg.daily_tokens))
+    let _ = o.insert("daily_cents".to_string(), opt_num(cfg.daily_cents))
+    let _ = o.insert("monthly_cents".to_string(), opt_num(cfg.monthly_cents))
+    Ok(Value::object(o))
+}
+
+fn apply_budget_settings(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "apply_budget_settings"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let daily_tokens = args::req_str(args, cmd, "dailyTokens")?
+    let daily_cents = args::req_str(args, cmd, "dailyCents")?
+    let monthly_cents = args::req_str(args, cmd, "monthlyCents")?
+    let cfg = budget::BudgetConfig {
+        daily_cents: parse_amount("daily", &daily_cents).map_err(CmdError::Text)?,
+        monthly_cents: parse_amount("monthly", &monthly_cents).map_err(CmdError::Text)?,
+        daily_tokens: parse_tokens(&daily_tokens).map_err(CmdError::Text)?,
+    }
+    let g = global_path()
+    knobs::save_budget(&g, &cfg).map_err(
+        fn(e) { CmdError::Text(format("global save failed: {e}")) },
+    )?
+    let for_project = cfg.clone()
+    update_project(cwd.as_str(), fn(m) { m.set("budget", for_project.to_value()) }).map_err(
+        CmdError::Text,
+    )?
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(
+            &session_id,
+            Command::Settings(
+                {
+                    let mut p = SettingsPatch::empty()
+                    p.budget = Some(cfg.clone())
+                    p
+                },
+            ),
+        )
+    let text = budget::render_budget(&cfg)
+    Ok(
+        if applied {
+            outcome(&text, "success")
+        } else {
+            // `render_budget` is multiline and ends on the last cap row, so the
+            // suffix goes on its own line rather than gluing onto it.
+            outcome(&format("{text}\n— applies on next message"), "info")
+        },
+    )
+}
+
+// ------------------------------------------------------------------- parallel
+fn caps_for(cwd: &str) -> knobs::ParallelCaps {
+    knobs::resolve_parallel_caps(&global_path(), project_model(cwd).as_ref())
+}
+
+fn get_parallel_settings(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_parallel_settings", "cwd")?
+    let caps = caps_for(&cwd)
+    let mut o = Object::new()
+    let _ = o.insert("subagents".to_string(), num(u64::saturating_from(caps.subagents)))
+    let _ = o.insert(
+        "subagents_source".to_string(),
+        Value::text(service::parallel_label(&caps.subagents_source)),
+    )
+    let _ = o.insert("goals".to_string(), num(u64::saturating_from(caps.goals)))
+    let _ = o.insert(
+        "goals_source".to_string(),
+        Value::text(service::parallel_label(&caps.goals_source)),
+    )
+    let _ = o.insert("tools".to_string(), num(u64::saturating_from(caps.tools)))
+    let _ = o.insert(
+        "tools_source".to_string(),
+        Value::text(service::parallel_label(&caps.tools_source)),
+    )
+    Ok(Value::object(o))
+}
+
+/// The cap as typed, or the global value, or the built-in default -- what the
+/// live session is told to run with when the field is cleared.
+fn effective_cap(g: &str, key: &str, value: Option<usize>, default: u64) -> u64 {
+    match value {
+        Some(n) => u64::saturating_from(n)
+        None => service::load_global_at(g).and_then(fn(m) { m.get(key).cloned() }).and_then(
+            fn(v) { v.as_u64() },
+        ).unwrap_or_else(fn() { default })
+    }
+}
+
+fn apply_parallel_setting(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "apply_parallel_setting"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let key = args::req_str(args, cmd, "key")?
+    let value = optional_u64(args, cmd, "value")?
+    if let Some(n) = value {
+        if n == 0 || n > u64::saturating_from(max_parallel_cap()) {
+            return Err(CmdError::Text(format("value must be between 1 and {}", max_parallel_cap())))
+        }
+    }
+    let cap = match value {
+        Some(n) => Some(usize::saturating_from(n))
+        None => None
+    }
+    let setting = match key {
+        "subagents" => "parallel_subagents"
+        "goals" => "parallel_goals"
+        "tools" => "parallel_tools"
+        _ => {
+            return Err(
+                CmdError::Text(
+                    format("unknown key \"{key}\" — expected \"subagents\", \"goals\" or \"tools\""),
+                ),
+            )
+        }
+    }
+    let g = persist::global_path().map_err(
+        fn(e) { CmdError::Text(format("global save failed: {e}")) },
+    )?
+    match key {
+        "subagents" => knobs::save_parallel_subagents(&g, cap)
+        "goals" => knobs::save_parallel_goals(&g, cap)
+        _ => knobs::save_parallel_tools(&g, cap)
+    }.map_err(fn(e) { CmdError::Text(format("global save failed: {e}")) })?
+    update_project(
+        cwd.as_str(),
+        fn(m) {
+            match cap {
+                Some(n) => m.set(setting, num(u64::saturating_from(n)))
+                None => {
+                    m.remove(setting)
+                    Ok(())
+                }
+            }
+        },
+    ).map_err(CmdError::Text)?
+    let n = effective_cap(
+        &g,
+        setting,
+        cap,
+        match key {
+            "subagents" => u64::saturating_from(limits::DEFAULT_PARALLEL_SUBAGENTS)
+            "goals" => u64::saturating_from(limits::DEFAULT_PARALLEL_GOALS)
+            _ => u64::saturating_from(limits::DEFAULT_PARALLEL_TOOLS)
+        },
+    )
+    let mut patch = SettingsPatch::empty()
+    match key {
+        "subagents" => patch.parallel_subagents = Some(usize::saturating_from(n))
+        "goals" => patch.parallel_goals = Some(usize::saturating_from(n))
+        _ => patch.parallel_tools = Some(usize::saturating_from(n))
+    }
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(&session_id, Command::Settings(patch))
+    // The derived notes: an in-flight subagent holds a tool permit for its whole
+    // run, so the caps are coupled and the user should see why `parallel_tools`
+    // moved on its own.
+    let caps = caps_for(&cwd)
+    let label = match key {
+        "subagents" => "parallel_subagents"
+        "goals" => "parallel_goals"
+        _ => "parallel_tools"
+    }
+    let note = match key {
+        "subagents" => {
+            if caps.tools_source == ParallelSource::SubagentFloor {
+                format(" (parallel_tools raised to {} to fit)", caps.tools)
+            } else {
+                String::new()
+            }
+        }
+        "tools" => {
+            if caps.tools_source == ParallelSource::SubagentFloor {
+                format(" — held at {} while parallel_subagents = {}", caps.tools, caps.subagents)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new()
+    }
+    Ok(
+        if applied {
+            outcome(&format("{label} = {n}{note}"), "success")
+        } else {
+            outcome(&format("saved {label} = {n}{note} — applies on next message"), "info")
+        },
+    )
+}
+
+// -------------------------------------------------------------------- timeouts
+/// Parse a touched count field: absent -> `None` (untouched), blank ->
+/// `Some(None)` (clear), else a positive integer that fits `u32`.
+pub fn parse_count(key: &str, raw: &Option<String>) -> Result<Option<Option<u64>>, String> {
+    let Some(raw) = raw else {
+        return Ok(None)
+    }
+    let raw = raw.trim()
+    if raw.is_empty() {
+        return Ok(Some(None))
+    }
+    match raw.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(Some(Some(u64::from(n))))
+        _ => Err(format("`{key}` must be a positive whole number (got `{raw}`)"))
+    }
+}
+
+/// Parse one timeout field: blank clears the override, anything else must be a
+/// positive whole number of seconds. A config-file `0` is valid TOML that this
+/// parser deliberately rejects.
+pub fn parse_timeout(key: &str, raw: &str) -> Result<Option<u64>, String> {
+    let raw = raw.trim()
+    if raw.is_empty() {
+        return Ok(None)
+    }
+    let v = raw.parse::<u64>().map_err(
+        fn(_e) { format("`{key}` must be a positive whole number of seconds (got `{raw}`)") },
+    )?
+    if v == 0 {
+        return Err(format("`{key}` must be a positive number of seconds (got 0)"))
+    }
+    Ok(Some(v))
+}
+
+fn resolved_timeouts(cwd: &str) -> ResolvedTimeouts {
+    let project = project_model(cwd)
+    let global = global_model()
+    let pt = project.as_ref().and_then(fn(m) { m.get("timeouts") })
+    let gt = global.as_ref().and_then(fn(m) { m.get("timeouts") })
+    let plsp = project.as_ref().and_then(fn(m) { m.get("lsp_request_timeout_secs") }).and_then(
+        fn(v) { v.as_u64() },
+    )
+    let glsp = global.as_ref().and_then(fn(m) { m.get("lsp_request_timeout_secs") }).and_then(
+        fn(v) { v.as_u64() },
+    )
+    timeouts::resolve(pt, gt, plsp, glsp)
+}
+
+/// Where a `[timeouts]` field's configured value came from.
+fn timeout_source(project: Option<&Model>, global: Option<&Model>, field: &str) -> &'static str {
+    let in_project = match project.and_then(fn(m) { m.get("timeouts") }).and_then(
+        fn(t) { t.get(field) },
+    ) {
+        Some(_) => true
+        None => false
+    }
+    if in_project {
+        return service::LayerSource::Project.label()
+    }
+    let in_global = match global.and_then(fn(m) { m.get("timeouts") }).and_then(
+        fn(t) { t.get(field) },
+    ) {
+        Some(_) => true
+        None => false
+    }
+    if in_global {
+        return service::LayerSource::Global.label()
+    }
+    service::LayerSource::BuiltIn.label()
+}
+
+/// Where a flat key's value came from: project, then global, then the default.
+fn flat_source(project: Option<&Model>, global: Option<&Model>, key: &str) -> &'static str {
+    let pick = fn(m: Option<&Model>) { m.and_then(fn(m) { m.get(key) }) }
+    if pick(project).is_some() {
+        return service::LayerSource::Project.label()
+    }
+    if pick(global).is_some() {
+        return service::LayerSource::Global.label()
+    }
+    service::LayerSource::BuiltIn.label()
+}
+
+/// Project, then global, then `None`.
+fn flat_u64(project: Option<&Model>, global: Option<&Model>, key: &str) -> Option<u64> {
+    match project.and_then(fn(m) { m.get(key) }).and_then(fn(v) { v.as_u64() }) {
+        Some(n) => Some(n)
+        None => global.and_then(fn(m) { m.get(key) }).and_then(fn(v) { v.as_u64() })
+    }
+}
+
+fn get_time_limit_settings(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_time_limit_settings", "cwd")?
+    let t = resolved_timeouts(&cwd)
+    let project = project_model(&cwd)
+    let global = global_model()
+    let mut o = Object::new()
+    put_secs(
+        &mut o,
+        "bash",
+        t.tool_timeout_secs("bash").unwrap_or(limits::BASH_DEFAULT_TIMEOUT_SECS),
+    )
+    put_secs(
+        &mut o,
+        "check",
+        t.tool_timeout_secs("check").unwrap_or(limits::CHECK_DEFAULT_TIMEOUT_SECS),
+    )
+    put_secs(
+        &mut o,
+        "test",
+        t.tool_timeout_secs("test").unwrap_or(limits::TEST_DEFAULT_TIMEOUT_SECS),
+    )
+    put_secs(
+        &mut o,
+        "runCode",
+        t.tool_timeout_secs("run_code").unwrap_or(limits::DEFAULT_RUN_CODE_TIMEOUT_SECS),
+    )
+    put_secs(
+        &mut o,
+        "runRecipe",
+        t.tool_timeout_secs("run_recipe").unwrap_or(limits::DEFAULT_RUN_RECIPE_TIMEOUT_SECS),
+    )
+    put_secs(
+        &mut o,
+        "terminal",
+        t.tool_timeout_secs("terminal").unwrap_or(limits::DEFAULT_TERMINAL_TIMEOUT_SECS),
+    )
+    put_secs(&mut o, "toolCall", t.tool_call_timeout().as_secs())
+    put_secs(&mut o, "subagentBudget", t.subagent_budget().as_secs())
+    put_secs(&mut o, "mcp", t.mcp_timeout().as_secs())
+    put_secs(&mut o, "hooks", t.hooks_timeout().as_secs())
+    put_secs(&mut o, "webFetch", t.web_fetch_timeout().as_secs())
+    put_secs(&mut o, "tavily", t.tavily_timeout().as_secs())
+    put_secs(&mut o, "searxng", t.searxng_timeout().as_secs())
+    put_secs(&mut o, "remoteSearch", t.remote_search_timeout().as_secs())
+    put_secs(&mut o, "openrouter", t.openrouter_timeout().as_secs())
+    put_secs(&mut o, "doctor", t.doctor_probe_timeout().as_secs())
+    put_secs(&mut o, "gitProbe", t.git_probe_timeout().as_secs())
+    put_secs(&mut o, "mcpInit", t.mcp_init_timeout().as_secs())
+    put_secs(&mut o, "lspInit", t.lsp_init_timeout().as_secs())
+    put_secs(&mut o, "lspRequestTimeoutSecs", t.lsp_request_timeout_secs.max(1))
+    let round_trips = flat_u64(
+        project.as_ref(),
+        global.as_ref(),
+        "max_round_trips_per_turn",
+    ).unwrap_or(u64::saturating_from(limits::MAX_ROUND_TRIPS_PER_TURN))
+    put_secs(&mut o, "maxRoundTripsPerTurn", round_trips)
+    // `None` = no cap, so the field is left out and reads "default".
+    if let Some(n) = flat_u64(
+        project.as_ref(),
+        global.as_ref(),
+        "max_tool_calls_per_turn",
+    ) && n > 0 {
+        let _ = o.insert("maxToolCallsPerTurn".to_string(), Value::text(&n.to_string()))
+    }
+    let goal_iter = flat_u64(project.as_ref(), global.as_ref(), "goal_max_iter").unwrap_or(
+        u64::saturating_from(pkg::goal::state::DEFAULT_MAX_ITER),
+    )
+    put_secs(&mut o, "goalMaxIter", goal_iter)
+    let mut sources = Object::new()
+    for row in TIMEOUT_FIELDS.iter() {
+        let (field, camel) = *row
+        let _ = sources.insert(
+            camel.to_string(),
+            Value::text(timeout_source(project.as_ref(), global.as_ref(), field)),
+        )
+    }
+    for row in FLAT_FIELDS.iter() {
+        let (key, camel) = *row
+        let _ = sources.insert(
+            camel.to_string(),
+            Value::text(flat_source(project.as_ref(), global.as_ref(), key)),
+        )
+    }
+    let _ = o.insert("sources".to_string(), Value::object(sources))
+    Ok(Value::object(o))
+}
+
+fn apply_time_limits(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "apply_time_limits"
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let settings = args::req_value(args, cmd, "settings")?
+    let Some(given) = settings.as_object() else {
+        return Err(args::wrong_type(cmd, "settings", "an object"))
+    }
+    let field = fn(key: &str) -> Option<String> {
+        given.get(key).and_then(fn(v) { v.as_str() }).map(fn(s) { s.to_string() })
+    }
+    // Parse and SAVE the turn limits first, and only then parse the timeout
+    // fields: a rejected timeout leaves the turn limits written --
+    // `{"bash": "120s", "maxRoundTripsPerTurn": "40"}` errors on `bash` yet the
+    // next read reports 40.
+    let tool_calls = parse_count("max_tool_calls_per_turn", &field("maxToolCallsPerTurn")).map_err(
+        CmdError::Text,
+    )?
+    let round_trips = parse_count(
+        "max_round_trips_per_turn",
+        &field("maxRoundTripsPerTurn"),
+    ).map_err(CmdError::Text)?
+    let goal_iter = parse_count("goal_max_iter", &field("goalMaxIter")).map_err(CmdError::Text)?
+    let g = persist::global_path().map_err(
+        fn(e) { CmdError::Text(format("global save failed: {e}")) },
+    )?
+    // Global turn limits, one locked pass.
+    let mut turn_pairs: Vec<(&str, Option<Value>)> = Vec::new()
+    if let Some(v) = tool_calls {
+        turn_pairs.push(("max_tool_calls_per_turn", v.map(num)))
+    }
+    if let Some(v) = round_trips {
+        turn_pairs.push(("max_round_trips_per_turn", v.map(num)))
+    }
+    if let Some(v) = goal_iter {
+        turn_pairs.push(("goal_max_iter", v.map(num)))
+    }
+    if !turn_pairs.is_empty() {
+        persist::write_many_at(&g, turn_pairs.as_slice()).map_err(
+            fn(e) { CmdError::Text(format("global save failed: {e}")) },
+        )?
+    }
+    // Every touched timeout, parsed only now (see above).
+    let mut touched: Vec<(&'static str, Option<u64>)> = Vec::new()
+    for row in TIMEOUT_FIELDS.iter() {
+        let (cfg_key, camel) = *row
+        if let Some(raw) = field(camel) {
+            touched.push((cfg_key, parse_timeout(cfg_key, &raw).map_err(CmdError::Text)?))
+        }
+    }
+    let lsp_edit = match field("lspRequestTimeoutSecs") {
+        Some(raw) => {
+            Some(parse_timeout("lsp_request_timeout_secs", &raw).map_err(CmdError::Text)?)
+        }
+        None => None
+    }
+    // Global `[timeouts]` and the flat LSP value in one pass, so they cannot
+    // clobber each other across two writes.
+    persist::update_global_at(
+        g.as_str(),
+        fn(m) {
+            if !touched.is_empty() {
+                let mut table = match m.get("timeouts") {
+                    Some(Value::Object(o)) => o.clone()
+                    _ => Object::new()
+                }
+                for row in touched.iter() {
+                    let (k, v) = *row
+                    match v {
+                        Some(n) => {
+                            let _ = table.insert(k.to_string(), num(n))
+                        }
+                        None => {
+                            let _ = table.remove(k)
+                        }
+                    }
+                }
+                m.set("timeouts", Value::object(table))?
+            }
+            if let Some(v) = lsp_edit {
+                m.set(
+                    "lsp_request_timeout_secs",
+                    match v {
+                        Some(n) => num(n)
+                        None => Value::Null
+                    },
+                )?
+            }
+            Ok(())
+        },
+    ).map_err(fn(e) { CmdError::Text(format("global save failed: {e}")) })?
+    // Per-project: the same overlay onto the existing table, so untouched
+    // per-project overrides survive.
+    let store = Store::from_env().map_err(CmdError::Text)?
+    let updated = store.update(
+        cwd.as_str(),
+        fn(m) {
+            if !touched.is_empty() {
+                let mut table = match m.get("timeouts") {
+                    Some(Value::Object(o)) => o.clone()
+                    _ => Object::new()
+                }
+                for row in touched.iter() {
+                    let (k, v) = *row
+                    match v {
+                        Some(n) => {
+                            let _ = table.insert(k.to_string(), num(n))
+                        }
+                        None => {
+                            let _ = table.remove(k)
+                        }
+                    }
+                }
+                m.set("timeouts", Value::object(table))?
+            }
+            if let Some(v) = lsp_edit {
+                m.set(
+                    "lsp_request_timeout_secs",
+                    match v {
+                        Some(n) => num(n)
+                        None => Value::Null
+                    },
+                )?
+            }
+            if let Some(v) = tool_calls {
+                m.set(
+                    "max_tool_calls_per_turn",
+                    match v {
+                        Some(n) => num(n)
+                        None => Value::Null
+                    },
+                )?
+            }
+            if let Some(v) = round_trips {
+                m.set(
+                    "max_round_trips_per_turn",
+                    match v {
+                        Some(n) => num(n)
+                        None => Value::Null
+                    },
+                )?
+            }
+            if let Some(v) = goal_iter {
+                m.set(
+                    "goal_max_iter",
+                    match v {
+                        Some(n) => num(n)
+                        None => Value::Null
+                    },
+                )?
+            }
+            Ok(())
+        },
+    ).map_err(CmdError::Text)?
+    settings_cache::invalidate_project(&cwd)
+    let global = global_model()
+    let resolved = timeouts::resolve(
+        updated.get("timeouts"),
+        global.as_ref().and_then(fn(m) { m.get("timeouts") }),
+        updated.get("lsp_request_timeout_secs").and_then(fn(v) { v.as_u64() }),
+        global.as_ref().and_then(fn(m) { m.get("lsp_request_timeout_secs") }).and_then(
+            fn(v) { v.as_u64() },
+        ),
+    )
+    let tool_calls_eff = updated.get("max_tool_calls_per_turn").and_then(fn(v) { v.as_u64() }).or(
+        global.as_ref().and_then(fn(m) { m.get("max_tool_calls_per_turn") }).and_then(
+            fn(v) { v.as_u64() },
+        ),
+    )
+    let round_trips_eff = updated.get("max_round_trips_per_turn").and_then(fn(v) { v.as_u64() }).or(
+        global.as_ref().and_then(fn(m) { m.get("max_round_trips_per_turn") }).and_then(
+            fn(v) { v.as_u64() },
+        ),
+    )
+    // Timeouts, the turn tool-call cap and the round-trip backstop fold into one SettingsPatch send.
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(
+            &session_id,
+            Command::Settings(
+                {
+                    let mut p = SettingsPatch::empty()
+                    p.timeouts = Some(resolved)
+                    p.max_tool_calls_per_turn = Some(tool_calls_eff)
+                    p.round_trip_backstop = Some(
+                        round_trips_eff.map(fn(n) { u32::saturating_from(n) }),
+                    )
+                    p
+                },
+            ),
+        )
+    let text = "Time limits applied — next tool call, subagent spawn and LSP/MCP/HTTP request use the new values"
+    Ok(
+        if applied {
+            outcome(text, "success")
+        } else {
+            outcome(&format("{text}\n— applies on next message"), "info")
+        },
+    )
+}
+
+// ----------------------------------------------------------------------- tools
+fn get_disabled_tools(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_disabled_tools", "cwd")?
+    let resolved = settings_cache::resolve(
+        cwd.as_str(),
+        fn(m) { list_at(m, "disabled_tools") },
+        fn(m) { list_at(m, "disabled_tools") },
+    )
+    let names = resolved.unwrap_or_default()
+    Ok(strings(&names))
+}
+
+/// Decide the outcome of a save. Pure, so the routing is testable: no live
+/// session short-circuits to `info` without consulting `apply`, a live session
+/// that accepts the input is `success`. Mirrors `integrations::route_toggle`.
+pub fn route_save(session_id: &str, disabled: &Vec<String>, apply: impl FnOnce() -> bool) -> Value {
+    let named = if disabled.is_empty() {
+        "all tools enabled".to_string()
+    } else {
+        format("disabled: {}", disabled.join(", "))
+    }
+    if !session_id.is_empty() && apply() {
+        outcome(&named, "success")
+    } else {
+        outcome(&format("saved — {named} on your next message"), "info")
+    }
+}
+
+fn save_disabled_tools(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "save_disabled_tools"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let disabled = args::req_str_list(args, cmd, "disabledTools")?
+    // An empty list clears the project override (the global fallback applies),
+    // but is still written globally: "nothing disabled" is an opinion.
+    let for_project = disabled.clone()
+    update_project(
+        cwd.as_str(),
+        fn(m) {
+            if for_project.is_empty() {
+                m.remove("disabled_tools")
+                return Ok(())
+            }
+            m.set("disabled_tools", strings(&for_project))
+        },
+    ).map_err(CmdError::Text)?
+    knobs::save_disabled_tools(&global_path(), disabled.clone()).map_err(CmdError::Text)?
+    let for_live = disabled.clone()
+    Ok(
+        route_save(
+            session_id.as_str(),
+            &disabled,
+            fn() {
+                ctx.agents.send_input(
+                    &session_id,
+                    Command::Settings(
+                        {
+                            let mut p = SettingsPatch::empty()
+                            p.disabled_tools = Some(for_live.clone())
+                            p
+                        },
+                    ),
+                )
+            },
+        ),
+    )
+}
+
+fn get_max_tool_calls_per_turn(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_max_tool_calls_per_turn", "cwd")?
+    let pick = fn(m: &Model) { m.get("max_tool_calls_per_turn").and_then(fn(v) { v.as_u64() }) }
+    Ok(opt_num(settings_cache::resolve(cwd.as_str(), pick, pick)))
+}
+
+fn save_max_tool_calls_per_turn(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let cmd = "save_max_tool_calls_per_turn"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let session_id = args::req_str(args, cmd, "sessionId")?
+    let value = optional_u64(args, cmd, "value")?
+    update_project(
+        cwd.as_str(),
+        fn(m) {
+            match value {
+                Some(n) => m.set("max_tool_calls_per_turn", num(n))
+                None => {
+                    m.remove("max_tool_calls_per_turn")
+                    Ok(())
+                }
+            }
+        },
+    ).map_err(CmdError::Text)?
+    persist::write_at(&global_path(), "max_tool_calls_per_turn", value.map(num)).map_err(
+        CmdError::Text,
+    )?
+    let named = match value {
+        Some(n) => format("turn tool-call limit: {n}")
+        None => "turn tool-call limit: no limit".to_string()
+    }
+    let applied = !session_id.is_empty() &&
+        ctx.agents.send_input(
+            &session_id,
+            Command::Settings(
+                {
+                    let mut p = SettingsPatch::empty()
+                    p.max_tool_calls_per_turn = Some(value)
+                    p
+                },
+            ),
+        )
+    Ok(
+        if applied {
+            outcome(&named, "success")
+        } else {
+            outcome(&format("saved — {named} on your next message"), "info")
+        },
+    )
+}
+
+// ---------------------------------------------------------------- instructions
+/// Per-project `Some` wins over a non-empty global list, then every surviving
+/// name must pass `validate_extra_filename` -- hand-edited TOML can carry path
+/// separators, and a bad entry is dropped rather than failing the panel.
+fn effective_extra_instruction_files(cwd: &str) -> Vec<String> {
+    let project = project_model(cwd).and_then(fn(m) { list_at(&m, "extra_instruction_files") })
+    let global = global_model().and_then(
+        fn(m) { list_at(&m, "extra_instruction_files") },
+    ).unwrap_or(Vec::new())
+    let mut names = match project {
+        Some(l) => l
+        None => if global.is_empty() {
+            Vec::new()
+        } else {
+            global
+        }
+    }
+    names.retain(fn(n) { context::validate_extra_filename(n).is_ok() })
+    names
+}
+
+fn get_extra_instruction_files(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "get_extra_instruction_files", "cwd")?
+    Ok(strings(&effective_extra_instruction_files(&cwd)))
+}
+
+fn save_extra_instruction_files(args: &Value) -> CmdResult {
+    let cmd = "save_extra_instruction_files"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let files = args::req_str_list(args, cmd, "files")?
+    // Validate every entry before writing anything.
+    for name in files.iter() {
+        context::validate_extra_filename(name).map_err(CmdError::Text)?
+    }
+    let for_project = files.clone()
+    update_project(
+        cwd.as_str(),
+        fn(m) {
+            if for_project.is_empty() {
+                m.remove("extra_instruction_files")
+                return Ok(())
+            }
+            m.set("extra_instruction_files", strings(&for_project))
+        },
+    ).map_err(CmdError::Text)?
+    knobs::save_extra_instruction_files(&global_path(), files).map_err(CmdError::Text)?
+    Ok(Value::Null)
+}

@@ -1,0 +1,326 @@
+//! Glue: the cost gates as the round loop calls them (prepare,
+//! round setup, finalize order). Pure decisions live in `routing`, `navigation`, `prefix_probe`, `round_accounting`.
+use std::sync::Arc
+
+use pkg::agent::dispatch::DispatchResult
+use pkg::agent::navigation::{bash_lookups, price_for, DownshiftPrice, NavigationDecision}
+use pkg::agent::outcome::TurnCarry
+use pkg::agent::prefix_probe::{strip_below, PrefixBreak}
+use pkg::agent::round_accounting::{should_strip_completed_reasoning, GateCarry, StripInputs}
+use pkg::agent::routing::{decide, GateConfig, Tier, TierFacts}
+use pkg::agent::run::RunCtx
+use pkg::config::settings::{api_key_for, Settings}
+use pkg::llm::ctx::LlmCfg
+use pkg::llm::outbound::Outbound
+use pkg::llm::pricing::{cache_miss_over_hit, resolve_on}
+use pkg::llm::spec::detect
+use pkg::llm::tokens::{navigation_downshift_pays, DEFAULT_MISS_OVER_HIT}
+use pkg::model::message::{Message, Role}
+
+/// The cheap tier's `(url, model)`: both halves set and non-empty.
+pub fn routing_pair(s: &Settings) -> Option<(String, String)> {
+    let url = s.get_str("routing_server_url").unwrap_or(String::new())
+    let model = s.get_str("routing_model").unwrap_or(String::new())
+    if url.is_empty() || model.is_empty() {
+        return None
+    }
+    Some((url, model))
+}
+
+fn deepseek_dialect(ctx: &RunCtx, url: &str) -> bool {
+    detect(
+        url,
+        ctx.llm_cfg.provider_kinds.as_slice(),
+    ).caps.reasoning_dialect == pkg::llm::spec::ReasoningDialect::DeepSeekThinking
+}
+
+fn echo_of(ctx: &RunCtx, url: &str) -> bool {
+    detect(url, ctx.llm_cfg.provider_kinds.as_slice()).caps.reasoning_echo
+}
+
+/// `should_strip_completed_reasoning` for this session right now.
+pub fn strip_now(ctx: &RunCtx, reasoning_bytes: usize) -> bool {
+    let s = &ctx.settings
+    let g = ctx.gates.lock()
+    let usage = g.last_usage_total
+    let echo_seen = g.last_reasoning_echo
+    let trips = g.last_round_trips
+    drop(g)
+    let echo = match echo_seen {
+        Some(e) => e
+        None => echo_of(ctx, &s.server_url)
+    }
+    let kind = detect(&s.server_url, ctx.llm_cfg.provider_kinds.as_slice()).kind
+    should_strip_completed_reasoning(
+        &StripInputs {
+            last_usage_total: usage,
+            context_length: s.context_length,
+            autocompact_threshold: Some(s.autocompact_threshold),
+            prune_floor_tokens: s.prune_floor_tokens,
+            echo,
+            miss_over_hit: cache_miss_over_hit(&resolve_on(kind, &s.model, None, &ctx.clock)),
+            reasoning_bytes,
+            last_round_trips: trips,
+        },
+    )
+}
+
+/// Turn start: the turn's gate state and the wire's reasoning retention (`retain = !strip`).
+pub fn begin_turn(ctx: &RunCtx, reasoning_bytes: usize) {
+    let strip = strip_now(ctx, reasoning_bytes)
+    ctx.gates.with_mut(
+        fn(g) {
+            g.begin_turn()
+            g.retain_completed_reasoning = !strip
+        },
+    )
+}
+
+/// Tools whose results never need deep reasoning.
+const LIGHT_TOOLS: [&str; 5] = [
+    "subagent_status",
+    "update_plan_task",
+    "create_plan",
+    "save_note",
+    "load_tools",
+]
+
+fn light_result(r: &DispatchResult) -> bool {
+    if r.timed_out || !r.started {
+        return false
+    }
+    let n = r.call.name.as_str()
+    if r.ok {
+        // `collect` returns finished subagents' reports: real reading.
+        if n == "subagent_status" && collects(&r.call.arguments) {
+            return false
+        }
+        return LIGHT_TOOLS.contains(&n)
+    }
+    // A refused spawn is routine; a cancelled one or any other failure is not.
+    n == "spawn_subagent" && !r.output.contains("cancelled before it returned") &&
+        match &r.error_kind {
+            Some(k) => k == "rejected" || k == "gated"
+            None => false
+        }
+}
+
+fn collects(args: &str) -> bool {
+    match std::json::parse(args) {
+        Ok(v) => v.get_bool("collect").unwrap_or(false)
+        Err(_) => true
+    }
+}
+
+/// Every result of the round came from a light orchestration tool, none failed.
+pub fn light_round(results: &[DispatchResult]) -> bool {
+    !results.is_empty() && results.iter().all(light_result)
+}
+
+/// One level lower for a high/max effort; other levels stay.
+pub fn step_down(effort: &str) -> Option<&'static str> {
+    match effort {
+        "max" => Some("high")
+        "high" => Some("medium")
+        _ => None
+    }
+}
+
+/// The round may step down: setting on, not a subagent, not the turn's first round, the previous
+/// round all light, and history ends in its tool results (any System/User message after them blocks).
+pub fn step_eligible(
+    on: bool,
+    in_subagent: bool,
+    round_trips: u32,
+    prev_light: bool,
+    hist: &[Arc<Message>],
+) -> bool {
+    if !on || in_subagent || round_trips == 0 || !prev_light {
+        return false
+    }
+    match hist.last() {
+        Some(m) => m.role == Role::Tool
+        None => false
+    }
+}
+
+/// The cache fork of stepping down (and back up) pays for itself, as navigation prices it.
+pub fn step_pays(price: &DownshiftPrice) -> bool {
+    navigation_downshift_pays(
+        price.prefix_tokens,
+        price.miss_over_hit,
+        price.completion_over_hit,
+        price.observed_reasoning_per_round_trip,
+    )
+}
+
+/// What a round decided besides the request itself: the client config of the tier it goes out on.
+pub struct RoundRoute { pub cfg: Option<LlmCfg> }
+
+/// Route, downshift and probe one built request (tier, navigation, route stamps, probe).
+/// Mutates `out.opts` for the tier's model/url, the downshifted effort and the retention flag.
+pub fn plan_round(
+    ctx: &RunCtx,
+    hist: &[Arc<Message>],
+    out: &mut Outbound,
+    carry: &mut TurnCarry,
+    tools: &Arc<String>,
+) -> RoundRoute {
+    let s = &ctx.settings
+    let pair = routing_pair(s)
+    let cfg = GateConfig {
+        cost_routing: s.get_bool("cost_routing").unwrap_or(false),
+        routing_configured: pair.is_some(),
+        navigation_effort: match s.get_str("navigation_reasoning") {
+            Some(e) => if e.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+            None => None
+        },
+    }
+    let engaged = ctx.gates.with(fn(g) { g.navigation_engaged })
+    let reasoning_per_round = match carry.reasoning_tokens {
+        Some(r) => if carry.round_trips > 0 {
+            Some(r / u64::from(carry.round_trips))
+        } else {
+            None
+        }
+        None => None
+    }
+    let prefix = carry.last_prompt_tokens
+    let routed_url = match &pair {
+        Some(p) => pkg::base::url::normalize(&p.0)
+        None => String::new()
+    }
+    let facts = fn(t: Tier) -> TierFacts {
+        let (url, effort) = if t == Tier::Routed {
+            (routed_url.clone(), None)
+        } else {
+            (s.server_url.clone(), s.reasoning_effort.clone())
+        }
+        let kind = detect(&url, ctx.llm_cfg.provider_kinds.as_slice()).kind
+        TierFacts {
+            effort,
+            // Priced on the tier's provider but the CONFIG model.
+            price: price_for(
+                kind,
+                &s.model,
+                &ctx.clock,
+                prefix,
+                reasoning_per_round,
+                carry.round_trips,
+                engaged,
+            ),
+        }
+    }
+    let d = {
+        let mut g = ctx.gates.lock()
+        decide(&mut g.escalation, hist, &cfg, facts, &bash_lookups)
+    }
+    let mut route = RoundRoute { cfg: None }
+    let mut url = pkg::base::url::normalize(&s.server_url)
+    if d.tier == Tier::Routed {
+        if let Some(p) = &pair {
+            out.opts.model = p.1.clone()
+            out.opts.base_url = routed_url.clone()
+            out.opts.reasoning_effort = None
+            let mut c = ctx.llm_cfg.clone()
+            c.server_url = p.0.clone()
+            c.api_key = api_key_for(s, &p.0)
+            route.cfg = Some(c)
+            url = routed_url.clone()
+        }
+    }
+    if let Some(e) = d.navigation.effort() {
+        out.opts.reasoning_effort = Some(e.to_string())
+    }
+    // Light only for the round right after the dispatch that set it (a retry keeps it).
+    let light = carry.gates.light_round_at == Some(carry.round_trips)
+    if d.tier != Tier::Routed && d.navigation.effort().is_none() &&
+        d.navigation != NavigationDecision::DeclinedOnPrice &&
+        step_eligible(
+            s.get_bool("effort_step_down").unwrap_or(true),
+            ctx.in_subagent,
+            carry.round_trips,
+            light,
+            hist,
+        ) &&
+        step_pays(
+            &price_for(
+                detect(&s.server_url, ctx.llm_cfg.provider_kinds.as_slice()).kind,
+                &s.model,
+                &ctx.clock,
+                prefix,
+                reasoning_per_round,
+                carry.round_trips,
+                engaged,
+            ),
+        ) {
+        let lower = match &out.opts.reasoning_effort {
+            Some(e) => step_down(e)
+            None => None
+        }
+        if let Some(e) = lower {
+            out.opts.reasoning_effort = Some(e.to_string())
+        }
+    }
+    let echo = echo_of(ctx, &url)
+    let label = match &out.opts.reasoning_effort {
+        Some(e) => e.clone()
+        None => String::new()
+    }
+    let mut g = ctx.gates.lock()
+    g.note_navigation(&d.navigation, &mut carry.gates)
+    g.note_route(&label, echo)
+    g.last_sent_route = Some((out.opts.base_url.clone(), out.opts.model.clone()))
+    out.opts.retain_completed_reasoning = g.retain_completed_reasoning
+    g.last_sent_echo_cut = Some(
+        pkg::llm::outbound::EchoCut::of(
+            out.messages.as_slice(),
+            echo,
+            g.retain_completed_reasoning,
+            deepseek_dialect(ctx, &url),
+        ),
+    )
+    let below = strip_below(out.messages.as_slice(), echo, g.retain_completed_reasoning)
+    let br = g.probe.observe(
+        &out.system,
+        out.messages.as_slice(),
+        out.notes.as_slice(),
+        below,
+        tools,
+    )
+    g.note_verdict(br)
+    route
+}
+
+/// Turn end: the round count goes on state first, then the reclaim is re-evaluated
+/// against the turn's ending usage. Returns the number of messages stripped.
+pub fn finalize_strip(
+    session: &mut pkg::session::Session,
+    ctx: &RunCtx,
+    round_trips: u32,
+) -> usize {
+    ctx.gates.with_mut(fn(g) { g.last_round_trips = Some(round_trips) })
+    let bytes = session.history().reasoning_bytes()
+    if bytes == 0 || !strip_now(ctx, bytes) {
+        return 0
+    }
+    let mut n = 0usize
+    for id in session.tree.active_path_ids() {
+        let Some(node) = session.tree.get(&id) else {
+            continue
+        }
+        let m = (*node.message).clone()
+        if m.reasoning.is_some() {
+            let mut c = m
+            c.reasoning = None
+            if session.tree.replace_message(&id, c) {
+                n += 1
+            }
+        }
+    }
+    n
+}

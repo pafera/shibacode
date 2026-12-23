@@ -1,0 +1,200 @@
+//! Agent: navigation downshift: round trips that only continue a lookup chain
+//! are sent at a lower reasoning effort. Pure: history + efforts + price in, a three-way decision out.
+//! Behaviour summary: `agent::prefix_probe` header.
+use std::sync::Arc
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{NAV_CHAIN_DEPTH, NAV_PREAMBLE_MAX_BYTES}
+use pkg::llm::pricing::{cache_miss_over_hit, completion_over_hit, resolve_on}
+use pkg::llm::spec::{effort_depth, ProviderKind}
+use pkg::llm::tokens::{navigation_downshift_pays, DEFAULT_COMPLETION_OVER_HIT, DEFAULT_MISS_OVER_HIT}
+use pkg::model::message::{Message, Role, ToolCall}
+
+/// Tools that only LOCATE things; `bash` joins per call when the classifier vets its command.
+pub const NAVIGATION_TOOLS: [&str; 7] = [
+    "read_text_file",
+    "read_binary_file",
+    "grep",
+    "glob",
+    "find_relevant",
+    "symbols",
+    "document_symbols",
+]
+
+/// Bash lookup classifier.
+pub type LookupBash<'a> = &'a dyn Fn(&str) -> bool
+
+pub fn bash_lookups(command: &str) -> bool {
+    pkg::shell::api::command_is_lookup_only(command)
+}
+
+/// What reasoning depth is worth weighing against: the prefix at risk if changing depth breaks the
+/// provider's cache, and that provider's two price ratios.
+#[derive(Clone, PartialEq, Debug)]
+pub struct DownshiftPrice {
+    /// The last round trip's prompt total (`0` before any has reported).
+    pub prefix_tokens: u64
+    pub miss_over_hit: f64
+    pub completion_over_hit: f64
+    /// Reasoning tokens this turn spent per round trip so far (a ceiling on the saving).
+    pub observed_reasoning_per_round_trip: Option<u64>
+    /// The previous round trip was already sent downshifted: the fork is paid, continuing is free.
+    pub engaged: bool
+}
+
+/// The price of one tier's route: ratios from the table of `(kind, model)` (the URL kind of the
+/// chosen client and the CONFIG model), defaults when unpriced; `reasoning_tokens` / `round_trips` is the
+/// per-round reasoning spend observed so far this turn.
+pub fn price_for(
+    kind: ProviderKind,
+    model: &str,
+    clock: &Clock,
+    prefix_tokens: u64,
+    reasoning_tokens: Option<u64>,
+    round_trips: u32,
+    engaged: bool,
+) -> DownshiftPrice {
+    let rates = resolve_on(kind, model, None, clock)
+    let observed = match reasoning_tokens {
+        Some(r) => if round_trips > 0 {
+            Some(r / u64::from(round_trips))
+        } else {
+            None
+        }
+        None => None
+    }
+    DownshiftPrice {
+        prefix_tokens,
+        miss_over_hit: cache_miss_over_hit(&rates).unwrap_or(DEFAULT_MISS_OVER_HIT),
+        completion_over_hit: completion_over_hit(&rates).unwrap_or(DEFAULT_COMPLETION_OVER_HIT),
+        observed_reasoning_per_round_trip: observed,
+        engaged,
+    }
+}
+
+/// What `navigation_decision` concluded about one round trip.
+#[derive(Clone, PartialEq, Debug)]
+pub enum NavigationDecision {
+    /// Send this round trip at the reduced effort (label).
+    Downshift(String)
+    /// The chain was deep enough but the prefix at risk outweighs the saving.
+    DeclinedOnPrice
+    /// Not a lookup chain, or the mechanism is off or refused outright.
+    Keep
+}
+
+impl NavigationDecision {
+    pub fn effort(&self) -> Option<&str> {
+        match self {
+            NavigationDecision::Downshift(e) => Some(e.as_str())
+            _ => None
+        }
+    }
+}
+
+/// Effort to send for the round trip `msgs` will produce.
+///
+/// `navigation` is the configured downshift and the master switch. Refused when the session effort is `off`,
+/// when the downshift would not be strictly shallower, or (stateless going down and up) when the cache fork
+/// does not pay. Chain before price: `DeclinedOnPrice` only means something for a round that would
+/// otherwise have downshifted.
+pub fn navigation_decision(
+    msgs: &[Arc<Message>],
+    session: Option<&str>,
+    navigation: Option<&str>,
+    price: &DownshiftPrice,
+    lookup: LookupBash<'_>,
+) -> NavigationDecision {
+    let Some(down) = navigation else {
+        return NavigationDecision::Keep
+    }
+    let Some(down_depth) = effort_depth(down) else {
+        return NavigationDecision::Keep
+    }
+    if let Some(cur) = session {
+        if cur == "off" {
+            return NavigationDecision::Keep
+        }
+        let Some(c) = effort_depth(cur) else {
+            return NavigationDecision::Keep
+        }
+        if down_depth >= c {
+            return NavigationDecision::Keep
+        }
+    }
+    if !chain_reaches(msgs, NAV_CHAIN_DEPTH, lookup) {
+        return NavigationDecision::Keep
+    }
+    // Already down and the chain still runs: stay (flipping up would fork the prefix again).
+    if price.engaged {
+        return NavigationDecision::Downshift(down.to_string())
+    }
+    if !navigation_downshift_pays(
+        price.prefix_tokens,
+        price.miss_over_hit,
+        price.completion_over_hit,
+        price.observed_reasoning_per_round_trip,
+    ) {
+        return NavigationDecision::DeclinedOnPrice
+    }
+    NavigationDecision::Downshift(down.to_string())
+}
+
+/// Depth, in assistant messages, of the unbroken navigation-only chain the history ends in, counted up to
+/// `cap` (the scan stops there: only `depth >= NAV_CHAIN_DEPTH` is ever asked).
+pub fn chain_depth(msgs: &[Arc<Message>], cap: usize, lookup: LookupBash) -> usize {
+    let mut depth = 0usize
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        let m = &msgs[i]
+        match m.role {
+            // Tool results are the chain; a trailing system message is an outbound trailer.
+            Role::Tool => continue
+            Role::System => continue
+            Role::User => return depth
+            Role::Assistant => {
+                if !is_navigation_only(m, lookup) {
+                    return depth
+                }
+                depth += 1
+                if depth >= cap {
+                    return depth
+                }
+            }
+        }
+    }
+    depth
+}
+
+fn chain_reaches(msgs: &[Arc<Message>], need: usize, lookup: LookupBash) -> bool {
+    chain_depth(msgs, need, lookup) >= need
+}
+
+/// One assistant message is pure navigation: at most a short preamble, at least one call, every call
+/// navigational. Prose with no calls ends the chain whatever its length.
+pub fn is_navigation_only(m: &Message, lookup: LookupBash) -> bool {
+    if let Some(t) = m.content.as_text() {
+        if t.trim().len() > NAV_PREAMBLE_MAX_BYTES {
+            return false
+        }
+    }
+    !m.tool_calls.is_empty() && m.tool_calls.iter().all(fn(c) { is_navigation_call(c, lookup) })
+}
+
+/// A call that only locates things.
+pub fn is_navigation_call(c: &ToolCall, lookup: LookupBash) -> bool {
+    if NAVIGATION_TOOLS.contains(&c.name.as_str()) {
+        return true
+    }
+    if c.name != "bash" {
+        return false
+    }
+    match std::json::parse(&c.arguments) {
+        Ok(v) => match v.get_str("command") {
+            Some(cmd) => lookup(cmd)
+            None => false
+        }
+        Err(_) => false
+    }
+}

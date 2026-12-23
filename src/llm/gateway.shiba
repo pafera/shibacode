@@ -1,0 +1,1202 @@
+//! Llm gateway: per-route upstream learning (sticky pin, cold demotion, throughput), the routing decision the
+//! encoder writes, the data-policy gate and narrowing. State lives in the session's `LlmContext` (`Gateway`).
+//! Learned state is in memory for the session and never persisted; the user's allow-list is config
+//! (`allowed_providers`) and is handed in. Shared by clones: a pin learned on one handle is seen by all.
+use std::collections::{Map, Set}
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}
+use std::sync::{Arc, CancelToken, Mutex}
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::base::url
+use pkg::llm::allow_list::allow_entry_names
+use pkg::llm::catalog::Pricing
+use pkg::llm::ctx::LlmContext
+use pkg::llm::data_policy::{backend_verdict, is_gateway, is_local_endpoint, DataPolicy, Origin, UpstreamCompliance, NARROWING_PENDING}
+use pkg::llm::outbound::RoutingOpts
+use pkg::llm::spec::ProviderKind
+
+/// Agent-turn shape an upstream's price is judged on (share of prompt tokens from cache, output per prompt token).
+const STEER_HIT_SHARE: f64 = 0.95
+
+const STEER_OUTPUT_PER_PROMPT: f64 = 0.02
+
+/// One vendored per-endpoint price card, USD per token (`upstream` as the table spells it, lowercase).
+#[derive(Clone)]
+pub struct PriceCard {
+    pub upstream: String
+    pub input: f64
+    pub output: f64
+    pub cache_read: Option<f64>
+}
+
+/// The vendored OpenRouter cards of `model`.
+pub fn cards_for_model(model: &str) -> Vec<PriceCard> {
+    let mut out: Vec<PriceCard> = Vec::new()
+    for (up, r) in pkg::llm::pricing::or_endpoints_for(model).iter() {
+        out.push(
+            PriceCard {
+                upstream: up.to_string(),
+                input: r.input,
+                output: r.output,
+                cache_read: r.cache_read,
+            },
+        )
+    }
+    out
+}
+
+/// Per-prompt-token cost of one agent round trip on `c`: `pricing::effective_price_per_mtok` at the fallback shape.
+fn blended_rate(c: &PriceCard) -> f64 {
+    let i = c.input * 1e6
+    let o = c.output * 1e6
+    if i >= 0.0 && o >= 0.0 {
+        let h = match c.cache_read {
+            Some(cr) => {
+                if cr * 1e6 >= 0.0 {
+                    cr * 1e6
+                } else {
+                    i
+                }
+            }
+            None => i
+        }
+        return ((1.0 - STEER_HIT_SHARE) * i + STEER_HIT_SHARE * h + STEER_OUTPUT_PER_PROMPT * o) /
+            1e6
+    }
+    // A "variable" card has no single rate; price whatever it published.
+    let h = match c.cache_read {
+        Some(cr) => cr
+        None => c.input
+    }
+    (1.0 - STEER_HIT_SHARE) * c.input + STEER_HIT_SHARE * h + STEER_OUTPUT_PER_PROMPT * c.output
+}
+
+struct LState {
+    /// The upstream that served the most recent response.
+    sticky: Option<String>
+    /// Demoted upstreams (cache or throughput evidence), reversible.
+    cold: Set<String>
+    strikes: Map<String, u32>
+    throughput: Map<String, Vec<f64>>
+    /// Live endpoint cards of this route and when they were fetched (`Clock::mono_ms`).
+    cards: Option<(u64, Vec<pkg::llm::catalog::ModelEndpoint>)>
+    /// The user's allow-list: `None` = unrestricted, `Some([])` = every box unchecked.
+    allowed: Option<Vec<String>>
+    policy: DataPolicy
+    /// No policy installed on this route yet: the session's (`Gateway::set_session_policy`) applies.
+    inherit: bool
+    block: Option<String>
+    narrowing_pending: bool
+}
+
+/// Everything learned and configured about one (gateway, model) route; shared by every handle on it.
+pub struct Learned {
+    state: Mutex<LState>
+    epoch: AtomicU64
+    enabled: AtomicBool
+    kind: ProviderKind
+    base_url: String
+    session: Arc<Mutex<DataPolicy>>
+}
+
+/// The refusal `policy` imposes on a route that has not been narrowed: the backend verdict, else pending narrowing.
+fn unnarrowed_block(policy: &DataPolicy, kind: ProviderKind, base_url: &str) -> Option<String> {
+    if let Some(r) = backend_verdict(policy, kind, base_url).reason() {
+        return Some(r.to_string())
+    }
+    if needs_narrowing(policy, kind, base_url) {
+        return Some(NARROWING_PENDING.to_string())
+    }
+    None
+}
+
+/// Sovereignty on a gateway needs the per-model narrowing before any request.
+fn needs_narrowing(policy: &DataPolicy, kind: ProviderKind, base_url: &str) -> bool {
+    policy.data_sovereignty && !policy.exempts(base_url) && !is_local_endpoint(base_url) &&
+        is_gateway(kind)
+}
+
+impl Learned {
+    fn new(kind: ProviderKind, base_url: &str, session: Arc<Mutex<DataPolicy>>) -> Learned {
+        Learned {
+            kind,
+            base_url: base_url.to_string(),
+            session,
+            state: Mutex::new(
+                LState {
+                    sticky: None,
+                    cold: Set::new(),
+                    strikes: Map::new(),
+                    throughput: Map::new(),
+                    cards: None,
+                    allowed: None,
+                    policy: DataPolicy::none(),
+                    inherit: true,
+                    block: None,
+                    narrowing_pending: false,
+                },
+            ),
+            epoch: AtomicU64::new(0),
+            enabled: AtomicBool::new(true),
+        }
+    }
+    /// Forget the pin and every verdict (the route they were learned about changed).
+    pub fn clear(&self) {
+        self.state.with_mut(
+            fn(s) {
+                s.sticky = None
+                s.cold.clear()
+                s.strikes.clear()
+                s.throughput.clear()
+            },
+        )
+    }
+    /// Count one response stream opened on this route (the gateway placed a request, whether or not it names an upstream).
+    pub fn begin_stream(&self) {
+        let _ = self.epoch.fetch_add(1)
+    }
+    pub fn stream_epoch(&self) -> u64 {
+        self.epoch.load()
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled.load()
+    }
+    /// Record the serving upstream (trimmed, non-empty); a blank name is no pin.
+    pub fn learn(&self, name: &str) {
+        let name = name.trim()
+        if name.is_empty() {
+            return
+        }
+        self.state.with_mut(
+            fn(s) {
+                if s.sticky.as_deref() != Some(name) {
+                    pkg::base::log::log(
+                        pkg::base::log::Level::Debug,
+                        "gateway",
+                        &format("pinning OpenRouter upstream {name} for prefix cache"),
+                    )
+                    s.sticky = Some(name.to_string())
+                }
+            },
+        )
+    }
+    /// Read the serving upstream off one SSE `data:` payload (the pump calls this per chunk).
+    pub fn note_chunk(&self, data: &str) {
+        if !self.enabled.load() {
+            return
+        }
+        if let Some(name) = top_level_string(data, "provider") {
+            self.learn(&name)
+        }
+    }
+    pub fn serving_upstream(&self) -> Option<String> {
+        self.state.with(fn(s) { s.sticky.clone() })
+    }
+    /// Why this route is refused under the data policy, if it is (checked before every prompt-carrying request).
+    pub fn block(&self) -> Option<String> {
+        self.state.with(
+            fn(s) {
+                if let Some(b) = &s.block {
+                    return Some(b.clone())
+                }
+                if s.narrowing_pending {
+                    return Some(NARROWING_PENDING.to_string())
+                }
+                if s.inherit {
+                    let p = self.session.with(fn(p) { p.clone() })
+                    return unnarrowed_block(&p, self.kind, &self.base_url)
+                }
+                None
+            },
+        )
+    }
+    /// The installed policy, else the session's.
+    pub fn policy(&self) -> DataPolicy {
+        self.state.with(
+            fn(s) {
+                if s.inherit {
+                    self.session.with(fn(p) { p.clone() })
+                } else {
+                    s.policy.clone()
+                }
+            },
+        )
+    }
+}
+
+/// Routes of one session, keyed by normalised base URL and model. Cheap to clone.
+#[derive(Clone)]
+pub struct Gateway { shared: Arc<GwShared> }
+
+struct GwShared {
+    routes: Mutex<Map<String, Arc<Learned>>>
+    /// The session's data policy: binds every route, including one never installed.
+    session: Arc<Mutex<DataPolicy>>
+    /// OpenRouter operator directory (`fold`ed name/slug -> origin) and when it was fetched.
+    directory: Mutex<Option<(u64, Map<String, Origin>)>>
+    /// Endpoint throughput by variant slug then endpoint label, and when fetched.
+    stats: Mutex<Option<(u64, Map<String, Map<String, f64>>)>>
+}
+
+pub fn route_key(base_url: &str, model: &str) -> String {
+    format("{}\u{0}{model}", url::normalize(base_url))
+}
+
+impl Gateway {
+    pub fn new() -> Gateway {
+        Gateway { shared: Arc::new(
+            GwShared {
+                routes: Mutex::new(Map::new()),
+                session: Arc::new(Mutex::new(DataPolicy::none())),
+                directory: Mutex::new(None),
+                stats: Mutex::new(None),
+            },
+        ) }
+    }
+    /// Install the session's data policy (routes with none of their own follow it).
+    pub fn set_session_policy(&self, policy: DataPolicy) {
+        self.shared.session.with_mut(fn(p) { *p = policy.clone() })
+    }
+    pub fn session_policy(&self) -> DataPolicy {
+        self.shared.session.with(fn(p) { p.clone() })
+    }
+    /// The route's shared state (created on first use).
+    pub fn learned(&self, base_url: &str, model: &str, kind: ProviderKind) -> Arc<Learned> {
+        let key = route_key(base_url, model)
+        self.shared.routes.with_mut(
+            fn(m) {
+                match m.get(&key) {
+                    Some(l) => l.clone()
+                    None => {
+                        let l = Arc::new(Learned::new(kind, base_url, self.shared.session.clone()))
+                        let _ = m.insert(key.clone(), l.clone())
+                        l
+                    }
+                }
+            },
+        )
+    }
+    /// The route's state if one exists (never creates).
+    pub fn peek(&self, base_url: &str, model: &str) -> Option<Arc<Learned>> {
+        let key = route_key(base_url, model)
+        self.shared.routes.with(fn(m) { m.get(&key).cloned() })
+    }
+    /// The data-policy refusal for a request about to leave for `base_url`/`model`, if any. A route never installed
+    /// gets the session policy's verdict (fail closed, never open).
+    pub fn refusal(&self, base_url: &str, model: &str, kind: ProviderKind) -> Option<String> {
+        match self.peek(base_url, model) {
+            Some(l) => l.block()
+            None => unnarrowed_block(&self.session_policy(), kind, base_url)
+        }
+    }
+    pub(package) fn directory_fresh(&self, now_ms: u64) -> Option<Map<String, Origin>> {
+        let ttl = limits::GATEWAY_DIRECTORY_TTL_SECS * 1000
+        self.shared.directory.with(
+            fn(d) {
+                match d {
+                    Some((at, m)) => {
+                        if now_ms.saturating_sub(*at) < ttl {
+                            Some(m.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    None => None
+                }
+            },
+        )
+    }
+    pub(package) fn store_directory(&self, now_ms: u64, m: &Map<String, Origin>) {
+        let copy = m.clone()
+        self.shared.directory.with_mut(fn(d) { *d = Some((now_ms, copy.clone())) })
+    }
+    pub(package) fn stats_fresh(&self, now_ms: u64, slug: &str) -> Option<Map<String, f64>> {
+        let ttl = limits::GATEWAY_STATS_TTL_SECS * 1000
+        self.shared.stats.with(
+            fn(d) {
+                match d {
+                    Some((at, all)) => {
+                        if now_ms.saturating_sub(*at) < ttl {
+                            all.get(slug).cloned()
+                        } else {
+                            None
+                        }
+                    }
+                    None => None
+                }
+            },
+        )
+    }
+    /// One age for the whole table: the stalest entry decides when to refetch.
+    pub(package) fn store_stats(&self, now_ms: u64, slug: &str, m: &Map<String, f64>) {
+        let ttl = limits::GATEWAY_STATS_TTL_SECS * 1000
+        let copy = m.clone()
+        self.shared.stats.with_mut(
+            fn(d) {
+                let fresh = match d {
+                    Some((at, _)) => now_ms.saturating_sub(*at) < ttl
+                    None => false
+                }
+                if fresh {
+                    if let Some((_, all)) = d {
+                        let _ = all.insert(slug.to_string(), copy.clone())
+                    }
+                } else {
+                    let mut all: Map<String, Map<String, f64>> = Map::new()
+                    let _ = all.insert(slug.to_string(), copy.clone())
+                    *d = Some((now_ms, all))
+                }
+            },
+        )
+    }
+}
+
+fn is_cold(s: &LState, name: &str) -> bool {
+    s.cold.iter().any(fn(c) { allow_entry_names(name, c) })
+}
+
+/// The configured allow-list minus upstreams observed cold; never narrows to nothing (an all-cold list falls open),
+/// and the user's own empty list survives as `Some([])`.
+fn warm_allowed(s: &LState) -> Option<Vec<String>> {
+    let allowed = s.allowed.as_ref()?
+    let mut warm: Vec<String> = Vec::new()
+    for a in allowed.iter() {
+        if !is_cold(s, a) {
+            warm.push(a.clone())
+        }
+    }
+    Some(
+        if warm.is_empty() {
+            allowed.clone()
+        } else {
+            warm
+        },
+    )
+}
+
+/// Excluded upstreams, sorted (an unstable order would fork the prefix cache); `None` past the cap.
+fn ignorable(s: &LState) -> Option<Vec<String>> {
+    if s.cold.is_empty() || s.cold.len() > limits::MAX_IGNORED_UPSTREAMS {
+        return None
+    }
+    let mut list: Vec<String> = s.cold.iter().cloned().collect()
+    list.sort()
+    Some(list)
+}
+
+fn is_pricey(name: &str, cards: &[PriceCard]) -> bool {
+    let Some(mine) = cards.iter().find(fn(c) { c.upstream.eq_ignore_ascii_case(name) }) else {
+        return false
+    }
+    let mut cheapest = f64::MAX
+    for c in cards.iter() {
+        let r = blended_rate(c)
+        if r < cheapest {
+            cheapest = r
+        }
+    }
+    blended_rate(mine) > limits::PRICEY_FACTOR * cheapest
+}
+
+/// The cheapest non-cold upstreams as OpenRouter slugs; `None` with fewer than two cards. Ties break by name.
+fn cheap_order(s: &LState, cards: &[PriceCard]) -> Option<Vec<String>> {
+    let mut rows: Vec<(f64, String)> = Vec::new()
+    for c in cards.iter() {
+        if !is_cold(s, &c.upstream) {
+            rows.push((blended_rate(c), c.upstream.clone()))
+        }
+    }
+    if rows.len() < 2 {
+        return None
+    }
+    rows.sort_by(
+        fn(a, b) {
+            match a.0.partial_cmp(&b.0) {
+                Some(std::cmp::Ordering::Equal) => a.1.cmp(&b.1)
+                Some(o) => o
+                None => a.1.cmp(&b.1)
+            }
+        },
+    )
+    let mut out: Vec<String> = Vec::new()
+    for (_, up) in rows.iter().take(limits::STEER_ORDER_LEN) {
+        out.push(up.replace(" ", "-"))
+    }
+    Some(out)
+}
+
+/// OpenRouter's `provider` block inputs for the next request, or `None` when there is nothing to pin or say.
+fn openrouter_routing(s: &LState, enabled: bool, cards: &[PriceCard]) -> Option<RoutingOpts> {
+    // A pin onto an upstream already observed cold is worse than no pin.
+    let mut pin: Option<String> = None
+    if enabled {
+        if let Some(p) = &s.sticky {
+            if !is_cold(s, p) {
+                pin = Some(p.clone())
+            }
+        }
+    }
+    let only = warm_allowed(s)
+    // Price only overrides the gateway's placement, never the user's allow-list.
+    if let Some(p) = &pin {
+        if only.is_none() && is_pricey(p, cards) {
+            pin = None
+        }
+    }
+    // Never sent alongside `only`: an allow-list is already an exclusion of everything outside it.
+    let ignore = if only.is_none() {
+        ignorable(s)
+    } else {
+        None
+    }
+    let zdr = s.policy.zero_data_retention
+    let steer = if enabled && pin.is_none() && only.is_none() {
+        cheap_order(s, cards)
+    } else {
+        None
+    }
+    if pin.is_none() && only.is_none() && ignore.is_none() && steer.is_none() && !zdr {
+        return None
+    }
+    // A pin outside the allow-list is a pin at a machine the user ruled out: drop it, `only` decides.
+    let order_pin: Option<String> = match (&pin, &only) {
+        (Some(p), Some(list)) => {
+            if list.iter().any(fn(a) { allow_entry_names(a, p) }) {
+                pin.clone()
+            } else {
+                None
+            }
+        }
+        _ => pin.clone()
+    }
+    let order: Vec<String> = match order_pin {
+        Some(p) => vec![p]
+        None => steer.unwrap_or_default()
+    }
+    Some(
+        RoutingOpts {
+            order,
+            only,
+            ignore,
+            zdr: if zdr {
+                Some(true)
+            } else {
+                None
+            },
+            data_collection: if zdr {
+                Some("deny".to_string())
+            } else {
+                None
+            },
+        },
+    )
+}
+
+/// A route's policy state carried across a model or gateway switch.
+struct Snap {
+    policy: DataPolicy
+    inherit: bool
+    block: Option<String>
+    allowed: Option<Vec<String>>
+    pending: bool
+}
+
+/// A handle on one route: gateway kind, learning, routing decisions and the data-policy gate.
+/// `model` is the resolved id (`catalog::resolve_model_for`); the handle never re-resolves.
+#[derive(Clone)]
+pub struct Upstreams {
+    pub gw: Gateway
+    pub learned: Arc<Learned>
+    pub base_url: String
+    pub model: String
+    pub kind: ProviderKind
+}
+
+impl Upstreams {
+    pub fn new(gw: &Gateway, base_url: &str, model: &str, kind: ProviderKind) -> Upstreams {
+        Upstreams {
+            gw: gw.clone(),
+            learned: gw.learned(base_url, model, kind),
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            kind,
+        }
+    }
+    /// `new` plus `set_data_policy` in one call: every secondary client must carry the session's policy.
+    pub fn new_with_policy(
+        gw: &Gateway,
+        base_url: &str,
+        model: &str,
+        kind: ProviderKind,
+        policy: DataPolicy,
+    ) -> Upstreams {
+        let u = Upstreams::new(gw, base_url, model, kind)
+        let _ = u.set_data_policy(policy)
+        u
+    }
+    // ---- configuration ----
+    /// Turn the sticky-upstream pin (and cheap steering) off or on.
+    pub fn set_sticky_provider_routing(&self, enabled: bool) {
+        self.learned.enabled.store(enabled)
+    }
+    /// Restrict routing to these upstreams by display name; `None` = no restriction, `Some([])` = allow none.
+    pub fn set_allowed_providers(&self, allowed: Option<Vec<String>>) {
+        self.learned.state.with_mut(fn(s) { s.allowed = allowed.clone() })
+    }
+    pub fn allowed_providers(&self) -> Option<Vec<String>> {
+        self.learned.state.with(fn(s) { s.allowed.clone() })
+    }
+    /// A model change re-draws the upstream pool: pin and verdicts are forgotten, narrowing is per model.
+    pub fn set_model(&mut self, model: &str) {
+        let changed = model != self.model.as_str()
+        let snap = self.snapshot()
+        let next = self.gw.learned(&self.base_url, model, self.kind)
+        self.model = model.to_string()
+        self.learned = next
+        self.restore(snap, changed, false)
+        self.learned.clear()
+    }
+    /// A gateway change: kind, verdict and narrowing are recomputed, the old gateway's pin is dropped.
+    pub fn set_base_url(&mut self, base_url: &str, kind: ProviderKind) {
+        let snap = self.snapshot()
+        self.base_url = base_url.to_string()
+        self.kind = kind
+        self.learned = self.gw.learned(base_url, &self.model, kind)
+        self.restore(snap, false, true)
+        self.learned.clear()
+    }
+    fn snapshot(&self) -> Snap {
+        let session = self.gw.session_policy()
+        self.learned.state.with(
+            fn(s) {
+                Snap {
+                    policy: if s.inherit {
+                        session.clone()
+                    } else {
+                        s.policy.clone()
+                    },
+                    inherit: s.inherit,
+                    block: s.block.clone(),
+                    allowed: s.allowed.clone(),
+                    pending: s.narrowing_pending,
+                }
+            },
+        )
+    }
+    /// One commit of the carried state: `renarrow` recomputes pending narrowing, `reverdict` the backend verdict too.
+    fn restore(&self, snap: Snap, renarrow: bool, reverdict: bool) {
+        let recomputed = self.needs_narrowing_for(&snap.policy)
+        let block = if reverdict && !snap.inherit {
+            backend_verdict(&snap.policy, self.kind, &self.base_url).reason().map(
+                fn(r) { r.to_string() },
+            )
+        } else {
+            snap.block.clone()
+        }
+        let pending = if renarrow || (reverdict && !snap.inherit) {
+            recomputed
+        } else {
+            snap.pending
+        }
+        self.learned.state.with_mut(
+            fn(s) {
+                s.policy = snap.policy.clone()
+                s.inherit = snap.inherit
+                s.block = block.clone()
+                s.allowed = snap.allowed.clone()
+                s.narrowing_pending = pending
+            },
+        )
+    }
+    // ---- learning ----
+    /// The upstream that served the most recent response, if the gateway named one.
+    pub fn serving_upstream(&self) -> Option<String> {
+        self.learned.serving_upstream()
+    }
+    pub fn stream_epoch(&self) -> u64 {
+        self.learned.stream_epoch()
+    }
+    fn learns(&self) -> bool {
+        self.kind == ProviderKind::OpenRouter && self.learned.enabled.load()
+    }
+    /// Feed one round trip's prompt-cache split back. `expected_warm`: a prefix was already sent on this conversation.
+    /// Only a zero is a verdict; two consecutive zeros demote; a hit un-demotes; a stream that interleaved is no evidence.
+    pub fn observe_prefix_cache(&self, expected_warm: bool, hit_tokens: u64, epoch_before: u64) {
+        if !self.learns() {
+            return
+        }
+        let epoch_now = self.learned.stream_epoch()
+        self.learned.state.with_mut(
+            fn(s) {
+                let Some(n) = &s.sticky else {
+                    return
+                }
+                if n.is_empty() {
+                    return
+                }
+                let name = n.clone()
+                if hit_tokens > 0 {
+                    // A hit clears both halves: the machine is caching, whatever it did before.
+                    let _ = s.strikes.remove(&name)
+                    if s.cold.remove(&name) {
+                        pkg::base::log::log(
+                            pkg::base::log::Level::Debug,
+                            "gateway",
+                            &format("upstream {name} is caching again; un-demoting"),
+                        )
+                    }
+                    return
+                }
+                if !expected_warm {
+                    return
+                }
+                if epoch_now != epoch_before.saturating_add(1) {
+                    return
+                }
+                let n = match s.strikes.get(&name) {
+                    Some(k) => *k + 1
+                    None => 1
+                }
+                let _ = s.strikes.insert(name.clone(), n)
+                if n >= limits::COLD_STRIKES_TO_DEMOTE {
+                    if s.cold.insert(name.clone()) {
+                        pkg::base::log::log(
+                            pkg::base::log::Level::Debug,
+                            "gateway",
+                            &format(
+                                "upstream {name} served a warm prefix with zero cache hits twice; demoting",
+                            ),
+                        )
+                    }
+                }
+            },
+        )
+    }
+    /// Feed one round trip's generation throughput back; demote a persistently slow upstream, reversibly.
+    pub fn observe_throughput(&self, completion_tokens: u64, elapsed_ms: u64) {
+        if !self.learns() {
+            return
+        }
+        if completion_tokens < limits::SLOW_UPSTREAM_MIN_TOKENS || elapsed_ms == 0 {
+            return
+        }
+        let tps = completion_tokens as f64 / (elapsed_ms as f64 / 1000.0)
+        self.learned.state.with_mut(
+            fn(s) {
+                let Some(n) = &s.sticky else {
+                    return
+                }
+                if n.is_empty() {
+                    return
+                }
+                let name = n.clone()
+                let mut samples: Vec<f64> = match s.throughput.get(&name) {
+                    Some(v) => v.clone()
+                    None => Vec::new()
+                }
+                samples.push(tps)
+                // Bounded, so a machine is judged on how it behaves now rather than how it opened the session.
+                if samples.len() > limits::SLOW_UPSTREAM_WINDOW {
+                    let _ = samples.remove(0)
+                }
+                let _ = s.throughput.insert(name.clone(), samples.clone())
+                if samples.len() < limits::SLOW_UPSTREAM_SAMPLES {
+                    return
+                }
+                let mut sorted = samples.clone()
+                sorted.sort_by(fn(a, b) { a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) })
+                let median = sorted[sorted.len() / 2]
+                if median < limits::SLOW_UPSTREAM_TOKENS_PER_SEC {
+                    if s.cold.insert(name.clone()) {
+                        pkg::base::log::warn(
+                            "gateway",
+                            &format(
+                                "upstream {name} is generating below the floor ({median} tokens/s); demoting",
+                            ),
+                        )
+                    }
+                } else if s.cold.remove(&name) {
+                    pkg::base::log::log(
+                        pkg::base::log::Level::Debug,
+                        "gateway",
+                        &format("upstream {name} recovered its throughput; un-demoting"),
+                    )
+                }
+            },
+        )
+    }
+    // ---- the routing decision ----
+    /// The routing inputs of the next request for this gateway, or `None` when there is nothing to send.
+    /// OpenRouter: pin/steer `order`, allow-list `only`, demoted `ignore`, ZDR. ZenMux, Cortecs, Eden: the allow-list
+    /// (cold entries removed). Every other kind: `None`, so its body stays byte-identical. `cards`: `cards_for_model`.
+    pub fn routing(&self, cards: &[PriceCard]) -> Option<RoutingOpts> {
+        let enabled = self.learned.enabled.load()
+        if self.kind == ProviderKind::OpenRouter {
+            return self.learned.state.with(fn(s) { openrouter_routing(s, enabled, cards) })
+        }
+        if self.kind == ProviderKind::ZenMux || self.kind == ProviderKind::Cortecs ||
+            self.kind == ProviderKind::EdenAi {
+            let only = self.learned.state.with(warm_allowed)
+            let mut r = RoutingOpts::none()
+            r.only = Some(only?)
+            return Some(r)
+        }
+        None
+    }
+    /// `routing` as the encoder takes it (`RoutingOpts::none()` when absent).
+    pub fn routing_opts(&self, cards: &[PriceCard]) -> RoutingOpts {
+        self.routing(cards).unwrap_or_else(fn() { RoutingOpts::none() })
+    }
+    // ---- data policy gate ----
+    /// Install the operator's restrictions and decide whether this backend is usable at all; the refusal sentence is
+    /// returned and stored, so the client is built, armed, and fails each request with it.
+    pub fn set_data_policy(&self, policy: DataPolicy) -> Option<String> {
+        let verdict = backend_verdict(&policy, self.kind, &self.base_url)
+        let block: Option<String> = match verdict.reason() {
+            Some(r) => Some(r.to_string())
+            None => None
+        }
+        let pending = self.needs_narrowing_for(&policy)
+        self.learned.state.with_mut(
+            fn(s) {
+                s.policy = policy.clone()
+                s.inherit = false
+                s.block = block.clone()
+                s.narrowing_pending = pending
+            },
+        )
+        block
+    }
+    /// Sovereignty on a gateway needs the async per-model narrowing before any request.
+    fn needs_narrowing_for(&self, policy: &DataPolicy) -> bool {
+        needs_narrowing(policy, self.kind, &self.base_url)
+    }
+    pub fn needs_narrowing(&self) -> bool {
+        let p = self.data_policy()
+        self.needs_narrowing_for(&p)
+    }
+    pub fn data_policy(&self) -> DataPolicy {
+        self.learned.policy()
+    }
+    /// Why this backend is refused, if it is.
+    pub fn data_policy_block(&self) -> Option<String> {
+        self.learned.block()
+    }
+    /// The narrowing has run (whatever it concluded; a refusal is stored by `block_on_data_policy`).
+    pub fn mark_narrowed(&self) {
+        self.learned.state.with_mut(fn(s) { s.narrowing_pending = false })
+    }
+    /// The narrowing's outcome in one commit: pending cleared together with the refusal and/or the allow-list, so no
+    /// request sees the route open before its restriction lands. `allowed: None` = leave the list as is.
+    pub fn commit_narrowing(&self, block: Option<String>, allowed: Option<Option<Vec<String>>>) {
+        self.learned.state.with_mut(
+            fn(s) {
+                if let Some(b) = &block {
+                    s.block = Some(b.clone())
+                }
+                if let Some(a) = &allowed {
+                    s.allowed = a.clone()
+                }
+                s.narrowing_pending = false
+            },
+        )
+    }
+    /// Arm every request on this route to refuse with `reason`.
+    pub fn block_on_data_policy(&self, reason: &str) {
+        self.learned.state.with_mut(fn(s) { s.block = Some(reason.to_string()) })
+    }
+    /// Why a non-chat upload (voice audio, embeddings) must not go: the backend is refused, or it is a gateway whose
+    /// policy rides on chat routing fields an upload does not carry.
+    pub fn upload_refusal(&self) -> Option<String> {
+        if let Some(b) = self.data_policy_block() {
+            return Some(b)
+        }
+        let p = self.data_policy()
+        if p.is_unrestricted() || p.exempts(&self.base_url) || is_local_endpoint(&self.base_url) ||
+            !is_gateway(self.kind) {
+            return None
+        }
+        Some(
+            format(
+                "the data policy is enforced on {} per chat request, and an audio upload carries no routing restriction",
+                self.base_url,
+            ),
+        )
+    }
+}
+
+/// A quoted string value of top-level `key` in a JSON object text (nested keys and string contents never match).
+pub fn top_level_string(data: &str, key: &str) -> Option<String> {
+    let b = data.as_bytes()
+    let n = b.len()
+    let mut i = 0
+    while i < n && b[i] != b'{' {
+        if !(b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+            return None
+        }
+        i += 1
+    }
+    if i >= n {
+        return None
+    }
+    i += 1
+    loop {
+        // Expect a key (or the end of the object).
+        while i < n &&
+            (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r' || b[i] == b',') {
+            i += 1
+        }
+        if i >= n || b[i] != b'"' {
+            return None
+        }
+        let after = skip_string(b, i)?
+        // An escaped key is unescaped (and allocates); a plain one is compared in place.
+        let is_key = if b[i + 1..after - 1].contains(&b'\\') {
+            read_string(b, i)?.0 == key
+        } else {
+            &b[i + 1..after - 1] == key.as_bytes()
+        }
+        i = after
+        while i < n && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+            i += 1
+        }
+        if i >= n || b[i] != b':' {
+            return None
+        }
+        i += 1
+        while i < n && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+            i += 1
+        }
+        if i >= n {
+            return None
+        }
+        if is_key {
+            if b[i] == b'"' {
+                let (v, _) = read_string(b, i)?
+                return Some(v)
+            }
+            return None
+        }
+        i = skip_value(b, i)?
+    }
+}
+
+/// Index after the string at `b[at] == '"'`, validated as `read_string` does, without building it.
+pub fn skip_string(b: &[u8], at: usize) -> Option<usize> {
+    let n = b.len()
+    let mut i = at + 1
+    while i < n {
+        let c = b[i]
+        if c == b'"' {
+            return Some(i + 1)
+        }
+        if c == b'\\' {
+            if i + 1 >= n {
+                return None
+            }
+            if b[i + 1] == b'u' {
+                if i + 6 > n {
+                    return None
+                }
+                let mut k = i + 2
+                while k < i + 6 {
+                    if !b[k].is_ascii_hexdigit() {
+                        return None
+                    }
+                    k += 1
+                }
+                i += 6
+                continue
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    None
+}
+
+/// The string starting at `b[at] == '"'`: (unescaped text, index after the closing quote).
+fn read_string(b: &[u8], at: usize) -> Option<(String, usize)> {
+    let n = b.len()
+    let mut i = at + 1
+    let mut out: Vec<u8> = Vec::new()
+    while i < n {
+        let c = b[i]
+        if c == b'"' {
+            return Some((String::from_utf8_lossy(&out), i + 1))
+        }
+        if c == b'\\' {
+            if i + 1 >= n {
+                return None
+            }
+            let e = b[i + 1]
+            match e {
+                b'n' => out.push(b'\n')
+                b't' => out.push(b'\t')
+                b'r' => out.push(b'\r')
+                b'b' => out.push(8)
+                b'f' => out.push(12)
+                b'u' => {
+                    if i + 6 > n {
+                        return None
+                    }
+                    let hex = String::from_utf8_lossy(&b[i + 2..i + 6])
+                    let code = u32::from_str_radix(&hex, 16).ok()?
+                    let ch = char::from_u32(code).unwrap_or('\u{fffd}')
+                    let mut buf = [0u8; 4]
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+                    i += 6
+                    continue
+                }
+                _ => out.push(e)
+            }
+            i += 2
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    None
+}
+
+/// Index after one JSON value starting at `b[at]` (strings and nesting respected).
+fn skip_value(b: &[u8], at: usize) -> Option<usize> {
+    let n = b.len()
+    let mut i = at
+    let mut depth = 0usize
+    while i < n {
+        let c = b[i]
+        if c == b'"' {
+            i = skip_string(b, i)?
+            if depth == 0 {
+                return Some(i)
+            }
+            continue
+        }
+        if c == b'{' || c == b'[' {
+            depth += 1
+        } else if c == b'}' || c == b']' {
+            if depth == 0 {
+                return Some(i)
+            }
+            depth -= 1
+            if depth == 0 {
+                return Some(i + 1)
+            }
+        } else if depth == 0 && c == b',' {
+            return Some(i)
+        }
+        i += 1
+    }
+    if depth == 0 {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// The live published price card of `upstream` on this route's model, memoised for 15 minutes; `None` when the
+/// gateway lists no such endpoint or the fetch fails (the caller has the vendored table).
+pub fn live_price_card(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    upstream: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Option<Pricing> {
+    let now = clock.mono_ms()
+    let ttl = limits::GATEWAY_LIVE_CARD_TTL_SECS * 1000
+    let fresh = up.learned.state.with(
+        fn(s) {
+            match &s.cards {
+                Some((at, v)) => {
+                    if now.saturating_sub(*at) < ttl {
+                        Some(v.clone())
+                    } else {
+                        None
+                    }
+                }
+                None => None
+            }
+        },
+    )
+    let rows = match fresh {
+        Some(v) => v
+        None => {
+            let v = pkg::llm::endpoints::list_model_endpoints(
+                ctx,
+                up,
+                &up.model,
+                cancel,
+                clock,
+                None,
+            ).ok()?
+            let copy = v.clone()
+            up.learned.state.with_mut(fn(s) { s.cards = Some((now, copy.clone())) })
+            v
+        }
+    }
+    for e in rows.iter() {
+        if e.provider_name.eq_ignore_ascii_case(upstream) {
+            return e.pricing.clone()
+        }
+    }
+    None
+}
+
+// ---- narrowing (agent `data_policy::{apply, narrow}`) ----
+/// Narrow `up`'s routing to what the policy allows and return the notice. Every exit leaves the route narrowed,
+/// unrestricted-by-design, or blocked. `user_allowed` is the stored allow-list for (url, model) (config).
+/// A restricted session that cannot verify compliance is refused: the one place a network failure is a verdict.
+pub fn narrow(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    policy: DataPolicy,
+    user_allowed: Option<Vec<String>>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Option<String> {
+    narrow_with(ctx, up, policy, user_allowed, false, cancel, clock)
+}
+
+/// `narrow`; `reset` = the stored list replaces the route's in the final commit (a swap's narrowing must not outlive it).
+fn narrow_with(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    policy: DataPolicy,
+    user_allowed: Option<Vec<String>>,
+    reset: bool,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Option<String> {
+    use pkg::llm::data_policy as dp
+    // The session's policy: binds routes never installed (secondary clients, a round's own route).
+    ctx.gateway.set_session_policy(policy.clone())
+    let keep: Option<Option<Vec<String>>> = if reset {
+        Some(user_allowed.clone())
+    } else {
+        None
+    }
+    if policy.is_unrestricted() {
+        if reset {
+            up.commit_narrowing(None, keep)
+        }
+        return None
+    }
+    if let Some(block) = up.set_data_policy(policy.clone()) {
+        pkg::base::log::warn("gateway", &format("data policy refuses this backend: {block}"))
+        return Some(format("Data policy: {block}."))
+    }
+    // Zero retention alone narrows nothing: the gateway enforces it on each request.
+    if !policy.data_sovereignty {
+        up.commit_narrowing(None, keep)
+        return dp::policy_only_notice(&policy)
+    }
+    let budget = limits::DATA_POLICY_CATALOG_TIMEOUT_SECS * 1000
+    let fetched = pkg::llm::endpoints::compliant_upstreams(
+        ctx,
+        up,
+        &up.model,
+        cancel,
+        clock,
+        Some(budget),
+    )
+    // Every outcome below commits once: pending cleared together with its refusal or list.
+    let compliance: UpstreamCompliance = match fetched {
+        Ok(Some(c)) => c
+        Ok(None) => {
+            up.commit_narrowing(None, keep)
+            return dp::policy_only_notice(&policy)
+        }
+        Err(why) => {
+            let msg = dp::unverified_text(&why)
+            up.commit_narrowing(Some(msg.clone()), keep)
+            return Some(format("Data policy: {msg}"))
+        }
+    }
+    // Reached only under sovereignty, which is what makes an empty list actionable.
+    if compliance.is_empty_after_refusals() {
+        let msg = dp::no_upstream_text(&up.model, compliance.refused.as_slice())
+        up.commit_narrowing(Some(msg.clone()), keep)
+        return Some(format("Data policy: {msg}"))
+    }
+    // Nothing was refused: leaving the route unrestricted is both correct and one less thing on the wire.
+    if compliance.refused.is_empty() {
+        up.commit_narrowing(None, keep)
+        return dp::policy_only_notice(&policy)
+    }
+    let none_allowed = match &user_allowed {
+        Some(l) => l.is_empty()
+        None => false
+    }
+    // Intersect, never union: the policy only takes upstreams away from what the user already chose.
+    let narrowed: Vec<String> = match &user_allowed {
+        None => compliance.allowed.clone()
+        Some(list) => list.iter().filter(
+            fn(u) { compliance.allowed.iter().any(fn(a) { allow_entry_names(u.as_str(), a) }) },
+        ).cloned().collect()
+    }
+    if narrowed.is_empty() {
+        let msg = if none_allowed {
+            dp::none_allowed_text(&up.model)
+        } else {
+            dp::all_user_refused_text(&up.model)
+        }
+        up.commit_narrowing(Some(msg.clone()), keep)
+        return Some(format("Data policy: {msg}"))
+    }
+    let kept = narrowed.len()
+    up.commit_narrowing(None, Some(Some(narrowed)))
+    Some(dp::narrowed_notice(&policy, &up.model, kept, compliance.refused.as_slice()))
+}
+
+/// Re-run the policy after a provider or model switch (the policy is read back off the route).
+/// `user_allowed`: the stored allow-list for the new (url, model).
+pub fn reapply(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    user_allowed: Option<Vec<String>>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Option<String> {
+    let policy = up.data_policy()
+    if policy.is_unrestricted() {
+        return None
+    }
+    narrow(ctx, up, policy, user_allowed, cancel, clock)
+}
+
+/// `reapply` for a temporary provider swap: the swap's own narrowed list must not outlive it, so the stored list
+/// is restored first.
+pub fn renarrow(
+    ctx: &LlmContext,
+    up: &Upstreams,
+    user_allowed: Option<Vec<String>>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Option<String> {
+    let policy = up.data_policy()
+    if policy.is_unrestricted() {
+        return None
+    }
+    narrow_with(ctx, up, policy, user_allowed, true, cancel, clock)
+}
+
+/// A secondary route (subagent/goal override, compaction, cost routing, vision proxy) with the session's policy AND its
+/// per-model narrowing; without the latter a gateway under sovereignty refuses. Leaves the session notice alone.
+pub fn secondary(
+    ctx: &LlmContext,
+    base_url: &str,
+    model: &str,
+    kind: ProviderKind,
+    policy: DataPolicy,
+    user_allowed: Option<Vec<String>>,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Upstreams {
+    let up = Upstreams::new_with_policy(&ctx.gateway, base_url, model, kind, policy.clone())
+    let _ = narrow(ctx, &up, policy, user_allowed, cancel, clock)
+    up
+}

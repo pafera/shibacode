@@ -1,0 +1,479 @@
+//! Notes: `save_note`. Schema `data/tools/save_note.json`.
+use pkg::base::repo_probe::nearby_repos
+use pkg::tools::args::Args
+use pkg::tools::argty::{field, Req, Ty}
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard::Approval
+use pkg::tools::fs::guard::{check_toctou, file_approval}
+use pkg::tools::notes::entry
+use pkg::tools::notes::entry::Kind
+use pkg::tools::notes::file_header
+use pkg::tools::notes::index
+use pkg::tools::notes::parts
+use pkg::tools::notes::paths
+use pkg::tools::notes::target
+use pkg::tools::notes::write::{display, ensure_union_merge_attr, fail, read_or_empty, uncommitted_notice, write_with_event}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+struct SaveArgs {
+    kind: Kind
+    title: String
+    what: Option<String>
+    why: Option<String>
+    guidance: Option<String>
+    repo: Option<String>
+}
+
+/// serde's view of `Args`; the wording of a bad `kind` is serde's.
+fn save_ty() -> Ty {
+    Ty::Obj(
+        "Args",
+        vec![
+            field("kind", Ty::Enum(vec!["bug", "decision", "none"]), Req::Required),
+            field("title", Ty::Str, Req::OptDefault),
+            field("what", Ty::Str, Req::OptDefault),
+            field("why", Ty::Str, Req::OptDefault),
+            field("guidance", Ty::Str, Req::OptDefault),
+            field("repo", Ty::Str, Req::OptDefault),
+        ],
+    )
+}
+
+pub fn opt_string(args: &Args, key: &str) -> Option<String> {
+    match args.str(key) {
+        Some(s) => Some(s.to_string())
+        None => None
+    }
+}
+
+fn parse(args: &Args) -> Result<SaveArgs, ToolError> {
+    if let Err(m) = pkg::tools::argty::check(&args.value, &save_ty()) {
+        return fail(m)
+    }
+    let Some(kind) = kind_of(args) else {
+        return fail("save_note: bad kind".to_string())
+    }
+    let mut a = SaveArgs {
+        kind,
+        title: args.str("title").unwrap_or("").to_string(),
+        what: opt_string(args, "what"),
+        why: opt_string(args, "why"),
+        guidance: opt_string(args, "guidance"),
+        repo: opt_string(args, "repo"),
+    }
+    if a.title.trim().is_empty() {
+        a.title = match derive_title(&a) {
+            Some(t) => t
+            None => {
+                if a.kind == Kind::Nothing {
+                    "declined".to_string()
+                } else {
+                    return fail(
+                        "save_note: `title` is required (a short name for the note) — or give `what` and one is derived from it".to_string(),
+                    )
+                }
+            }
+        }
+    }
+    Ok(a)
+}
+
+/// First line of `what`, else `why`, else `guidance`; at most `NOTE_TITLE_MAX_BYTES`, cut on a char
+/// boundary then at the last space, trailing punctuation trimmed.
+fn derive_title(a: &SaveArgs) -> Option<String> {
+    let mut src: Option<&String> = None
+    for s in [&a.what, &a.why, &a.guidance] {
+        let Some(v) = s else {
+            continue
+        }
+        let mut found = false
+        for l in v.split("\n") {
+            if !l.trim().is_empty() {
+                src = Some(v)
+                found = true
+                break
+            }
+        }
+        if found {
+            break
+        }
+    }
+    let v = src?
+    let mut line = String::new()
+    for l in v.split("\n") {
+        if !l.trim().is_empty() {
+            line = l.trim().to_string()
+            break
+        }
+    }
+    if line.is_empty() {
+        return None
+    }
+    let cap = pkg::base::limits::NOTE_TITLE_MAX_BYTES
+    let mut t = line.as_str()
+    if t.len() > cap {
+        let mut end = cap
+        while end > 0 && !t.is_char_boundary(end) {
+            end -= 1
+        }
+        t = &t[..end]
+        if let Some(i) = t.rfind(fn(c: char) { c.is_whitespace() }) {
+            if i > 0 {
+                t = &t[..i]
+            }
+        }
+    }
+    let t = t.trim_end_matches(fn(c: char) { c.is_whitespace() || ".,;:!?-".contains(c) })
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// The kind, read straight from raw args so `targets`/`approval` can answer before parsing.
+fn kind_of(args: &Args) -> Option<Kind> {
+    Kind::from_name(args.str("kind")?)
+}
+
+/// The `repo` argument, trimmed; blank is absent.
+pub fn repo_arg(args: &Args) -> Option<String> {
+    let r = args.str("repo")?.trim()
+    if r.is_empty() {
+        None
+    } else {
+        Some(r.to_string())
+    }
+}
+
+/// `dir/file` forward-slashed, like every path the tools print (`path_access::join`).
+fn join(dir: &str, file: &str) -> String {
+    pkg::base::path_access::join(&pkg::base::path_access::slashed(dir), file)
+}
+
+/// Path the call will touch: bare file name unless `repo` is given.
+pub fn targets(args: &Args) -> Vec<String> {
+    let Some(kind) = kind_of(args) else {
+        return Vec::new()
+    }
+    let Some(file) = kind.filename() else {
+        return Vec::new()
+    }
+    match repo_arg(args) {
+        Some(r) => vec![join(&target::expand_home(&r), file)]
+        None => vec![file.to_string()]
+    }
+}
+
+/// Dispatcher gate: the READ gate (`file_approval`) on the real target.
+pub fn approval(ctx: &ToolCtx, args: &Args) -> Option<Approval> {
+    let kind = kind_of(args)?
+    let file = kind.filename()?
+    if let Some(a) = note_file_approval(ctx, args, file) {
+        return Some(a)
+    }
+    // The `.gitattributes` beside the note is written too.
+    note_file_approval(ctx, args, ".gitattributes")
+}
+
+/// Shared by `save_note` and `resolve_note`: a redirected note lands outside the cwd, so the gate
+/// sees the real target.
+pub fn note_file_approval(ctx: &ToolCtx, args: &Args, file: &str) -> Option<Approval> {
+    let abs = match repo_arg(args) {
+        // The repository toplevel `note_root` writes to, not the raw `repo` path.
+        Some(r) => match target::explicit_root(&r) {
+            Ok(top) => join(&top, file)
+            Err(_) => join(&target::expand_home(&r), file)
+        }
+        None => match target::session_write_root(ctx) {
+            Some(root) => join(&root, file)
+            None => return file_approval(&ctx.cwd, file)
+        }
+    }
+    file_approval(&ctx.cwd, &abs)
+}
+
+/// Clears the lesson gate; a pointer to the `done`s it had refused.
+pub fn clear_gate(ctx: &ToolCtx) -> String {
+    let Some(gate) = &ctx.check_gate else {
+        return String::new()
+    }
+    gate.clear_lesson()
+    let refused = gate.take_refused_done()
+    if refused.is_empty() {
+        return String::new()
+    }
+    let quoted: Vec<String> = refused.iter().map(fn(t) { format("'{t}'") }).collect()
+    format("\n\nStill not done: `update_plan_task` refused {} — re-send it now.", quoted.join(", "))
+}
+
+fn nonblank(s: &Option<String>) -> Option<String> {
+    match s {
+        Some(v) => {
+            let t = v.trim()
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        None => None
+    }
+}
+
+/// Write one bug's full body to its detail file at repo-relative `rel`.
+fn write_bug_detail_at(ctx: &ToolCtx, root: &str, rel: &str, title: &str, rendered: &str) -> Result<
+    (),
+    ToolError,
+> {
+    // The H1 makes the detail read as a document; the `###` body is what used to be inlined.
+    let body = format("# {}\n\n{}\n", title.trim(), rendered.trim_end())
+    write_detail_file(ctx, root, rel, &body)
+}
+
+/// Detail file through the standard write discipline.
+fn write_detail_file(ctx: &ToolCtx, root: &str, rel: &str, body: &str) -> Result<(), ToolError> {
+    let path = resolve_path(root, rel)
+    check_toctou(&path, root, "write")?
+    if let Some(parent) = std::path::Path::new(path.as_str()).parent() {
+        if let Err(e) = std::fs::create_dir_all(parent.to_string_lossy().as_str()) {
+            return fail(e.message())
+        }
+    }
+    let before = read_or_empty(&path)?
+    if before == body {
+        return Ok(())
+    }
+    write_with_event(ctx, &path, before, body.to_string())
+}
+
+/// Save into an index-of-parts layout: update the part holding `title`, else append to
+/// the newest part. `(part written, bug detail file, updated)`.
+fn save_in_parts(
+    ctx: &ToolCtx,
+    root: &str,
+    a: &SaveArgs,
+    what: &str,
+    rendered: &str,
+    part_list: &[String],
+) -> Result<(String, Option<String>, bool), ToolError> {
+    let (kind, title) = (a.kind, a.title.as_str())
+    let texts = parts::read_all(root, part_list)
+    if texts.is_empty() {
+        return fail("save_note: the note index links no parts".to_string())
+    }
+    let (last_rel, last_text) = texts[texts.len() - 1].clone()
+    let (rel, before, after, detail, updated) = if kind == Kind::Bug {
+        let mut found: Option<(String, String, String)> = None
+        for (prel, t) in &texts {
+            for (tt, l) in index::links(t) {
+                if found.is_none() && tt == title.trim() {
+                    found = Some((prel.clone(), t.clone(), l))
+                }
+            }
+        }
+        let (r, b, link, up) = match found {
+            Some((r, t, l)) => (r, t, l, true)
+            None => {
+                let dir = parts::detail_dir(&texts)
+                let dpath = index::detail_rel_path(title)
+                let file = match dpath.rsplit_once("/") {
+                    Some((_, f)) => f.to_string()
+                    None => dpath.clone()
+                }
+                let tgt = if dir.is_empty() {
+                    file
+                } else {
+                    format("{dir}/{file}")
+                }
+                let link = parts::link_from(&last_rel, &tgt)
+                (last_rel.clone(), last_text.clone(), link, false)
+            }
+        }
+        let Some(d) = parts::resolve_link(&r, &link) else {
+            return fail(format("save_note: `{link}` in {r} does not resolve inside the repository"))
+        }
+        write_bug_detail_at(ctx, root, &d, title, rendered)?
+        let line = index::line_at(title, &link, &index::summarize(what))
+        let after = index::upsert(&b, title, &line)
+        (r, b, after, Some(d), up)
+    } else {
+        let mut hit: Option<(String, String, String)> = None
+        for (prel, t) in &texts {
+            if hit.is_none() {
+                if let Some(rep) = entry::replace_entry(t, title, rendered) {
+                    hit = Some((prel.clone(), t.clone(), rep))
+                }
+            }
+        }
+        match hit {
+            Some((r, t, rep)) => (r, t, rep, None, true)
+            None => {
+                let after = if last_text.trim().is_empty() {
+                    rendered.to_string()
+                } else {
+                    format("{}\n\n{rendered}", last_text.trim_end())
+                }
+                (last_rel.clone(), last_text.clone(), after, None, false)
+            }
+        }
+    }
+    let path = resolve_path(root, &rel)
+    check_toctou(&path, root, "write")?
+    write_with_event(ctx, &path, before, after)?
+    Ok((rel, detail, updated))
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let text = save(args, ctx)?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+fn save(args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let a = parse(args)?
+    // The decline comes first, ahead of the wrong-tree guard: `kind="none"` writes nothing, so no
+    // tree can be wrong for it, and the lesson gate prescribes it as the way out.
+    let Some(filename) = a.kind.filename() else {
+        let retry = clear_gate(ctx)
+        return Ok(
+            format(
+                "noted, nothing recorded: {}. (No file written; the lesson gate is cleared.){retry}",
+                a.title.trim(),
+            ),
+        )
+    }
+    let explicit = match &a.repo {
+        Some(r) => Some(r.as_str())
+        None => None
+    }
+    let (root, redirect) = target::note_root(ctx, explicit)?
+    let root = root.as_str()
+    // Notes are tracked in git: a cwd ABOVE the repo is the trap. A repo-less project still records.
+    if !std::fs::exists(format("{root}/.git").as_str()) {
+        let nearby = nearby_repos(root)
+        if !nearby.is_empty() {
+            return fail(
+                format(
+                    "save_note: {root} is not a git repository, so a note written here would be tracked by nothing and loaded by no future session.{nearby} Change the working directory to the one you are working in before recording this (or call `save_note` with kind=\"none\" to decline — that needs no tree).",
+                ),
+            )
+        }
+    }
+    let Some(what) = nonblank(&a.what) else {
+        let rule = if a.kind == Kind::Decision {
+            "state the rule a future session should follow"
+        } else {
+            "state the observable symptom"
+        }
+        return fail(
+            format("save_note: `what` is required for kind=\"{}\" — {rule}", a.kind.as_str()),
+        )
+    }
+    if a.kind == Kind::Decision && nonblank(&a.why).is_none() {
+        return fail(
+            "save_note: `why` is required for kind=\"decision\" — the reasoning is the part that cannot be recovered from the code later, and the reason to record it at all".to_string(),
+        )
+    }
+    let path = resolve_path(root, filename)
+    check_toctou(&path, root, "write")?
+    let before = read_or_empty(&path)?
+    let files = paths::repo_files(root)
+    let what = paths::unquote_unresolved(&what, root, &files)
+    let why = match &a.why {
+        Some(w) => Some(paths::unquote_unresolved(w, root, &files))
+        None => None
+    }
+    let guidance = match &a.guidance {
+        Some(g) => Some(paths::unquote_unresolved(g, root, &files))
+        None => None
+    }
+    let rendered = entry::render_entry(a.kind, &a.title, &what, why.as_deref(), guidance.as_deref())
+    let mut tail = String::new()
+    if let Some(r) = &redirect {
+        tail = format("\n\n{r}")
+    }
+    if let Some(part_list) = parts::parts(a.kind, root, &before) {
+        let (rel, detail, updated) = save_in_parts(
+            ctx,
+            root,
+            &a,
+            &what,
+            &rendered,
+            part_list.as_slice(),
+        )?
+        ensure_union_merge_attr(ctx, root, &rel)
+        let retry = clear_gate(ctx)
+        let path = resolve_path(root, &rel)
+        let shown = display(root, &path)
+        let verb = if updated {
+            "updated"
+        } else {
+            "saved"
+        }
+        let mut result = match &detail {
+            Some(d) => format("{verb} bug note: full entry in {d}, linked from {shown}")
+            None => format("{verb} {} note in {shown}", a.kind.as_str())
+        }
+        result = file_ops::finalize_file_write(ctx, &path, &result, "write", false)
+        let mut written: Vec<String> = vec![rel, ".gitattributes".to_string()]
+        if let Some(d) = detail {
+            written.push(d)
+        }
+        result.push_str(&uncommitted_notice(root, written.as_slice()))
+        result.push_str(&tail)
+        result.push_str(&retry)
+        return Ok(result)
+    }
+    // Bugs are stored separately; DECISIONS.md keeps inline bodies.
+    let (after, updated) = if a.kind == Kind::Bug {
+        write_bug_detail_at(ctx, root, &index::detail_rel_path(&a.title), &a.title, &rendered)?
+        let line = index::index_line(&a.title, &index::summarize(&what))
+        let (base, legacy) = match index::migrate_inline(&before) {
+            Some((rewritten, fs)) => (rewritten, fs)
+            None => (before.clone(), Vec::new())
+        }
+        for (rel, body) in legacy {
+            write_detail_file(ctx, root, &rel, &body)?
+        }
+        let base = if base.trim().is_empty() {
+            format("{}\n", file_header(a.kind))
+        } else {
+            base
+        }
+        let updated = index::links(&base).iter().any(fn(l) { l.0 == a.title.trim() })
+        (index::upsert(&base, &a.title, &line), updated)
+    } else if before.trim().is_empty() {
+        (format("{}\n{rendered}", file_header(a.kind)), false)
+    } else if let Some(rewritten) = entry::replace_entry(&before, &a.title, &rendered) {
+        (rewritten, true)
+    } else {
+        (format("{}\n\n{rendered}", before.trim_end()), false)
+    }
+    write_with_event(ctx, &path, before, after)?
+    ensure_union_merge_attr(ctx, root, filename)
+    let retry = clear_gate(ctx)
+    let shown = display(root, &path)
+    let verb = if updated {
+        "updated"
+    } else {
+        "saved"
+    }
+    let mut result = if a.kind == Kind::Bug {
+        format(
+            "{verb} bug note: full entry in {}, linked from {shown}",
+            index::detail_rel_path(&a.title),
+        )
+    } else {
+        format("{verb} {} note in {shown}", a.kind.as_str())
+    }
+    result = file_ops::finalize_file_write(ctx, &path, &result, "write", false)
+    let mut written: Vec<String> = vec![filename.to_string(), ".gitattributes".to_string()]
+    if a.kind == Kind::Bug {
+        written.push(index::detail_rel_path(&a.title))
+    }
+    result.push_str(&uncommitted_notice(root, written.as_slice()))
+    result.push_str(&tail)
+    result.push_str(&retry)
+    Ok(result)
+}

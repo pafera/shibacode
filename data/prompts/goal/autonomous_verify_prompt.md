@@ -1,0 +1,4 @@
+Verify the plan in {plan} against the real codebase yourself, using a critic-then-applier protocol, so you do not both write a correction and decide the plan is sound in the same pass.
+Step 1 — CRITIC: read the files the plan names and check that every task is correct and complete, WITHOUT editing anything yet. Sweep these lenses one at a time:
+{sweep}
+Step 2 — APPLIER: if any lens found a defect, edit `{plan}` — and nothing else — applying exactly those corrections. Do not reword, reorder, or reformat any part that is already correct — leave it byte for byte unchanged — and do not 'correct' line numbers or rephrase landmark references (treat an approximate location as fine). Edit only for substantive correctness or completeness defects: a wrong file, a wrong symbol or function name, a missing or incorrect step, or a broken dependency; if the whole plan is sound, make no edits. {ACCEPTANCE_VERIFY_CLAUSE}

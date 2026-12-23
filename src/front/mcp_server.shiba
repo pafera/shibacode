@@ -1,0 +1,515 @@
+//! Front: MCP **server** mode — expose shibacode's read-only tools to other agents.
+//! The client (`mcp::client`) is the other direction.
+//!
+//! The constraint that shapes the whole design: **there is nobody to ask.** In-process a tool that
+//! needs permission calls `ToolCtx::approver`, which puts a modal in front of a human. A server has
+//! no human — stdin/stdout are the protocol channel and the peer is another program. So the exposed
+//! set cannot be "the tools", and it cannot be derived from `plan_safe` either: that classification
+//! means "safe for the model to call during planning, with the approval gate still in front of it",
+//! and it admits bookkeeping writers that would silently mutate the tree on a stranger's request.
+//!
+//! `READ_TOOLS` is therefore an explicit allow-list of tools that read and never write. A new tool
+//! is *not* exposed by default; adding one is a deliberate act with a test behind it. `check`/`test`
+//! ship behind `--mcp-allow-exec` because both run the project's own declared toolchain, which means
+//! running code from the checkout.
+use std::collections::Map
+use std::json::Value
+
+use pkg::base::version::VERSION
+use pkg::config::settings::BashApproval
+use pkg::tools::approval::approver::ToolApprover
+use pkg::tools::approval::rules::RuleSet
+use pkg::tools::args::{Args, parse}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry
+use pkg::tools::registry::{ToolError, ToolResult, ToolSpec}
+
+/// Protocol revision advertised to peers. Matches what `mcp::client` requests, so shibacode talking
+/// to shibacode negotiates without a version dance.
+pub const PROTOCOL_VERSION: &str = "2025-03-26"
+
+/// Tools exposed unconditionally: they read and never write, and every one is `plan_safe` — see the
+/// module doc for why that is asserted rather than used to derive the list.
+pub const READ_TOOLS: [&str; 7] = [
+    "find_relevant",
+    "symbols",
+    "document_symbols",
+    "code_health",
+    "read_text_file",
+    "glob",
+    "grep",
+]
+
+/// Tools exposed only under `--mcp-allow-exec`: both run the project's own toolchain.
+pub const EXEC_TOOLS: [&str; 2] = ["check", "test"]
+
+// JSON-RPC 2.0 §5.1 codes used here. Integers, not floats: the spec's `code` is an integer, and a
+// client parsing `-32601.0` sees a number where it expects an int.
+const METHOD_NOT_FOUND: i64 = -32601
+
+const INVALID_PARAMS: i64 = -32602
+
+const INTERNAL_ERROR: i64 = -32603
+
+const INVALID_REQUEST: i64 = -32600
+
+/// The allow-list for this server instance: the read tier, plus the exec tier under
+/// `--mcp-allow-exec`.
+pub fn exposed(allow_exec: bool) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = READ_TOOLS.to_vec()
+    if allow_exec {
+        for t in EXEC_TOOLS.iter() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// The tighten-only policy layers an MCP call must honour.
+pub struct McpPolicy {
+    pub bash_deny: Vec<String>
+    pub file_deny: Vec<String>
+    pub disabled: Vec<String>
+    pub sandbox: bool
+    pub container_image: Option<String>
+}
+
+/// Resolve deny rules, disabled tools and the sandbox flag by
+/// reading the config files directly, NOT through `Settings::resolve`. That distinction is load
+/// bearing: `resolve` reaches for the keychain, and an MCP server is spawned by a peer that never
+/// agreed to a keychain prompt, so resolving would hang the protocol on a modal nothing can answer.
+/// Order: project over global, then the repo policy, then the pinned team bundle.
+pub fn load_policy(cwd: &str) -> Result<McpPolicy, String> {
+    let global = pkg::base::paths::global_config_path().and_then(
+        fn(p) { pkg::config::service::load_global_at(&p.to_string_lossy()) },
+    )
+    let project = pkg::config::project::Store::from_env().ok().and_then(fn(s) { s.load(cwd) })
+    let pl = fn(k: &str) -> Option<Vec<String>> {
+        project.as_ref().and_then(fn(m) { m.get(k) }).and_then(as_string_list)
+    }
+    let gl = fn(k: &str) -> Option<Vec<String>> {
+        global.as_ref().and_then(fn(m) { m.get(k) }).and_then(as_string_list)
+    }
+    let mut bash = pl("bash_deny_patterns").or_else(
+        fn() { gl("bash_deny_patterns") },
+    ).unwrap_or_default()
+    let mut files = pl("file_deny_patterns").or_else(
+        fn() { gl("file_deny_patterns") },
+    ).unwrap_or_default()
+    let mut disabled = pl("disabled_tools").or_else(
+        fn() { gl("disabled_tools") },
+    ).unwrap_or_default()
+    let stated = project.as_ref().and_then(fn(m) { m.get("sandbox") }).and_then(
+        fn(v) { v.as_bool() },
+    ).or_else(
+        fn() {
+            global.as_ref().and_then(fn(m) { m.get("sandbox") }).and_then(fn(v) { v.as_bool() })
+        },
+    )
+    let (mut sandbox, _) = pkg::exec::sandbox::policy::resolve_preference(stated)
+    // A repo file can only tighten, so a bad one is ignored rather than failing the server.
+    if let Some((repo, _)) = pkg::config::policy::load_repo(cwd) {
+        union_into(&mut bash, &repo.bash_deny_patterns)
+        union_into(&mut files, &repo.file_deny_patterns)
+        union_into(&mut disabled, &repo.disabled_tools)
+        sandbox = sandbox || repo.sandbox == Some(true)
+    }
+    let team_ref = global.as_ref().and_then(fn(m) { m.get("team_policy") }).and_then(
+        fn(v) { pkg::config::policy::TeamPolicyRef::from_value(v) },
+    )
+    if let Some(r) = team_ref {
+        // A pinned team bundle that fails to verify fails the whole server: it is the one layer
+        // that is supposed to be unbypassable.
+        let (team, _) = pkg::config::policy::load_team(
+            &pkg::config::policy::expand_tilde(&r.path),
+            &r.sha256,
+        ).map_err(fn(e) { e.message() })?
+        union_into(&mut bash, &team.bash_deny_patterns)
+        union_into(&mut files, &team.file_deny_patterns)
+        union_into(&mut disabled, &team.disabled_tools)
+        sandbox = sandbox || team.sandbox == Some(true)
+    }
+    let image = fn(m: &Option<pkg::config::persist::Model>) -> Option<String> {
+        m.as_ref().and_then(fn(m) { m.get("sandbox_container_image") }).and_then(
+            fn(v) { v.as_str() },
+        ).map(fn(s) { s.to_string() })
+    }
+    let container_image = image(&project).or_else(fn() { image(&global) })
+    Ok(McpPolicy { bash_deny: bash, file_deny: files, disabled, sandbox, container_image })
+}
+
+/// A string array, ignoring any non-string element (a malformed list must not block the server).
+fn as_string_list(v: &Value) -> Option<Vec<String>> {
+    let arr = v.as_array()?
+    let mut out: Vec<String> = Vec::new()
+    for e in arr.iter() {
+        if let Some(s) = e.as_str() {
+            out.push(s.to_string())
+        }
+    }
+    Some(out)
+}
+
+fn union_into(dst: &mut Vec<String>, src: &[String]) {
+    for s in src.iter() {
+        if !dst.contains(s) {
+            dst.push(s.clone())
+        }
+    }
+}
+
+fn object(pairs: Vec<(&str, Value)>) -> Value {
+    let mut o = std::json::Object::new()
+    for (k, v) in pairs {
+        let _ = o.insert(k.to_string(), v)
+    }
+    Value::object(o)
+}
+
+fn ok(id: &Value, result: Value) -> Value {
+    object(vec![("jsonrpc", Value::text("2.0")), ("id", id.clone()), ("result", result)])
+}
+
+fn err(id: &Value, code: i64, message: &str) -> Value {
+    // `JsonRpcError`'s derive builds the object, so the wire shape cannot drift from the type the
+    // client parses. The response envelope is hand-built because `id` here may be a string —
+    // `JsonRpcErrorResponse` holds a `u64`, and a non-numeric id still has to be echoed back.
+    let error = pkg::mcp::types::JsonRpcError {
+        code: i32::try_from(code).unwrap_or(-32603),
+        message: message.to_string(),
+        data: None,
+    }
+    object(vec![("jsonrpc", Value::text("2.0")), ("id", id.clone()), ("error", error.to_json())])
+}
+
+/// The `initialize` result: tools only, `listChanged: false`, and this build's version.
+pub fn initialize_result() -> Value {
+    object(
+        vec![
+            ("protocolVersion", Value::text(PROTOCOL_VERSION)),
+            (
+                "capabilities",
+                object(vec![("tools", object(vec![("listChanged", Value::boolean(false))]))]),
+            ),
+            (
+                "serverInfo",
+                object(vec![("name", Value::text("shibacode")), ("version", Value::text(VERSION))]),
+            ),
+        ],
+    )
+}
+
+/// The bare `inputSchema` for a tool. `data/tools/<name>.json` is a wire `ToolDef` —
+/// `{"type":"function","function":{name,description,parameters}}` — so the schema the MCP spec
+/// wants is `function.parameters`, not the envelope;
+/// shipping the envelope here would make every peer see a schema whose top level is the wrong
+/// shape.
+// Bare inputSchema from data/tools JSON; no title/default/examples metadata.
+fn input_schema_of(spec: &ToolSpec) -> Value {
+    let open = fn() { object(vec![("type", Value::text("object"))]) }
+    let Ok(v) = std::json::parse(spec.schema) else {
+        return open()
+    }
+    match v.get("function").and_then(fn(f) { f.get("parameters").cloned() }) {
+        Some(p) => p
+        // A spec whose schema is already bare passes through unchanged.
+        None => {
+            match v.get("type") {
+                Some(t) if t.as_str() == Some("object") => v
+                _ => open()
+            }
+        }
+    }
+}
+
+/// Advertise the allow-listed tools, reusing each tool's own schema so the wire description cannot
+/// drift from the in-process one.
+pub fn tools_list(allowed: &[&'static str]) -> Value {
+    let mut tools: Vec<Value> = Vec::new()
+    for name in allowed.iter() {
+        let Some(spec) = registry::lookup(name) else {
+            continue
+        }
+        tools.push(
+            object(
+                vec![
+                    ("name", Value::text(spec.name)),
+                    ("description", Value::text(&description_of(spec))),
+                    ("inputSchema", input_schema_of(spec)),
+                ],
+            ),
+        )
+    }
+    object(vec![("tools", Value::array(tools))])
+}
+
+/// A spec's one-line description. `data/tools/<name>.json` is a wire `ToolDef`, so the text lives
+/// under `function.description`.
+fn description_of(spec: &ToolSpec) -> String {
+    let Ok(v) = std::json::parse(spec.schema) else {
+        return String::new()
+    }
+    let top = v.get_str("description").unwrap_or("")
+    if !top.is_empty() {
+        return top.to_string()
+    }
+    v.get("function").and_then(fn(f) { f.get_str("description") }).unwrap_or("").to_string()
+}
+
+fn tool_result(text: &str, is_error: bool) -> Value {
+    object(
+        vec![
+            (
+                "content",
+                Value::array(
+                    vec![object(vec![("type", Value::text("text")), ("text", Value::text(text))])],
+                ),
+            ),
+            ("isError", Value::boolean(is_error)),
+        ],
+    )
+}
+
+/// One request in, one JSON value out (already shaped as a response or an error response).
+/// Split from the I/O loop so the whole protocol surface is testable without spawning a process.
+pub fn handle_request(cwd: &str, allowed: &[&'static str], req: &Value) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null)
+    let method = req.get_str("method").unwrap_or("").to_string()
+    match method.as_str() {
+        "initialize" => ok(&id, initialize_result())
+        "tools/list" => {
+            match load_policy(cwd) {
+                Ok(pol) => {
+                    let shown: Vec<&'static str> = allowed.iter().copied().filter(
+                        fn(n) { !pol.disabled.iter().any(fn(d) { d == n }) },
+                    ).collect()
+                    ok(&id, tools_list(&shown))
+                }
+                Err(e) => err(&id, INTERNAL_ERROR, &e)
+            }
+        }
+        "tools/call" => {
+            match call_tool(cwd, allowed, req.get("params")) {
+                Ok(result) => ok(&id, result)
+                Err((code, message)) => err(&id, code, &message)
+            }
+        }
+        // `ping` is in the spec and costs nothing to answer.
+        "ping" => ok(&id, object(Vec::new()))
+        other => {
+            err(
+                &id,
+                METHOD_NOT_FOUND,
+                &format("method not supported by shibacode's MCP server: {other}"),
+            )
+        }
+    }
+}
+
+/// Run one tool call. `Err((code, message))` becomes a JSON-RPC error; a tool that runs and *fails*
+/// becomes a successful response carrying `isError: true`, which is what the spec asks for — the
+/// call completed, the work did not.
+fn call_tool(cwd: &str, allowed: &[&'static str], params: Option<&Value>) -> Result<
+    Value,
+    (i64, String),
+> {
+    let empty = Value::Null
+    let p = params.unwrap_or(&empty)
+    let Some(n) = p.get_str("name") else {
+        return Err((INVALID_PARAMS, "invalid tools/call params: missing field `name`"))
+    }
+    let name = n.to_string()
+    let arguments = p.get("arguments").cloned().unwrap_or_else(fn() { object(Vec::new()) })
+    if !arguments.is_object() {
+        return Err((INVALID_PARAMS, "invalid tools/call params: `arguments` must be an object"))
+    }
+    // Deliberately the same answer as a genuinely unknown tool. Saying "that tool exists but is not
+    // exposed" would enumerate the private surface for a peer with no business knowing it.
+    if !allowed.iter().any(fn(n) { *n == name.as_str() }) {
+        return Err((METHOD_NOT_FOUND, format("unknown tool: {name}")))
+    }
+    let Some(spec) = registry::lookup(&name) else {
+        return Err((METHOD_NOT_FOUND, format("unknown tool: {name}")))
+    }
+    let policy = load_policy(cwd).map_err(fn(e) { (INTERNAL_ERROR, e) })?
+    if policy.disabled.iter().any(fn(d) { *d == name }) {
+        return Err((METHOD_NOT_FOUND, format("unknown tool: {name}")))
+    }
+    // The deny rules the agent loop enforces in `policy_gate`. There is no human here to answer a
+    // prompt, so a deny rule is the only thing standing between a peer and the tree.
+    let args = parse(spec, &arguments.to_string()).map_err(
+        fn(e) { (INVALID_PARAMS, format("invalid tools/call params: {}", e.message())) },
+    )?
+    let approver = mcp_approver(cwd, &policy)
+    let args_json = arguments.to_string()
+    // Each target is resolved against cwd and canonicalizes it before the deny check, so
+    // `./a/../private/x` and a symlink into `private/` hit `**/private/**`. A target that does not
+    // canonicalize keeps its resolved path and passes `None`, skipping the file rules.
+    let mut targets: Vec<Option<String>> = Vec::new()
+    for t in (spec.targets)(&args).iter() {
+        let resolved = pkg::base::path_access::resolve(cwd, t)
+        targets.push(
+            Some(pkg::base::path_access::canonicalize_for_access(&resolved).unwrap_or(resolved)),
+        )
+    }
+    if targets.is_empty() {
+        targets.push(None)
+    }
+    for t in targets.iter() {
+        if let Some(reason) = approver.deny_reason(&name, &args_json, t.as_deref()) {
+            return Ok(tool_result(&format("blocked by a configured deny rule — {reason}"), true))
+        }
+    }
+    let ctx = mcp_ctx(cwd, &policy)
+    // An exposed tool must need no approval. If one ever does, refuse rather than proceed: there is
+    // no human to ask, and silently running it would convert an approval gate into a no-op.
+    match mcp_approval(spec, &args, &ctx) {
+        Ok(None) => {}
+        Ok(Some(a)) => {
+            return Ok(
+                tool_result(
+                    &format(
+                        "refusing to run `{name}` over MCP: it requires approval ({}), and an MCP peer cannot be prompted",
+                        a.reason,
+                    ),
+                    true,
+                ),
+            )
+        }
+        Err(e) => return Err((INTERNAL_ERROR, format("approval check failed: {}", e.message())))
+    }
+    // The dispatcher's read gate, which `registry::invoke` does not run.
+    if let Some(text) = pkg::agent::dispatch_defaults::read_gate(spec, &args, &ctx) {
+        return Ok(tool_result(&text, true))
+    }
+    match registry::invoke(spec, &args, &ctx) {
+        Ok(res) => Ok(tool_result(&res.text, false))
+        Err(e) => Ok(tool_result(&e.message(), true))
+    }
+}
+
+/// An approver whose deny rules are all that matter, since nothing here can be prompted.
+fn mcp_approver(cwd: &str, policy: &McpPolicy) -> ToolApprover {
+    let rules = RuleSet::compile(&[], &policy.bash_deny, &[], &policy.file_deny)
+    ToolApprover::new(
+        BashApproval::OutsideProject,
+        false,
+        false,
+        Some(cwd.to_string()),
+        None,
+        rules,
+        false,
+    )
+}
+
+/// The ctx an MCP call runs under: strictest bash mode, the policy's sandbox.
+pub fn mcp_ctx(cwd: &str, policy: &McpPolicy) -> ToolCtx {
+    ToolCtx::for_mcp(cwd, policy.sandbox)
+}
+
+/// `Tool::approval` for the tools this server can expose; `read_gate` covers the file read tools.
+fn mcp_approval(spec: &ToolSpec, args: &Args, ctx: &ToolCtx) -> Result<
+    Option<pkg::tools::fs::guard::Approval>,
+    ToolError,
+> {
+    // Malformed `symbols` arguments fail in the tool, not here.
+    match spec.name {
+        "check" => pkg::tools::check::tool::approval(&args.value, ctx)
+        "test" => pkg::tools::suite::tool::approval(&args.value, ctx)
+        "symbols" => Ok(pkg::tools::lsp::symbols::approval(args, &ctx.cwd).unwrap_or(None))
+        "document_symbols" => Ok(
+            pkg::tools::lsp::document_symbols::approval(args, &ctx.cwd).unwrap_or(None),
+        )
+        _ => Ok(None)
+    }
+}
+
+/// The one-line reply an input line deserves, or `None` when it is a notification and expects none.
+/// Split out of [`serve_stdio`] so the reply rules are testable without driving real stdio.
+///
+/// Three cases, in this order: no `id`, or a null one, is a notification (no reply); an `id` that is not a number is a request the rest of this server cannot
+/// answer, and dropping it would leave the peer waiting forever — so it gets `-32600`
+/// echoing its own id; anything else is a request.
+pub fn handle_line(cwd: &str, allowed: &[&'static str], trimmed: &str) -> Option<String> {
+    let Ok(v) = std::json::parse(trimmed) else {
+        return None
+    }
+    if v.get("method").is_none() {
+        return None
+    }
+    let Some(id) = v.get("id").filter(fn(i) { !i.is_null() }) else {
+        return None
+    }
+    if id.as_u64().is_none() && id.as_f64().is_none() {
+        return Some(
+            err(id, INVALID_REQUEST, "shibacode's MCP server requires numeric ids").to_string(),
+        )
+    }
+    Some(handle_request(cwd, allowed, &v).to_string())
+}
+
+/// Serve MCP over stdin/stdout until the peer closes the stream.
+///
+/// **Nothing may write to stdout but this loop.** stdout is the protocol channel; a stray print
+/// corrupts the stream and the peer sees a parse error rather than the log line someone intended.
+pub fn serve_stdio(cwd: &str, allow_exec: bool) -> Result<(), String> {
+    let allowed = exposed(allow_exec)
+    // Before the first `check`/`test`, as `actor::spawn` does; a policy error is reported per call.
+    if let Some(i) = load_policy(cwd).ok().and_then(fn(p) { p.container_image }) {
+        pkg::exec::sandbox::detect::set_container_image(Some(i))
+    }
+    let mut names: Vec<&str> = Vec::new()
+    for n in allowed.iter() {
+        names.push(*n)
+    }
+    std::io::write(
+        2,
+        &format("shibacode: MCP server on stdio, cwd={cwd}, tools=[{}]\n", names.join(", ")),
+    )
+    loop {
+        let mut line = String::new()
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => break
+            Ok(_) => {}
+            Err(_) => break
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let Some(json) = handle_line(cwd, &allowed, trimmed) else {
+            // A notification (no `id`) expects no reply — `notifications/initialized` is the one
+            // every client sends.
+            continue
+        }
+        // Flush per message: the peer is blocked reading a line, so a buffered response is a
+        // deadlock rather than a latency cost.
+        if !pkg::front::headless::signals::write_out(&format("{json}\n")) {
+            break
+        }
+    }
+    Ok(())
+}
+
+/// `--cwd` (normalized) when it names a directory, else the process cwd;
+/// an error when it does not.
+pub fn resolve_cwd(arg: Option<&str>) -> Result<String, String> {
+    match arg {
+        None => Ok(cwd_string())
+        Some(p) => {
+            let c = pkg::config::settings::normalize_cwd(p)
+            if std::fs::metadata(c.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+                Ok(c)
+            } else {
+                Err(format("--cwd {p}: no such directory"))
+            }
+        }
+    }
+}
+
+fn cwd_string() -> String {
+    match std::env::current_dir() {
+        Ok(d) => d.to_string_lossy()
+        Err(_) => "/"
+    }
+}

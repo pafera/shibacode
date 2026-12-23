@@ -1,0 +1,267 @@
+//! Git state that would run code in the user's next plain `git`, appearing under a confined command.
+//!
+//! No path rule can stop a command from adding a nested repository with its own config (temp dirs
+//! must allow `git init`, and a finished one can be moved in), and Landlock cannot protect `.git`.
+//! So this looks after each command and tells the user. A background job is caught by the next
+//! command in the same work dir; what predates the first look in a process is taken as known.
+use std::collections::Map
+use std::path::{Path, PathBuf}
+use std::sync::{LazyLock, Mutex}
+
+use pkg::exec::sandbox::detect::{Backend, backend}
+use pkg::exec::sandbox::policy::Policy
+use pkg::git::hardened::{EXEC_KEYS_RE, is_stock_lfs, parse_records, git_hardened}
+use pkg::tools::ctx::ToolCtx
+
+/// Findings already known, per work dir.
+static KNOWN: LazyLock<Mutex<Map<String, Vec<String>>>> = LazyLock::new(new_map)
+
+/// Memo: a file's stamp to what was read from it.
+static READ: LazyLock<Mutex<Map<String, Vec<String>>>> = LazyLock::new(new_map)
+
+fn new_map() -> Mutex<Map<String, Vec<String>>> {
+    Mutex::new(Map::new())
+}
+
+/// Record what is already there, before the first confined command in `cwd`.
+pub fn before(policy: Option<&Policy>, cwd: &str) {
+    if policy.is_none() || KNOWN.force().with(fn(k) { k.contains_key(&cwd.to_string()) }) {
+        return
+    }
+    let now = findings(cwd, backend() == Backend::Landlock)
+    KNOWN.force().with_mut(
+        fn(k) {
+            let _ = k.insert(cwd.to_string(), now.clone())
+        },
+    )
+}
+
+/// Warn the user, and return the note for the model, when something new appeared.
+pub fn after(ctx: &ToolCtx, policy: Option<&Policy>) -> String {
+    if policy.is_none() {
+        return String::new()
+    }
+    let new = new_findings(&ctx.cwd, backend() == Backend::Landlock)
+    if new.is_empty() {
+        return String::new()
+    }
+    let text = format(
+        "git state that can run code outside the sandbox has appeared: {}. Do not run git in this project until it has been checked or removed.",
+        new.join("; "),
+    )
+    if let Some(tx) = &ctx.events {
+        let _ = tx.send(pkg::model::event::Event::Warning(text.clone()))
+    }
+    format("[note: sandbox: {text} The user has been warned.]\n\n")
+}
+
+/// What was not there at the last look; remembers the current state.
+pub fn new_findings(cwd: &str, landlock: bool) -> Vec<String> {
+    let now = findings(cwd, landlock)
+    let old = KNOWN.force().with_mut(fn(k) { k.insert(cwd.to_string(), now.clone()) }).unwrap_or(
+        Vec::new(),
+    )
+    now.into_iter().filter(fn(f) { !old.contains(f) }).collect()
+}
+
+fn findings(cwd: &str, landlock: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some((top, git_dir)) = discover(cwd) else {
+        return out
+    }
+    // git recurses into the submodules of a submodule.
+    let mut todo: Vec<(PathBuf, PathBuf, String)> = vec![(top, git_dir.clone(), String::new())]
+    let mut seen: usize = 0
+    while let Some((tree, dir, name)) = todo.pop() {
+        // The config can move the work tree (`core.worktree`).
+        let from = [dir.join("index"), common(&dir).join("config"), dir.join("config.worktree")]
+        for found in memo(&from, &fn() { links(tree.as_str()) }) {
+            let Some((at, l)) = found.split_once('\0') else {
+                out.push(
+                    format(
+                        "nested repository `{}` cannot be checked",
+                        pkg::git::query::quote_path(&name),
+                    ),
+                )
+                continue
+            }
+            let sub = PathBuf::from(at).join(l)
+            let Some(d) = resolve(&sub.join(".git")) else {
+                continue
+            }
+            seen += 1
+            if seen > pkg::base::limits::GIT_MODULE_DIRS_MAX {
+                out.push("more nested repositories than can be checked".to_string())
+                todo.clear()
+                break
+            }
+            let shown = format("{name}{l}")
+            nested(cwd, &d, &shown, &mut out)
+            todo.push((sub, d, format("{shown}/")))
+        }
+    }
+    if landlock {
+        let c = common(&git_dir)
+        let mut files = vec![c.join("config"), git_dir.join("config.worktree"), c.join("commondir")]
+        if let Ok(rd) = std::fs::read_dir(c.join("hooks").as_str()) {
+            for e in rd {
+                if let Ok(e) = e {
+                    files.push(e.path())
+                }
+            }
+        }
+        for f in files {
+            if let Ok(b) = std::fs::read(f.as_str()) {
+                out.push(format("`{}` was changed ({})", f.to_string_lossy(), hash(b.as_slice())))
+            }
+        }
+    }
+    out
+}
+
+/// What the nested repository with git dir `dir` would run.
+fn nested(cwd: &str, dir: &PathBuf, name: &str, out: &mut Vec<String>) {
+    let shown = pkg::git::query::quote_path(name)
+    let c = common(dir)
+    for cfg in [c.join("config"), dir.join("config.worktree")] {
+        for key in memo(&[cfg.clone()], &fn() { exec_keys(cwd, &cfg) }) {
+            out.push(format("nested repository `{shown}` sets {key}"))
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(c.join("hooks").as_str()) else {
+        return
+    }
+    for e in rd {
+        let Ok(e) = e else {
+            continue
+        }
+        let hook = e.file_name().to_string_lossy()
+        let runs = match std::fs::metadata(e.path().as_str()) {
+            Ok(m) => m.is_file() && (m.permissions().mode() & 0o111) != 0
+            Err(_) => false
+        }
+        if runs && !hook.ends_with(".sample") {
+            out.push(
+                format(
+                    "nested repository `{shown}` has the hook `{}` ({})",
+                    pkg::git::query::quote_path(&hook),
+                    hash(&std::fs::read(e.path().as_str()).unwrap_or(Vec::new())),
+                ),
+            )
+        }
+    }
+}
+
+/// `read()`, once per state of `files`; nothing when the first is missing.
+fn memo(files: &[PathBuf], read: &dyn Fn() -> Vec<String>) -> Vec<String> {
+    let mut key = String::new()
+    for f in files {
+        key.push_str(&f.to_string_lossy())
+        if let Ok(m) = std::fs::metadata(f.as_str()) {
+            key.push_str(
+                &format(
+                    "\0{}\0{}\0{}\0{}",
+                    m.ino(),
+                    m.len(),
+                    m.modified().duration_since_epoch().saturating_nanos(),
+                    m.changed().duration_since_epoch().saturating_nanos(),
+                ),
+            )
+        } else if key.len() == f.to_string_lossy().len() {
+            return Vec::new()
+        }
+        key.push('\0')
+    }
+    if let Some(v) = READ.force().with(fn(r) { r.get(&key).cloned() }) {
+        return v
+    }
+    let v = read()
+    READ.force().with_mut(
+        fn(r) {
+            if r.len() >= 512 {
+                r.clear()
+            }
+            let _ = r.insert(key.clone(), v.clone())
+        },
+    )
+    v
+}
+
+/// `<top level>\\0<path>` per gitlink; one entry without a NUL when git cannot say.
+fn links(cwd: &str) -> Vec<String> {
+    match pkg::git::query::gitlinks(cwd) {
+        Some((top, l)) => l.iter().map(fn(p) { format("{top}\0{p}") }).collect()
+        None => vec!["?".to_string()]
+    }
+}
+
+fn hash(b: &[u8]) -> String {
+    format("{:016x}", std::hash::fnv1a(b))
+}
+
+/// `key` = `value` for each setting in `cfg` that names a command, or another file to read.
+fn exec_keys(cwd: &str, cfg: &PathBuf) -> Vec<String> {
+    // `EXEC_KEYS_RE` leaves out what the hardened calls pin.
+    let re = format(
+        r"{EXEC_KEYS_RE}|^core\.(fsmonitor|hookspath|pager)$|^pager\.|^interactive\.difffilter$|^(difftool|mergetool)\..+\.(cmd|path)$|^alias\.|^protocol\.(.+\.)?allow$|^include\.path$|^includeif\..+\.path$",
+    )
+    let file = cfg.to_string_lossy()
+    let args = [
+        "config",
+        "--file",
+        file.as_str(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--get-regexp",
+        re.as_str(),
+    ]
+    let Ok(o) = git_hardened(cwd, &args) else {
+        return vec!["an unreadable config".to_string()]
+    }
+    // 1: no such key.
+    if o.status > 1 {
+        return vec!["an unreadable config".to_string()]
+    }
+    parse_records(&o.stdout).iter().filter(
+        fn(r) {
+            !is_stock_lfs(&r.key, &r.val) &&
+                !(r.key.starts_with("alias.") && !r.val.trim_start().starts_with('!')) &&
+                !((r.key == "core.fsmonitor" || r.key.starts_with("pager.")) &&
+                    (r.val == "true" || r.val == "false"))
+        },
+    ).map(
+        fn(r) {
+            let v: String = r.val.chars().take(80).collect()
+            // The hash covers what the 80 characters leave out.
+            format("`{}` = {} ({})", r.key, pkg::git::query::quote_path(&v), hash(r.val.as_bytes()))
+        },
+    ).collect()
+}
+
+/// The enclosing work tree and its git dir.
+fn discover(cwd: &str) -> Option<(PathBuf, PathBuf)> {
+    let mut d = PathBuf::from(cwd)
+    loop {
+        if let Some(g) = resolve(&d.join(".git")) {
+            return Some((d, g))
+        }
+        d = PathBuf::from(d.parent()?.as_str())
+    }
+}
+
+/// A `.git` directory, or the one a `.git` file names.
+fn resolve(dot_git: &PathBuf) -> Option<PathBuf> {
+    if dot_git.is_dir() {
+        return Some(dot_git.clone())
+    }
+    let text = std::fs::read_to_string(dot_git.as_str()).ok()?
+    Some(dot_git.parent()?.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+fn common(dir: &PathBuf) -> PathBuf {
+    match std::fs::read_to_string(dir.join("commondir").as_str()) {
+        Ok(c) => dir.join(c.trim_end())
+        Err(_) => dir.clone()
+    }
+}

@@ -1,0 +1,584 @@
+//! Agent: plan-mode gate, open-plan done-gate (turn end), executing `create_plan`, session sealer.
+use std::json::{Object, Value}
+use std::sync::{Arc, Mutex}
+use std::time::Duration
+
+use pkg::agent::dispatch_seams::GateCall
+use pkg::agent::run::RunCtx
+use pkg::base::clock::Clock
+use pkg::base::limits::{OPEN_PLAN_CONTINUES, PLAN_DEP_SUMMARY_CAP_BYTES, PLAN_SUMMARY_CAP_BYTES, PLAN_TASK_TIMEOUT_EXTRA_SECS}
+use pkg::model::event::{Event, PlanUpdate, TaskStatus}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::plan::create_plan::run as declare_plan
+use pkg::tools::plan::create_plan::{layer_tasks, parse_args, CreatePlanArgs}
+use pkg::tools::plan::state::{PlanCtx, Seal, Sealer}
+use pkg::tools::registry::{ToolError, ToolSpec}
+
+// ---- plan-mode gate ---------------------------------------------------------------------------
+/// Whether plan mode is on for this run (the live flag, not the startup setting).
+pub fn plan_active(ctx: &RunCtx) -> bool {
+    ctx.plan.plan_mode()
+}
+
+/// The dispatcher's `plan_allows` seam: true when plan mode is off.
+pub fn plan_allows(c: &GateCall, ctx: &RunCtx) -> bool {
+    if !plan_active(ctx) {
+        return true
+    }
+    allows(c.spec, &c.call.name, c.value, &bash_read_only)
+}
+
+/// Whether a call may run while plan mode is active.
+///  * `bash`: admitted per arguments, only a whole command that is read-only (`bash_ro`);
+///  * every other tool: its `plan_mode_safe` flag (fail closed for new and MCP tools);
+///  * an unregistered name passes, so the ordinary "unknown tool" error surfaces.
+pub fn allows(
+    spec: Option<&ToolSpec>,
+    name: &str,
+    args: Option<&Value>,
+    bash_ro: &dyn Fn(&str) -> bool,
+) -> bool {
+    if name == "bash" {
+        return match args {
+            Some(v) => match v.get_str("command") {
+                Some(cmd) => bash_ro(cmd)
+                None => false
+            }
+            None => false
+        }
+    }
+    match spec {
+        Some(s) => s.plan_safe
+        None => true
+    }
+}
+
+/// Every stage a known read-only invocation, no output redirect,
+/// no unvettable construct.
+pub fn bash_read_only(command: &str) -> bool {
+    pkg::shell::api::command_is_read_only(command)
+}
+
+/// The refusal a blocked call gets (verbatim).
+pub fn plan_refusal(name: &str) -> String {
+    format(
+        "plan mode is active — '{name}' is blocked during the read-only planning phase. You may only read, search, and analyze (read-only bash commands are allowed). When your plan is complete, present it with the exit_plan_mode tool; implementation tools unlock after the user approves it.",
+    )
+}
+
+// ---- open-plan done-gate ------------------------------------------------------------------------
+/// A turn-end re-prompt to push as a synthetic `OpenPlan` user message.
+pub struct Reprompt {
+    pub plan_id: String
+    pub open: Vec<String>
+    /// Body for `Message::synthetic_user(SyntheticKind::OpenPlan, ..)`.
+    pub prompt: String
+    /// `System` notice to emit.
+    pub notice: String
+}
+
+/// Per-turn claims of the open-plan gate.
+pub struct PlanTurn {
+    continues: u32
+    cap_extended: bool
+}
+
+/// `create_plan`/`update_plan_task` among the turn's tool names (a later "thanks" turn has none).
+pub fn touched_plan<'a>(names: &[&'a str]) -> bool {
+    names.iter().any(fn(n) { *n == "create_plan" || *n == "update_plan_task" })
+}
+
+/// The running turn is a user request made after the plan was created that neither names the plan nor
+/// one of its open tasks (nor says task/retry): its work is off-plan, so the open-plan nudge stays quiet.
+// The nudge stays quiet for a plan predating this turn unless the turn names it.
+pub fn off_plan_turn(plan: &PlanCtx, prompt: &str) -> bool {
+    if !plan.predates_turn() {
+        return false
+    }
+    let low = prompt.to_lowercase()
+    !(["plan", "continue", "task", "retry"].iter().any(fn(w) { low.contains(*w) }) ||
+        plan.open_tasks_named_in(prompt).is_some())
+}
+
+pub fn open_plan_prompt(plan_id: &str, open: &[String], queued: &[String]) -> String {
+    let head = format(
+        "plan '{plan_id}' still has {} open task(s): {}.",
+        open.len(),
+        open.join(", "),
+    )
+    // "continue with the next one" after all 7 were done and merely unverified.
+    let held = if queued.is_empty() {
+        String::new()
+    } else {
+        format(
+            " {} already queued as `done`, held only by verification: run the gate its refusal named and they are marked on their own — do not redo them. If that gate stays red only on failures that are not yours, resend them with `unverified`.",
+            queued.join(", "),
+        )
+    }
+    if queued.len() == open.len() {
+        return format("{head}{held} Only then end the turn.")
+    }
+    format(
+        "{head}{held} Continue with the next one now. Only a task with a real blocker (a dependency not done, a decision only the user can make) may be marked `blocked`, with a note naming it; there is no token, time or context budget to run out of. Mark finished ones `done`. Only then end the turn.",
+    )
+}
+
+impl PlanTurn {
+    pub fn new() -> PlanTurn {
+        PlanTurn { continues: 0, cap_extended: false }
+    }
+    /// Open tasks of the plan this turn worked on; none while plan mode is on.
+    fn open_of_turn(&self, plan: &PlanCtx, touched: bool) -> Option<(String, Vec<String>)> {
+        if !touched || plan.plan_mode() {
+            return None
+        }
+        plan.open_tasks()
+    }
+    /// A final answer with open tasks: re-prompt at most `OPEN_PLAN_CONTINUES` times per turn.
+    /// Call after the background settle, never for an empty final.
+    pub fn continue_turn(&mut self, plan: &PlanCtx, touched: bool) -> Option<Reprompt> {
+        let (plan_id, open) = self.open_of_turn(plan, touched)?
+        let available = self.continues < OPEN_PLAN_CONTINUES
+        self.continues = self.continues.saturating_add(1)
+        if !available {
+            return None
+        }
+        let notice = format(
+            "plan '{plan_id}' has {} open task(s) — continuing the turn",
+            open.len(),
+        )
+        let mut queued: Vec<String> = match &plan.verifier {
+            Some(v) => match v.queued_dones() {
+                Some((p, ids)) if p == plan_id => ids.into_iter().filter(
+                    fn(id) { open.contains(id) },
+                ).collect()
+                _ => Vec::new()
+            }
+            None => Vec::new()
+        }
+        // A refused `done` that left the queue is still held by its gate.
+        if let Some(v) = &plan.verifier {
+            for id in v.done_refused_ids() {
+                if open.contains(&id) && !queued.contains(&id) {
+                    queued.push(id)
+                }
+            }
+        }
+        let prompt = open_plan_prompt(&plan_id, open.as_slice(), queued.as_slice())
+        Some(Reprompt { plan_id, open, prompt, notice })
+    }
+    /// The built-in round-trip cap reached mid-plan: the notice when the cap is doubled (once per turn;
+    /// never for an explicit `--max-turns`). The caller re-arms its near-cap notice.
+    pub fn extend_cap(
+        &mut self,
+        plan: &PlanCtx,
+        touched: bool,
+        max_turns_set: bool,
+    ) -> Option<String> {
+        if max_turns_set {
+            return None
+        }
+        let (plan_id, open) = self.open_of_turn(plan, touched)?
+        if self.cap_extended {
+            return None
+        }
+        self.cap_extended = true
+        Some(
+            format(
+                "round-trip cap reached with plan '{plan_id}' at {} open task(s) — extending this turn once",
+                open.len(),
+            ),
+        )
+    }
+    /// Multiplier on the built-in round-trip cap: 2 once extended.
+    pub fn cap_multiplier(&self) -> u32 {
+        if self.cap_extended {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+// ---- executing create_plan ------------------------------------------------------------------------
+const DESCRIPTION_SUFFIX: &str = " Each task then RUNS AUTOMATICALLY in this call, in dependency order, in a fresh subagent that sees only the plan, its own description and its dependencies' summaries — so make each description self-contained: the files, the doc or plan section to follow, and how to verify. The result is every task's summary; verify the combined result yourself before reporting. Not executed in plan mode."
+
+/// The advertised `create_plan` def when `plan_task_subagents` is on: the default def with the suffix.
+pub fn executor_schema(base: &str) -> String {
+    let needle = "Returns the plan_id and the layering.\",\"parameters\""
+    match base.find(needle) {
+        Some(at) => {
+            let cut = at + "Returns the plan_id and the layering.".len()
+            format("{}{DESCRIPTION_SUFFIX}{}", &base[..cut], &base[cut..])
+        }
+        None => base.to_string()
+    }
+}
+
+/// Deadline of the executing call: one subagent budget (+90 s) per task.
+pub fn executor_timeout(args: &Value, subagent_budget: Duration) -> Duration {
+    let n = match args.get_array("tasks") {
+        Some(t) => t.len().max(1)
+        None => 1
+    }
+    let per_ms = subagent_budget.as_millis_u64().saturating_add(
+        PLAN_TASK_TIMEOUT_EXTRA_SECS.saturating_mul(1000),
+    )
+    Duration::from_millis(per_ms.saturating_mul(u64::saturating_from(n)))
+}
+
+/// Truncate to at most `n` bytes on a char boundary, with a marker.
+pub fn cap(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string()
+    }
+    let mut end = n
+    while !s.is_char_boundary(end) {
+        end -= 1
+    }
+    format("{}… [truncated]", &s[..end])
+}
+
+/// A run that stopped short: spend cap, hard timeout or crash salvage (past the `cwd:` and `model:`
+/// envelope lines).
+pub fn is_partial(summary: &str) -> bool {
+    let body = match summary.split_once("\n") {
+        Some((_, b)) => b
+        None => summary
+    }
+    let body = match body.strip_prefix("model: ").and_then(fn(b) { b.split_once("\n") }) {
+        Some((_, b)) => b
+        None => body
+    }
+    body.starts_with("[Subagent stopped:") || body.starts_with("[Subagent hit the") ||
+        body.starts_with("[Subagent crashed")
+}
+
+/// The brief one task's subagent gets: the plan, its own task, and earlier summaries.
+pub fn brief(a: &CreatePlanArgs, task_id: &str, done: &[(String, String)]) -> String {
+    let mut out = format(
+        "You are executing ONE task of plan '{}'. An orchestrator runs each task in a fresh agent, in order.\n\nPlan:\n",
+        a.plan_id,
+    )
+    for t in &a.tasks {
+        let mark = if t.id == task_id {
+            "  <- YOUR TASK"
+        } else {
+            ""
+        }
+        out.push_str(&format("- {}: {}{mark}\n", t.id, t.description))
+    }
+    if let Some(t) = a.tasks.iter().find(fn(t) { t.id == task_id }) {
+        out.push_str(&format("\nYour task: {} — {}\n", t.id, t.description))
+    }
+    if !done.is_empty() {
+        out.push_str("\nAlready done by earlier agents:\n")
+        for (id, s) in done {
+            out.push_str(&format("### {id}\n{}\n", cap(s, PLAN_DEP_SUMMARY_CAP_BYTES)))
+        }
+    }
+    out.push_str(
+        "\nDo only your task; later tasks belong to other agents. Verify your own changes (check, and test where relevant) before finishing. End with a short report: files changed, verification run and its result, anything left undone.",
+    )
+    out
+}
+
+fn emit(ctx: &ToolCtx, plan_id: &str, task_id: &str, status: TaskStatus, note: Option<String>) {
+    if let Some(tx) = &ctx.events {
+        let _ = tx.send(
+            Event::PlanUpdate(
+                PlanUpdate {
+                    plan_id: plan_id.to_string(),
+                    task_id: task_id.to_string(),
+                    status,
+                    note,
+                    description: None,
+                },
+            ),
+        )
+    }
+}
+
+/// `create_plan` with `plan_task_subagents`: declare, then run each task in a fresh subagent, one at a
+/// time in dependency-layer order. `spawn` is the subagent seam (`spawn_subagent` with `{prompt}`);
+/// its Ok is the subagent's summary. Nothing runs inside a subagent or in plan mode.
+pub fn run_executor(
+    args: &Value,
+    plan: Option<&PlanCtx>,
+    ctx: &ToolCtx,
+    spawn: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<String, ToolError> {
+    let declared = declare_plan(args, plan, ctx)?
+    let in_plan_mode = match plan {
+        Some(p) => p.plan_mode()
+        None => false
+    }
+    if ctx.in_subagent || in_plan_mode {
+        return Ok(declared)
+    }
+    // Already validated by the declaration above.
+    let a = parse_args(args).map_err(fn(e) { ToolError::Other(e) })?
+    let layers = layer_tasks(a.tasks.as_slice()).map_err(fn(e) { ToolError::Other(e) })?
+    let mut order: Vec<String> = Vec::new()
+    for l in layers {
+        for id in l {
+            order.push(id)
+        }
+    }
+    let mut done: Vec<(String, String)> = Vec::new()
+    let mut out = format("{declared}\n\nExecuted in subagents:\n")
+    let mut stopped: Option<(String, String)> = None
+    for id in &order {
+        emit(ctx, &a.plan_id, id, TaskStatus::InProgress, None)
+        match spawn(brief(&a, id, done.as_slice()).as_str()) {
+            Ok(s) => {
+                if !is_partial(&s) {
+                    emit(ctx, &a.plan_id, id, TaskStatus::Done, Some("ran in subagent"))
+                    out.push_str(
+                        &format("\n### {id} (done)\n{}\n", cap(&s, PLAN_SUMMARY_CAP_BYTES)),
+                    )
+                    done.push((id.clone(), s))
+                } else {
+                    emit(ctx, &a.plan_id, id, TaskStatus::Failed, Some("subagent stopped short"))
+                    stopped = Some((id.clone(), s))
+                    break
+                }
+            }
+            Err(e) => {
+                emit(ctx, &a.plan_id, id, TaskStatus::Failed, Some(e.clone()))
+                stopped = Some((id.clone(), format("error: {e}")))
+                break
+            }
+        }
+    }
+    if let Some((id, s)) = stopped {
+        out.push_str(&format("\n### {id} (STOPPED)\n{}\n", cap(&s, PLAN_SUMMARY_CAP_BYTES)))
+        let mut rest: Vec<&str> = Vec::new()
+        let mut seen = false
+        for t in &order {
+            if seen {
+                rest.push(t.as_str())
+            }
+            if *t == id {
+                seen = true
+            }
+        }
+        if !rest.is_empty() {
+            out.push_str(
+                &format("\nNot run: {}. Finish '{id}' and these yourself.\n", rest.join(", ")),
+            )
+        }
+    }
+    out.push_str(
+        "\nThese summaries are the subagents' own claims: verify the combined result (check/test) before marking tasks done with update_plan_task.",
+    )
+    Ok(out)
+}
+
+// ---- sealing a done task -----------------------------------------------------------------------------
+/// Task-boundary side effects of `done`: the checkpoint sidecar beside the session file, then the
+/// auto-commit when `git_auto_commit` is on, in that order.
+pub struct SessionSealer {
+    pub session_path: Option<String>
+    pub git_auto_commit: bool
+    /// Files written this session.
+    pub writes: Arc<Mutex<Vec<String>>>
+    pub clock: Clock
+}
+
+/// `<session>.checkpoints.ndjson`.
+pub fn sidecar_path(session_path: &str) -> String {
+    format("{session_path}.checkpoints.ndjson")
+}
+
+/// Project files written since the previous checkpoint, project-relative, sorted.
+pub fn new_writes(writes: &[String], prior: &[String], cwd: &str) -> Vec<String> {
+    let base = format("{}/", cwd.trim_end_matches("/"))
+    let mut out: Vec<String> = Vec::new()
+    for w in writes {
+        let rel = match w.strip_prefix(base.as_str()) {
+            Some(r) => r.to_string()
+            None => w.clone()
+        }
+        if !prior.contains(&rel) {
+            out.push(rel)
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Files named by the checkpoints already in the sidecar (torn lines skipped).
+fn prior_files(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return out
+    }
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if let Ok(v) = std::json::parse(line) {
+            if let Some(files) = v.get_array("files") {
+                for f in files {
+                    if let Some(s) = f.as_str() {
+                        out.push(s.to_string())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn put(o: &mut Object, k: &str, v: Value) {
+    let _ = o.insert(String::from(k), v)
+}
+
+impl SessionSealer {
+    fn checkpoint(&self, s: &Seal) {
+        let Some(session) = &self.session_path else {
+            return
+        }
+        // Bash write targets are a static over-guess: keep project files.
+        let root = match std::fs::canonicalize(s.cwd.as_str()) {
+            Ok(c) => c.to_string_lossy()
+            Err(_) => s.cwd.clone()
+        }
+        let writes: Vec<String> = self.writes.with(fn(w) { w.clone() }).into_iter().filter(
+            fn(p) {
+                (p.starts_with(format("{root}/").as_str()) ||
+                    p.starts_with(format("{}/", s.cwd).as_str())) &&
+                    std::fs::metadata(p.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false)
+            },
+        ).collect()
+        let path = sidecar_path(session)
+        let files = new_writes(writes.as_slice(), prior_files(&path).as_slice(), &s.cwd)
+        let mut o = Object::new()
+        put(&mut o, "plan_id", Value::text(&s.plan_id))
+        put(&mut o, "task_id", Value::text(&s.task_id))
+        if let Some(n) = &s.note {
+            put(&mut o, "note", Value::text(&pkg::base::redact::redact_secrets(n)))
+        }
+        if !files.is_empty() {
+            put(&mut o, "files", Value::array(files.iter().map(fn(f) { Value::text(f) }).collect()))
+        }
+        put(&mut o, "verified", Value::boolean(s.verified))
+        put(&mut o, "turn", s.turn.to_json())
+        put(&mut o, "sealed_at", self.clock.now_unix().to_json())
+        let line = std::json::to_string(&Value::object(o))
+        // Best-effort: a checkpoint never fails the task that produced it.
+        let _ = pkg::base::durable::append_jsonl_line(&path, &line)
+    }
+    fn auto_commit(&self, s: &Seal) -> Option<String> {
+        if !pkg::git::query::is_repo(&s.cwd) {
+            return None
+        }
+        let note = match &s.note {
+            Some(n) => n.clone()
+            None => "(no note)"
+        }
+        let msg = format("plan: {} task: {}: {note}", s.plan_id, s.task_id)
+        let sha = pkg::git::commit::add_and_commit(&s.cwd, &msg).ok()?
+        Some(format("auto-committed: plan: {} task: {}: {sha}", s.plan_id, s.task_id))
+    }
+}
+
+impl Sealer for SessionSealer {
+    fn seal(&self, s: &Seal) -> Vec<String> {
+        self.checkpoint(s)
+        let mut lines: Vec<String> = Vec::new()
+        if self.git_auto_commit {
+            if let Some(l) = self.auto_commit(s) {
+                lines.push(l)
+            }
+        }
+        lines
+    }
+}
+
+/// One session's plan context: plan mode seeded from settings, the sealer over its session file.
+/// Rebuild on `NewSession`/`ResumeSession` (plan state is per session). `writes` = session-wide write list.
+pub fn session_plan_ctx(
+    plan_mode: bool,
+    session_path: Option<String>,
+    git_auto_commit: bool,
+    writes: &Arc<Mutex<Vec<String>>>,
+) -> PlanCtx {
+    let mut pc = PlanCtx::new(plan_mode)
+    let sealer: Arc<Box<dyn Sealer + Send + Sync>> = Arc::new(
+        Box::new(
+            SessionSealer {
+                session_path,
+                git_auto_commit,
+                writes: writes.clone(),
+                clock: Clock::real(),
+            },
+        ),
+    )
+    pc.sealer = Some(sealer)
+    pc
+}
+
+/// `plan_task_subagents`: `create_plan` runs its tasks.
+pub fn executing(s: &pkg::config::settings::Settings) -> bool {
+    s.get_bool("plan_task_subagents") == Some(true)
+}
+
+static EXECUTOR: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(executor_spec)
+
+fn executor_spec() -> ToolSpec {
+    let b = pkg::tools::registry::lookup("create_plan").expect("create_plan is registered")
+    ToolSpec {
+        name: b.name,
+        schema: b.schema,
+        class: pkg::tools::registry::Class::None,
+        core: b.core,
+        plan_safe: b.plan_safe,
+        parallel_safe: false,
+        mutates_files: b.mutates_files,
+        registers_read: b.registers_read,
+        forwards_unknown_args: b.forwards_unknown_args,
+        cacheable: false,
+        requires: b.requires,
+        implemented: true,
+        aliases: b.aliases,
+        timeout: b.timeout,
+        targets: b.targets,
+        call: executor_call,
+    }
+}
+
+/// The executing `create_plan` spec dispatch swaps in.
+pub fn executor() -> &'static ToolSpec {
+    EXECUTOR.force()
+}
+
+/// Each task goes through the session's `spawn_subagent` host with `{prompt}` only.
+fn executor_call(args: &pkg::tools::args::Args, ctx: &ToolCtx) -> Result<
+    pkg::tools::registry::ToolResult,
+    ToolError,
+> {
+    let host = ctx.agent.clone()
+    let spawn = fn(p: &str) -> Result<String, String> {
+        let Some(h) = host.clone() else {
+            return Err("spawn_subagent is not available here")
+        }
+        let mut o = Object::new()
+        o.insert("prompt", Value::from(p.to_string()))
+        let a = pkg::tools::subagent::spawn_subagent::parse_args(
+            &pkg::tools::args::Args::new(Value::Object(o)),
+        ).map_err(fn(e) { e.message() })?
+        match h.spawn(&a, ctx) {
+            Ok(s) => Ok(s)
+            Err(e) => Err(e.message())
+        }
+    }
+    let pc = ctx.plan.clone()
+    run_executor(&args.value, pc.as_deref(), ctx, &spawn).map(
+        fn(text) {
+            pkg::tools::registry::ToolResult { text, attachments: Vec::new(), display: None }
+        },
+    )
+}

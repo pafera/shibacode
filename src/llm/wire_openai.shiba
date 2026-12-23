@@ -1,0 +1,1217 @@
+//! Llm wire: OpenAI-compatible request encoding (decode is `chunk`).
+use std::collections::Map
+use std::json::{Object, Value, Writer}
+use std::sync::{Arc, LazyLock, Mutex}
+
+use pkg::llm::allow_list::allow_entry_names
+use pkg::llm::outbound::{tool_names, Note, Outbound, ToolForce}
+use pkg::llm::spec::{clamp_effort, explicit_prompt_cache, is_local_url, top_p_for_route, wants_stream_usage, Dialect, ProviderSpec, ReasoningDialect, RoutingStyle}
+use pkg::llm::wire::WireOpts
+use pkg::model::message::{Content, ContentPart, Message, Role}
+
+/// GBNF value rules appended to the tool-call grammar.
+const JSON_VALUE_RULES: &str = r##"
+object ::= "{" ws ( string ws ":" ws value ( ws "," ws string ws ":" ws value )* )? ws "}"
+array  ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+value  ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt/] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]) )* "\""
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+ws     ::= [ \t\n]*
+"##
+
+// ---- encoder ---------------------------------------------------------------------------------
+fn text_of(c: &Content) -> String {
+    match c {
+        Content::Null => String::new()
+        Content::Text(s) => s.clone()
+        Content::Parts(parts) => {
+            let mut out = String::new()
+            for p in parts.iter() {
+                if let ContentPart::Text { text, .. } = p {
+                    out.push_str(text)
+                }
+            }
+            out
+        }
+    }
+}
+
+fn write_content(w: &mut Writer, c: &Content) {
+    match c {
+        Content::Null => w.string("")
+        Content::Text(s) => w.string(s)
+        Content::Parts(parts) => {
+            w.begin_array()
+            for p in parts.iter() {
+                match p {
+                    ContentPart::Text { text, cache_control } => {
+                        w.begin_object()
+                        w.key("type")
+                        w.string("text")
+                        w.key("text")
+                        w.string(text)
+                        if let Some(cc) = cache_control {
+                            w.key("cache_control")
+                            w.begin_object()
+                            w.key("type")
+                            w.string(&cc.kind)
+                            w.end_object()
+                        }
+                        w.end_object()
+                    }
+                    ContentPart::ImageUrl { url, detail } => {
+                        w.begin_object()
+                        w.key("type")
+                        w.string("image_url")
+                        w.key("image_url")
+                        w.begin_object()
+                        w.key("url")
+                        w.string(url)
+                        if let Some(d) = detail {
+                            w.key("detail")
+                            w.string(d)
+                        }
+                        w.end_object()
+                        w.end_object()
+                    }
+                }
+            }
+            w.end_array()
+        }
+    }
+}
+
+/// Per-message wire bytes, keyed by the `Arc`'s address.
+///
+/// The key holds the `Arc` itself, so an address cannot be reused while an
+/// entry is alive: the cache is the only strong reference keeping it. The
+/// value is the encoded object *without* a leading comma, so a caller can
+/// concatenate entries into an array. `Arc<Message>` is never mutated in
+/// place (`rg -n 'get_mut' src/` finds no such site), so a hit is always the
+/// bytes this node would encode to now.
+///
+/// Bounded because a long session can visit many nodes: on overflow the whole
+/// map is dropped rather than evicting one entry, which is what keeps a
+/// pathological session from paying a lookup per byte. Dropping is safe; a
+/// re-encode produces the same bytes.
+static MESSAGE_BYTES: LazyLock<Mutex<Map<usize, (Arc<Message>, Arc<Vec<u8>>)>>> = LazyLock::new(
+    fn() { Mutex::new(Map::new()) },
+)
+
+/// Enough for a 2,000-message session and its side branch.
+const MESSAGE_BYTES_MAX: usize = 8192
+
+fn message_bytes(m: &Arc<Message>) -> Arc<Vec<u8>> {
+    let key = Arc::as_ptr(m) as usize
+    let hit = MESSAGE_BYTES.with(
+        fn(cache) {
+            match cache.get(&key) {
+                Some((_, bytes)) => Some(bytes.clone())
+                None => None
+            }
+        },
+    )
+    if let Some(bytes) = hit {
+        return bytes
+    }
+    let mut w = Writer::with_capacity(512)
+    write_message(&mut w, m)
+    let bytes = Arc::new(w.into_bytes())
+    MESSAGE_BYTES.with_mut(
+        fn(cache) {
+            if cache.len() >= MESSAGE_BYTES_MAX {
+                cache.clear()
+            }
+            cache.insert(key, (m.clone(), bytes.clone()))
+        },
+    )
+    bytes
+}
+
+/// Append one message to an open array, reusing its cached bytes.
+///
+/// Byte-identical to `write_message`: the cache stores exactly what that
+/// function writes, and `raw` splices it verbatim.
+fn write_message_cached(w: &mut Writer, m: &Arc<Message>) {
+    w.raw(message_bytes(m).as_slice())
+}
+
+fn write_message(w: &mut Writer, m: &Message) {
+    w.begin_object()
+    w.key("role")
+    match m.role {
+        Role::System => {
+            w.string("system")
+            w.key("content")
+            write_content(w, &m.content)
+        }
+        Role::User => {
+            w.string("user")
+            w.key("content")
+            write_content(w, &m.content)
+        }
+        Role::Assistant => {
+            w.string("assistant")
+            // Tool-call-only turns send "" (never null).
+            w.key("content")
+            match &m.content {
+                Content::Text(s) => w.string(s)
+                other => w.string(&text_of(other))
+            }
+            if let Some(r) = &m.reasoning {
+                w.key("reasoning_content")
+                w.string(r)
+            }
+            if let Some(s) = &m.reasoning_signature {
+                w.key("reasoning_signature")
+                w.string(s)
+            }
+            if !m.tool_calls.is_empty() {
+                w.key("tool_calls")
+                w.begin_array()
+                for tc in m.tool_calls.iter() {
+                    w.begin_object()
+                    w.key("id")
+                    w.string(&tc.id)
+                    w.key("type")
+                    w.string("function")
+                    w.key("function")
+                    w.begin_object()
+                    w.key("name")
+                    w.string(&tc.name)
+                    w.key("arguments")
+                    w.string(&tc.arguments)
+                    w.end_object()
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        }
+        Role::Tool => {
+            w.string("tool")
+            w.key("tool_call_id")
+            match &m.tool_call_id {
+                Some(id) => w.string(id)
+                None => w.string("")
+            }
+            w.key("content")
+            match &m.content {
+                Content::Text(s) => w.string(s)
+                other => w.string(&text_of(other))
+            }
+        }
+    }
+    w.end_object()
+}
+
+/// System message, then history with the notes spliced in before `messages[note.at]`.
+fn write_messages(w: &mut Writer, req: &Outbound) {
+    w.begin_array()
+    if let Some(sys) = &req.system {
+        w.begin_object()
+        w.key("role")
+        w.string("system")
+        w.key("content")
+        w.string(sys)
+        w.end_object()
+    }
+    let mut n = 0
+    for (i, message) in req.messages.iter().enumerate() {
+        while n < req.notes.len() && req.notes[n].at <= i {
+            write_message(w, &req.notes[n].message)
+            n += 1
+        }
+        // History nodes are `Arc`s shared with the session, so they are
+        // the ones worth caching. Notes are rebuilt per round and are not.
+        write_message_cached(w, message)
+    }
+    while n < req.notes.len() {
+        write_message(w, &req.notes[n].message)
+        n += 1
+    }
+    w.end_array()
+}
+
+fn has_tools(req: &Outbound) -> bool {
+    match &req.tools {
+        Some(t) => t.trim() != "[]" && !t.is_empty()
+        None => false
+    }
+}
+
+/// `"required"` when the runtime has decided the reply must be a tool call.
+fn resolve_tool_choice(req: &Outbound, is_local: bool) -> Option<&'static str> {
+    if !has_tools(req) {
+        return None
+    }
+    match req.opts.force_tool {
+        ToolForce::Required => Some("required")
+        ToolForce::IfEnforced => {
+            if is_local && req.opts.enforce_tool_schema != Some(false) {
+                Some("required")
+            } else {
+                None
+            }
+        }
+        ToolForce::Unforced => None
+    }
+}
+
+fn gbnf_safe(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    for c in name.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+            return false
+        }
+    }
+    true
+}
+
+/// Sampler-enforced grammar: names of the advertised tools; None when no name is writable.
+pub fn tool_call_grammar(names: &[String]) -> Option<String> {
+    let mut alts: Vec<String> = Vec::new()
+    for n in names.iter() {
+        if gbnf_safe(n) {
+            alts.push(format("\"\\\"{n}\\\"\""))
+        }
+    }
+    if alts.is_empty() {
+        return None
+    }
+    Some(
+        format(
+            "root ::= \"{{\" ws \"\\\"name\\\"\" ws \":\" ws toolname ws \",\" ws \"\\\"arguments\\\"\" ws \":\" ws object ws \"}}\"\ntoolname ::= {}\n{JSON_VALUE_RULES}",
+            alts.join(" | "),
+        ),
+    )
+}
+
+fn write_str_array(w: &mut Writer, items: &[String]) {
+    w.begin_array()
+    for s in items.iter() {
+        w.string(s)
+    }
+    w.end_array()
+}
+
+/// `f32` field: shortest f32 form, or its f64 widening on the sorted (`Value`) path.
+fn write_f32(w: &mut Writer, x: f64, widen: bool) {
+    let f = x as f32
+    if widen {
+        w.value(&(f as f64))
+    } else {
+        w.value(&f)
+    }
+}
+
+/// The body in struct field order, no retry patches.
+fn write_body(req: &Outbound, spec: &ProviderSpec, widen: bool, opts: &WireOpts) -> Vec<u8> {
+    let o = &req.opts
+    let is_local = is_local_url(&o.base_url)
+    let mut w = Writer::with_capacity(4096 + req.messages.len() * 256)
+    w.begin_object()
+    w.key("model")
+    w.string(&o.model)
+    w.key("messages")
+    write_messages(&mut w, req)
+    if has_tools(req) {
+        if let Some(t) = &req.tools {
+            w.key("tools")
+            w.raw(t.as_bytes())
+        }
+    }
+    w.key("stream")
+    w.value(&true)
+    if !opts.drops_field("temperature") {
+        w.key("temperature")
+        write_f32(&mut w, o.temperature.unwrap_or(0.2), widen)
+    }
+    // Reasoning: DeepSeek reads top-level fields, everyone else the `reasoning` object —
+    // unless a gateway refused that object, when the effort rides as `reasoning_effort`.
+    let effort = match &o.reasoning_effort {
+        Some(e) => clamp_or_off(e, spec.caps.effort_scale)
+        None => None
+    }
+    match spec.caps.reasoning_dialect {
+        ReasoningDialect::DeepSeekThinking => {
+            if let Some(e) = effort {
+                if e == "off" {
+                    if !opts.drops_field("thinking") {
+                        w.key("thinking")
+                        w.begin_object()
+                        w.key("type")
+                        w.string("disabled")
+                        w.end_object()
+                    }
+                } else {
+                    if !opts.drops_field("reasoning_effort") {
+                        w.key("reasoning_effort")
+                        w.string(e)
+                    }
+                    if !opts.drops_field("thinking") {
+                        w.key("thinking")
+                        w.begin_object()
+                        w.key("type")
+                        w.string("enabled")
+                        w.end_object()
+                    }
+                }
+            }
+        }
+        ReasoningDialect::ReasoningObject => {
+            if let Some(e) = effort {
+                if opts.reasoning_as_effort {
+                    if e != "off" && !opts.drops_field("reasoning_effort") {
+                        w.key("reasoning_effort")
+                        w.string(e)
+                    }
+                } else {
+                    w.key("reasoning")
+                    w.begin_object()
+                    if e == "off" {
+                        w.key("enabled")
+                        w.value(&false)
+                    } else {
+                        w.key("effort")
+                        w.string(e)
+                    }
+                    w.end_object()
+                }
+            }
+        }
+        _ => {}
+    }
+    if is_local {
+        w.key("cache_prompt")
+        w.value(&true)
+    }
+    if o.stream_usage && wants_stream_usage(spec, is_local) {
+        w.key("stream_options")
+        w.begin_object()
+        w.key("include_usage")
+        w.value(&true)
+        w.end_object()
+    }
+    if !opts.drops_field("top_p") {
+        if let Some(p) = top_p_for_route(&o.base_url, &o.model, o.top_p) {
+            w.key("top_p")
+            write_f32(&mut w, p, widen)
+        }
+    }
+    if let Some(k) = o.top_k {
+        if !opts.drops_field("top_k") {
+            w.key("top_k")
+            w.value(&k)
+        }
+    }
+    if let Some(p) = o.min_p {
+        if !opts.drops_field("min_p") {
+            w.key("min_p")
+            write_f32(&mut w, p, widen)
+        }
+    }
+    if let Some(p) = o.repeat_penalty {
+        if !opts.drops_field("repeat_penalty") {
+            w.key("repeat_penalty")
+            write_f32(&mut w, p, widen)
+        }
+    }
+    let tool_choice = resolve_tool_choice(req, is_local)
+    if tool_choice.is_some() && is_local && o.tool_call_grammar != Some(false) {
+        if let Some(t) = &req.tools {
+            if let Some(g) = tool_call_grammar(tool_names(t.as_str()).as_slice()) {
+                w.key("grammar")
+                w.string(&g)
+            }
+        }
+    }
+    if let Some(tc) = tool_choice {
+        w.key("tool_choice")
+        w.string(tc)
+    }
+    write_routing(&mut w, req, spec)
+    w.end_object()
+    w.into_bytes()
+}
+
+/// `off` stays `off`; other labels clamp to the provider's scale; unknown labels are dropped.
+fn clamp_or_off(label: &str, scale: &[&'static str]) -> Option<&'static str> {
+    if label == "off" {
+        return Some("off")
+    }
+    clamp_effort(label, scale)
+}
+
+/// Gateway routing, each gateway in its own wire shape (absent for everything else).
+fn write_routing(w: &mut Writer, req: &Outbound, spec: &ProviderSpec) {
+    let r = &req.opts.routing
+    match spec.routing {
+        RoutingStyle::OpenRouter => {
+            if !r.order.is_empty() || r.only.is_some() || r.ignore.is_some() || r.zdr.is_some() {
+                w.key("provider")
+                w.begin_object()
+                if !r.order.is_empty() {
+                    w.key("order")
+                    write_str_array(w, r.order.as_slice())
+                }
+                if let Some(only) = &r.only {
+                    w.key("only")
+                    write_str_array(w, only.as_slice())
+                }
+                if let Some(ig) = &r.ignore {
+                    w.key("ignore")
+                    write_str_array(w, ig.as_slice())
+                }
+                w.key("allow_fallbacks")
+                w.value(&true)
+                if let Some(z) = r.zdr {
+                    w.key("zdr")
+                    w.value(&z)
+                }
+                if let Some(d) = &r.data_collection {
+                    w.key("data_collection")
+                    w.string(d)
+                }
+                w.end_object()
+            }
+        }
+        RoutingStyle::ZenMux => {
+            if let Some(only) = &r.only {
+                w.key("provider")
+                w.begin_object()
+                w.key("routing")
+                w.begin_object()
+                w.key("type")
+                w.string("order")
+                w.key("providers")
+                write_str_array(w, only.as_slice())
+                w.end_object()
+                w.end_object()
+            }
+        }
+        RoutingStyle::Cortecs => {
+            if let Some(only) = &r.only {
+                w.key("allowed_providers")
+                write_str_array(w, only.as_slice())
+            }
+        }
+        RoutingStyle::EdenAi => {
+            if let Some(only) = &r.only {
+                w.key("routing")
+                w.begin_object()
+                w.key("allowed_providers")
+                write_str_array(w, only.as_slice())
+                w.key("allow_fallbacks")
+                w.value(&true)
+                w.end_object()
+            }
+        }
+        RoutingStyle::NoRouting => {}
+    }
+}
+
+// ---- sorted writer: explicit-cache routes and latch retries ----------------------------------
+// Keys sorted at every level, f32 widened to f64 only on the explicit-cache route. Cache
+// breakpoints and retry latches are applied while writing, so no body is parsed back or re-serialised.
+/// Request-level choices shared by the struct-order and sorted writers.
+struct Plan {
+    effort: Option<&'static str>
+    is_local: bool
+    stream_options: bool
+    top_p: Option<f64>
+    tool_choice: Option<&'static str>
+    grammar: Option<String>
+}
+
+fn plan(req: &Outbound, spec: &ProviderSpec) -> Plan {
+    let o = &req.opts
+    let is_local = is_local_url(&o.base_url)
+    let effort = match &o.reasoning_effort {
+        Some(e) => clamp_or_off(e, spec.caps.effort_scale)
+        None => None
+    }
+    let tool_choice = resolve_tool_choice(req, is_local)
+    let mut grammar: Option<String> = None
+    if tool_choice.is_some() && is_local && o.tool_call_grammar != Some(false) {
+        if let Some(t) = &req.tools {
+            grammar = tool_call_grammar(tool_names(t.as_str()).as_slice())
+        }
+    }
+    Plan {
+        effort,
+        is_local,
+        stream_options: o.stream_usage && wants_stream_usage(spec, is_local),
+        top_p: top_p_for_route(&o.base_url, &o.model, o.top_p),
+        tool_choice,
+        grammar,
+    }
+}
+
+/// History with the notes spliced in before `messages[note.at]` (the array after the system message).
+fn final_seq(req: &Outbound) -> Vec<&Message> {
+    let mut seq: Vec<&Message> = Vec::with_capacity(req.messages.len() + req.notes.len())
+    let mut n = 0
+    for (i, message) in req.messages.iter().enumerate() {
+        while n < req.notes.len() && req.notes[n].at <= i {
+            seq.push(&req.notes[n].message)
+            n += 1
+        }
+        seq.push(&**message)
+    }
+    while n < req.notes.len() {
+        seq.push(&req.notes[n].message)
+        n += 1
+    }
+    seq
+}
+
+fn write_ephemeral(w: &mut Writer) {
+    w.key("cache_control")
+    w.begin_object()
+    w.key("type")
+    w.string("ephemeral")
+    w.end_object()
+}
+
+/// A string value; with `mark`, promoted to one text part carrying the breakpoint.
+fn write_text_value(w: &mut Writer, s: &str, mark: bool) {
+    if !mark {
+        w.string(s)
+        return
+    }
+    w.begin_array()
+    w.begin_object()
+    write_ephemeral(w)
+    w.key("text")
+    w.string(s)
+    w.key("type")
+    w.string("text")
+    w.end_object()
+    w.end_array()
+}
+
+fn write_content_sorted(w: &mut Writer, c: &Content, mark: bool) {
+    match c {
+        Content::Null => write_text_value(w, "", mark)
+        Content::Text(s) => write_text_value(w, s, mark)
+        Content::Parts(parts) => {
+            w.begin_array()
+            let last = parts.len()
+            let mut i = 0
+            for p in parts.iter() {
+                i += 1
+                let mark_this = mark && i == last
+                w.begin_object()
+                match p {
+                    ContentPart::Text { text, cache_control } => {
+                        if mark_this {
+                            write_ephemeral(w)
+                        } else if let Some(cc) = cache_control {
+                            w.key("cache_control")
+                            w.begin_object()
+                            w.key("type")
+                            w.string(&cc.kind)
+                            w.end_object()
+                        }
+                        w.key("text")
+                        w.string(text)
+                        w.key("type")
+                        w.string("text")
+                    }
+                    ContentPart::ImageUrl { url, detail } => {
+                        if mark_this {
+                            write_ephemeral(w)
+                        }
+                        w.key("image_url")
+                        w.begin_object()
+                        if let Some(d) = detail {
+                            w.key("detail")
+                            w.string(d)
+                        }
+                        w.key("url")
+                        w.string(url)
+                        w.end_object()
+                        w.key("type")
+                        w.string("image_url")
+                    }
+                }
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+}
+
+fn write_message_sorted(w: &mut Writer, m: &Message, mark: bool, backfill: bool) {
+    w.begin_object()
+    w.key("content")
+    match m.role {
+        Role::Assistant => {
+            match &m.content {
+                Content::Text(s) => w.string(s)
+                other => w.string(&text_of(other))
+            }
+            if let Some(r) = &m.reasoning {
+                w.key("reasoning_content")
+                w.string(r)
+            } else if backfill && !m.tool_calls.is_empty() {
+                w.key("reasoning_content")
+                w.string("")
+            }
+            if let Some(s) = &m.reasoning_signature {
+                w.key("reasoning_signature")
+                w.string(s)
+            }
+            w.key("role")
+            w.string("assistant")
+            if !m.tool_calls.is_empty() {
+                w.key("tool_calls")
+                w.begin_array()
+                for tc in m.tool_calls.iter() {
+                    w.begin_object()
+                    w.key("function")
+                    w.begin_object()
+                    w.key("arguments")
+                    w.string(&tc.arguments)
+                    w.key("name")
+                    w.string(&tc.name)
+                    w.end_object()
+                    w.key("id")
+                    w.string(&tc.id)
+                    w.key("type")
+                    w.string("function")
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        }
+        Role::Tool => {
+            match &m.content {
+                Content::Text(s) => w.string(s)
+                other => w.string(&text_of(other))
+            }
+            w.key("role")
+            w.string("tool")
+            w.key("tool_call_id")
+            match &m.tool_call_id {
+                Some(id) => w.string(id)
+                None => w.string("")
+            }
+        }
+        Role::System => {
+            write_content_sorted(w, &m.content, mark)
+            w.key("role")
+            w.string("system")
+        }
+        Role::User => {
+            write_content_sorted(w, &m.content, mark)
+            w.key("role")
+            w.string("user")
+        }
+    }
+    w.end_object()
+}
+
+fn is_role(m: &Message, r: Role) -> bool {
+    m.role == r
+}
+
+/// Whether a live-turn tool-calling assistant lacks `reasoning_content` (the backfill latch).
+fn backfill_from(seq: &Vec<&Message>) -> usize {
+    let mut i = seq.len()
+    while i > 0 {
+        i -= 1
+        if is_role(seq[i], Role::User) {
+            return i
+        }
+    }
+    0
+}
+
+fn backfill_has_effect(seq: &Vec<&Message>) -> bool {
+    let from = backfill_from(seq)
+    for j in from..seq.len() {
+        let m = seq[j]
+        if is_role(m, Role::Assistant) && !m.tool_calls.is_empty() && m.reasoning.is_none() {
+            return true
+        }
+    }
+    false
+}
+
+/// System message, then history. With `explicit`: breakpoints on the first system message and the
+/// last two user messages. With `backfill`: `reasoning_content: ""` on live-turn tool calls.
+fn write_messages_sorted(
+    w: &mut Writer,
+    req: &Outbound,
+    seq: &Vec<&Message>,
+    explicit: bool,
+    backfill: bool,
+) {
+    w.begin_array()
+    if let Some(sys) = &req.system {
+        w.begin_object()
+        w.key("content")
+        write_text_value(w, sys, explicit)
+        w.key("role")
+        w.string("system")
+        w.end_object()
+    }
+    let mut sys_at: Option<usize> = None
+    let mut user_a: Option<usize> = None
+    let mut user_b: Option<usize> = None
+    if explicit {
+        if req.system.is_none() {
+            for (i, &item) in seq.iter().enumerate() {
+                if is_role(item, Role::System) {
+                    sys_at = Some(i)
+                    break
+                }
+            }
+        }
+        let mut i = seq.len()
+        while i > 0 && user_b.is_none() {
+            i -= 1
+            if is_role(seq[i], Role::User) {
+                if user_a.is_none() {
+                    user_a = Some(i)
+                } else {
+                    user_b = Some(i)
+                }
+            }
+        }
+    }
+    let from = if backfill {
+        backfill_from(seq)
+    } else {
+        seq.len()
+    }
+    for (i, &item) in seq.iter().enumerate() {
+        let mark = Some(i) == sys_at || Some(i) == user_a || Some(i) == user_b
+        write_message_sorted(w, item, mark, backfill && i >= from)
+    }
+    w.end_array()
+}
+
+fn lower_eq(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Routing block in sorted form with the upstream-ignore latch applied: (top-level key, value bytes,
+/// whether a latch changed it). It
+/// needs a `provider` block, declines an allow-list (`only`), adds each name once and drops it from
+/// `order`.
+fn routing_sorted(req: &Outbound, spec: &ProviderSpec, names: &[String]) -> Option<(
+    &'static str,
+    Vec<u8>,
+    bool,
+)> {
+    let r = &req.opts.routing
+    let mut w = Writer::with_capacity(128)
+    match spec.routing {
+        RoutingStyle::OpenRouter => {
+            if r.order.is_empty() && r.only.is_none() && r.ignore.is_none() && r.zdr.is_none() {
+                return None
+            }
+            let mut ignore: Option<Vec<String>> = r.ignore.clone()
+            let mut order: Vec<String> = r.order.clone()
+            let mut changed = false
+            let mut only: Option<Vec<String>> = r.only.clone()
+            if let Some(o) = only.as_mut() {
+                // `only = [Relace, Sail Research]`, eight 429s from Relace. Drop the
+                // failed one for this request while another remains; a last member or an outsider
+                // declines, and `ignore` is never sent beside `only`. An entry may be one of the
+                // provider's tags; drop all of them.
+                for name in names.iter() {
+                    let named = fn(e: &String) { allow_entry_names(e, name) }
+                    let mut any = false
+                    let mut all = true
+                    for e in o.iter() {
+                        if named(e) {
+                            any = true
+                        } else {
+                            all = false
+                        }
+                    }
+                    if !any || all {
+                        continue
+                    }
+                    o.retain(fn(e) { !allow_entry_names(e, name) })
+                    order.retain(fn(e) { !lower_eq(e, name) })
+                    changed = true
+                }
+            } else {
+                for name in names.iter() {
+                    let dup = match &ignore {
+                        Some(l) => l.iter().any(fn(e) { lower_eq(e, name) })
+                        None => false
+                    }
+                    if dup {
+                        continue
+                    }
+                    let mut l = ignore.unwrap_or_default()
+                    l.push(name.clone())
+                    ignore = Some(l)
+                    order.retain(fn(e) { !lower_eq(e, name) })
+                    changed = true
+                }
+            }
+            w.begin_object()
+            w.key("allow_fallbacks")
+            w.value(&true)
+            if let Some(d) = &r.data_collection {
+                w.key("data_collection")
+                w.string(d)
+            }
+            if let Some(ig) = &ignore {
+                w.key("ignore")
+                write_str_array(&mut w, ig.as_slice())
+            }
+            if let Some(only) = &only {
+                w.key("only")
+                write_str_array(&mut w, only.as_slice())
+            }
+            // `order` is present in the body exactly when it was non-empty before the latch.
+            if !r.order.is_empty() {
+                w.key("order")
+                write_str_array(&mut w, order.as_slice())
+            }
+            if let Some(z) = r.zdr {
+                w.key("zdr")
+                w.value(&z)
+            }
+            w.end_object()
+            Some(("provider", w.into_bytes(), changed))
+        }
+        RoutingStyle::ZenMux => {
+            let Some(only) = &r.only else {
+                return None
+            }
+            let mut ignore: Vec<String> = Vec::new()
+            for name in names.iter() {
+                if !ignore.iter().any(fn(e) { lower_eq(e, name) }) {
+                    ignore.push(name.clone())
+                }
+            }
+            w.begin_object()
+            if !ignore.is_empty() {
+                w.key("ignore")
+                write_str_array(&mut w, ignore.as_slice())
+            }
+            w.key("routing")
+            w.begin_object()
+            w.key("providers")
+            write_str_array(&mut w, only.as_slice())
+            w.key("type")
+            w.string("order")
+            w.end_object()
+            w.end_object()
+            Some(("provider", w.into_bytes(), !ignore.is_empty()))
+        }
+        RoutingStyle::Cortecs => {
+            let Some(only) = &r.only else {
+                return None
+            }
+            write_str_array(&mut w, only.as_slice())
+            Some(("allowed_providers", w.into_bytes(), false))
+        }
+        RoutingStyle::EdenAi => {
+            let Some(only) = &r.only else {
+                return None
+            }
+            w.begin_object()
+            w.key("allow_fallbacks")
+            w.value(&true)
+            w.key("allowed_providers")
+            write_str_array(&mut w, only.as_slice())
+            w.end_object()
+            Some(("routing", w.into_bytes(), false))
+        }
+        RoutingStyle::NoRouting => None
+    }
+}
+
+/// The tool array parsed once, last tool marked, keys sorted at every level.
+/// A few arrays are remembered: the advertised list is stable for a session.
+static TOOLS_SORTED: LazyLock<Mutex<Vec<(String, bool, Arc<String>)>>> = LazyLock::new(
+    new_tools_cache,
+)
+
+fn new_tools_cache() -> Mutex<Vec<(String, bool, Arc<String>)>> {
+    Mutex::new(Vec::new())
+}
+
+fn tools_sorted(raw: &str, mark_last: bool) -> Option<Arc<String>> {
+    let hit = TOOLS_SORTED.force().with(
+        fn(c) {
+            for e in c.iter() {
+                if e.1 == mark_last && e.0 == raw {
+                    return Some(e.2.clone())
+                }
+            }
+            None
+        },
+    )
+    if hit.is_some() {
+        return hit
+    }
+    let mut v = std::json::parse(raw).ok()?
+    if mark_last {
+        if let Value::Array(tools) = &mut v {
+            if let Some(last) = tools.last_mut() {
+                if let Value::Object(to) = last {
+                    let mut cc = Object::new()
+                    let _ = cc.insert("type".to_string(), Value::text("ephemeral"))
+                    let _ = to.insert("cache_control".to_string(), Value::object(cc))
+                }
+            }
+        }
+    }
+    v.sort_keys()
+    let out = Arc::new(std::json::to_string(&v))
+    let key = raw.to_string()
+    let keep = out.clone()
+    TOOLS_SORTED.force().with_mut(
+        fn(c) {
+            if c.len() >= 4 {
+                c.remove(0)
+            }
+            c.push((key.clone(), mark_last, keep.clone()))
+        },
+    )
+    Some(out)
+}
+
+fn write_sorted(
+    req: &Outbound,
+    spec: &ProviderSpec,
+    opts: &WireOpts,
+    p: &Plan,
+    explicit: bool,
+    floor: Option<&'static str>,
+    seq: &Vec<&Message>,
+    backfill: bool,
+) -> Vec<u8> {
+    let o = &req.opts
+    let widen = explicit
+    let route = routing_sorted(req, spec, opts.ignore_upstream.as_slice())
+    let mut w = Writer::with_capacity(4096 + req.messages.len() * 256)
+    w.begin_object()
+    if let Some((k, b, _)) = &route {
+        if *k == "allowed_providers" {
+            w.key("allowed_providers")
+            w.raw(b.as_slice())
+        }
+    }
+    if p.is_local {
+        w.key("cache_prompt")
+        w.value(&true)
+    }
+    if let Some(g) = &p.grammar {
+        w.key("grammar")
+        w.string(g)
+    }
+    w.key("messages")
+    write_messages_sorted(&mut w, req, seq, explicit, backfill)
+    if let Some(x) = o.min_p {
+        if !opts.drops_field("min_p") {
+            w.key("min_p")
+            write_f32(&mut w, x, widen)
+        }
+    }
+    w.key("model")
+    w.string(&o.model)
+    if let Some((k, b, _)) = &route {
+        if *k == "provider" {
+            w.key("provider")
+            w.raw(b.as_slice())
+        }
+    }
+    let reasoning_obj = spec.caps.reasoning_dialect == ReasoningDialect::ReasoningObject
+    let deepseek = spec.caps.reasoning_dialect == ReasoningDialect::DeepSeekThinking
+    if let Some(e) = p.effort {
+        if reasoning_obj && opts.reasoning_as_effort {
+            if !opts.drops_field("reasoning_effort") {
+                match floor {
+                    Some(f) => {
+                        w.key("reasoning_effort")
+                        w.string(f)
+                    }
+                    None => {
+                        if e != "off" {
+                            w.key("reasoning_effort")
+                            w.string(e)
+                        }
+                    }
+                }
+            }
+        } else if reasoning_obj {
+            w.key("reasoning")
+            w.begin_object()
+            match floor {
+                Some(f) => {
+                    w.key("effort")
+                    w.string(f)
+                }
+                None => {
+                    if e == "off" {
+                        w.key("enabled")
+                        w.value(&false)
+                    } else {
+                        w.key("effort")
+                        w.string(e)
+                    }
+                }
+            }
+            w.end_object()
+        }
+        if deepseek && !opts.drops_field("reasoning_effort") {
+            match floor {
+                Some(f) => {
+                    w.key("reasoning_effort")
+                    w.string(f)
+                }
+                None => {
+                    if e != "off" {
+                        w.key("reasoning_effort")
+                        w.string(e)
+                    }
+                }
+            }
+        }
+    }
+    if let Some(x) = o.repeat_penalty {
+        if !opts.drops_field("repeat_penalty") {
+            w.key("repeat_penalty")
+            write_f32(&mut w, x, widen)
+        }
+    }
+    if let Some((k, b, _)) = &route {
+        if *k == "routing" {
+            w.key("routing")
+            w.raw(b.as_slice())
+        }
+    }
+    w.key("stream")
+    w.value(&true)
+    if p.stream_options && !opts.drop_stream_options {
+        w.key("stream_options")
+        w.begin_object()
+        w.key("include_usage")
+        w.value(&true)
+        w.end_object()
+    }
+    if !opts.drops_field("temperature") {
+        w.key("temperature")
+        write_f32(&mut w, o.temperature.unwrap_or(0.2), widen)
+    }
+    if let Some(e) = p.effort {
+        if deepseek && !opts.drops_field("thinking") {
+            w.key("thinking")
+            w.begin_object()
+            w.key("type")
+            if e == "off" && floor.is_none() {
+                w.string("disabled")
+            } else {
+                w.string("enabled")
+            }
+            w.end_object()
+        }
+    }
+    if let Some(tc) = p.tool_choice {
+        w.key("tool_choice")
+        w.string(tc)
+    }
+    if has_tools(req) {
+        if let Some(t) = &req.tools {
+            let sorted = tools_sorted(t.as_str(), explicit)
+            w.key("tools")
+            match sorted {
+                Some(b) => w.raw(b.as_bytes())
+                None => w.raw(t.as_bytes())
+            }
+        }
+    }
+    if let Some(k) = o.top_k {
+        if !opts.drops_field("top_k") {
+            w.key("top_k")
+            w.value(&k)
+        }
+    }
+    if let Some(x) = p.top_p {
+        if !opts.drops_field("top_p") {
+            w.key("top_p")
+            write_f32(&mut w, x, widen)
+        }
+    }
+    w.end_object()
+    w.into_bytes()
+}
+
+/// Encode the full JSON request body into `out`; OpenAI-chat dialect only.
+/// Struct field order normally; sorted keys when the route marks cache breakpoints or a retry latch
+/// changes the body.
+pub fn encode_chat(req: &Outbound, spec: &ProviderSpec, opts: &WireOpts, out: &mut Vec<u8>) {
+    let explicit = explicit_prompt_cache(spec, &req.opts.model)
+    let any_latch = opts.drop_stream_options || opts.reasoning_floor || opts.reasoning_backfill ||
+        !opts.ignore_upstream.is_empty() ||
+        !opts.drop_fields.is_empty() ||
+        opts.reasoning_as_effort
+    if !explicit && !any_latch {
+        out.extend_from_slice(write_body(req, spec, false, opts).as_slice())
+        return
+    }
+    let p = plan(req, spec)
+    let seq = final_seq(req)
+    let mut changed = explicit
+    let floor: Option<&'static str> = if opts.reasoning_floor && p.effort.is_some() &&
+        (spec.caps.reasoning_dialect == ReasoningDialect::ReasoningObject ||
+            spec.caps.reasoning_dialect == ReasoningDialect::DeepSeekThinking) {
+        match spec.caps.effort_scale.first() {
+            Some(f) => Some(*f)
+            None => None
+        }
+    } else {
+        None
+    }
+    if floor.is_some() {
+        changed = true
+    }
+    if opts.drop_stream_options && p.stream_options {
+        changed = true
+    }
+    let o = &req.opts
+    let drop_hit = (opts.drops_field("top_k") && o.top_k.is_some()) ||
+        (opts.drops_field("min_p") && o.min_p.is_some()) ||
+        (opts.drops_field("repeat_penalty") && o.repeat_penalty.is_some()) ||
+        (opts.drops_field("top_p") && p.top_p.is_some()) ||
+        opts.drops_field("temperature") ||
+        (opts.drops_field("thinking") && p.effort.is_some() &&
+            spec.caps.reasoning_dialect == ReasoningDialect::DeepSeekThinking) ||
+        (opts.drops_field("reasoning_effort") && p.effort.is_some() &&
+            (spec.caps.reasoning_dialect == ReasoningDialect::DeepSeekThinking ||
+                opts.reasoning_as_effort))
+    if drop_hit || (opts.reasoning_as_effort && p.effort.is_some()) {
+        changed = true
+    }
+    let backfill = opts.reasoning_backfill && backfill_has_effect(&seq)
+    if backfill {
+        changed = true
+    }
+    if !opts.ignore_upstream.is_empty() {
+        if let Some((_, _, c)) = routing_sorted(req, spec, opts.ignore_upstream.as_slice()) {
+            if c {
+                changed = true
+            }
+        }
+    }
+    if !changed {
+        out.extend_from_slice(write_body(req, spec, false, opts).as_slice())
+        return
+    }
+    out.extend_from_slice(
+        write_sorted(req, spec, opts, &p, explicit, floor, &seq, backfill).as_slice(),
+    )
+}

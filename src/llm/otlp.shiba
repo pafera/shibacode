@@ -1,0 +1,813 @@
+//! Llm: opt-in OTLP/HTTP JSON trace export for headless runs.
+//! One `POST <otlp_endpoint>/v1/traces` per run: a root span plus one child span per turn. JSON only
+//! (no protobuf, no metrics/logs, no batching, no `OTEL_*` env, no extra headers). Enabled only when the
+//! global config key `otlp_endpoint` is non-blank; otherwise nothing is built, resolved or connected.
+//! Attributes are numbers, durations, cost and model/provider/session names, never prompt or error text
+//! (`TurnTelemetry` has no text field). Failure is non-fatal: logged and swallowed. The export runs on its
+//! own thread; the caller waits at most `OTLP_EXPORT_TIMEOUT_MS` and cancels it past that.
+use std::json::{Object, Value}
+use std::sync::{CancelToken, Select, channel}
+use std::time::Duration
+
+use http::Request
+use http::v2::Client
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{OTLP_EXPORT_TIMEOUT_MS, OTLP_MAX_REDIRECTS}
+use pkg::base::redact::redact_secrets
+use pkg::model::turn::TurnRecord
+
+/// Instrumentation scope version on the wire.
+pub const SCOPE_VERSION: &str = "0.1.0"
+
+const SPAN_KIND_INTERNAL: u64 = 1
+
+const STATUS_CODE_OK: u64 = 1
+
+const STATUS_CODE_ERROR: u64 = 2
+
+/// Run-level context for the root span. No `cwd`: a path routinely embeds the user name.
+#[derive(Clone)]
+pub struct RunContext {
+    pub session_id: Option<String>
+    pub model: String
+    pub exit_code: u8
+}
+
+/// One turn as the exporter may see it: counts, durations, cost, model/provider names.
+#[derive(Clone, Default)]
+pub struct TurnTelemetry {
+    pub elapsed_ms: u64
+    pub tool_call_count: u64
+    pub billed_prompt_tokens: u64
+    pub billed_cache_hit_tokens: u64
+    pub completion_tokens: u64
+    pub reasoning_tokens: Option<u64>
+    pub prompt_cache_hit_tokens: Option<u64>
+    pub llm_wait_ms: u64
+    pub tool_exec_ms: u64
+    pub subagent_wait_ms: u64
+    pub approval_wait_ms: u64
+    pub round_trip_count: u32
+    pub retry_count: u32
+    pub retry_wait_ms: u64
+    pub unattributed_ms: u64
+    pub tool_errors: u32
+    pub tool_timeouts: u32
+    pub cost_millicents: u64
+    pub model: Option<String>
+    pub server_url: String
+}
+
+/// `cost_millicents`, else `cost_cents * 1000` (both live in `extra`).
+fn cost_millicents(t: &TurnRecord) -> u64 {
+    if let Some(m) = t.extra.as_ref().and_then(fn(e) { e.get_u64("cost_millicents") }) {
+        return m
+    }
+    t.extra_u64("cost_cents").saturating_mul(1000)
+}
+
+/// Project a recorded turn into the allow-list (`prompt`, `error`, `end_reason` are not read).
+pub fn telemetry(t: &TurnRecord) -> TurnTelemetry {
+    let s = &t.stats
+    TurnTelemetry {
+        elapsed_ms: t.elapsed_ms,
+        tool_call_count: s.tool_call_count,
+        billed_prompt_tokens: t.extra_u64("billed_prompt_tokens"),
+        billed_cache_hit_tokens: t.extra_u64("billed_cache_hit_tokens"),
+        completion_tokens: s.completion_tokens,
+        reasoning_tokens: s.reasoning_tokens,
+        prompt_cache_hit_tokens: s.prompt_cache_hit_tokens,
+        llm_wait_ms: s.llm_wait_ms,
+        tool_exec_ms: s.tool_exec_ms,
+        subagent_wait_ms: t.extra_u64("subagent_wait_ms"),
+        approval_wait_ms: t.extra_u64("approval_wait_ms"),
+        round_trip_count: s.round_trip_count,
+        retry_count: s.retry_count,
+        retry_wait_ms: s.retry_wait_ms,
+        unattributed_ms: t.elapsed_ms.saturating_sub(s.llm_wait_ms).saturating_sub(
+            s.retry_wait_ms,
+        ).saturating_sub(s.tool_exec_ms),
+        tool_errors: s.tool_errors,
+        tool_timeouts: s.tool_timeouts,
+        cost_millicents: cost_millicents(t),
+        model: if t.model.is_empty() {
+            None
+        } else {
+            Some(t.model.clone())
+        },
+        server_url: t.server_url.clone(),
+    }
+}
+
+// ---- payload ------------------------------------------------------------------------------------
+fn kv_str(key: &str, value: &str) -> Value {
+    let mut v = Object::new()
+    let _ = v.insert("stringValue".to_string(), Value::text(&redact_secrets(value)))
+    kv(key, v)
+}
+
+/// 64-bit integers are decimal strings in the OTLP JSON mapping.
+fn kv_int(key: &str, value: u64) -> Value {
+    let mut v = Object::new()
+    let _ = v.insert("intValue".to_string(), Value::text(&format("{value}")))
+    kv(key, v)
+}
+
+fn kv(key: &str, value: Object) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("key".to_string(), Value::text(key))
+    let _ = o.insert("value".to_string(), Value::object(value))
+    Value::object(o)
+}
+
+fn turn_attributes(t: &TurnTelemetry) -> Vec<Value> {
+    let mut a = vec![
+        kv_int("shibacode.turn.elapsed_ms", t.elapsed_ms),
+        kv_int("shibacode.turn.tool_call_count", t.tool_call_count),
+        kv_int("shibacode.turn.tokens.prompt_billed", t.billed_prompt_tokens),
+        kv_int("shibacode.turn.tokens.cache_hit", t.billed_cache_hit_tokens),
+        kv_int("shibacode.turn.tokens.completion", t.completion_tokens),
+        kv_int("shibacode.turn.llm_wait_ms", t.llm_wait_ms),
+        kv_int("shibacode.turn.tool_exec_ms", t.tool_exec_ms),
+        kv_int("shibacode.turn.subagent_wait_ms", t.subagent_wait_ms),
+        kv_int("shibacode.turn.approval_wait_ms", t.approval_wait_ms),
+        kv_int("shibacode.turn.round_trip_count", u64::from(t.round_trip_count)),
+        kv_int("shibacode.turn.retry_count", u64::from(t.retry_count)),
+        kv_int("shibacode.turn.retry_wait_ms", t.retry_wait_ms),
+        kv_int("shibacode.turn.unattributed_ms", t.unattributed_ms),
+        kv_int("shibacode.turn.tool_errors", u64::from(t.tool_errors)),
+        kv_int("shibacode.turn.tool_timeouts", u64::from(t.tool_timeouts)),
+        kv_int("shibacode.turn.cost_millicents", t.cost_millicents),
+    ]
+    if let Some(v) = t.reasoning_tokens {
+        a.push(kv_int("shibacode.turn.tokens.reasoning", v))
+    }
+    if let Some(v) = t.prompt_cache_hit_tokens {
+        a.push(kv_int("shibacode.turn.tokens.provider_cache_hit", v))
+    }
+    if let Some(m) = &t.model {
+        a.push(kv_str("shibacode.model", m))
+    }
+    if !t.server_url.is_empty() {
+        a.push(kv_str("shibacode.server_url", &sanitize_server_url(&t.server_url)))
+    }
+    a
+}
+
+/// Where trace and span ids come from.
+pub enum IdSource {
+    Random
+    /// Deterministic (tests): the `n`-th id is derived from the counter (distinct 16-char prefixes).
+    Seq(u64)
+}
+
+impl IdSource {
+    /// 32 hex chars (a trace id); a span id is the first 16.
+    fn next32(&mut self) -> String {
+        match self {
+            IdSource::Random => pkg::base::ids::uuid_simple()
+            IdSource::Seq(n) => {
+                *n += 1
+                format("{:016x}{:016x}", *n, *n ^ 0xdeadbeef)
+            }
+        }
+    }
+}
+
+struct SpanSpec<'a> {
+    trace_id: &'a str
+    span_id: String
+    parent: Option<&'a str>
+    name: &'a str
+    start_ns: u64
+    end_ns: u64
+    attrs: Vec<Value>
+    status: u64
+}
+
+fn span(s: SpanSpec) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("traceId".to_string(), Value::text(s.trace_id))
+    let _ = o.insert("spanId".to_string(), Value::text(&s.span_id))
+    if let Some(p) = s.parent {
+        let _ = o.insert("parentSpanId".to_string(), Value::text(p))
+    }
+    let _ = o.insert("name".to_string(), Value::text(s.name))
+    let _ = o.insert("kind".to_string(), SPAN_KIND_INTERNAL.to_json())
+    let _ = o.insert("startTimeUnixNano".to_string(), Value::text(&format("{}", s.start_ns)))
+    let _ = o.insert("endTimeUnixNano".to_string(), Value::text(&format("{}", s.end_ns)))
+    let _ = o.insert("attributes".to_string(), Value::array(s.attrs))
+    let mut st = Object::new()
+    let _ = st.insert("code".to_string(), s.status.to_json())
+    let _ = o.insert("status".to_string(), Value::object(st))
+    Value::object(o)
+}
+
+fn span_id(ids: &mut IdSource) -> String {
+    ids.next32()[..16].to_string()
+}
+
+/// The `ExportTraceServiceRequest`. Turn spans are packed end to end by `elapsed_ms`, the last one
+/// ending at `now_ns`; the root covers them all. Pure but for `ids`.
+pub fn build_trace_at(
+    turns: &[TurnTelemetry],
+    ctx: &RunContext,
+    now_ns: u64,
+    ids: &mut IdSource,
+) -> Value {
+    let trace_id = ids.next32()
+    let root_span_id = span_id(ids)
+    let mut turn_spans: Vec<Value> = Vec::with_capacity(turns.len())
+    let mut cursor_end = now_ns
+    let mut i = turns.len()
+    while i > 0 {
+        i -= 1
+        let t = &turns[i]
+        let start = cursor_end.saturating_sub(t.elapsed_ms.saturating_mul(1000000))
+        turn_spans.push(
+            span(
+                SpanSpec {
+                    trace_id: trace_id.as_str(),
+                    span_id: span_id(ids),
+                    parent: Some(root_span_id.as_str()),
+                    name: "shibacode.turn",
+                    start_ns: start,
+                    end_ns: cursor_end,
+                    attrs: turn_attributes(t),
+                    status: STATUS_CODE_OK,
+                },
+            ),
+        )
+        cursor_end = start
+    }
+    turn_spans.reverse()
+    let root_start = cursor_end
+    let sum = fn(f: fn(&TurnTelemetry) -> u64) -> u64 {
+        turns.iter().fold(0u64, fn(a, t) { a.saturating_add(f(t)) })
+    }
+    let mut root_attrs = vec![
+        kv_int("shibacode.run.turns", turns.len() as u64),
+        kv_int("shibacode.run.tool_calls", sum(fn(t) { t.tool_call_count })),
+        kv_int("shibacode.run.tokens.prompt_billed", sum(fn(t) { t.billed_prompt_tokens })),
+        kv_int("shibacode.run.tokens.cache_hit", sum(fn(t) { t.billed_cache_hit_tokens })),
+        kv_int("shibacode.run.tokens.completion", sum(fn(t) { t.completion_tokens })),
+        kv_int("shibacode.run.cost_millicents", sum(fn(t) { t.cost_millicents })),
+        kv_int("shibacode.run.exit_code", u64::from(ctx.exit_code)),
+        kv_str("shibacode.model", &ctx.model),
+    ]
+    if let Some(id) = &ctx.session_id {
+        root_attrs.push(kv_str("shibacode.session.id", id))
+    }
+    let root = span(
+        SpanSpec {
+            trace_id: trace_id.as_str(),
+            span_id: root_span_id.clone(),
+            parent: None,
+            name: "shibacode.headless.run",
+            start_ns: root_start,
+            end_ns: now_ns,
+            attrs: root_attrs,
+            status: if ctx.exit_code == 0 {
+                STATUS_CODE_OK
+            } else {
+                STATUS_CODE_ERROR
+            },
+        },
+    )
+    let mut spans = Vec::with_capacity(turn_spans.len() + 1)
+    spans.push(root)
+    spans.extend(turn_spans)
+    let mut scope = Object::new()
+    let _ = scope.insert("name".to_string(), Value::text("shibacode.headless"))
+    let _ = scope.insert("version".to_string(), Value::text(SCOPE_VERSION))
+    let mut scope_spans = Object::new()
+    let _ = scope_spans.insert("scope".to_string(), Value::object(scope))
+    let _ = scope_spans.insert("spans".to_string(), Value::array(spans))
+    let mut resource = Object::new()
+    let _ = resource.insert(
+        "attributes".to_string(),
+        Value::array(vec![kv_str("service.name", "shibacode")]),
+    )
+    let mut rs = Object::new()
+    let _ = rs.insert("resource".to_string(), Value::object(resource))
+    let _ = rs.insert("scopeSpans".to_string(), Value::array(vec![Value::object(scope_spans)]))
+    let mut top = Object::new()
+    let _ = top.insert("resourceSpans".to_string(), Value::array(vec![Value::object(rs)]))
+    Value::object(top)
+}
+
+/// `build_trace_at` with random ids and the clock's now.
+pub fn build_trace(turns: &[TurnTelemetry], ctx: &RunContext, clock: &Clock) -> Value {
+    build_trace_at(turns, ctx, clock.now_unix_ms().saturating_mul(1000000), &mut IdSource::Random)
+}
+
+// ---- server_url sanitising (WHATWG serialisation minus userinfo and query) -----------------------
+fn is_special(scheme: &str) -> bool {
+    match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" => true
+        _ => false
+    }
+}
+
+fn default_port(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "http" | "ws" => Some("80")
+        "https" | "wss" => Some("443")
+        "ftp" => Some("21")
+        _ => None
+    }
+}
+
+/// WHATWG path percent-encode set: controls, space, `"` `<` `>` `` ` `` `#` `?` `{` `}` and non-ASCII.
+fn encode_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len())
+    for b in p.bytes() {
+        let enc = b <= 0x20 || b >= 0x7f ||
+            match b {
+                b'"' | b'<' | b'>' | b'`' | b'#' | b'?' | b'{' | b'}' => true
+                _ => false
+            }
+        if enc {
+            out.push_str(&format("%{b:02X}"))
+        } else {
+            out.push(b as char)
+        }
+    }
+    out
+}
+
+/// Resolve `.` and `..` segments of a special-scheme path.
+fn normalize_path(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new()
+    let segs: Vec<&str> = path.split('/').collect()
+    let last = segs.len() - 1
+    for (i, seg) in segs.iter().enumerate() {
+        if i == 0 {
+            continue
+        }
+        let l = seg.to_ascii_lowercase()
+        let is_dot = l == "." || l == "%2e"
+        let is_dots = l == ".." || l == ".%2e" || l == "%2e." || l == "%2e%2e"
+        if is_dots {
+            let _ = out.pop()
+            if i == last {
+                out.push("")
+            }
+        } else if is_dot {
+            if i == last {
+                out.push("")
+            }
+        } else {
+            out.push(seg)
+        }
+    }
+    format("/{}", out.join("/"))
+}
+
+fn digit(d: u32) -> char {
+    if d < 26 {
+        (b'a' + d as u8) as char
+    } else {
+        (b'0' + u8::saturating_from(d - 26)) as char
+    }
+}
+
+fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+    let mut d = if first {
+        delta / 700
+    } else {
+        delta / 2
+    }
+    d += d / points
+    let mut k = 0
+    while d > 455 {
+        d /= 35
+        k += 36
+    }
+    k + 36 * d / (d + 38)
+}
+
+/// RFC 3492 encode of one label (lowercased input; no UTS46 mapping beyond that). `None` on overflow (invalid host).
+fn punycode(label: &str) -> Option<String> {
+    let cps: Vec<u32> = label.chars().map(fn(c) { c as u32 }).collect()
+    let mut out: String = label.chars().filter(fn(c) { c.is_ascii() }).collect()
+    let basic = u32::saturating_from(out.chars().count())
+    let mut h = basic
+    if basic > 0 {
+        out.push('-')
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32)
+    while (h as usize) < cps.len() {
+        let m = cps.iter().filter(fn(c) { **c >= n }).fold(u32::MAX, fn(a, c) { a.min(*c) })
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?
+        n = m
+        for c in &cps {
+            if *c < n {
+                delta = delta.checked_add(1)?
+            }
+            if *c == n {
+                let mut q = delta
+                let mut k = 36
+                loop {
+                    let tt = if k <= bias {
+                        1
+                    } else if k >= bias + 26 {
+                        26
+                    } else {
+                        k - bias
+                    }
+                    if q < tt {
+                        break
+                    }
+                    out.push(digit(tt + (q - tt) % (36 - tt)))
+                    q = (q - tt) / (36 - tt)
+                    k += 36
+                }
+                out.push(digit(q))
+                bias = adapt(delta, h + 1, h == basic)
+                delta = 0
+                h += 1
+            }
+        }
+        delta = delta.checked_add(1)?
+        n = n.checked_add(1)?
+    }
+    Some(out)
+}
+
+/// Non-ASCII labels become `xn--` punycode (lowercased first).
+fn to_ascii_host(host: &str) -> Option<String> {
+    if host.is_ascii() {
+        return Some(host.to_ascii_lowercase())
+    }
+    let mut labels: Vec<String> = Vec::new()
+    for l in host.split('.') {
+        if l.is_ascii() {
+            labels.push(l.to_ascii_lowercase())
+        } else {
+            labels.push(format("xn--{}", punycode(&l.to_lowercase())?))
+        }
+    }
+    Some(labels.join("."))
+}
+
+fn bad_host_char(c: char) -> bool {
+    c == ' ' || c == '%' || c == '<' || c == '>' || c == '^' || c == '|' || c == '[' || c == ']'
+}
+
+/// A URL we cannot parse, with userinfo and query cut by string ops.
+fn strip_unparsed(url: &str) -> String {
+    let (head, frag) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..])
+        None => (url, "")
+    }
+    let head = match head.find('?') {
+        Some(i) => &head[..i]
+        None => head
+    }
+    let Some(sep) = head.find("://") else {
+        return format("{head}{frag}")
+    }
+    let rest = &head[sep + 3..]
+    let auth_end = rest.find(fn(c) { c == '/' || c == '\\' }).unwrap_or(rest.len())
+    let tail = match rest[..auth_end].rfind('@') {
+        Some(i) => &rest[i + 1..]
+        None => rest
+    }
+    format("{}{tail}{frag}", &head[..sep + 3])
+}
+
+/// Strip userinfo and query before export; outside the WHATWG parse, `strip_unparsed`.
+pub fn sanitize_server_url(url: &str) -> String {
+    let cleaned = url.replace("\t", "").replace("\n", "").replace("\r", "")
+    let raw = cleaned.trim_matches(fn(c: char) -> bool { c <= ' ' })
+    let Some(sep) = raw.find(':') else {
+        return strip_unparsed(url)
+    }
+    let scheme = raw[..sep].to_ascii_lowercase()
+    let valid_scheme = !scheme.is_empty() && scheme.chars().next().unwrap().is_ascii_alphabetic() &&
+        scheme.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.' })
+    if !valid_scheme || !is_special(&scheme) || scheme == "file" {
+        return strip_unparsed(url)
+    }
+    let mut rest = raw[sep + 1..].to_string()
+    rest = rest.replace("\\", "/")
+    let rest = rest.trim_start_matches('/').to_string()
+    let (rest, fragment) = match rest.find('#') {
+        Some(i) => (rest[..i].to_string(), Some(rest[i + 1..].to_string()))
+        None => (rest, None)
+    }
+    let auth_end = rest.find(fn(c) { c == '/' || c == '?' }).unwrap_or(rest.len())
+    let authority = rest[..auth_end].to_string()
+    let tail = rest[auth_end..].to_string()
+    let path = match tail.find('?') {
+        Some(i) => tail[..i].to_string()
+        None => tail
+    }
+    let hostport = match authority.rfind('@') {
+        Some(i) => authority[i + 1..].to_string()
+        None => authority
+    }
+    let (host, port) = if hostport.starts_with('[') {
+        let Some(i) = hostport.find(']') else {
+            return strip_unparsed(url)
+        }
+        let after = &hostport[i + 1..]
+        if after.is_empty() {
+            (hostport[..i + 1].to_string(), None)
+        } else if let Some(p) = after.strip_prefix(':') {
+            (hostport[..i + 1].to_string(), Some(p.to_string()))
+        } else {
+            return strip_unparsed(url)
+        }
+    } else {
+        match hostport.rfind(':') {
+            Some(i) => (hostport[..i].to_string(), Some(hostport[i + 1..].to_string()))
+            None => (hostport.clone(), None)
+        }
+    }
+    let v6 = host.starts_with('[')
+    if host.is_empty() || (!v6 && host.contains(bad_host_char)) {
+        return strip_unparsed(url)
+    }
+    let port_text = match port {
+        Some(p) if p.is_empty() => None
+        Some(p) => {
+            if !p.chars().all(fn(c) { c.is_ascii_digit() }) {
+                return strip_unparsed(url)
+            }
+            match p.parse::<u64>() {
+                Ok(n) if n <= 65535 => Some(format("{n}"))
+                _ => return strip_unparsed(url)
+            }
+        }
+        None => None
+    }
+    let port_text = match (port_text, default_port(&scheme)) {
+        (Some(p), Some(d)) if p == d => None
+        (p, _) => p
+    }
+    let Some(ascii) = to_ascii_host(&host) else {
+        return strip_unparsed(url)
+    }
+    let mut out = format("{scheme}://{ascii}")
+    if let Some(p) = port_text {
+        out.push(':')
+        out.push_str(&p)
+    }
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        normalize_path(&encode_path(&path))
+    }
+    out.push_str(&path)
+    if let Some(f) = fragment {
+        out.push('#')
+        out.push_str(&f)
+    }
+    out
+}
+
+// ---- gate + export -------------------------------------------------------------------------------
+/// Only `http(s)` endpoints are accepted.
+pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return Err(format("otlp_endpoint must be http:// or https://, got: {endpoint}"))
+    }
+    Ok(())
+}
+
+/// The enabling condition: `otlp_endpoint` set and not blank.
+pub fn is_configured(endpoint: Option<&str>) -> bool {
+    match endpoint {
+        Some(e) => !e.trim().is_empty()
+        None => false
+    }
+}
+
+/// `POST` target: the endpoint minus trailing slashes, plus `/v1/traces`.
+pub fn traces_url(endpoint: &str) -> String {
+    format("{}/v1/traces", endpoint.trim_end_matches('/'))
+}
+
+/// What one export attempt did.
+#[derive(Clone, PartialEq)]
+pub enum Outcome {
+    /// No endpoint configured: nothing built, resolved or connected.
+    Disabled
+    /// Endpoint refused before any network use (scheme, cleartext policy).
+    Skipped(String)
+    Sent
+    /// The collector answered non-2xx.
+    Rejected(u16)
+    Failed(String)
+}
+
+/// Canonical reason for the statuses a collector plausibly answers (`404 Not Found`).
+pub fn status_text(code: u16) -> String {
+    let reason = match code {
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => ""
+    }
+    if reason.is_empty() {
+        format("{code}")
+    } else {
+        format("{code} {reason}")
+    }
+}
+
+fn log_warn(msg: &str) {
+    pkg::base::log::warn("otlp", &redact_secrets(msg))
+}
+
+/// Build and POST the trace, blocking. Run it on a background thread (`spawn_export`); never on a turn.
+/// Returns `Disabled` before touching anything when `endpoint` is unset or blank.
+pub fn export_run(
+    endpoint: Option<&str>,
+    turns: &[TurnTelemetry],
+    ctx: &RunContext,
+    clock: &Clock,
+    cancel: &CancelToken,
+) -> Outcome {
+    let Some(endpoint) = endpoint.filter(fn(e) { is_configured(Some(*e)) }) else {
+        return Outcome::Disabled
+    }
+    if let Err(e) = validate_endpoint(endpoint) {
+        log_warn(&format("otlp export skipped: {e}"))
+        return Outcome::Skipped(e)
+    }
+    if let Some(reason) = pkg::llm::net::cleartext_refusal(endpoint) {
+        log_warn(&format("otlp export skipped: {reason}"))
+        return Outcome::Skipped(reason)
+    }
+    let body = std::json::to_string(&build_trace(turns, ctx, clock))
+    let url = traces_url(endpoint)
+    // The session's transport rules: process proxy settings, fail-closed on an unusable proxy, no redirects.
+    let client = match pkg::llm::transport::builder_for_url(endpoint) {
+        Ok(b) => b.build()
+        Err(e) => {
+            log_warn(&format("otlp export skipped: {e}"))
+            return Outcome::Skipped(e)
+        }
+    }
+    let body = body.into_bytes()
+    let mut target = url.clone()
+    let mut hops: u32 = 0
+    loop {
+        let req = Request::post(&target).header("content-type", "application/json").total_timeout(
+            Duration::from_millis(OTLP_EXPORT_TIMEOUT_MS),
+        ).body(body.clone())
+        match client.send(&req, cancel) {
+            Ok(mut resp) => {
+                let status = resp.status
+                // Only a same-origin 307/308 is followed: never another host, never down to http.
+                if (status == 307 || status == 308) && hops < OTLP_MAX_REDIRECTS {
+                    let next = resp.header("location").and_then(fn(l) { same_origin(&target, l) })
+                    if let Some(n) = next {
+                        resp.body.discard()
+                        hops += 1
+                        target = n
+                        continue
+                    }
+                }
+                resp.body.discard()
+                if status >= 200 && status < 300 {
+                    return Outcome::Sent
+                }
+                log_warn(
+                    &format("otlp export: collector at {url} returned {}", status_text(status)),
+                )
+                return Outcome::Rejected(status)
+            }
+            Err(e) => {
+                let m = format("{e}")
+                log_warn(&format("otlp export to {url} failed: {m}"))
+                return Outcome::Failed(m)
+            }
+        }
+    }
+}
+
+/// `location` resolved against `base` when it stays on `base`'s scheme, host and port.
+pub fn same_origin(base: &str, location: &str) -> Option<String> {
+    let b = pkg::base::url::parse(base).ok()?
+    let origin = match b.port {
+        Some(p) => format("{}://{}:{p}", b.scheme, b.host)
+        None => format("{}://{}", b.scheme, b.host)
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Some(format("{origin}{location}"))
+    }
+    let n = pkg::base::url::parse(location).ok()?
+    let port_of = fn(u: &pkg::base::url::Url) -> Option<u16> {
+        match u.port {
+            Some(p) => Some(p)
+            None => if u.scheme == "https" {
+                Some(443)
+            } else if u.scheme == "http" {
+                Some(80)
+            } else {
+                None
+            }
+        }
+    }
+    if n.userinfo.is_some() || n.scheme != b.scheme || n.host != b.host ||
+        port_of(&n) != port_of(&b) {
+        return None
+    }
+    Some(location.to_string())
+}
+
+/// A running background export.
+pub struct Export {
+    done: std::sync::Receiver<Outcome>
+    cancel: CancelToken
+}
+
+/// Start the export on its own thread (`None` = disabled: nothing is built or spawned).
+pub fn spawn_export(
+    endpoint: Option<&str>,
+    turns: Vec<TurnTelemetry>,
+    ctx: RunContext,
+    clock: Clock,
+) -> Option<Export> {
+    if !is_configured(endpoint) {
+        return None
+    }
+    let endpoint = endpoint.unwrap().to_string()
+    let (tx, rx) = channel::<Outcome>()
+    let cancel = CancelToken::new()
+    let token = cancel.clone()
+    let _t = std::thread::spawn(
+        move fn() -> () {
+            let out = export_run(Some(endpoint.as_str()), &turns, &ctx, &clock, &token)
+            let _ = tx.send(out)
+        },
+    )
+    Some(Export { done: rx, cancel })
+}
+
+impl Export {
+    /// Wait up to `limit` (or until `stop` fires); past it the export is cancelled and abandoned.
+    pub fn wait(self, limit: Duration, stop: Option<&CancelToken>) -> Option<Outcome> {
+        let mut sel = Select::new()
+        let _ = sel.recv(&self.done)
+        if let Some(s) = stop {
+            let _ = sel.recv(s)
+        }
+        let _ = sel.wait_timeout(limit)
+        match self.done.try_recv() {
+            Ok(o) => Some(o)
+            Err(_) => {
+                self.cancel.cancel()
+                // let a cancelled attempt report so a finished-just-now result is not lost
+                self.done.recv_timeout(Duration::from_millis(50)).ok()
+            }
+        }
+    }
+}
+
+/// The headless exit hook: project the session's turns and export, waiting at most the export timeout.
+/// Gate first: an unconfigured run does no projection at all.
+pub fn export_at_exit(
+    endpoint: Option<&str>,
+    turns: &[Arc<TurnRecord>],
+    session_id: Option<&str>,
+    model: &str,
+    exit_code: u8,
+    clock: &Clock,
+    stop: Option<&CancelToken>,
+) -> Option<Outcome> {
+    if !is_configured(endpoint) {
+        return None
+    }
+    let ctx = RunContext {
+        session_id: session_id.map(fn(s) { s.to_string() }),
+        model: model.to_string(),
+        exit_code,
+    }
+    let tele: Vec<TurnTelemetry> = turns.iter().map(fn(t) { telemetry(t) }).collect()
+    let h = spawn_export(endpoint, tele, ctx, clock.clone())?
+    h.wait(Duration::from_millis(OTLP_EXPORT_TIMEOUT_MS), stop)
+}

@@ -1,0 +1,812 @@
+//! The session table -- one running agent per open tab.
+//!
+//! Replaces the stub. `open` spawns the actor,
+//! takes its event stream, starts the forwarder thread, and files the whole
+//! thing under the session id. Every probe a command module uses (`send_input`,
+//! `has_session`, `settings`, ...) is a read of that table, so the nine merged
+//! modules that call them keep their signatures.
+//!
+//! Three ownership notes, each forced by the language's types:
+//!
+//! * `AgentHandle` implements `Drop`, so no field can be moved out of it
+//!   (`E0811`). The event `Receiver` is taken with `std::mem::replace` against a
+//!   channel whose sender is already dropped.
+//! * `AgentHandle` holds a `Receiver`, which is `Send` but **not** `Sync`. Stored
+//!   bare it would make `AgentHost` `!Sync`, and so `Arc<GuiCtx>` `!Send` -- the
+//!   server could not hand a context to a socket thread. It lives in a `Mutex`,
+//!   which is `Sync` as soon as its contents are `Send`.
+//! * The session's `SessionLock` holds a `File`, so keeping it here would have the
+//!   same effect. It stays in the `Session`, which the actor owns; `open` takes an
+//!   *optional* lock (`None` on the normal path, where
+//!   `pkg::session::select::open` already set it) and records only the transcript
+//!   stem the lock names.
+use std::collections::Map
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::RwLock
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::time::Duration
+
+use pkg::agent::actor
+use pkg::agent::actor::{AgentConfig, AgentHandle}
+use pkg::audio::voice::capture::StopSignal
+use pkg::audio::voice::engine::EngineHandle
+use pkg::audio::voice::session::{VoiceTransport, spawn_hands_free, spawn_push_to_talk}
+use pkg::base::limits::{VOICE_HANDS_FREE_SILENCE_TIMEOUT_MS, VOICE_SILENCE_TIMEOUT_MS, VOICE_VAD_THRESHOLD}
+use pkg::config::engine
+use pkg::config::persist
+use pkg::config::settings::{Modes, Settings}
+use pkg::front::gui::browser::panel::BrowserPanels
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::forwarder
+use pkg::front::gui::forwarder::Forwarder
+use pkg::front::gui::limits::CLOSE_FLUSH_TIMEOUT_SECS
+use pkg::goal::persist as goal_persist
+use pkg::goal::state::GoalSession
+use pkg::model::command::{ApprovalDecision, Command}
+use pkg::model::event::Event
+use pkg::model::wire
+use pkg::model::wire::SandboxPermissions
+use pkg::model::wire::WireEvent
+use pkg::session::Session
+use pkg::session::lock::SessionLock
+use pkg::slash::UserInput
+
+/// The actor's handle, shared: `Arc` so a caller can hold it past the table's
+/// guard, `Mutex` because the handle's `Receiver` is not `Sync`.
+pub type SharedHandle = Arc<Mutex<AgentHandle>>
+
+/// What [`AgentHost::approve_request`] did with a decision.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ApproveOutcome {
+    Delivered
+    /// No request was outstanding (and none was named): nothing to deliver.
+    NothingPending
+    /// The named request is not the pending one: not delivered.
+    Stale
+    /// No such session, or its input queue is closed or full.
+    Gone
+}
+
+/// One live session: its actor, its forwarder, and the cells the commands drive.
+pub struct RunningAgent {
+    handle: SharedHandle
+    /// The live mode flags, shared with the actor and its approver. The commands write
+    /// these directly rather than queueing a command: they are read on the
+    /// approval and wake paths, where a queue round trip would be too late.
+    modes: Arc<Modes>
+    /// The four host-side mirrors the toggles invert.
+    agent_mode: AtomicBool
+    plan_mode: AtomicBool
+    auto_approve_mode: AtomicBool
+    sandbox_mode: AtomicBool
+    /// The sandbox permission set, mirrored on the host entry: a
+    /// set chosen while the queue is busy must be readable at once, and the
+    /// chip reads it back from here, not from the settings snapshot.
+    sandbox_permissions: Arc<Mutex<SandboxPermissions>>
+    /// The active `/goal` loop, if any. The goal commands seed and step it.
+    goal: Arc<Mutex<Option<GoalSession>>>
+    /// The live goal's branch, escrowed outside the slot so a close during a
+    /// stage transition cannot leak a registry row.
+    goal_branch: Arc<Mutex<Option<String>>>
+    /// A goal was saved to disk after an error and can be resumed.
+    goal_paused: Arc<AtomicBool>
+    /// Reserved before the work that decides whether a goal starts.
+    goal_starting: Arc<AtomicBool>
+    /// The pending tool approval's id, tracked from the last
+    /// `ToolApprovalRequested` event so `approve_tool` can address it.
+    approval_id: Arc<Mutex<Option<String>>>
+    /// That request's `agent_event` payload, so a reloaded page can show the prompt again.
+    approval_frame: Arc<Mutex<Option<std::json::Value>>>
+    /// The transcript file.
+    path: String
+    /// The session's main-repo cwd, as `open` was given it.
+    cwd: String
+    /// The live cwd: `cwd` until a `/cd` lands.
+    cur_cwd: Arc<Mutex<String>>
+    settings: Arc<Settings>
+    emitter: pkg::front::gui::emit::Emitter
+    /// The transcript stem, which is the key the session's background jobs and
+    /// its error log are filed under.
+    job_key: String
+    /// The active voice capture's stop. One slot for both
+    /// modes: push-to-talk and hands-free are mutually exclusive, UI-gated.
+    voice_stop: Mutex<Option<StopSignal>>
+    /// Set by `submit_voice` before it fires the stop, so the capture transcribes
+    /// and submits instead of discarding.
+    voice_submit_pending: Arc<AtomicBool>
+    forwarder: Option<std::thread::JoinHandle<()>>
+}
+
+impl RunningAgent {
+    /// Whether a turn is running.
+    pub fn turn_active(&self) -> bool {
+        self.handle.lock().turn_cancel.with(fn(t) { t.running() })
+    }
+    /// Whether a goal run owns this session's turns.
+    pub fn goal_running(&self) -> bool {
+        self.goal.lock().is_some()
+    }
+    /// Fire the session's voice stop, if a capture is live.
+    fn stop_voice(&self) {
+        let fired = self.voice_stop.lock().take()
+        if let Some(stop) = fired {
+            stop.fire()
+        }
+    }
+}
+
+/// The sessions the GUI host is driving.
+pub struct AgentHost {
+    inner: RwLock<Map<String, RunningAgent>>
+    /// Per-session turn history, keyed by session id.
+    /// `record_turn_complete` writes it and `get_turn_history` reads it.
+    pub turn_history: RwLock<Map<String, Vec<std::json::Value>>>
+    /// The pane table every session's `browser` tool drives.
+    ///
+    /// `None` for a host built by `new`: a test that never touches the browser pays nothing, and a
+    /// session started under it gets `browser: None` — the same state the TUI and headless runs have.
+    browsers: Option<Arc<BrowserPanels>>
+}
+
+/// The startup advisories `open` sends as `System` lines before the first input.
+///
+/// Three of them are
+/// gated on a predicate the caller passes in rather than read from a global:
+/// `Settings.config_error`, `config::secrets::plaintext_keys_on_disk` and
+/// `SecretStore::fallback_active`. There is no in-memory-DB advisory:
+/// `src/llm/ledger.shiba` retries the on-disk open instead of falling back to
+/// memory.
+pub fn startup_advisories(settings: &Settings) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    // A-10: a malformed config.toml runs on defaults; settings writes refuse
+    // until repaired.
+    if settings.config_error.is_some() {
+        out.push(
+            "config.toml could not be parsed — running on built-in defaults. Settings changes will refuse to save until it is repaired; the first attempt moves the unreadable file aside as config.toml.corrupt-<timestamp>.",
+        )
+    }
+    // The same condition and wording the TUI uses, so the two
+    // front ends cannot drift.
+    let plain = settings.values.get("api_keys")
+    if pkg::config::secrets::plaintext_keys_on_disk(plain) ||
+        pkg::config::secrets::SecretStore::process().fallback_active() {
+        out.push(
+            "API keys are stored in plaintext in config.toml (mode 0600) — the system keyring was unavailable when they were saved. Install a keyring backend (gnome-keyring, kwallet, macOS Keychain or Windows Credential Manager) and re-enter the key to move it.",
+        )
+    }
+    if let Some(msg) = pkg::goal::retention::policy::soft_cap_advisory() {
+        out.push(msg)
+    }
+    let global = persist::global_path().unwrap_or(String::new())
+    if let Ok(text) = std::fs::read_to_string(global.as_str()) {
+        if let Some(msg) = engine::unknown_keys_advisory(
+            engine::unknown_keys_of(&text).as_slice(),
+        ) {
+            out.push(msg)
+        }
+    }
+    if let Ok(Some(m)) = persist::load_checked(&global) {
+        if let Some(v) = m.get("mcp_servers") {
+            if let Some(msg) = engine::mcp_servers_advisory(engine::mcp_skipped(v).as_slice()) {
+                out.push(msg)
+            }
+        }
+    }
+    if let Some(msg) = pkg::llm::data_policy::startup_advisory() {
+        out.push(msg)
+    }
+    out
+}
+
+/// `<sessions>/<id>.log`, or `None` when the sessions dir is unreachable.
+fn error_log_path(id: &str) -> Option<String> {
+    match pkg::base::paths::sessions_dir(None) {
+        Ok(dir) => Some(dir.join(format("{id}.log")).to_string_lossy())
+        Err(_) => None
+    }
+}
+
+impl AgentHost {
+    /// An empty table.
+    pub fn new() -> AgentHost {
+        AgentHost {
+            inner: RwLock::new(Map::new()),
+            turn_history: RwLock::new(Map::new()),
+            browsers: None,
+        }
+    }
+    /// An empty table whose sessions each drive a pane in `panels`.
+    ///
+    /// The table is shared rather than copied: a tool call and the toolbar must agree about which
+    /// pane a session drives, and two tables would each have their own bindings.
+    pub fn with_browsers(panels: Arc<BrowserPanels>) -> AgentHost {
+        AgentHost {
+            inner: RwLock::new(Map::new()),
+            turn_history: RwLock::new(Map::new()),
+            browsers: Some(panels),
+        }
+    }
+    /// The handle of a live session, cloned so the table's guard is not held
+    /// across a channel send.
+    fn handle_of(&self, id: &str) -> Option<SharedHandle> {
+        let held = self.inner.read()
+        let found = held.get(id).map(fn(a) { a.handle.clone() })
+        drop(held)
+        found
+    }
+    /// Spawn the session's agent under `id`, forward its events to the window,
+    /// and queue `first` as the opening input.
+    ///
+    /// `lock` is `None` on the normal path: `pkg::session::select::open` already
+    /// put the session's lock inside `session`, and the actor owns the session
+    /// from here, so its own drop releases the lock after the last write.
+    pub fn open(
+        &self,
+        ctx: &GuiCtx,
+        settings: Arc<Settings>,
+        mut session: Session,
+        id: String,
+        cwd: String,
+        lock: Option<SessionLock>,
+        first: Command,
+    ) -> Result<(), String> {
+        if lock.is_some() {
+            // A caller-built session: adopt the lock so the saver holds it.
+            session.lock = lock
+        }
+        // Read before the session moves into the actor, which owns it from here.
+        let job_key = match session.lock.as_ref().and_then(fn(l) { l.session_key() }) {
+            Some(k) => k
+            None => id.clone()
+        }
+        let path = match &first {
+            Command::NewSession { path, .. } | Command::ResumeSession { path, .. } => path.clone()
+            _ => String::new()
+        }
+        let startup = startup_advisories(settings.as_ref())
+        let mut handle = actor::spawn(
+            AgentConfig {
+                settings: settings.clone(),
+                session,
+                // `false`: a live window answers approvals through `approve_tool`.
+                headless: false,
+                frontend: pkg::agent::actor::Frontend::Gui,
+                // The session drives its own tab's pane, resolved through the shared table. A host
+                // with no table (`new`) gives `None`, which is the TUI's and headless's state.
+                browser: match self.browsers.as_ref() {
+                    Some(panels) => {
+                        Some(
+                            Arc::new(
+                                pkg::front::gui::browser::panel::SessionBrowser::new(
+                                    panels.clone(),
+                                    id.clone(),
+                                ),
+                            ) as pkg::tools::browser::host::BrowserHandle,
+                        )
+                    }
+                    None => None
+                },
+            },
+        )
+        // `AgentHandle` is a `Drop` struct, so the receiver cannot be moved out.
+        // A channel whose sender is already dropped is a valid placeholder.
+        let (dead_tx, dead_rx) = std::sync::sync_channel::<Event>(1)
+        drop(dead_tx)
+        let events = std::mem::replace(&mut handle.events, dead_rx)
+        let modes = handle.modes.clone()
+        let goal: Arc<Mutex<Option<GoalSession>>> = Arc::new(Mutex::new(None))
+        let goal_branch: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None))
+        let goal_paused = Arc::new(AtomicBool::new(goal_persist::has_saved_state(&id)))
+        let goal_starting = Arc::new(AtomicBool::new(false))
+        let approval_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None))
+        let approval_frame: Arc<Mutex<Option<std::json::Value>>> = Arc::new(Mutex::new(None))
+        let cur_cwd = Arc::new(Mutex::new(cwd.clone()))
+        let sandbox_permissions = Arc::new(Mutex::new(settings.sandbox_permissions.clone()))
+        let forwarder = forwarder::spawn(
+            Forwarder {
+                events,
+                session_id: id.clone(),
+                cwd: cwd.clone(),
+                cur_cwd: cur_cwd.clone(),
+                goal: goal.clone(),
+                goal_paused: goal_paused.clone(),
+                goal_branch: goal_branch.clone(),
+                cancel: handle.cancel.clone(),
+                modes: modes.clone(),
+                sandbox_permissions: sandbox_permissions.clone(),
+                inbox: handle.inbox.clone(),
+                approval_id: approval_id.clone(),
+                approval_frame: approval_frame.clone(),
+                emitter: ctx.events.clone(),
+                focused: ctx.focused.clone(),
+                log_path: error_log_path(&id),
+                startup,
+                clock: pkg::base::clock::Clock::real(),
+            },
+        )
+        let _ = handle.send(first)
+        let shared: SharedHandle = Arc::new(Mutex::new(handle))
+        self.inner.write().insert(
+            id,
+            RunningAgent {
+                handle: shared,
+                modes,
+                agent_mode: AtomicBool::new(settings.agent_mode),
+                plan_mode: AtomicBool::new(settings.plan_mode),
+                auto_approve_mode: AtomicBool::new(settings.auto_approve),
+                sandbox_mode: AtomicBool::new(settings.sandbox_mode),
+                sandbox_permissions,
+                goal,
+                goal_branch,
+                goal_paused,
+                goal_starting,
+                approval_id,
+                approval_frame,
+                path,
+                cwd,
+                cur_cwd,
+                settings,
+                emitter: ctx.events.clone(),
+                job_key,
+                voice_stop: Mutex::new(None),
+                voice_submit_pending: Arc::new(AtomicBool::new(false)),
+                forwarder: Some(forwarder),
+            },
+        )
+        Ok(())
+    }
+    /// Hand `command` to session `id`. False when there is no such session, or
+    /// its input queue is full / the agent has shut down.
+    pub fn send_input(&self, id: &str, command: Command) -> bool {
+        let Some(handle) = self.handle_of(id) else {
+            return false
+        }
+        handle.lock().send(command).is_ok()
+    }
+    /// Deliver a tool-approval decision to the pending request. False when the
+    /// session is gone or no request is outstanding.
+    pub fn approve(&self, id: &str, decision: ApprovalDecision) -> bool {
+        match self.approve_request(id, decision, None) {
+            ApproveOutcome::Delivered | ApproveOutcome::NothingPending => true
+            _ => false
+        }
+    }
+    /// [`Self::approve`], addressed: with `request_id`, the decision is delivered only when that
+    /// request is the pending one. An answer to a prompt since replaced (a subagent's, a cancelled
+    /// one's) must never answer the prompt now showing.
+    pub fn approve_request(
+        &self,
+        id: &str,
+        decision: ApprovalDecision,
+        request_id: Option<&str>,
+    ) -> ApproveOutcome {
+        // A decision travels as a `Msg::Approval`
+        // carrying a request id, and the turn and every background subagent tap
+        // match it against the id they are waiting on. So a decision with NO
+        // pending id must not be sent at all — an empty id would be broadcast to
+        // every tap and re-queued on the turn, where it could answer a later
+        // prompt. Nothing is waiting, so nothing is delivered.
+        // Read AND claim the id in one critical section. Reading it, dropping
+        // the lock and clearing it later leaves a window where two calls both
+        // see the same id and both deliver the decision — the request id is
+        // single-use, so the second would answer a prompt already gone.
+        let pending = {
+            let held = self.inner.read()
+            let Some(a) = held.get(id) else {
+                return ApproveOutcome::Gone
+            }
+            let mut slot = a.approval_id.lock()
+            if let Some(want) = request_id {
+                // A mismatch leaves the pending request in place for its own answer.
+                if slot.as_deref() != Some(want) {
+                    return ApproveOutcome::Stale
+                }
+            }
+            *a.approval_frame.lock() = None
+            slot.take()
+        }
+        let Some(approval) = pending else {
+            return ApproveOutcome::NothingPending
+        }
+        if self.send_input(id, Command::Approval { id: approval, decision }) {
+            ApproveOutcome::Delivered
+        } else {
+            ApproveOutcome::Gone
+        }
+    }
+    /// Cancel the session's running turn. False when nothing was running -- the
+    /// stale `busy` state is then cleared with a synthetic `TurnCancelled`,
+    /// so the front end's button cannot stay stuck.
+    pub fn cancel(&self, id: &str) -> bool {
+        // Everything the reply needs, read under one guard and used after it
+        // drops: `emit` must not run while the session table is held.
+        let found = {
+            let held = self.inner.read()
+            let out = match held.get(id) {
+                Some(a) => {
+                    let active = a.turn_active()
+                    a.handle.lock().cancel()
+                    // Release the mic with the turn: a cancel is the user's "stop everything".
+                    a.stop_voice()
+                    Some((active, a.goal.lock().is_some(), a.goal_paused.load(), a.emitter.clone()))
+                }
+                None => None
+            }
+            drop(held)
+            out
+        }
+        let Some((was_active, goal_active, paused, emitter)) = found else {
+            return false
+        }
+        if was_active {
+            return true
+        }
+        let env = forwarder::envelope(
+            id,
+            goal_active,
+            paused,
+            &WireEvent::TurnCancelled { message: "no turn was running — cleared stale busy state".to_string() },
+        )
+        emitter.emit(forwarder::AGENT_EVENT, env)
+        false
+    }
+    /// True while a turn is actually running. The front end reconciles `busy`
+    /// against this on mount/refocus, self-healing a dropped `turn_done`.
+    pub fn is_turn_active(&self, id: &str) -> bool {
+        let held = self.inner.read()
+        let out = match held.get(id) {
+            Some(a) => a.turn_active()
+            None => false
+        }
+        drop(held)
+        out
+    }
+    /// Close one session, waiting for its final debounced flush.
+    ///
+    /// `shutdown` cancels the root, sends `Shutdown` and waits for the actor
+    /// within `CLOSE_FLUSH_TIMEOUT_SECS`. The actor owns the `Session`, so its
+    /// drop runs the saver's last write and releases the lock; its event sender
+    /// goes with it, so the forwarder's `recv` returns and joining it is the
+    /// "the session is saved" guarantee.
+    pub fn close(&self, id: &str) {
+        let removed = self.inner.write().remove(id)
+        let Some(ra) = removed else {
+            return
+        }
+        // Release the mic before tearing the session down: the capture thread would otherwise
+        // notice only when the event channel drops, leaving the device open past the close.
+        ra.stop_voice()
+        let _ = ra.handle.lock().shutdown(Duration::from_secs(CLOSE_FLUSH_TIMEOUT_SECS))
+        if let Some(handle) = ra.forwarder {
+            let _ = handle.join()
+        }
+    }
+    /// Close every session. Called on app exit.
+    pub fn close_all(&self) {
+        let mut ids: Vec<String> = Vec::new()
+        for (id, _) in self.inner.read().iter() {
+            ids.push(id.clone())
+        }
+        for id in ids.iter() {
+            self.close(id)
+        }
+    }
+    /// Whether a session with this id is live.
+    pub fn has_session(&self, id: &str) -> bool {
+        self.inner.read().contains_key(id)
+    }
+    /// What a reloaded or reconnected page needs to pick the session up again; `None` when no
+    /// running agent has this id.
+    pub fn attach_state(&self, id: &str) -> Option<std::json::Value> {
+        let held = self.inner.read()
+        let a = held.get(id)?
+        if a.handle.lock().finished.is_cancelled() {
+            return None
+        }
+        let mut o = std::json::Object::new()
+        let _ = o.insert("id".to_string(), std::json::Value::text(id))
+        let _ = o.insert("path".to_string(), std::json::Value::text(&a.path))
+        let _ = o.insert("turn_active".to_string(), std::json::Value::boolean(a.turn_active()))
+        let _ = o.insert("plan_mode".to_string(), std::json::Value::boolean(a.modes.plan.load()))
+        let _ = o.insert(
+            "auto_approve_mode".to_string(),
+            std::json::Value::boolean(a.modes.auto_approve.load()),
+        )
+        let _ = o.insert("agent_mode".to_string(), std::json::Value::boolean(a.modes.agent.load()))
+        let approval = a.approval_frame.lock().clone().unwrap_or(std::json::Value::Null)
+        let _ = o.insert("approval".to_string(), approval)
+        Some(std::json::Value::object(o))
+    }
+    /// The session's live working directory (`cwd` until a `/cd` lands).
+    pub fn current_cwd(&self, id: &str) -> Option<String> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.cur_cwd.lock().clone())
+            None => None
+        }
+    }
+    /// The cwd the session was started in.
+    pub fn session_cwd(&self, id: &str) -> Option<String> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.cwd.clone())
+            None => None
+        }
+    }
+    /// Whether the session has a goal run going.
+    pub fn goal_running(&self, id: &str) -> bool {
+        match self.inner.read().get(id) {
+            Some(a) => a.goal_running()
+            None => false
+        }
+    }
+    /// The key the session's background jobs are filed under: the transcript
+    /// stem, which is the lock's key (and `id` for a GUI-minted session).
+    pub fn job_owner_key(&self, id: &str) -> Option<String> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.job_key.clone())
+            None => None
+        }
+    }
+    /// The session's resolved settings.
+    pub fn settings(&self, id: &str) -> Option<Arc<Settings>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.settings.clone())
+            None => None
+        }
+    }
+    /// The request id the session is waiting on, if any.
+    pub fn approval_id(&self, id: &str) -> Option<Arc<Mutex<Option<String>>>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.approval_id.clone())
+            None => None
+        }
+    }
+    /// The sandbox permission set the chip reads.
+    pub fn sandbox_permissions(&self, id: &str) -> Option<Arc<Mutex<SandboxPermissions>>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.sandbox_permissions.clone())
+            None => None
+        }
+    }
+    /// The live mode flags, for the toggles.
+    pub fn modes(&self, id: &str) -> Option<Arc<Modes>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.modes.clone())
+            None => None
+        }
+    }
+    /// The goal slot, for the goal commands to seed and step.
+    pub fn goal_slot(&self, id: &str) -> Option<Arc<Mutex<Option<GoalSession>>>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.goal.clone())
+            None => None
+        }
+    }
+    /// The goal branch escrow, for the registry rows.
+    pub fn goal_branch_slot(&self, id: &str) -> Option<Arc<Mutex<Option<String>>>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.goal_branch.clone())
+            None => None
+        }
+    }
+    /// The paused flag, for `/resumegoal`.
+    pub fn goal_paused_flag(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.goal_paused.clone())
+            None => None
+        }
+    }
+    /// The reservation sentinel, for `start_goal`.
+    pub fn goal_starting_flag(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.goal_starting.clone())
+            None => None
+        }
+    }
+    /// The session's emitter, for a caller that must announce something on the
+    /// same stream the forwarder writes to (the goal start paths).
+    pub fn emitter_of(&self, id: &str) -> Option<pkg::front::gui::emit::Emitter> {
+        match self.inner.read().get(id) {
+            Some(a) => Some(a.emitter.clone())
+            None => None
+        }
+    }
+    /// The actor handle, for the goal start paths (they inject through it).
+    pub fn agent_handle(&self, id: &str) -> Option<SharedHandle> {
+        self.handle_of(id)
+    }
+    /// Begin a push-to-talk capture for `id`.
+    ///
+    /// The capture ends on VAD silence, `submit_voice` or `cancel_voice`. `false` when no such
+    /// session is running. The VAD tunables mirror the TUI's `App` defaults.
+    pub fn start_voice(
+        &self,
+        id: &str,
+        transport: Option<VoiceTransport>,
+        engine: Option<EngineHandle>,
+    ) -> bool {
+        let Some(sink) = self.voice_sink(id) else {
+            return false
+        }
+        // The pending flag and the stop are taken under the read guard; the spawn happens after it
+        // is dropped, so starting a capture never blocks `close`/`close_all` on the write lock.
+        let (stop, pending) = {
+            let held = self.inner.read()
+            let Some(a) = held.get(id) else {
+                return false
+            }
+            // A second start (the GUI commands have no mode gate, unlike the TUI's
+            // `app.mode.is_normal()`) must not orphan the first capture with its stop unreachable:
+            // fire the old one first so its microphone closes.
+            a.stop_voice()
+            let stop = StopSignal::new()
+            a.voice_submit_pending.store(false)
+            *a.voice_stop.lock() = Some(stop.clone())
+            (stop, a.voice_submit_pending.clone())
+        }
+        spawn_push_to_talk(
+            sink,
+            stop,
+            pending,
+            transport,
+            VOICE_VAD_THRESHOLD,
+            VOICE_SILENCE_TIMEOUT_MS,
+            engine,
+        )
+        true
+    }
+    /// Stop the active capture and submit it (Enter/Stop equivalent): set the submit flag, then
+    /// fire the stop so the service transcribes and emits `VoiceSubmitted`/`VoiceTranscribed`.
+    pub fn submit_voice(&self, id: &str) {
+        let held = self.inner.read()
+        let Some(a) = held.get(id) else {
+            return
+        }
+        // The flag is set only when a capture is live: setting it with no stop leaves it `true`
+        // forever, and the next take would read it as a submit request.
+        let fired = a.voice_stop.lock().take()
+        if let Some(stop) = fired {
+            a.voice_submit_pending.store(true)
+            stop.fire()
+        }
+    }
+    /// Stop the active capture and discard it (Esc/Cancel equivalent): leave the submit flag
+    /// false and fire the stop, so the service drops the audio.
+    pub fn cancel_voice(&self, id: &str) {
+        let held = self.inner.read()
+        let Some(a) = held.get(id) else {
+            return
+        }
+        a.voice_submit_pending.store(false)
+        let fired = a.voice_stop.lock().take()
+        if let Some(stop) = fired {
+            stop.fire()
+        }
+    }
+    /// Begin the continuous hands-free loop for `id`.
+    ///
+    /// Each matched "<wake> … engage" utterance injects `UserInput::Text` on the session's queue;
+    /// "reverse course" or `stop_hands_free` ends the loop, emitting `HandsFreeExited`. Reuses the
+    /// single `voice_stop` slot — hands-free and push-to-talk are mutually exclusive (UI-gated).
+    /// `submit_sound` is `None`: the GUI has no sound subsystem host-side.
+    pub fn start_hands_free(
+        &self,
+        id: &str,
+        transport: Option<VoiceTransport>,
+        engine: Option<EngineHandle>,
+        wake_word: String,
+    ) -> bool {
+        let Some(sink) = self.voice_sink(id) else {
+            return false
+        }
+        let Some(user) = self.user_sink(id) else {
+            return false
+        }
+        let stop = {
+            let held = self.inner.read()
+            let Some(a) = held.get(id) else {
+                return false
+            }
+            // As in `start_voice`: fire a live capture's stop rather than orphaning it, and leave
+            // the read guard before spawning.
+            a.stop_voice()
+            // Hands-free never reads the flag (its submits happen inside the loop), but a stale
+            // `true` left by an earlier `submit_voice` would be read by the NEXT push-to-talk, so
+            // it is cleared here exactly as `start_voice` does.
+            a.voice_submit_pending.store(false)
+            let stop = StopSignal::new()
+            *a.voice_stop.lock() = Some(stop.clone())
+            stop
+        }
+        spawn_hands_free(
+            sink,
+            user,
+            stop,
+            transport,
+            VOICE_VAD_THRESHOLD,
+            VOICE_HANDS_FREE_SILENCE_TIMEOUT_MS,
+            wake_word,
+            engine,
+            None,
+        )
+        true
+    }
+    /// Stop the hands-free loop: fire the outer stop so the loop breaks and emits
+    /// `HandsFreeExited`. No submit-pending interaction — hands-free submits happen inside the
+    /// loop, not on stop.
+    pub fn stop_hands_free(&self, id: &str) {
+        let held = self.inner.read()
+        let Some(a) = held.get(id) else {
+            return
+        }
+        let fired = a.voice_stop.lock().take()
+        if let Some(stop) = fired {
+            stop.fire()
+        }
+    }
+    /// A sink that puts a capture's events on the session's stream.
+    ///
+    /// `AgentHandle` hands out only the event *receiver* (the forwarder owns it), so a capture's
+    /// events travel through a small pump that projects and emits them exactly as the forwarder
+    /// does — same envelope, same `agent_event` name.
+    fn voice_sink(&self, id: &str) -> Option<std::sync::Sender<Event>> {
+        let emitter = self.emitter_of(id)?
+        let goal = self.goal_slot(id)?
+        let paused = self.goal_paused_flag(id)?
+        let sid = id.to_string()
+        let (tx, rx) = std::sync::channel::<Event>()
+        let _ = std::thread::spawn(
+            move fn() {
+                while let Ok(ev) = rx.recv() {
+                    let projected = wire::project(&ev)
+                    if let WireEvent::Ignored = projected {
+                        continue
+                    }
+                    let env = forwarder::envelope(
+                        &sid,
+                        goal.lock().is_some(),
+                        paused.load(),
+                        &projected,
+                    )
+                    emitter.emit(forwarder::AGENT_EVENT, env)
+                }
+            },
+        )
+        Some(tx)
+    }
+    /// A `UserInput` sink that delivers onto the session's own queue, for the hands-free loop.
+    ///
+    /// The loop speaks `UserInput`; the actor takes `Command`, so the
+    /// pump maps through the TUI's own `to_command` rather than a second copy of the mapping.
+    fn user_sink(&self, id: &str) -> Option<std::sync::Sender<UserInput>> {
+        let handle = self.handle_of(id)?
+        let (tx, rx) = std::sync::channel::<UserInput>()
+        let _ = std::thread::spawn(
+            move fn() {
+                while let Ok(input) = rx.recv() {
+                    if let Some(command) = pkg::front::tui::slash_commands::ctx::to_command(input) {
+                        let _ = handle.lock().send(command)
+                    }
+                }
+            },
+        )
+        Some(tx)
+    }
+    /// Append one finished turn's record, for `record_turn_complete`.
+    pub fn record_turn(&self, id: &str, turn: std::json::Value) {
+        let mut history = self.turn_history.write()
+        let mut fresh: Vec<std::json::Value> = match history.get(id) {
+            Some(turns) => turns.clone()
+            None => Vec::new()
+        }
+        fresh.push(turn)
+        let _ = history.insert(String::from(id), fresh)
+    }
+    /// One session's finished turns, for `get_turn_history`.
+    pub fn turns_of(&self, id: &str) -> Vec<std::json::Value> {
+        match self.turn_history.read().get(id) {
+            Some(turns) => turns.clone()
+            None => Vec::new()
+        }
+    }
+}

@@ -1,0 +1,1 @@
+ If any of them turns out to matter to this goal, read it from the main checkout rather than assuming your worktree's copy is current.

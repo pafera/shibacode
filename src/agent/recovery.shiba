@@ -1,0 +1,484 @@
+//! Tool-call recovery: text-shaped calls,
+//! shell command names, argument normalisation. Run on the assistant message BEFORE it enters history.
+use std::json::{Object, Value}
+
+use pkg::base::limits::{MAX_BARE_JSON_SCANS, MAX_FENCE_SCANS, MAX_SHELL_NAME_LEN}
+use pkg::model::event::Event
+use pkg::model::message::{FinishReason, Message, ToolCall}
+use pkg::tools::args::{canonical_repaired_args, RepairPass}
+
+/// A call recovered from assistant text.
+#[derive(Clone, PartialEq)]
+pub struct RecoveredCall {
+    pub name: String
+    /// JSON text, keys sorted.
+    pub arguments: String
+    /// Which shape matched: `fenced_json`, `bare_json`, `xml_tool_call`, `xml_function_call`,
+    /// `xml_function_eq`, `shell_command_name`.
+    pub pattern: &'static str
+}
+
+fn has(known: &[String], n: &str) -> bool {
+    known.iter().any(fn(k) { k.as_str() == n })
+}
+
+/// Compact JSON with object keys sorted at every level.
+fn canon_string(v: &Value) -> String {
+    let mut c = v.clone()
+    c.sort_keys()
+    std::json::to_string(&c)
+}
+
+/// Every shape in priority order; the first whose name is in `known`.
+pub fn recover(content: &str, known: &[String]) -> Option<RecoveredCall> {
+    if let Some(c) = try_fenced(content, known) {
+        return Some(c)
+    }
+    if let Some(c) = try_bare_json(content, known) {
+        return Some(c)
+    }
+    if let Some(c) = try_xml(content, known) {
+        return Some(c)
+    }
+    try_xml_function_eq(content, known)
+}
+
+/// First tokens that may become a `bash` call when they arrive as a tool NAME. An allow-list on purpose:
+/// a typo must never turn into shell execution.
+const SHELL_COMMAND_ALLOW_LIST: [&str; 50] = [
+    "awk", "basename", "cargo", "cat", "date", "df", "diff", "dirname", "docker", "du", "echo",
+    "env", "fd", "file", "find", "gh", "git", "go", "grep", "head", "jq", "kubectl", "ls", "make",
+    "node", "npm", "npx", "pnpm", "ps", "pwd", "pytest", "python", "python3", "readlink",
+    "realpath", "rg", "rustc", "rustup", "sed", "sort", "stat", "tail", "tree", "tsc", "uname",
+    "uniq", "wc", "which", "xargs", "yarn",
+]
+
+/// `name` looks like a shell command line that `bash` would have absorbed (bash availability not checked).
+pub fn looks_like_shell_command(name: &str, known: &[String]) -> bool {
+    let cmd = name.trim()
+    if cmd.is_empty() || cmd.len() > MAX_SHELL_NAME_LEN || cmd.contains('\n') {
+        return false
+    }
+    if has(known, cmd) {
+        return false
+    }
+    let mut tokens = cmd.split_whitespace()
+    let Some(first) = tokens.next() else {
+        return false
+    }
+    if tokens.next().is_none() {
+        return false
+    }
+    if !shell_first_token(first) || has(known, first) {
+        return false
+    }
+    let sq = squash(cmd)
+    !known.iter().any(fn(t) { squash(t) == sq })
+}
+
+fn shell_first_token(t: &str) -> bool {
+    SHELL_COMMAND_ALLOW_LIST.iter().any(fn(a) { *a == t })
+}
+
+/// A well-formed call whose NAME is a shell command line (`git diff --stat HEAD`) becomes `bash`.
+pub fn recover_shell_command_name(name: &str, known: &[String]) -> Option<RecoveredCall> {
+    if !has(known, "bash") {
+        return None
+    }
+    if !looks_like_shell_command(name, known) {
+        return None
+    }
+    let mut o = Object::new()
+    let _ = o.insert("command", Value::text(name.trim()))
+    Some(
+        RecoveredCall {
+            name: "bash",
+            arguments: std::json::to_string(&Value::object(o)),
+            pattern: "shell_command_name",
+        },
+    )
+}
+
+/// Lowercase alphanumerics only: `read_text_file`, `read text file`, `Read-Text-File` collapse.
+fn squash(s: &str) -> String {
+    let mut out = String::new()
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase())
+        }
+    }
+    out
+}
+
+fn try_fenced(content: &str, known: &[String]) -> Option<RecoveredCall> {
+    let mut s: &str = content
+    let mut scans = 0usize
+    loop {
+        let start = s.find("```")?
+        scans += 1
+        if scans > MAX_FENCE_SCANS {
+            return None
+        }
+        let after = &s[start + 3..]
+        let (lang_ok, body_start) = match after.find('\n') {
+            Some(nl) => {
+                let tag = after[..nl].trim()
+                let ok = tag.is_empty() || tag.eq_ignore_ascii_case("json") ||
+                    tag.eq_ignore_ascii_case("tool") ||
+                    tag.eq_ignore_ascii_case("tool_call") ||
+                    tag.eq_ignore_ascii_case("function") ||
+                    tag.eq_ignore_ascii_case("function_call")
+                (ok, nl + 1)
+            }
+            None => (false, 0)
+        }
+        if !lang_ok {
+            s = if body_start > 0 {
+                let rest = &after[body_start..]
+                match rest.find("```") {
+                    Some(e) => &rest[e + 3..]
+                    None => ""
+                }
+            } else {
+                // No newline: step one char, not one byte.
+                let n = match after.chars().next() {
+                    Some(c) => c.len_utf8()
+                    None => 0
+                }
+                &after[n..]
+            }
+            continue
+        }
+        let body_region = &after[body_start..]
+        let end = body_region.find("```")?
+        let body = body_region[..end].trim()
+        if let Some(call) = parse_tool_json(body, known, "fenced_json") {
+            return Some(call)
+        }
+        s = &body_region[end + 3..]
+    }
+}
+
+/// An unfenced call, but only one the message ENDS with: a worked example inside prose is not a call.
+fn try_bare_json(content: &str, known: &[String]) -> Option<RecoveredCall> {
+    let trimmed = content.trim()
+    if !trimmed.ends_with('}') {
+        return None
+    }
+    let mut scans = 0usize
+    for (i, c) in trimmed.char_indices() {
+        if c == '{' {
+            scans += 1
+            if scans > MAX_BARE_JSON_SCANS {
+                return None
+            }
+            if let Ok(v) = std::json::parse(&trimmed[i..]) {
+                if let Some(call) = tool_call_from_json(&v, known, "bare_json") {
+                    return Some(call)
+                }
+            }
+        }
+    }
+    None
+}
+
+/// End of the object that starts `s` (strings and escapes respected); trailing text may follow it.
+fn object_end(s: &str) -> Option<usize> {
+    if !s.starts_with('{') {
+        return None
+    }
+    let mut depth = 0usize
+    let mut in_str = false
+    let mut esc = false
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return Some(i + 1)
+            }
+        }
+    }
+    None
+}
+
+/// Inside a fence everything up to the closing fence is the declared payload: trailing text is fine.
+fn parse_tool_json(s: &str, known: &[String], pattern: &'static str) -> Option<RecoveredCall> {
+    let end = object_end(s)?
+    let v = std::json::parse(&s[..end]).ok()?
+    tool_call_from_json(&v, known, pattern)
+}
+
+fn first_present<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    for k in keys {
+        if let Some(x) = v.get(k) {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn tool_call_from_json(
+    v: &Value,
+    known: &[String],
+    pattern: &'static str,
+) -> Option<RecoveredCall> {
+    if !v.is_object() {
+        return None
+    }
+    let name = first_present(v, &["name", "tool", "function"])?.as_str()?.to_string()
+    let args = first_present(v, &["arguments", "args", "parameters"])?
+    if !has(known, &name) {
+        return None
+    }
+    let arguments = match args {
+        Value::String(s) => s.clone()
+        other => canon_string(other)
+    }
+    Some(RecoveredCall { name, arguments, pattern })
+}
+
+fn normalize_args(raw: &str) -> String {
+    let t = raw.trim()
+    match std::json::parse(t) {
+        Ok(v) => canon_string(&v)
+        Err(_) => t.to_string()
+    }
+}
+
+fn try_xml(content: &str, known: &[String]) -> Option<RecoveredCall> {
+    if let Some(start) = content.find("<tool_call>") {
+        let after = &content[start + "<tool_call>".len()..]
+        let rest = after.split("</tool_call>").next().unwrap_or_else(fn() { after })
+        let name = extract_xml_tag(rest, "name")
+        let args = match extract_xml_tag(rest, "arguments") {
+            Some(a) => Some(a)
+            None => match extract_xml_tag(rest, "args") {
+                Some(a) => Some(a)
+                None => extract_xml_tag(rest, "parameters")
+            }
+        }
+        if let (Some(n), Some(a)) = (name, args) {
+            if has(known, &n) {
+                return Some(
+                    RecoveredCall {
+                        name: n,
+                        arguments: normalize_args(&a),
+                        pattern: "xml_tool_call",
+                    },
+                )
+            }
+        }
+    }
+    if let Some(start) = content.find("<function_call") {
+        if let Some(open_end) = content[start..].find('>') {
+            let open_tag = &content[start..start + open_end]
+            let name = attr_value(open_tag, "name")
+            let body_start = start + open_end + 1
+            let body = content[body_start..].split("</function_call>").next().unwrap_or("")
+            if let Some(n) = name {
+                if has(known, &n) {
+                    return Some(
+                        RecoveredCall {
+                            name: n,
+                            arguments: normalize_args(body.trim()),
+                            pattern: "xml_function_call",
+                        },
+                    )
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `<function=NAME><parameter=KEY>VALUE</parameter>…</function>`; a missing final `</parameter>` or
+/// `</function>` is tolerated. Each value is JSON-parsed when it can be, else kept as text.
+fn try_xml_function_eq(content: &str, known: &[String]) -> Option<RecoveredCall> {
+    let start = content.find("<function=")?
+    let after_open = &content[start + "<function=".len()..]
+    let name_end = after_open.find('>')?
+    let name = after_open[..name_end].trim().to_string()
+    if !has(known, &name) {
+        return None
+    }
+    let body_region = &after_open[name_end + 1..]
+    let body_end = body_region.find("</function>").unwrap_or_else(fn() { body_region.len() })
+    let body = &body_region[..body_end]
+    let mut args = Object::new()
+    let mut s: &str = body
+    loop {
+        let Some(p_start) = s.find("<parameter=") else {
+            break
+        }
+        let after_p = &s[p_start + "<parameter=".len()..]
+        let Some(key_end) = after_p.find('>') else {
+            break
+        }
+        let key = after_p[..key_end].trim().to_string()
+        let value_region = &after_p[key_end + 1..]
+        // First of: explicit close, the next parameter, end of body.
+        let a = value_region.find("</parameter>")
+        let b = value_region.find("<parameter=")
+        let value_end = match (a, b) {
+            (Some(x), Some(y)) => if x < y {
+                x
+            } else {
+                y
+            }
+            (Some(x), None) => x
+            (None, Some(y)) => y
+            (None, None) => value_region.len()
+        }
+        let raw = value_region[..value_end].trim()
+        let _ = args.insert(key, parse_param_value(raw))
+        s = &value_region[value_end..]
+        if let Some(rest) = s.strip_prefix("</parameter>") {
+            s = rest
+        }
+    }
+    Some(
+        RecoveredCall {
+            name,
+            arguments: canon_string(&Value::object(args)),
+            pattern: "xml_function_eq",
+        },
+    )
+}
+
+fn parse_param_value(s: &str) -> Value {
+    std::json::parse(s).unwrap_or_else(fn(_) { Value::text(s) })
+}
+
+fn extract_xml_tag(hay: &str, tag: &str) -> Option<String> {
+    let open = format("<{tag}>")
+    let close = format("</{tag}>")
+    let s = hay.find(open.as_str())? + open.len()
+    let e = hay[s..].find(close.as_str())? + s
+    Some(hay[s..e].trim().to_string())
+}
+
+fn attr_value(tag: &str, attr: &str) -> Option<String> {
+    let key = format("{attr}=\"")
+    let s = tag.find(key.as_str())? + key.len()
+    let rest = &tag[s..]
+    let e = rest.find('"')?
+    Some(rest[..e].to_string())
+}
+
+/// Rewrite every call whose arguments only parse after a repair pass with the canonical JSON, so history
+/// carries what the call MEANT. Returns the pass of each rewritten call (the caller counts them).
+pub fn normalize_repaired_args(msg: &mut Message) -> Vec<RepairPass> {
+    let mut passes: Vec<RepairPass> = Vec::new()
+    for call in msg.tool_calls.iter_mut() {
+        if let Some((canonical, pass)) = canonical_repaired_args(&call.name, &call.arguments) {
+            call.arguments = canonical
+            passes.push(pass)
+        }
+    }
+    passes
+}
+
+/// What the round dispatches, and what it still owes.
+pub struct Recovered {
+    /// The dispatch list (refused shell-shaped calls removed).
+    pub calls: Vec<ToolCall>
+    /// `(call id, synthesised output)` of shell-shaped names refused because `bash` is disabled. Their
+    /// `ToolResult` events are in `events`; each still needs a `tool` message in history, right after
+    /// the assistant message.
+    pub refused: Vec<(String, String)>
+    /// To emit, in order: `RecoveredToolCall`s and the refused calls' `ToolResult`s.
+    pub events: Vec<Event>
+    /// A call was recovered from text: force a tool call next round where the provider enforces schemas.
+    pub soft_force: bool
+    /// Argument repairs applied by `normalize_repaired_args` (counted by the caller).
+    pub repairs: Vec<RepairPass>
+}
+
+/// Both recovery passes, then argument normalisation, in place on `msg`. `known` = the advertised tool
+/// names (empty on a tools-off round: nothing is synthesised there). `id` mints a synthetic call id.
+pub fn recover_round_tool_calls(
+    msg: &mut Message,
+    finish: &FinishReason,
+    known: &[String],
+    bash_disabled: bool,
+    id: fn() -> String,
+) -> Recovered {
+    let mut events: Vec<Event> = Vec::new()
+    let mut soft_force = false
+    let text_only = *finish == FinishReason::Stop && msg.tool_calls.is_empty()
+    if !known.is_empty() && text_only {
+        let rec = match msg.content_text() {
+            Some(t) => if t.trim().is_empty() {
+                None
+            } else {
+                recover(t, known)
+            }
+            None => None
+        }
+        if let Some(r) = rec {
+            msg.tool_calls.push(
+                ToolCall {
+                    id: format("shiba_call_{}", id()),
+                    name: r.name.clone(),
+                    arguments: r.arguments.clone(),
+                },
+            )
+            events.push(
+                Event::RecoveredToolCall { from_pattern: r.pattern.to_string(), tool: r.name },
+            )
+            soft_force = true
+        }
+    }
+    // A well-formed call whose NAME is a command line: rewritten before history and dispatch, since
+    // approval resolves by tool name.
+    let mut refused: Vec<(String, String)> = Vec::new()
+    for call in msg.tool_calls.iter_mut() {
+        match recover_shell_command_name(&call.name, known) {
+            Some(r) => {
+                call.name = r.name.clone()
+                call.arguments = r.arguments
+                events.push(
+                    Event::RecoveredToolCall { from_pattern: r.pattern.to_string(), tool: r.name },
+                )
+            }
+            None => {
+                if bash_disabled && looks_like_shell_command(&call.name, known) {
+                    let first = call.name.split_whitespace().next().unwrap_or("")
+                    let output = format(
+                        "error: tool 'bash' is disabled for this project — there is no shell, so `{first}` cannot be run. See the \"Disabled tools\" section of your context.",
+                    )
+                    refused.push((call.id.clone(), output.clone()))
+                    events.push(
+                        Event::ToolResult {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            ok: false,
+                            output,
+                            error_kind: Some("rejected"),
+                        },
+                    )
+                }
+            }
+        }
+    }
+    let repairs = normalize_repaired_args(msg)
+    let mut calls: Vec<ToolCall> = Vec::new()
+    for c in msg.tool_calls.iter() {
+        if !refused.iter().any(fn(r) { r.0 == c.id }) {
+            calls.push(c.clone())
+        }
+    }
+    Recovered { calls, refused, events, soft_force, repairs }
+}

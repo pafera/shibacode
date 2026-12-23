@@ -1,0 +1,563 @@
+//! Devcontainer awareness: run `bash`
+//! inside the project's `.devcontainer` image.
+//!
+//! Three gates, all required: a `devcontainer.json` exists, the user opted in (`/devcontainer on` or
+//! `devcontainer = true`), and the repo is trusted (`/commands trust on`). The file is
+//! repo-controlled, so only the subset `parse` validates is used. Per-command `run --rm`.
+//! Never pulls; the runtime is a parameter of `prepare`, so no test runs docker or podman.
+use std::process::Command
+use std::sync::{Arc, LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::base::limits::DEVCONTAINER_RUNNER_TIMEOUT_SECS
+use pkg::config::project::Store
+use pkg::exec::env::scrub_env
+use pkg::exec::sandbox::container::{NAME_PREFIX, Runtime, new_container_name, runtime}
+use pkg::exec::sandbox::policy::Policy
+use pkg::tools::exec::devcontainer::argv
+use pkg::tools::exec::devcontainer::argv::Target
+use pkg::tools::exec::devcontainer::parse
+use pkg::tools::exec::devcontainer::parse::{LifecycleCmd, Source, Spec}
+use pkg::tools::registry::ToolError
+
+/// Where a project's devcontainer.json was found.
+#[derive(Clone)]
+pub struct Found {
+    /// The project directory as the caller spells it (mounted at this path).
+    pub root: String
+    pub canonical_root: String
+    pub file: String
+}
+
+/// A container ready to run commands in.
+pub struct Ready {
+    pub bin: String
+    pub image: String
+    pub root: String
+    pub spec: Spec
+    /// Whether confirmed lifecycle commands were baked into `image`.
+    pub lifecycle_ran: bool
+}
+
+#[derive(Clone)]
+pub enum State {
+    Ready(Arc<Ready>)
+    Failed(String)
+}
+
+pub enum Decision {
+    Host
+    Container(Arc<Ready>)
+    Refuse(String)
+}
+
+/// Prepared containers, keyed by canonical project root.
+static REGISTRY: LazyLock<Mutex<Vec<(String, State)>>> = LazyLock::new(new_registry)
+
+fn new_registry() -> Mutex<Vec<(String, State)>> {
+    Mutex::new(Vec::new())
+}
+
+/// Serialises preparation so two tools racing on a cold start build once.
+static PREPARE: LazyLock<Mutex<bool>> = LazyLock::new(new_prepare)
+
+fn new_prepare() -> Mutex<bool> {
+    Mutex::new(false)
+}
+
+#[cfg(test)]
+static REGISTRY_TEST_LOCK: LazyLock<Mutex<bool>> = LazyLock::new(new_prepare)
+
+/// Serialise the tests that touch the process-global registry.
+#[cfg(test)]
+pub fn registry_test_lock<F>(f: F) where F: Fn() {
+    REGISTRY_TEST_LOCK.with(fn(_) { f() })
+}
+
+fn registry_get(root: &str) -> Option<State> {
+    REGISTRY.with(
+        fn(v) {
+            for (k, s) in v {
+                if k == root {
+                    return Some(s.clone())
+                }
+            }
+            None
+        },
+    )
+}
+
+pub fn registry_set(root: &str, state: Option<State>) {
+    REGISTRY.with_mut(
+        fn(v) {
+            v.retain(fn(e) { e.0 != root })
+            if let Some(s) = state {
+                v.push((root.to_string(), s))
+            }
+        },
+    )
+}
+
+fn parent_of(p: &str) -> Option<String> {
+    std::path::Path::new(p).parent().filter(fn(d) { !d.is_empty() }).map(
+        fn(d) { d.to_string_lossy() },
+    )
+}
+
+fn is_file(p: &str) -> bool {
+    std::path::Path::new(p).is_file()
+}
+
+/// The nearest `.devcontainer/devcontainer.json` or `.devcontainer.json` from `cwd` up to its
+/// repository root.
+pub fn find(cwd: &str) -> Option<Found> {
+    let mut dir = Some(cwd.to_string())
+    while let Some(d) = dir {
+        for rel in [".devcontainer/devcontainer.json", ".devcontainer.json"] {
+            let file = format("{}/{rel}", d.trim_end_matches("/"))
+            if is_file(&file) {
+                let Ok(c) = std::fs::canonicalize(d.as_str()) else {
+                    return None
+                }
+                let canon = pkg::base::path_access::slashed(&c.to_string_lossy())
+                return Some(Found { root: d.clone(), canonical_root: canon, file })
+            }
+        }
+        if std::path::Path::new(format("{d}/.git").as_str()).exists() {
+            break
+        }
+        dir = parent_of(&d)
+    }
+    None
+}
+
+/// First per-project value of `pick` from `cwd` up to `root`.
+fn project_value<T, F>(
+    store: &Store,
+    cwd: &str,
+    root: &str,
+    pick: F,
+) -> Option<T> where F: Fn(&pkg::config::persist::Model) -> Option<T> {
+    let mut dir = Some(cwd.to_string())
+    while let Some(d) = dir {
+        if let Some(m) = store.load(&d) {
+            if let Some(v) = pick(&m) {
+                return Some(v)
+            }
+        }
+        if d == root {
+            break
+        }
+        dir = parent_of(&d)
+    }
+    None
+}
+
+fn global_devcontainer(store: &Store) -> Option<bool> {
+    let m = pkg::config::persist::load_checked(&store.config_path).ok()??
+    m.get("devcontainer").and_then(fn(v) { v.as_bool() })
+}
+
+/// Opted in per project, else by the global `devcontainer` key. Off by default.
+pub fn opted_in(store: &Store, cwd: &str, root: &str) -> bool {
+    project_value(
+        store,
+        cwd,
+        root,
+        fn(m) { m.get("devcontainer").and_then(fn(v) { v.as_bool() }) },
+    ).unwrap_or_else(fn() { global_devcontainer(store).unwrap_or(false) })
+}
+
+/// The lifecycle commands the user confirmed, as their `fingerprint`.
+fn confirmed_lifecycle(store: &Store, cwd: &str, root: &str) -> Option<String> {
+    project_value(
+        store,
+        cwd,
+        root,
+        fn(m) {
+            m.get("devcontainer_lifecycle").and_then(fn(v) { v.as_str() }).map(
+                fn(s) { s.to_string() },
+            )
+        },
+    )
+}
+
+/// Exactly what `/devcontainer lifecycle on` confirms: any edit to the commands after that
+/// invalidates the confirmation. The JSON shape of `Vec<(String, LifecycleCmd)>`.
+pub fn fingerprint(spec: &Spec) -> Option<String> {
+    if spec.lifecycle.is_empty() {
+        return None
+    }
+    let mut items: Vec<std::json::Value> = Vec::new()
+    for (k, c) in &spec.lifecycle {
+        let mut o = std::json::Object::new()
+        match c {
+            LifecycleCmd::Shell(s) => {
+                o.insert("Shell".to_string(), std::json::Value::String(s.clone()))
+            }
+            LifecycleCmd::Exec(a) => {
+                let v: Vec<std::json::Value> = a.iter().map(
+                    fn(x) { std::json::Value::String(x.clone()) },
+                ).collect()
+                o.insert("Exec".to_string(), std::json::Value::array(v))
+            }
+        }
+        items.push(
+            std::json::Value::array(
+                vec![std::json::Value::String(k.clone()), std::json::Value::object(o)],
+            ),
+        )
+    }
+    Some(std::json::to_string(&std::json::Value::array(items)))
+}
+
+/// The `/commands trust on` grant for `root` or an ancestor up to its repository root.
+pub fn trusted(store: &Store, root: &str) -> bool {
+    store.checkout_trusted(root)
+}
+
+/// Where a spawn rooted at `cwd` runs. Untrusted or not opted in is `Host`, the pre-feature default;
+/// a prepared-but-broken container refuses rather than silently running on a toolchain the user opted
+/// out of.
+pub fn decide(store: &Store, cwd: &str) -> Decision {
+    let Some(found) = find(cwd) else {
+        return Decision::Host
+    }
+    if !opted_in(store, cwd, &found.root) || !trusted(store, &found.root) {
+        return Decision::Host
+    }
+    match registry_get(&found.canonical_root) {
+        Some(State::Ready(r)) => Decision::Container(r)
+        Some(State::Failed(why)) => Decision::Refuse(refusal(&found.root, &why))
+        None => Decision::Refuse(refusal(&found.root, "it has not been prepared yet"))
+    }
+}
+
+fn refusal(root: &str, why: &str) -> String {
+    format(
+        "devcontainer mode is on for {root}, but its container is not usable: {why} Fix that and run /devcontainer on to retry, or /devcontainer off to run commands on the host.",
+    )
+}
+
+/// The command to spawn instead of the host one, or `None` to run on the host.
+pub fn command_for(
+    cwd: &str,
+    program: &str,
+    args: &Vec<String>,
+    policy: Option<&Policy>,
+) -> Option<Command> {
+    match Store::from_env() {
+        Ok(store) => command_for_in(&store, cwd, program, args, policy)
+        Err(_) => None
+    }
+}
+
+/// [`command_for`] over an explicit settings store.
+pub fn command_for_in(
+    store: &Store,
+    cwd: &str,
+    program: &str,
+    args: &Vec<String>,
+    policy: Option<&Policy>,
+) -> Option<Command> {
+    match decide(store, cwd) {
+        Decision::Host => None
+        Decision::Refuse(why) => Some(refuse(&why))
+        Decision::Container(r) => {
+            let (bin, argv) = container_argv(&r, cwd, program, args, policy, &new_container_name())
+            let mut c = Command::new(&bin)
+            scrub_env(&mut c)
+            c.args(&argv)
+            Some(c)
+        }
+    }
+}
+
+/// `docker run` for one command: the runtime and its argv. Network follows the sandbox policy when
+/// there is one; with sandbox mode off the container has the default bridge.
+pub fn container_argv(
+    r: &Ready,
+    cwd: &str,
+    program: &str,
+    args: &Vec<String>,
+    policy: Option<&Policy>,
+    name: &str,
+) -> (String, Vec<String>) {
+    let t = Target { image: r.image.clone(), root: r.root.clone(), spec: r.spec.clone() }
+    let network = match policy {
+        Some(p) => p.network
+        None => true
+    }
+    let mut a = argv::run_args(&t, name, cwd, network, false)
+    a.push(argv::container_program(program, &r.root))
+    a.extend(args.iter().cloned())
+    (r.bin.clone(), a)
+}
+
+/// A command that prints `why` and exits 1. `why` is passed as `$1`, never spliced into the script,
+/// since it carries paths.
+pub fn refuse(why: &str) -> Command {
+    let mut c = Command::new("/bin/sh")
+    scrub_env(&mut c)
+    c.arg("-c")
+    c.arg("printf '%s\\n' \"$1\" >&2; exit 1")
+    c.arg("shibacode-devcontainer")
+    c.arg(why)
+    c
+}
+
+/// Prepare lazily if the user opted in earlier (a restart, or the GUI's first spawn), so the front
+/// ends need no startup hook of their own. `Ok(Some)` when a container is ready; `Ok(None)` for the
+/// host or a recorded failure (`decide` refuses the spawn); `Err` only when the store is unavailable.
+pub fn ensure_ready(cwd: &str) -> Result<Option<Arc<Ready>>, ToolError> {
+    let store = Store::from_env().map_err(ToolError::Other)?
+    Ok(ensure_ready_in(&store, cwd))
+}
+
+/// [`ensure_ready`] over an explicit settings store.
+pub fn ensure_ready_in(store: &Store, cwd: &str) -> Option<Arc<Ready>> {
+    let found = find(cwd)?
+    if !opted_in(store, cwd, &found.root) || !trusted(store, &found.root) {
+        return None
+    }
+    if registry_get(&found.canonical_root).is_none() {
+        PREPARE.with(
+            fn(_) {
+                if registry_get(&found.canonical_root).is_none() {
+                    let _ = prepare_and_store(store, &found, cwd)
+                }
+            },
+        )
+    }
+    match registry_get(&found.canonical_root) {
+        Some(State::Ready(r)) => Some(r)
+        _ => None
+    }
+}
+
+/// (Re)prepare unconditionally and record the result. The slash command's path.
+pub fn prepare_and_store(store: &Store, found: &Found, cwd: &str) -> State {
+    let lifecycle = confirmed_lifecycle(store, cwd, &found.root)
+    let bin = match runtime() {
+        Runtime::Docker(p) => Some(p)
+        Runtime::Podman(p) => Some(p)
+        Runtime::Unavailable => None
+    }
+    let state = match prepare(found, bin, lifecycle.as_deref(), real_runner) {
+        Ok(r) => State::Ready(Arc::new(r))
+        Err(e) => State::Failed(e)
+    }
+    registry_set(&found.canonical_root, Some(state.clone()))
+    state
+}
+
+pub const NO_RUNTIME: &str = "neither `docker` nor `podman` was found on PATH. Install Docker Desktop (or podman) and make sure its CLI is on PATH."
+
+/// One runtime invocation's result: whether it exited 0, and its stderr.
+pub struct RunOut {
+    pub ok: bool
+    pub stderr: Vec<u8>
+}
+
+/// Runs the runtime `bin` with `args`. A parameter of `prepare` so preparation is testable without
+/// a daemon.
+pub fn real_runner(bin: &str, args: &Vec<String>) -> Result<RunOut, String> {
+    let mut c = Command::new(bin)
+    scrub_env(&mut c)
+    c.args(args)
+    c.stdin(std::process::Stdio::Null)
+    // Generous: a cold image build is minutes, not seconds.
+    match c.output_timeout(Duration::from_secs(DEVCONTAINER_RUNNER_TIMEOUT_SECS)) {
+        Ok(Some(o)) => Ok(RunOut { ok: o.status.success(), stderr: o.stderr })
+        Ok(None) => Err("timed out after 30 minutes".to_string())
+        Err(e) => Err(e.to_string())
+    }
+}
+
+/// Resolve the image to run: an existing `image` (never pulled), or a local `docker build`; then,
+/// only if confirmed, bake in the lifecycle commands.
+pub fn prepare<R>(found: &Found, bin: Option<String>, confirmed: Option<&str>, run: R) -> Result<
+    Ready,
+    String,
+> where R: Fn(&str, &Vec<String>) -> Result<RunOut, String> {
+    let Some(bin) = bin else {
+        return Err(NO_RUNTIME.to_string())
+    }
+    // `-v a:b` has no escape for a `:` in either path; a Windows drive prefix (`C:`) is not one.
+    let mount = pkg::base::path_access::slashed(&found.root)
+    let mount = if cfg(target_os = "windows") && mount.len() >= 2 && mount.as_bytes()[1] == b':' &&
+        mount.as_bytes()[0].is_ascii_alphabetic() {
+        &mount[2..]
+    } else {
+        mount.as_str()
+    }
+    if mount.contains(":") {
+        return Err(
+            format(
+                "the project path {} contains `:`, which a bind mount cannot express",
+                found.root,
+            ),
+        )
+    }
+    let spec = parse::load(&found.file, &found.canonical_root)?
+    let mut image = match &spec.source {
+        Source::Image(i) => {
+            let out = run(bin.as_str(), &argv::inspect_args(i))?
+            if !out.ok {
+                return Err(
+                    format(
+                        "image `{i}` is not present locally, and a repository-named image is never pulled for you. If you trust it, run `docker pull {i}` yourself.",
+                    ),
+                )
+            }
+            i.clone()
+        }
+        Source::Build { dockerfile, context } => {
+            let tag = argv::image_tag(&found.canonical_root, "")
+            let out = run(bin.as_str(), &argv::build_args(dockerfile, context, &tag))?
+            if !out.ok {
+                return Err(format("`docker build` failed:\n{}", tail(&out.stderr)))
+            }
+            tag
+        }
+    }
+    let lifecycle_ran = match fingerprint(&spec) {
+        Some(f) => confirmed == Some(f.as_str())
+        None => false
+    }
+    if lifecycle_ran {
+        image = bake_lifecycle(found, &spec, image.as_str(), bin.as_str(), &run)?
+    }
+    Ok(Ready { bin, image, root: found.root.clone(), spec, lifecycle_ran })
+}
+
+fn bake_lifecycle<R>(found: &Found, spec: &Spec, image: &str, bin: &str, run: &R) -> Result<
+    String,
+    String,
+> where R: Fn(&str, &Vec<String>) -> Result<RunOut, String> {
+    let name = new_container_name()
+    let t = Target { image: image.to_string(), root: found.root.clone(), spec: spec.clone() }
+    let ws = match &spec.workspace_folder {
+        Some(w) => w.clone()
+        None => found.root.clone()
+    }
+    let mut args = argv::run_args(&t, &name, &ws, true, true)
+    args.push("sh".to_string())
+    args.push("-c".to_string())
+    args.push(argv::lifecycle_script(&spec.lifecycle))
+    let tag = argv::image_tag(&found.canonical_root, "-lifecycle")
+    let result: Result<String, String> = match run(bin, &args) {
+        Err(e) => Err(format("lifecycle commands could not run: {e}"))
+        Ok(o) if !o.ok => Err(format("lifecycle commands failed:\n{}", tail(&o.stderr)))
+        Ok(_) => match run(bin, &argv::commit_args(&name, &tag)) {
+            Ok(c) if c.ok => Ok(tag.clone())
+            Ok(c) => Err(format("committing the lifecycle image failed:\n{}", tail(&c.stderr)))
+            Err(e) => Err(format("committing the lifecycle image failed: {e}"))
+        }
+    }
+    let _ = run(bin, &argv::rm_args(&name))
+    result
+}
+
+fn tail(bytes: &Vec<u8>) -> String {
+    let s = String::from_utf8_lossy(bytes)
+    let lines: Vec<&str> = s.lines().collect()
+    let from = lines.len().saturating_sub(20)
+    lines[from..].join("\n")
+}
+
+/// Human-readable state for `/devcontainer` and `/doctor`.
+pub fn status_lines(store: &Store, cwd: &str) -> (Vec<String>, bool) {
+    let Some(found) = find(cwd) else {
+        return (
+            vec!["no .devcontainer/devcontainer.json or .devcontainer.json found".to_string()],
+            false,
+        )
+    }
+    let mut l: Vec<String> = vec![format("file: {}", found.file)]
+    let on = opted_in(store, cwd, &found.root)
+    let is_trusted = trusted(store, &found.root)
+    l.push(
+        format(
+            "mode: {}; repo {}",
+            if on {
+                "on"
+            } else {
+                "off (enable with /devcontainer on)"
+            },
+            if is_trusted {
+                "trusted"
+            } else {
+                "not trusted (/commands trust on)"
+            },
+        ),
+    )
+    let mut problem = on && !is_trusted
+    match parse::load(&found.file, &found.canonical_root) {
+        Ok(spec) => {
+            let c = confirmed_lifecycle(store, cwd, &found.root)
+            l.extend(spec_lines(&spec, c.as_deref()))
+        }
+        Err(e) => {
+            problem = problem || on
+            l.push(format("unusable: {e}"))
+        }
+    }
+    if runtime() == Runtime::Unavailable {
+        problem = problem || on
+        l.push(format("runtime: {NO_RUNTIME}"))
+    }
+    match registry_get(&found.canonical_root) {
+        Some(State::Ready(r)) if on && is_trusted => l.push(
+            format("active: commands run in `{}`", r.image),
+        )
+        Some(State::Failed(e)) if on && is_trusted => {
+            problem = true
+            l.push(format("failed: {e}"))
+        }
+        _ => {
+            if on && is_trusted {
+                l.push("not prepared yet: the first bash/check/test prepares it".to_string())
+            } else {
+                l.push("inactive: bash/check/test run on the host".to_string())
+            }
+        }
+    }
+    (l, problem)
+}
+
+pub fn spec_lines(spec: &Spec, confirmed: Option<&str>) -> Vec<String> {
+    let mut l: Vec<String> = Vec::new()
+    match &spec.source {
+        Source::Image(i) => l.push(format("image: {i} (never pulled)"))
+        Source::Build { dockerfile, context: _ } => l.push(format("build: {dockerfile}"))
+    }
+    if let Some(ws) = &spec.workspace_folder {
+        l.push(format("workspaceFolder: {ws} (also mounted at its host path)"))
+    }
+    if !spec.container_env.is_empty() {
+        let keys: Vec<String> = spec.container_env.iter().map(fn(e) { e.0.clone() }).collect()
+        l.push(format("containerEnv: {}", keys.join(", ")))
+    }
+    if let Some(u) = &spec.remote_user {
+        l.push(format("remoteUser: {u}"))
+    }
+    if let Some(fp) = fingerprint(spec) {
+        let state = if confirmed == Some(fp.as_str()) {
+            "confirmed; run once when the container is prepared"
+        } else {
+            "NOT run until confirmed with /devcontainer lifecycle on"
+        }
+        l.push(format("lifecycle commands ({state}):"))
+        for (k, c) in &spec.lifecycle {
+            l.push(format("  {k}: {}", argv::render(c)))
+        }
+    }
+    if !spec.ignored.is_empty() {
+        l.push("ignored:".to_string())
+        for i in &spec.ignored {
+            l.push(format("  {} — {}", i.field, i.reason))
+        }
+    }
+    l
+}

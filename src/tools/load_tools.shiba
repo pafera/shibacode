@@ -1,0 +1,347 @@
+//! Tools: `load_tools`, the model's half of progressive disclosure. The catalog of deferred tools rides
+//! in its own description; calling it promotes cohorts (first promotion) or the whole catalog (later ones).
+use std::json::Value
+
+use pkg::base::limits::MCP_CATALOG_BUDGET_BYTES
+use pkg::config::project::{Store, MAX_WARM_START_TOOLS}
+use pkg::tools::args::{missing_field, Args}
+use pkg::tools::disclosure::{McpCatalogEntry, ToolDisclosure}
+use pkg::tools::registry::{cohort, is_core, ToolError, ToolResult}
+
+/// A session that already paid one promotion gets the whole catalog on the next: each promoting call
+/// breaks the prompt cache, so the second pays once for all rather than once per tool.
+const ESCALATE_AFTER_PROMOTIONS: u64 = 1
+
+/// One catalog line per deferred tool; core tools are never listed (the `run_code` row is a cfg feature, off).
+pub const CATALOG: [(&str, &str); 27] = [
+    ("terminal", "an interactive PTY session for programs that need a real terminal"),
+    ("read_binary_file", "hex/─metadata view of a non-text file"),
+    ("read_image", "load an image file into the conversation for a vision model"),
+    ("screenshot", "capture the X display in one call (optional region and scale)"),
+    ("read_document", "extract the text of a PDF, page by page"),
+    ("read_notebook", "read a Jupyter .ipynb as numbered cells, outputs summarized"),
+    ("edit_notebook", "replace, insert or delete one cell of a Jupyter .ipynb"),
+    ("edit_files", "edit several files as one transaction — all of it or none"),
+    ("symbols", "look up a symbol's definition across the project via LSP"),
+    ("document_symbols", "outline one file's symbols without reading it whole"),
+    ("rename", "LSP-accurate rename of one symbol across the project"),
+    ("code_action", "list and apply an LSP quick fix or refactor (extract, organize imports)"),
+    ("batch_rename", "rename many files/symbols in one pass"),
+    ("code_health", "report long files, dead code and complexity hot spots"),
+    ("update_docs", "append a structured entry to a docs/ index file"),
+    ("web_fetch", "fetch one URL and return it as readable text"),
+    (
+        "browser",
+        "drive the GUI's embedded browser pane: open a page, screenshot it, run JS, read console",
+    ),
+    ("web_search", "search the web and return ranked results"),
+    ("session_read", "read a past session's transcript"),
+    ("session_search", "search this conversation's own transcript"),
+    ("run_recipe", "run a saved argv template from ~/.config/shibacode/recipes/"),
+    ("render_diagram", "render Mermaid diagram source to an SVG/PNG/PDF file via mmdc"),
+    ("mcp_resource", "read data an MCP server publishes as a resource rather than a tool"),
+    ("run_goal", "drive a goal to completion on its own branch, in an isolated worktree"),
+    ("merge_goal", "inspect, land, or discard the branch a finished goal left behind"),
+    ("subagent_status", "poll background subagents"),
+    ("message_subagent", "steer/interrupt a background subagent"),
+]
+
+/// The built-in description: preamble plus the catalog (byte-equal to `data/tools/load_tools.json`).
+pub fn description() -> String {
+    let mut s = String::from(
+        "Pull one or more additional tools into your available tool list for the rest of this session. Call this the moment you want one; it takes effect on your next step, and stays available afterwards. Name every tool you expect to need for the whole task in ONE call: each separate call re-bills the entire request prompt. Available on request:\n",
+    )
+    for row in CATALOG.iter() {
+        // Always sent with `spawn_subagent` (`tools_for`); still loadable by name.
+        if row.0 == "subagent_status" || row.0 == "message_subagent" {
+            continue
+        }
+        s.push_str(&format("  {} — {}\n", row.0, row.1))
+    }
+    s.push_str("Returns: text.")
+    s
+}
+
+/// The description with a deferred-MCP section appended (names only, grouped by server). Empty entries
+/// render nothing, so a session without MCP sends the byte-identical base.
+pub fn description_with_mcp(base: &str, entries: &[McpCatalogEntry]) -> String {
+    if entries.is_empty() {
+        return base.to_string()
+    }
+    let mut out = String::from(base)
+    out.push_str(
+        "\nAlso available, from the MCP servers connected to this session. Names only — an MCP tool's description is written by its server and arrives with the tool itself. Loading any one of a server's tools loads that server's whole set, so ask for the server you want by naming a single tool from it:\n",
+    )
+    let mut budget = MCP_CATALOG_BUDGET_BYTES
+    let mut i = 0usize
+    while i < entries.len() {
+        let server = entries[i].server.clone()
+        let mut end = entries.len()
+        for k in i..entries.len() {
+            if entries[k].server != server {
+                end = k
+                break
+            }
+        }
+        let names = &entries[i..end]
+        let plural = if names.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+        let mut line = format("  server `{server}` ({} tool{plural}): ", names.len())
+        let mut listed = 0usize
+        for e in names {
+            if line.len() + e.name.len() + 2 > budget && listed > 0 {
+                break
+            }
+            if listed > 0 {
+                line.push_str(", ")
+            }
+            line.push_str(&e.name)
+            listed += 1
+        }
+        if listed < names.len() {
+            line.push_str(&format(", … (+{} more)", names.len() - listed))
+        }
+        line.push('\n')
+        budget = budget.saturating_sub(line.len())
+        out.push_str(&line)
+        i = end
+    }
+    out
+}
+
+/// What one `load_tools` call did.
+pub struct Loaded {
+    /// The model-facing reply.
+    pub text: String
+    /// Promoted by this call (cohort/catalog widening included), in promotion order.
+    pub added: Vec<String>
+    /// The subset the model asked for by name: what the warm-start list records.
+    pub demanded: Vec<String>
+}
+
+fn known_names(d: &ToolDisclosure) -> Vec<String> {
+    let mut known: Vec<String> = CATALOG.iter().map(fn(r) { r.0.to_string() }).collect()
+    for e in d.mcp_catalog() {
+        known.push(e.name)
+    }
+    known
+}
+
+/// Expand the requested names into what is worth promoting: cohorts below the escalation threshold, the
+/// whole catalog at or above it; MCP tools widen to their server either way (never to every server).
+fn widen(requested: &[String], promoting_calls: u64, d: &ToolDisclosure) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if promoting_calls >= ESCALATE_AFTER_PROMOTIONS {
+        for r in CATALOG.iter() {
+            out.push(r.0.to_string())
+        }
+    } else {
+        for name in requested {
+            for sib in cohort(name) {
+                if !out.contains(&sib) {
+                    out.push(sib)
+                }
+            }
+        }
+    }
+    for name in requested {
+        for sib in d.mcp_cohort(name) {
+            if !out.contains(&sib) {
+                out.push(sib)
+            }
+        }
+    }
+    out
+}
+
+/// Promote `names` on `d` (`load_tools` minus the warm-start write).
+/// `plan_mode` is only used to word the reply: a plan-unsafe tool that is promoted is withheld
+/// from the array, so "already available" would be false for it .
+pub fn load(names: &[String], d: &ToolDisclosure, plan_mode: bool) -> Result<Loaded, ToolError> {
+    let known = known_names(d)
+    let mut valid: Vec<String> = Vec::new()
+    let mut unknown: Vec<String> = Vec::new()
+    for n in names {
+        let t = n.trim().to_string()
+        if t.is_empty() {
+            continue
+        }
+        if known.contains(&t) || is_core(&t) {
+            valid.push(t)
+        } else {
+            unknown.push(t)
+        }
+    }
+    if valid.is_empty() && unknown.is_empty() {
+        return Err(
+            ToolError::Other(
+                "load_tools: `names` was empty — pass the name of a tool from the list in this tool's description",
+            ),
+        )
+    }
+    // A request that needs nothing new widens to nothing: re-asking must stay a no-op.
+    let needed: Vec<String> = valid.iter().filter(
+        fn(n) { !d.is_advertised(n.as_str()) },
+    ).cloned().collect()
+    let widened = if needed.is_empty() {
+        Vec::new()
+    } else {
+        widen(needed.as_slice(), d.promoting_calls(), d)
+    }
+    let added = d.promote(widened.as_slice())
+    let demanded: Vec<String> = added.iter().filter(fn(n) { valid.contains(*n) }).cloned().collect()
+    let mut out = String::new()
+    if !added.is_empty() {
+        out.push_str(
+            &format("loaded: {}. They are in your tool list from your next step.", added.join(", ")),
+        )
+    }
+    let already: Vec<String> = valid.iter().filter(fn(n) { !added.contains(*n) }).cloned().collect()
+    if !already.is_empty() {
+        if !out.is_empty() {
+            out.push(' ')
+        }
+        // Name the next action. "already available" alone read as "the load did not take",
+        // so a model re-sent the same call instead of calling the tool. So say
+        // "in your tool list now" only for a name this MODE advertises — plan mode withholds a
+        // plan-unsafe tool even once promoted, and claiming otherwise is wrong.
+        let mut available: Vec<String> = Vec::new()
+        let mut withheld: Vec<String> = Vec::new()
+        for n in already.iter() {
+            let shown = match pkg::tools::registry::lookup(n) {
+                Some(spec) => pkg::tools::registry::is_advertised_spec(
+                    spec,
+                    plan_mode,
+                    Vec::new().as_slice(),
+                    None,
+                )
+                None => true
+            }
+            if shown {
+                available.push(n.clone())
+            } else {
+                withheld.push(n.clone())
+            }
+        }
+        if !available.is_empty() {
+            out.push_str(
+                &format(
+                    "already available: {} — {} in your tool list now; call {} directly, load_tools will not change anything.",
+                    available.join(", "),
+                    if available.len() == 1 {
+                        "it is"
+                    } else {
+                        "they are"
+                    },
+                    available.join(", "),
+                ),
+            )
+        }
+        if !withheld.is_empty() {
+            if !available.is_empty() {
+                out.push(' ')
+            }
+            out.push_str(
+                &format(
+                    "withheld in plan mode: {}. Exit plan mode to use {}.",
+                    withheld.join(", "),
+                    if withheld.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
+                    },
+                ),
+            )
+        }
+    }
+    if !unknown.is_empty() {
+        if !out.is_empty() {
+            out.push(' ')
+        }
+        out.push_str(
+            &format(
+                "not a loadable tool: {}. Loadable names are: {}.",
+                unknown.join(", "),
+                known.join(", "),
+            ),
+        )
+    }
+    Ok(Loaded { text: out, added, demanded })
+}
+
+/// Merge `added` into the project's warm-start list, most recent first, capped. Best-effort: no settings
+/// file (nothing is created) or an unwritable store never fails the call.
+pub fn record_warm_start(store: &Store, cwd: &str, added: &[String]) {
+    let Some(m) = store.load(cwd) else {
+        return
+    }
+    let current = pkg::config::project::list_of(&m, "warm_start_tools")
+    let mut merged: Vec<String> = added.to_vec()
+    for p in &current {
+        if !merged.contains(p) {
+            merged.push(p.clone())
+        }
+    }
+    merged.truncate(MAX_WARM_START_TOOLS)
+    if merged == current {
+        return
+    }
+    let arr = Value::array(merged.iter().map(fn(s) { Value::text(s) }).collect())
+    if let Err(e) = store.set(cwd, "warm_start_tools", arr) {
+        pkg::base::log::warn("load_tools", &format("could not persist warm-start tools: {e}"))
+    }
+}
+
+/// The tool: `call` in the registry's shape, over an explicit disclosure and store.
+/// `d == None`: every tool is already advertised (subagent registry, `defer_tools = false`).
+pub fn call_with(
+    args: &Args,
+    d: Option<&ToolDisclosure>,
+    cwd: &str,
+    store: Option<&Store>,
+) -> Result<ToolResult, ToolError> {
+    call_with_mode(args, d, cwd, store, false)
+}
+
+/// [`call_with`] with plan mode, which withholds a plan-unsafe tool from the array even when it is
+/// promoted (`registry::is_advertised_spec`). Without it `load_tools` answers "already available —
+/// it is in your tool list now" about a tool plan mode left out, a bug fixed before for
+/// every other mode .
+pub fn call_with_mode(
+    args: &Args,
+    d: Option<&ToolDisclosure>,
+    cwd: &str,
+    store: Option<&Store>,
+    plan_mode: bool,
+) -> Result<ToolResult, ToolError> {
+    args.validate("load_tools")?
+    let names = args.strs("names")
+    let text = match d {
+        None => String::from("all tools are already available in this context; nothing to load.")
+        Some(d) => {
+            let r = load(names.as_slice(), d, plan_mode)?
+            if !r.demanded.is_empty() {
+                if let Some(s) = store {
+                    record_warm_start(s, cwd, r.demanded.as_slice())
+                }
+            }
+            r.text
+        }
+    }
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// Registry entry: the session's disclosure rides on the context.
+pub fn call(args: &Args, ctx: &pkg::tools::ctx::ToolCtx) -> Result<ToolResult, ToolError> {
+    let store = Store::from_env().ok()
+    call_with_mode(
+        args,
+        ctx.disclosure.as_deref(),
+        &ctx.cwd,
+        store.as_ref(),
+        ctx.settings.plan_mode,
+    )
+}

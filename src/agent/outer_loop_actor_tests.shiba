@@ -1,0 +1,1596 @@
+//! Outer-loop tests: retry, spend cap, session switches, hooks, undo/branch/rewind,
+//! autocompact, routing/billing, background wake. Drives the real actor against a loopback scripted provider.
+use std::collections::Map
+use std::fs
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::sync::{Arc, Mutex}
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::agent::actor
+use pkg::agent::actor::AgentConfig
+use pkg::config::settings::Settings
+use pkg::model::command::{Command, SettingsPatch}
+use pkg::model::event::Event
+use pkg::model::message::{Message, SyntheticKind}
+use pkg::model::turn::TurnRecord
+use pkg::session::Session
+use pkg::session::undo::{StoredDiff, UndoRecord}
+
+const WAIT_S: u64 = 20
+
+fn sse(chunk: &str) -> String {
+    format("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// One final-answer SSE round trip — what a successful turn consumes.
+fn sse_final_answer() -> String {
+    sse("{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}")
+}
+
+fn sse_usage(
+    finish: &str,
+    content: &str,
+    prompt: u64,
+    completion: u64,
+    reasoning: Option<u64>,
+) -> String {
+    let total = prompt + completion
+    let details = match reasoning {
+        Some(r) => format(",\"completion_tokens_details\":{{\"reasoning_tokens\":{r}}}")
+        None => String::new()
+    }
+    sse(
+        &format(
+            "{{\"choices\":[{{\"delta\":{{{content}}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{total}{details}}}}}",
+        ),
+    )
+}
+
+fn always_succeed(_i: usize, _b: &str) -> (u16, String) {
+    (200, sse_final_answer())
+}
+
+/// The first chat request fails with HTTP 400 (never retried: one request per failed turn); later ones succeed.
+fn fail_then_succeed(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (400, "{\"error\":{\"message\":\"bad request\"}}")
+    } else {
+        (200, sse_final_answer())
+    }
+}
+
+/// Loopback provider: `respond(i, body)` -> (status, body) for the i-th chat request (200 = SSE); captures
+/// chat request bodies. Any other path is a 404 and is not counted.
+fn serve(respond: fn(usize, &str) -> (u16, String)) -> (u16, Arc<Mutex<Vec<String>>>) {
+    serve_impl(respond, None)
+}
+
+/// `serve` answering every chat request with `canned` (200, SSE).
+fn serve_canned(canned: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+    serve_impl(always_succeed, Some(canned))
+}
+
+fn serve_impl(respond: fn(usize, &str) -> (u16, String), canned: Option<String>) -> (
+    u16,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                let first = text.split("\r\n").next().unwrap_or("").to_string()
+                let (code, out) = if first.starts_with("POST ") &&
+                    first.contains("/chat/completions") {
+                    let body = text[body_at..].to_string()
+                    b2.lock().push(body.clone())
+                    let r = match &canned {
+                        Some(c) => (200, c.clone())
+                        None => respond(i, body.as_str())
+                    }
+                    i += 1
+                    r
+                } else {
+                    (404, "{\"error\":{\"message\":\"not found\"}}")
+                }
+                let ctype = if code == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+                let reply = format(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len(),
+                )
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+fn tempdir() -> (fs::TempDir, String) {
+    let t = fs::TempDir::new().unwrap()
+    let d = fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+/// Ledger / config writes go to a temp data dir, never the real one. Same dir as `compact_overflow_tests`: the
+/// process-wide ledger writer keeps the first dir it opened.
+fn isolate() {
+    // The data dir is the run's `SHIBACODE_DATA_DIR` (one dir shared by every test in the run,
+    // `tools/suite/commands.shiba`): no env mutation.
+    std::env::set_var("SHIBACODE_KEYRING_BACKEND", "memory")
+}
+
+fn url_of(port: u16) -> String {
+    format("http://127.0.0.1:{port}/v1")
+}
+
+/// Global config text: the loopback route, `test-model`, then `extra`.
+fn global(port: u16, extra: &str) -> String {
+    format("server_url = \"{}\"\nmodel = \"test-model\"\n{extra}", url_of(port))
+}
+
+fn settings(cwd: &str, global_text: &str) -> Arc<Settings> {
+    let st = Arc::new(Settings::from_texts(cwd, Some(global_text), None, Map::new(), Map::new()))
+    assert(st.config_error.is_none(), format("config parses: {:?}", st.config_error).as_str())
+    st
+}
+
+fn spawn_with(st: Arc<Settings>, session: Session, headless: bool) -> actor::AgentHandle {
+    actor::spawn(
+        AgentConfig {
+            settings: st,
+            session,
+            headless,
+            frontend: if headless {
+                pkg::agent::actor::Frontend::Headless
+            } else {
+                pkg::agent::actor::Frontend::Tui
+            },
+            browser: None,
+        },
+    )
+}
+
+/// A fresh in-memory session on the loopback route.
+fn start(cwd: &str, port: u16, extra: &str) -> actor::AgentHandle {
+    let st = settings(cwd, &global(port, extra))
+    spawn_with(st.clone(), Session::new(st, None), true)
+}
+
+/// Events up to and including the first `f` hit (deadline, no polling sleeps).
+fn until<F>(h: &actor::AgentHandle, mut f: F) -> Vec<Event> where F: FnMut(&Event) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(WAIT_S)
+    let mut seen = Vec::new()
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now())
+        let e = h.events.recv_timeout(left).expect("event never came")
+        let hit = f(&e)
+        seen.push(e)
+        if hit {
+            return seen
+        }
+    }
+}
+
+fn is_done(e: &Event) -> bool {
+    match e {
+        Event::TurnDone => true
+        _ => false
+    }
+}
+
+fn done_or_error(e: &Event) -> bool {
+    is_done(e) || is_error(e)
+}
+
+fn is_error(e: &Event) -> bool {
+    match e {
+        Event::Error(_) => true
+        _ => false
+    }
+}
+
+fn error_has(e: &Event, s: &str) -> bool {
+    match e {
+        Event::Error(m) => m.contains(s)
+        _ => false
+    }
+}
+
+fn system_has(e: &Event, s: &str) -> bool {
+    match e {
+        Event::System(m) => m.contains(s)
+        _ => false
+    }
+}
+
+/// A command that never starts a turn and always answers with a `System` line: everything sent before it
+/// has been handled once it arrives (the actor's inbox is FIFO). Only valid while no prompt was sent.
+fn barrier_fresh(h: &actor::AgentHandle) -> Vec<Event> {
+    h.send(Command::RetryLastTurn).unwrap()
+    until(h, fn(e) { system_has(e, "nothing to retry") })
+}
+
+fn stop(h: &actor::AgentHandle) -> Vec<Arc<TurnRecord>> {
+    let (_, turns) = h.shutdown_turns(Duration::from_secs(WAIT_S)).unwrap()
+    turns
+}
+
+fn count(b: &Arc<Mutex<Vec<String>>>) -> usize {
+    b.lock().len()
+}
+
+/// The `content` of every `user` message of a chat request body.
+fn user_contents(body: &str) -> Vec<String> {
+    let v = std::json::parse(body).unwrap()
+    let mut out: Vec<String> = Vec::new()
+    for m in v.get_array("messages").expect("messages array") {
+        if m.get_str("role") == Some("user") {
+            out.push(
+                match m.get("content") {
+                    Some(c) => match c.as_str() {
+                        Some(s) => s.to_string()
+                        None => format("{c}")
+                    }
+                    None => String::new()
+                },
+            )
+        }
+    }
+    out
+}
+
+fn rec(prompt: &str) -> Arc<TurnRecord> {
+    let mut m = TurnRecord::from_json(&std::json::parse("{}").unwrap()).unwrap()
+    m.prompt = prompt.to_string()
+    Arc::new(m)
+}
+
+fn undo_rec(
+    pre: &str,
+    post: &str,
+    diffs: Vec<StoredDiff>,
+    meta: Arc<TurnRecord>,
+) -> Arc<UndoRecord> {
+    Arc::new(
+        UndoRecord {
+            pre_turn_node: pre.to_string(),
+            post_turn_node: post.to_string(),
+            diffs,
+            turn_meta: meta,
+            omitted_paths: Vec::new(),
+        },
+    )
+}
+
+fn prompts_of(turns: &[Arc<TurnRecord>]) -> Vec<String> {
+    turns.iter().map(fn(t) { t.prompt.clone() }).collect()
+}
+
+fn load(path: &str, st: &Arc<Settings>) -> Session {
+    pkg::session::store::load(path, st.clone()).unwrap()
+}
+
+/// `[[hooks]]` entry text.
+fn hook(event: &str, command: &str, more: &str) -> String {
+    format("[[hooks]]\nevent = \"{event}\"\ncommand = \"{command}\"\ntimeout_seconds = 5\n{more}")
+}
+
+// ---- retry ---------------------------------------------------------------------------------------------
+/// The regression this section exists for: `TurnMetadata::prompt` is truncated to 512 chars, so the retry
+/// must re-send the FULL prompt the agent remembers, not the record's decapitated copy.
+#[test]
+fn retry_resends_the_full_prompt_not_the_truncated_record() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(fail_then_succeed)
+    let h = start(&d, port, "")
+    // >512 chars, so the truncated turn record provably cannot carry it.
+    let prompt = format("do the thing: {}", "long ".repeat(120))
+    assert(prompt.len() > 512, "fixture must exceed the 512-char record")
+    h.send(Command::Message(prompt.clone())).unwrap()
+    let _ = until(&h, is_error)
+    h.send(Command::RetryLastTurn).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2)
+    let sent = user_contents(&b[1])
+    assert(
+        sent.iter().any(fn(s) { *s == prompt }),
+        "the re-sent prompt must be byte-identical to the original (>512 chars)",
+    )
+}
+
+#[test]
+fn retry_after_a_successful_turn_is_refused() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::Message("hi")).unwrap()
+    let _ = until(&h, is_done)
+    h.send(Command::RetryLastTurn).unwrap()
+    let evs = until(
+        &h,
+        fn(e) { system_has(e, "nothing to retry — the last turn did not fail") || is_done(e) },
+    )
+    assert(
+        system_has(&evs[evs.len() - 1], "nothing to retry — the last turn did not fail"),
+        "the refusal notice",
+    )
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+#[test]
+fn retry_in_a_fresh_session_is_refused() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::RetryLastTurn).unwrap()
+    let _ = until(&h, fn(e) { system_has(e, "nothing to retry — no prompt in this session yet") })
+    let _ = stop(&h)
+    assert(bodies.lock().is_empty(), "a fresh-session retry must not drive any turn")
+}
+
+/// The retry re-enters the ordinary message path, so the spend cap must stop it exactly as it stops a fresh
+/// submit. The cap is fixed and the spend past it lands in the
+/// ledger after the failed turn (the cap is read from the ledger at turn start).
+#[test]
+fn retry_still_honours_the_spend_cap() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(fail_then_succeed)
+    let cap: u64 = 1000000000000000
+    let h = start(&d, port, &format("[budget]\ndaily_tokens = {cap}\n"))
+    h.send(Command::Message("spendy turn")).unwrap()
+    let _ = until(&h, is_error)
+    let mut u = pkg::model::usage::Usage::zero()
+    u.prompt_tokens = cap * 2
+    u.total_tokens = cap * 2
+    let o = pkg::llm::ledger::Origin {
+        session_id: String::new(),
+        turn_index: 0,
+        round_index: 0,
+        project_cwd: d.clone(),
+        subagent_session_id: String::new(),
+        subagent_id: 0,
+        upstream: String::new(),
+    }
+    // This synthetic row must not outlive the test: every test in the run shares one data dir,
+    // so leaving it behind puts the cap over its limit for anything that reads it afterwards.
+    let _row = SyntheticSpendGuard { server_url: url_of(port), total_tokens: cap * 2 }
+    pkg::llm::ledger::enqueue(&url_of(port), "test-model", &u, 0, None, &o)
+    // The cap read waits on the shared writer for a bounded time; make the row durable first.
+    assert(pkg::llm::ledger::flush(Duration::from_secs(WAIT_S)), "ledger writer drained")
+    h.send(Command::RetryLastTurn).unwrap()
+    let _ = until(&h, fn(e) { error_has(e, "cap") || is_done(e) })
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+/// Removes the synthetic `token_usage` row a test wrote for its loopback port
+/// when it drops — on success and on an assertion panic alike. The delete is
+/// keyed on the row itself (its loopback port and its token count), never the
+/// whole port's usage, so a real row recorded by the actor is left alone.
+struct SyntheticSpendGuard {
+    server_url: String
+    total_tokens: u64
+}
+
+impl Drop for SyntheticSpendGuard {
+    fn drop(&mut self) {
+        let _ = pkg::llm::ledger::flush(Duration::from_secs(WAIT_S))
+        let Ok(path) = pkg::llm::ledger::db_path() else {
+            return
+        }
+        let Ok(conn) = pkg::llm::ledger::open_at(&path) else {
+            return
+        }
+        let params: Vec<sqlite::Value> = vec![
+            sqlite::Value::Text(self.server_url.clone()),
+            sqlite::Value::Integer(i64::saturating_from(self.total_tokens)),
+        ]
+        let _ = conn.execute(
+            "DELETE FROM token_usage WHERE server_url = ?1 AND total_tokens = ?2",
+            params.as_slice(),
+        )
+    }
+}
+
+/// `/retry` after a failed turn must not send the prompt twice.
+#[test]
+fn retry_does_not_duplicate_the_prompt() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(fail_then_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::Message("do the thing")).unwrap()
+    let _ = until(&h, is_error)
+    h.send(Command::RetryLastTurn).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2)
+    let users = user_contents(&b[1])
+    assert_eq(users.iter().filter(fn(s) { s.contains("do the thing") }).count(), 1)
+}
+
+// ---- session switches ----------------------------------------------------------------------------------
+/// Turn 1 reads `a.txt`; turn 2 (after /new) edits it.
+fn read_then_edit(i: usize, _b: &str) -> (u16, String) {
+    let call = fn(name: &str, args: &str) -> String {
+        sse(
+            &format(
+                "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{i}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{args}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}",
+            ),
+        )
+    }
+    match i {
+        0 => (200, call("read_text_file", "{\\\"path\\\":\\\"a.txt\\\"}"))
+        2 => (
+            200,
+            call(
+                "edit_file",
+                "{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"v1\\\",\\\"new_string\\\":\\\"v2\\\"}",
+            ),
+        )
+        _ => (200, sse_final_answer())
+    }
+}
+
+/// read_times must not survive /new — a prior session's read must not skip the read-before-write
+/// gate for a file this session never read. (A real turn reads the file.)
+#[test]
+fn new_session_clears_read_times() {
+    isolate()
+    let (_t, d) = tempdir()
+    fs::write(format("{d}/a.txt"), "v1\n").unwrap()
+    let (port, bodies) = serve(read_then_edit)
+    let st = settings(&d, &global(port, "agent_mode = true\n"))
+    let h = spawn_with(st.clone(), Session::new(st, None), false)
+    h.send(Command::Message("read a.txt")).unwrap()
+    let _ = until(&h, is_done)
+    h.send(Command::NewSession { path: format("{d}/new-session.json"), id: "new-id" }).unwrap()
+    h.send(Command::Message("edit a.txt")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 4)
+    assert(
+        b[3].contains("was not read this turn"),
+        "read_times entry from the prior session leaked across /new",
+    )
+    assert_eq(fs::read_to_string(format("{d}/a.txt")).unwrap(), String::from("v1\n"))
+}
+
+/// A startup resume must seed the turn records, or the first journal append after it erases
+/// every earlier one from the file.
+#[test]
+fn loop_a4_startup_resume_keeps_prior_turn_records() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let st = settings(&d, &global(port, ""))
+    let path = format("{d}/session-x.json")
+    {
+        let mut s = Session::new(st.clone(), Some(path.clone()))
+        s.id = "x-id"
+        let _ = s.append(Message::system("sys"), None)
+        let _ = s.append(Message::user("first"), None)
+        let _ = s.append(Message::assistant_text("done"), None)
+        Arc::make_mut(&mut s.turns).push(rec("first"))
+        s.persist().unwrap()
+    }
+    // What every startup-resume path does.
+    let h = spawn_with(st.clone(), load(&path, &st), true)
+    h.send(Command::Message("second")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    drop(h)
+    let s = load(&path, &st)
+    assert_eq(prompts_of(s.turns.as_slice()), vec![String::from("first"), "second"])
+}
+
+/// /resume wrote the resumed session's turn list into the session being left.
+#[test]
+fn loop_a1_resume_does_not_leak_new_turns_into_old_session() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let st = settings(&d, &global(port, ""))
+    let a = format("{d}/session-a.json")
+    let b = format("{d}/session-b.json")
+    {
+        let mut s = Session::new(st.clone(), Some(b.clone()))
+        s.id = "b-id"
+        let _ = s.append(Message::system("sys"), None)
+        for p in ["b1", "b2", "b3"] {
+            Arc::make_mut(&mut s.turns).push(rec(p))
+        }
+        s.persist().unwrap()
+    }
+    let h = spawn_with(st.clone(), Session::new(st.clone(), None), true)
+    h.send(Command::NewSession { path: a.clone(), id: "a-id" }).unwrap()
+    h.send(Command::Message("turn in A")).unwrap()
+    let _ = until(&h, is_done)
+    // Within the debounce of the turn-end save.
+    h.send(Command::ResumeSession { path: b.clone(), id: "b-id" }).unwrap()
+    let _ = barrier_fresh(&h)
+    let _ = stop(&h)
+    drop(h)
+    let s = load(&a, &st)
+    assert_eq(prompts_of(s.turns.as_slice()), vec![String::from("turn in A")])
+}
+
+/// /new must not carry the old session's undo/redo stacks.
+#[test]
+fn new_session_clears_undo_and_redo() {
+    isolate()
+    let (_t, d) = tempdir()
+    let st = settings(&d, &global(1, ""))
+    let mut s = Session::new(st.clone(), None)
+    let r = undo_rec("a", "b", Vec::new(), rec(""))
+    s.undo_stack.push(r.clone())
+    s.redo_stack.push(r)
+    let h = spawn_with(st, s, true)
+    h.send(Command::NewSession { path: format("{d}/session-new.json"), id: "n" }).unwrap()
+    h.send(Command::Undo).unwrap()
+    let evs = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::UndoDone { .. } => true
+                Event::Error(_) => true
+                _ => false
+            }
+        },
+    )
+    let _ = stop(&h)
+    assert(error_has(&evs[evs.len() - 1], "nothing to undo"), "undo reply")
+}
+
+// ---- hooks ---------------------------------------------------------------------------------------------
+/// A SessionStart hook misconfiguration is a `Warning`, never an `Error`.
+#[test]
+fn session_start_hook_notes_are_warnings_not_errors() {
+    isolate()
+    let (_t, d) = tempdir()
+    let h = start(&d, 1, &hook("SessionStart", "true", "tools = [\"bash\"]\n"))
+    let evs = barrier_fresh(&h)
+    let _ = stop(&h)
+    for e in &evs {
+        if let Event::Error(m) = e {
+            panic(&format("advisory note sent as Error: {m}"))
+        }
+    }
+    assert(
+        evs.iter().any(
+            fn(e) {
+                match e {
+                    Event::Warning(m) => m.contains("lists `tools`")
+                    _ => false
+                }
+            },
+        ),
+        "the unscoped-tools warning was not emitted",
+    )
+}
+
+/// A `SessionStart` hook's stdout is injected into history as a framed context note.
+#[test]
+fn session_start_hook_stdout_is_injected_as_context() {
+    isolate()
+    let (_t, d) = tempdir()
+    let st = settings(&d, &global(1, &hook("SessionStart", "echo INJECT_SESSION_CTX", "")))
+    let path = format("{d}/session-ss.json")
+    let h = spawn_with(st.clone(), Session::new(st.clone(), Some(path.clone())), true)
+    let _ = barrier_fresh(&h)
+    let _ = stop(&h)
+    drop(h)
+    let msgs = load(&path, &st).tree.linearize()
+    let hit: Vec<&Arc<Message>> = msgs.iter().filter(
+        fn(m) { m.content_text().map_or(false, fn(t) { t.contains("INJECT_SESSION_CTX") }) },
+    ).collect()
+    assert(!hit.is_empty(), "SessionStart stdout must reach history")
+    assert(
+        hit.iter().all(fn(m) { m.is_synthetic_turn() }),
+        "the injected note must be a synthetic turn, not a real user message",
+    )
+}
+
+/// A `UserPromptSubmit` hook's stdout is injected before the prompt joins history.
+#[test]
+fn user_prompt_submit_hook_stdout_is_injected_as_context() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, &hook("UserPromptSubmit", "echo INJECT_PROMPT_CTX", ""))
+    h.send(Command::Message("hi")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 1)
+    assert(b[0].contains("INJECT_PROMPT_CTX"), "UserPromptSubmit stdout must reach history")
+}
+
+/// A `block_on_failure` `TurnEnd` hook forces exactly ONE extra turn — the bound that stops a
+/// hook that always fails from looping forever.
+#[test]
+fn turn_end_block_on_failure_re_drives_the_turn_once() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(
+        &d,
+        port,
+        &hook("TurnEnd", "echo STOPPED >&2; exit 1", "block_on_failure = true\n"),
+    )
+    h.send(Command::Message("hi")).unwrap()
+    let _ = until(&h, is_done)
+    assert(h.turn_ends.recv_timeout(Duration::from_secs(WAIT_S)).is_ok(), "turn end signal")
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 2)
+}
+
+/// The default `TurnEnd` stays advisory: a failing hook annotates and does NOT re-drive the turn.
+#[test]
+fn turn_end_without_block_on_failure_does_not_re_drive() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, &hook("TurnEnd", "echo nope >&2; exit 1", ""))
+    h.send(Command::Message("hi")).unwrap()
+    let _ = until(&h, is_done)
+    assert(h.turn_ends.recv_timeout(Duration::from_secs(WAIT_S)).is_ok(), "turn end signal")
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+/// A `block_on_failure` re-drive must not push a SECOND turn record (every later `/rewind` would
+/// be off by one).
+#[test]
+fn a_hook_forced_re_drive_keeps_one_record_per_real_turn() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start(
+        &d,
+        port,
+        &hook("TurnEnd", "echo STOPPED >&2; exit 1", "block_on_failure = true\n"),
+    )
+    h.send(Command::Message("hi")).unwrap()
+    let _ = until(&h, is_done)
+    let turns = stop(&h)
+    assert_eq(turns.len(), 1)
+}
+
+// ---- undo / branches / rewind --------------------------------------------------------------------------
+/// /undo must drop the undone turn's own record (and every later one), not merely the last.
+#[test]
+fn loop_a6_undo_drops_the_undone_turns_own_record() {
+    isolate()
+    let (_t, d) = tempdir()
+    let f = format("{d}/a.txt")
+    fs::write(&f, "v1\n").unwrap()
+    let st = settings(&d, &global(1, ""))
+    let path = format("{d}/session-u.json")
+    let mut s = Session::new(st.clone(), Some(path.clone()))
+    let pre1 = s.append(Message::system("sys"), None)
+    let _ = s.append(Message::user("q1"), None)
+    let post1 = s.append(Message::assistant_text("edited a.txt"), None)
+    // A question: no edits, no undo record.
+    let _ = s.append(Message::user("q2"), None)
+    let _ = s.append(Message::assistant_text("answer"), None)
+    let q1 = rec("q1")
+    s.undo_stack = vec![
+        undo_rec(
+            &pre1,
+            &post1,
+            vec![
+                StoredDiff {
+                    path: f.clone(),
+                    before: "v0\n",
+                    after: "v1\n",
+                    created: false,
+                    mode: None,
+                },
+            ],
+            q1.clone(),
+        ),
+    ]
+    Arc::make_mut(&mut s.turns).push(q1)
+    Arc::make_mut(&mut s.turns).push(rec("q2"))
+    let h = spawn_with(st.clone(), s, true)
+    h.send(Command::Undo).unwrap()
+    let _ = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::UndoDone { .. } => true
+                Event::Error(_) => true
+                _ => false
+            }
+        },
+    )
+    let turns = stop(&h)
+    drop(h)
+    assert(turns.is_empty(), "q1 and q2 were both rewound")
+    assert_eq(load(&path, &st).tree.linearize().len(), 1)
+    assert_eq(fs::read_to_string(&f).unwrap(), String::from("v0\n"))
+}
+
+/// An undo whose anchor is not in the tree (left over from before /new) must fail without
+/// touching files.
+#[test]
+fn undo_with_a_dangling_anchor_must_not_touch_files() {
+    isolate()
+    let (_t, d) = tempdir()
+    let f = format("{d}/new.txt")
+    fs::write(&f, "hello from turn\n").unwrap()
+    let st = settings(&d, &global(1, ""))
+    let mut s = Session::new(st.clone(), None)
+    s.undo_stack.push(
+        undo_rec(
+            "node-from-previous-session",
+            "leaf-from-previous-session",
+            vec![
+                StoredDiff {
+                    path: f.clone(),
+                    before: String::new(),
+                    after: "hello from turn\n",
+                    created: false,
+                    mode: None,
+                },
+            ],
+            rec(""),
+        ),
+    )
+    let h = spawn_with(st, s, true)
+    h.send(Command::Undo).unwrap()
+    let _ = until(&h, is_error)
+    // A record that can never apply is dropped.
+    h.send(Command::Undo).unwrap()
+    let evs = until(&h, is_error)
+    let _ = stop(&h)
+    assert(error_has(&evs[evs.len() - 1], "nothing to undo"), "the dangling record is dropped")
+    assert_eq(fs::read_to_string(&f).unwrap(), String::from("hello from turn\n"))
+}
+
+/// Remainder: the turn list must shrink to match the branch actually reached by a switch.
+#[test]
+fn branch_switch_truncates_the_turn_list_to_the_new_branch() {
+    isolate()
+    let (_t, d) = tempdir()
+    let st = settings(&d, &global(1, ""))
+    let mut s = Session::new(st.clone(), None)
+    let root = s.append(Message::system("sys"), None)
+    let _ = s.append(Message::user("q1"), None)
+    let _ = s.append(Message::assistant_text("a1"), None)
+    Arc::make_mut(&mut s.turns).push(rec(""))
+    let h = spawn_with(st, s, true)
+    h.send(Command::SwitchBranch { node_id: root }).unwrap()
+    let _ = until(&h, fn(e) { system_has(e, "switched to branch") || is_error(e) })
+    let n = h.turns.lock().len()
+    let _ = stop(&h)
+    assert_eq(n, 0)
+}
+
+/// After a branch switch, `/undo` must not jump back onto the branch the user left.
+#[test]
+fn branch_switch_drops_undo_records_off_the_new_branch() {
+    isolate()
+    let (_t, d) = tempdir()
+    let st = settings(&d, &global(1, ""))
+    let mut s = Session::new(st.clone(), None)
+    let root = s.append(Message::system("sys"), None)
+    let _ = s.append(Message::user("q1"), None)
+    let post1 = s.append(Message::assistant_text("a1"), None)
+    s.undo_stack.push(undo_rec(&root, &post1, Vec::new(), rec("")))
+    let h = spawn_with(st, s, true)
+    h.send(Command::SwitchBranch { node_id: root }).unwrap()
+    h.send(Command::Undo).unwrap()
+    let evs = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::UndoDone { .. } => true
+                Event::Error(_) => true
+                _ => false
+            }
+        },
+    )
+    let _ = stop(&h)
+    assert(
+        error_has(&evs[evs.len() - 1], "nothing to undo"),
+        "undo jumped back onto the old branch",
+    )
+}
+
+/// After compaction, a switch to a node on the SAME path must not drop turn records whose prompts were
+/// summarized away.
+#[test]
+fn branch_switch_after_compaction_keeps_turns() {
+    isolate()
+    let (_t, d) = tempdir()
+    let st = settings(&d, &global(1, ""))
+    let mut s = Session::new(st.clone(), None)
+    // Post-compaction shape: system, summary, one real turn in the tail.
+    let _ = s.append(Message::system("sys"), None)
+    let _ = s.append(Message::synthetic_user(SyntheticKind::Summary, "10 turns summarized"), None)
+    let _ = s.append(Message::user("q11"), None)
+    let leaf = s.append(Message::assistant_text("a11"), None)
+    for _ in 0..11 {
+        Arc::make_mut(&mut s.turns).push(rec(""))
+    }
+    let h = spawn_with(st, s, true)
+    h.send(Command::SwitchBranch { node_id: leaf }).unwrap()
+    let _ = until(&h, fn(e) { system_has(e, "switched to branch") || is_error(e) })
+    let n = h.turns.lock().len()
+    let _ = stop(&h)
+    assert_eq(n, 11)
+}
+
+fn ok_then_unauthorized(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (200, sse_final_answer())
+    } else {
+        (401, "{\"error\":{\"message\":\"unauthorized\"}}")
+    }
+}
+
+/// An auth-failed turn pops its prompt, so it must not leave a turn record behind for `/rewind` to trim
+/// in place of a real one.
+#[test]
+fn auth_failure_then_rewind_keeps_turns_aligned() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(ok_then_unauthorized)
+    let h = start(&d, port, "")
+    h.send(Command::Message("first")).unwrap()
+    let _ = until(&h, is_done)
+    h.send(Command::Message("second")).unwrap()
+    let _ = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::ApiKeyRequired { .. } => true
+                _ => false
+            }
+        },
+    )
+    let after_auth = prompts_of(h.turns.lock().as_slice())
+    h.send(Command::Rewind(1)).unwrap()
+    let _ = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::RewindDone { .. } => true
+                Event::Error(_) => true
+                _ => false
+            }
+        },
+    )
+    let after_rewind = prompts_of(h.turns.lock().as_slice())
+    let _ = stop(&h)
+    // History now holds zero real turns.
+    assert(
+        after_rewind.is_empty(),
+        format("after auth: {after_auth:?}; after rewind 1: {after_rewind:?}").as_str(),
+    )
+}
+
+// ---- autocompact ---------------------------------------------------------------------------------------
+/// Two turns against a 100k window at a 65% threshold, the first reporting 80k total tokens of which
+/// `reasoning` are reasoning. Returns whether the second turn autocompacted.
+fn second_turn_autocompacts(reasoning: u64) -> bool {
+    isolate()
+    let (_t, d) = tempdir()
+    let body = sse_usage("stop", "\"content\":\"done\"", 50000, 30000, Some(reasoning))
+    let (port, _bodies) = serve_canned(body)
+    let h = start(&d, port, "context_length = 100000\nautocompact_threshold = 65\n")
+    h.send(Command::Message("first")).unwrap()
+    let mut evs = until(&h, done_or_error)
+    h.send(Command::Message("second")).unwrap()
+    evs.extend(until(&h, done_or_error))
+    let _ = stop(&h)
+    evs.iter().any(
+        fn(e) {
+            match e {
+                Event::CompactStarted => true
+                Event::CompactDone { .. } => true
+                _ => false
+            }
+        },
+    )
+}
+
+/// A route that doesn't echo reasoning never re-sends it, so a round's reasoning tokens must not push the next
+/// turn into autocompact.
+#[test]
+fn unsent_reasoning_does_not_trigger_autocompact() {
+    assert(second_turn_autocompacts(0), "control: 80k of 100k must autocompact")
+    assert(!second_turn_autocompacts(29000), "unsent reasoning autocompacted")
+}
+
+// ---- routing / billing ---------------------------------------------------------------------------------
+fn ok_with_usage(_i: usize, _b: &str) -> (u16, String) {
+    (200, sse_usage("stop", "\"content\":\"done\"", 100, 5, None))
+}
+
+/// Today's ledger rows for the loopback server on `port`.
+fn ledger_rows_for(port: u16) -> Vec<pkg::config::budget::UsageRow> {
+    let tag = format("127.0.0.1:{port}")
+    pkg::llm::ledger::spend_rows(false).unwrap().into_iter().filter(
+        fn(r) { r.server_url.contains(tag.as_str()) },
+    ).collect()
+}
+
+/// A cost-routed round trip must be recorded (priced, budget-capped) under the routing model, not
+/// the main client's URL and model.
+#[test]
+fn a_routed_round_is_recorded_under_the_routing_model() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(ok_with_usage)
+    // Main route unreachable: only the routing tier can answer.
+    let g = format(
+        "server_url = \"http://127.0.0.1:1/v1\"\nmodel = \"routed-main-model\"\ncost_routing = true\nrouting_server_url = \"{}\"\nrouting_model = \"cheap-model\"\n",
+        url_of(port),
+    )
+    let st = settings(&d, &g)
+    let h = spawn_with(st.clone(), Session::new(st, None), true)
+    h.send(Command::Message("look it up")).unwrap()
+    let _ = until(&h, done_or_error)
+    let _ = stop(&h)
+    let all = pkg::llm::ledger::spend_rows(false).unwrap()
+    assert(
+        !all.iter().any(fn(r) { r.model == "routed-main-model" }),
+        "routed round recorded under the main model",
+    )
+    let rows = ledger_rows_for(port)
+    assert(!rows.is_empty(), "the routed round must be recorded")
+    assert(
+        rows.iter().all(fn(r) { r.model == "cheap-model" }),
+        "routed round recorded under another model",
+    )
+}
+
+fn abandoned_then_ok(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (200, sse_usage("error", "", 80000, 0, None))
+    } else {
+        (200, sse_usage("stop", "\"content\":\"done\"", 100, 5, None))
+    }
+}
+
+/// An attempt that fails after reporting usage is re-issued and persisted to the ledger; the turn
+/// record must bill it too, or the turn record and the ledger disagree by exactly the abandoned attempt.
+#[test]
+fn an_abandoned_attempt_is_billed_to_the_turn() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(abandoned_then_ok)
+    let h = start(&d, port, "")
+    h.send(Command::Message("hi")).unwrap()
+    let evs = until(&h, done_or_error)
+    let _ = stop(&h)
+    let billed = evs.iter().find_map(
+        fn(e) {
+            match e {
+                Event::TurnComplete(t) => Some(t.billed_prompt_tokens)
+                _ => None
+            }
+        },
+    ).expect("a TurnComplete event")
+    let ledger: u64 = ledger_rows_for(port).iter().map(fn(r) { r.prompt_tokens }).sum()
+    assert_eq(ledger, 80100)
+    assert_eq(billed, ledger)
+}
+
+// ---- model switch: reasoning effort --------------------------------------------------------------------
+fn switch_to(port: u16, model: &str) -> Command {
+    let mut p = SettingsPatch::empty()
+    p.server_url = Some(url_of(port))
+    p.model = Some(model.to_string())
+    Command::Settings(p)
+}
+
+/// The effort is keyed by `(url, model)`, so a model switch re-resolves it. Carrying it left a model with a
+/// level of its own answering at the previous model's for the rest of the session.
+#[test]
+fn a_model_switch_re_resolves_the_reasoning_effort() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let u = url_of(port)
+    let g = format(
+        "server_url = \"{u}\"\nmodel = \"model-a\"\n[model_reasoning]\n\"{u}\\u0000model-a\" = \"high\"\n",
+    )
+    let st = settings(&d, &g)
+    let h = spawn_with(st.clone(), Session::new(st, None), true)
+    for (m, p) in [("model-a", "a"), ("model-b", "b"), ("model-a", "a again")] {
+        h.send(switch_to(port, m)).unwrap()
+        h.send(Command::Message(String::from(p))).unwrap()
+        let _ = until(&h, done_or_error)
+    }
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 3)
+    let effort = fn(i: usize) -> Option<String> {
+        let v = std::json::parse(&b[i]).unwrap()
+        v.get("reasoning").and_then(fn(r) { r.get_str("effort") }).map(fn(s) { s.to_string() })
+    }
+    assert_eq(effort(0), Some(String::from("high")))
+    // model-b has no entry, so no reasoning field may be sent.
+    assert_eq(effort(1), None)
+    assert_eq(effort(2), Some(String::from("high")))
+}
+
+// ---- background wake --------------------------------------------------------------------------------
+fn offers(evs: &[Event]) -> usize {
+    evs.iter().filter(
+        fn(e) {
+            match e {
+                Event::BackgroundWorkReady { .. } => true
+                _ => false
+            }
+        },
+    ).count()
+}
+
+/// A wake-capable (interactive) agent on the loopback route.
+fn start_wake(cwd: &str, port: u16, extra: &str) -> actor::AgentHandle {
+    let st = settings(cwd, &global(port, extra))
+    spawn_with(st.clone(), Session::new(st, None), false)
+}
+
+/// Register and finish a background job in the agent's own registry.
+fn finished_job(h: &actor::AgentHandle, cwd: &str, cmd: &str) {
+    let bg = h.background.with(fn(b) { b.clone() })
+    let id = bg.jobs.register(cmd, None, cwd).unwrap()
+    bg.jobs.finish(id, Some(0))
+}
+
+fn pending_notices(h: &actor::AgentHandle) -> usize {
+    h.background.with(fn(b) { b.jobs.pending_finish_count() })
+}
+
+/// Roles of every message of a chat request body, in order.
+fn roles_of(body: &str) -> Vec<String> {
+    let v = std::json::parse(body).unwrap()
+    let mut out: Vec<String> = Vec::new()
+    for m in v.get_array("messages").expect("messages array") {
+        out.push(m.get_str("role").unwrap_or("").to_string())
+    }
+    out
+}
+
+/// Index of the first message whose role is `role` and whose text contains `needle`.
+fn message_at(body: &str, role: &str, needle: &str) -> Option<usize> {
+    let v = std::json::parse(body).unwrap()
+    let mut i = 0usize
+    for m in v.get_array("messages").expect("messages array") {
+        if m.get_str("role") == Some(role) && m.get_str("content").unwrap_or("").contains(needle) {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// Index of the last message whose role is `role`.
+fn last_role_at(body: &str, role: &str) -> Option<usize> {
+    let mut at: Option<usize> = None
+    let roles = roles_of(body)
+    let mut i = 0usize
+    for r in roles.iter() {
+        if r.as_str() == role {
+            at = Some(i)
+        }
+        i += 1
+    }
+    at
+}
+
+/// The `content` of the first `system` message of a chat request body.
+fn system_content(body: &str) -> String {
+    let v = std::json::parse(body).unwrap()
+    for m in v.get_array("messages").expect("messages array") {
+        if m.get_str("role") == Some("system") {
+            return m.get_str("content").unwrap_or("").to_string()
+        }
+    }
+    String::new()
+}
+
+/// Round 1 reads `a.txt`; round 2 answers.
+fn read_then_answer(i: usize, _b: &str) -> (u16, String) {
+    let args = "{\\\"path\\\":\\\"a.txt\\\"}"
+    if i == 0 {
+        (
+            200,
+            sse(
+                &format(
+                    "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{{\"name\":\"read_text_file\",\"arguments\":\"{args}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}",
+                ),
+            ),
+        )
+    } else {
+        (200, sse_final_answer())
+    }
+}
+
+/// The finish notice is a mid-turn `system` injection, so it may not land between an assistant's
+/// `tool_calls` and their `tool` results — strict providers reject that shape. It also may not be
+/// drained before the round it finished in: a job pending when a round's post-dispatch pushes run is
+/// announced there, which is what `bash` once got wrong by computing its attribution snapshot
+/// after the spawn instead of before it (widening the window enough for a fast job to finish first).
+#[test]
+fn a_job_that_exits_during_a_turn_is_announced_after_the_tool_results() {
+    isolate()
+    let (_t, d) = tempdir()
+    fs::write(format("{d}/a.txt"), "v1\n").unwrap()
+    let (port, bodies) = serve(read_then_answer)
+    let h = start(&d, port, "")
+    // Finished before the turn: pending when the round's post-dispatch drain runs.
+    finished_job(&h, &d, "cargo build --workspace")
+    h.send(Command::Message("read a.txt")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2, "one tool round, then the answer")
+    let notice = message_at(&b[1], "system", "Background job")
+    let notice = notice.unwrap_or_else(fn() { panic("no completion notice in the second request") })
+    let last_tool = last_role_at(&b[1], "tool").expect("the turn ran a tool")
+    assert(
+        notice > last_tool,
+        "the notice must land after the round's tool results, not between an assistant's tool_calls and them",
+    )
+    assert_eq(pending_notices(&h), 0, "drained exactly once")
+}
+
+/// An idle agent offers a wake turn for work that finished while it idled, and runs one when accepted.
+#[test]
+fn idle_finished_work_offers_a_wake_turn_and_reports_it() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start_wake(&d, port, "background_wake = true\n")
+    finished_job(&h, &d, "cargo test")
+    let _ = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::BackgroundWorkReady { jobs, .. } => *jobs == 1
+                _ => false
+            }
+        },
+    )
+    h.send(Command::BackgroundWake).unwrap()
+    let _ = until(&h, is_done)
+    assert_eq(pending_notices(&h), 0)
+    let _ = stop(&h)
+}
+
+/// A wake turn is a real turn: the report is a user message the model receives.
+#[test]
+fn a_wake_turn_opens_history_with_the_report() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start_wake(&d, port, "background_wake = true\n")
+    finished_job(&h, &d, "cargo build")
+    let _ = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::BackgroundWorkReady { .. } => true
+                _ => false
+            }
+        },
+    )
+    h.send(Command::BackgroundWake).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    assert(
+        bodies.lock().iter().any(
+            fn(b) { b.contains("[background-complete]") && b.contains("Background job") },
+        ),
+        "the wake turn must send the completion report",
+    )
+}
+
+/// `background_wake = false`: finished work is reported inside the next turn, never as an offer to run one.
+#[test]
+fn wake_off_never_offers_a_turn() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start_wake(&d, port, "background_wake = false\n")
+    finished_job(&h, &d, "cargo build")
+    h.send(Command::Message("hello")).unwrap()
+    let evs = until(&h, is_done)
+    let _ = stop(&h)
+    assert_eq(offers(evs.as_slice()), 0)
+}
+
+/// A `/goal` holds background wake off even with the config on, so a goal's turn cannot end under it.
+#[test]
+fn a_held_session_never_offers_a_turn() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start_wake(&d, port, "background_wake = true\n")
+    h.modes.set_hold_background(true)
+    finished_job(&h, &d, "cargo build")
+    h.send(Command::Message("hello")).unwrap()
+    let mut evs = until(&h, is_done)
+    evs.extend(barrier_fresh(&h))
+    let _ = stop(&h)
+    assert_eq(offers(evs.as_slice()), 0)
+}
+
+/// The offer is made once per idle period, not once per wake signal.
+#[test]
+fn the_wake_offer_is_not_repeated_while_idle() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start_wake(&d, port, "background_wake = true\n")
+    finished_job(&h, &d, "cargo build")
+    let mut evs = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::BackgroundWorkReady { .. } => true
+                _ => false
+            }
+        },
+    )
+    finished_job(&h, &d, "cargo build")
+    // Two barriers: the actor re-runs the offer check between them.
+    evs.extend(barrier_fresh(&h))
+    evs.extend(barrier_fresh(&h))
+    let _ = stop(&h)
+    assert_eq(offers(evs.as_slice()), 1)
+}
+
+// ---- the three non-settings inputs -------------------------------------------------------
+/// This used to `replacen` the `Working directory:` line inside the system prompt. A worktree path
+/// is a different length to the checkout path, so that shifted every byte after it — and since the
+/// system prompt is `messages[0]`, it invalidated the prefix cache for the whole conversation.
+/// One `/goal` SetCwd took a turn to a 2.3% cache hit and 39 s per round trip.
+/// The cwd travels in the per-turn working-context trailer, so `SetCwd` moves it and nothing else.
+#[test]
+fn set_cwd_leaves_the_system_prompt_and_history_seed_untouched() {
+    isolate()
+    let (_t, d) = tempdir()
+    let other = fs::TempDir::new().unwrap()
+    let target = fs::canonicalize(other.path()).unwrap().to_string_lossy()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::Message("first")).unwrap()
+    let _ = until(&h, is_done)
+    h.send(Command::SetCwd(target.clone())).unwrap()
+    h.send(Command::Message("second")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2, "one request per turn")
+    assert_eq(
+        system_content(&b[0]),
+        system_content(&b[1]),
+        "SetCwd must not rewrite the system prompt",
+    )
+    assert(b[1].contains(target.as_str()), "the working context names the new cwd")
+}
+
+/// The existence guard is the reason `apply_set_cwd` is not a bare assignment: cleanup can delete
+/// the worktree that is the live cwd, and every later tool then ENOENTs.
+#[test]
+fn set_cwd_still_refuses_a_path_that_is_not_a_directory() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::SetCwd("/definitely/not/a/real/dir".to_string())).unwrap()
+    h.send(Command::Message("hello")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert(b[0].contains(d.as_str()), "the cwd is unchanged")
+    assert(
+        !b[0].contains("/definitely/not/a/real/dir"),
+        "the bad path never became the working directory",
+    )
+}
+
+/// `RunBash`: a command the
+/// user typed runs through the `bash` tool, announces the `ToolCall`/`ToolResult` pair, and is kept
+/// out of model history — that is the whole point of the `!` prefix.
+#[test]
+fn run_bash_emits_the_pair_and_keeps_the_command_out_of_history() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::RunBash("echo ZQ7MARKER".to_string())).unwrap()
+    let evs = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::ToolResult { .. } => true
+                _ => false
+            }
+        },
+    )
+    let mut call_id: Option<String> = None
+    let mut result_id: Option<String> = None
+    for e in evs.iter() {
+        match e {
+            Event::ToolCall { id, name, .. } => {
+                if name == "bash" {
+                    call_id = Some(id.clone())
+                }
+            }
+            Event::ToolResult { id, name, .. } => {
+                if name == "bash" {
+                    result_id = Some(id.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    let call_id = call_id.expect("the passthrough announced its ToolCall")
+    assert(call_id.starts_with("local-bash-"), call_id.as_str())
+    assert_eq(
+        result_id.unwrap_or_default(),
+        call_id.clone(),
+        "the result pairs with the call by id",
+    )
+    // A following turn's request must carry neither the command nor its output.
+    h.send(Command::Message("hello")).unwrap()
+    let _ = until(&h, is_done)
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert(!b.last().unwrap_or(&String::new()).contains("ZQ7MARKER"), "not in history")
+}
+
+/// `Compact { focus }`: the summary
+/// replaces the history now, announced by `CompactStarted` before the work and one terminal event
+/// after it.
+#[test]
+fn compact_command_announces_started_before_its_outcome() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, _bodies) = serve(always_succeed)
+    let h = start(&d, port, "")
+    h.send(Command::Message("hello")).unwrap()
+    let _ = until(&h, is_done)
+    h.send(Command::Compact { focus: None }).unwrap()
+    let evs = until(
+        &h,
+        fn(e) {
+            match e {
+                Event::CompactDone { .. } => true
+                Event::Error(_) => true
+                Event::TurnCancelled { .. } => true
+                _ => false
+            }
+        },
+    )
+    let _ = stop(&h)
+    let started = evs.iter().position(
+        fn(e) {
+            match e {
+                Event::CompactStarted => true
+                _ => false
+            }
+        },
+    )
+    assert(started.is_some(), "CompactStarted is announced first")
+}
+
+// ---- auto-resume after a transient provider error ------------------------------------------------------
+// 501 stands in for 502/504: a 5xx the LLM client does not retry, so the turn fails at once.
+fn unavailable_then_succeed(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (501, "{\"error\":{\"message\":\"not implemented\"}}")
+    } else {
+        (200, sse_final_answer())
+    }
+}
+
+fn always_unavailable(_i: usize, _b: &str) -> (u16, String) {
+    (501, "{\"error\":{\"message\":\"not implemented\"}}")
+}
+
+fn always_unauthorized(_i: usize, _b: &str) -> (u16, String) {
+    (401, "{\"error\":{\"message\":\"bad key\"}}")
+}
+
+/// Non-headless agent (a scripted run never auto-resumes); `extra` is global config.
+fn start_live(cwd: &str, port: u16, extra: &str) -> actor::AgentHandle {
+    let st = settings(cwd, &global(port, extra))
+    spawn_with(st.clone(), Session::new(st, None), false)
+}
+
+fn announced(e: &Event) -> bool {
+    system_has(e, "auto-resuming in")
+}
+
+const FAST: &str = "auto_resume_base_ms = 20\n"
+
+#[test]
+fn a_transient_error_auto_resumes_without_duplicating_the_prompt() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start_live(&d, port, FAST)
+    h.send(Command::Message("do the thing")).unwrap()
+    let evs = until(&h, is_done)
+    let _ = stop(&h)
+    assert(evs.iter().any(announced), "the resume is announced")
+    assert(evs.iter().any(fn(e) { system_has(e, "attempt 1/8") }), "attempt counter shown")
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2)
+    let n = user_contents(&b[1]).iter().filter(fn(s) { s.contains("do the thing") }).count()
+    assert_eq(n, 1)
+}
+
+#[test]
+fn a_headless_run_does_not_auto_resume() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start(&d, port, FAST)
+    h.send(Command::Message("go")).unwrap()
+    let evs = until(&h, is_error)
+    thread::sleep(Duration::from_millis(400))
+    let _ = stop(&h)
+    assert(!evs.iter().any(announced), "no announcement")
+    assert_eq(count(&bodies), 1)
+}
+
+#[test]
+fn auto_resume_off_does_not_resume() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start_live(&d, port, "auto_resume = false\nauto_resume_base_ms = 20\n")
+    h.send(Command::Message("go")).unwrap()
+    let _ = until(&h, is_error)
+    thread::sleep(Duration::from_millis(400))
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+/// A `/goal` holds auto-resume off: the goal driver owns the session's turns.
+#[test]
+fn a_held_session_does_not_auto_resume() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start_live(&d, port, "auto_resume_base_ms = 20\n")
+    h.modes.set_hold_background(true)
+    h.send(Command::Message("go")).unwrap()
+    let _ = until(&h, is_error)
+    thread::sleep(Duration::from_millis(400))
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+#[test]
+fn an_auth_or_client_error_does_not_auto_resume() {
+    isolate()
+    for status in [401u16, 400] {
+        let (_t, d) = tempdir()
+        let (port, bodies) = if status == 401 {
+            serve(always_unauthorized)
+        } else {
+            serve(fail_then_succeed)
+        }
+        let h = start_live(&d, port, FAST)
+        h.send(Command::Message("go")).unwrap()
+        let evs = until(
+            &h,
+            fn(e) {
+                is_error(e) ||
+                    match e {
+                        Event::ApiKeyRequired { .. } => true
+                        _ => false
+                    }
+            },
+        )
+        thread::sleep(Duration::from_millis(400))
+        let _ = stop(&h)
+        assert(!evs.iter().any(announced), "no announcement")
+        assert_eq(count(&bodies), 1)
+    }
+}
+
+#[test]
+fn a_user_message_during_the_backoff_cancels_the_resume() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start_live(&d, port, "auto_resume_base_ms = 60000\n")
+    h.send(Command::Message("first")).unwrap()
+    let _ = until(&h, announced)
+    h.send(Command::Message("second")).unwrap()
+    let _ = until(&h, is_done)
+    thread::sleep(Duration::from_millis(300))
+    let _ = stop(&h)
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2)
+    assert(
+        user_contents(&b[1]).iter().any(fn(s) { s.contains("second") }),
+        "the user's message ran",
+    )
+}
+
+#[test]
+fn escape_during_the_backoff_cancels_the_resume() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(unavailable_then_succeed)
+    let h = start_live(&d, port, "auto_resume_base_ms = 60000\n")
+    h.send(Command::Message("first")).unwrap()
+    let _ = until(&h, announced)
+    h.cancel()
+    let _ = until(&h, fn(e) { system_has(e, "auto-resume cancelled") })
+    let _ = stop(&h)
+    assert_eq(count(&bodies), 1)
+}
+
+#[test]
+fn consecutive_auto_resumes_stop_at_the_cap() {
+    isolate()
+    let (_t, d) = tempdir()
+    let (port, bodies) = serve(always_unavailable)
+    let h = start_live(&d, port, "auto_resume_base_ms = 20\nauto_resume_max = 2\n")
+    h.send(Command::Message("go")).unwrap()
+    let evs = until(&h, fn(e) { system_has(e, "auto-resume stopped after 2") })
+    thread::sleep(Duration::from_millis(300))
+    let _ = stop(&h)
+    assert_eq(evs.iter().filter(fn(e) { announced(e) }).count(), 2)
+    assert_eq(count(&bodies), 3)
+}

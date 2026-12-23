@@ -1,0 +1,554 @@
+//! Agent: the cross-turn tool-result cache. One per
+//! session, shared by `Arc` with dispatch and subagents; results are `Arc<String>` shared with the
+//! within-turn cache. Freshness: TTL (TTL-bearing entries), file mtime (ns, inequality), per-path
+//! edit epoch, and the generation gate (glob/grep/pathless bash). The persisted copy is built only
+//! when something changed (`snapshot_arc`), so an unchanged cache costs a save nothing.
+use std::collections::Map
+use std::sync::{Arc, Mutex}
+
+use pkg::agent::cache_text::bash_read_window
+use pkg::base::limits::{CROSS_TURN_AGE_PRUNE_EVERY, CROSS_TURN_CACHE_MAX_BYTES}
+use pkg::base::limits::{CROSS_TURN_PERSIST_MAX_BYTES, LARGE_RESULT_BYTES}
+use pkg::base::limits::{LARGE_RESULT_STALE_AFTER_TURNS, STALE_RESULT_AFTER_TURNS}
+use pkg::base::sensitive_paths::sensitive_reason
+use pkg::session::cache::CacheEntry as SnapEntry
+use pkg::session::cache::{CacheSnapshot}
+
+/// The only tool the containment lookup serves.
+const READ_TOOL: &str = "read_text_file"
+
+/// Per-entry bytes the persist budget charges beyond `result` and `canonical_args`.
+const ENTRY_OVERHEAD: usize = 64
+
+#[derive(Clone)]
+struct Entry {
+    result: Arc<String>
+    turn_created: u64
+    /// Epoch nanoseconds.
+    file_mtime: Option<u64>
+    /// Canonical path of the primary file argument.
+    file_path: Option<String>
+    path_epoch: Option<u64>
+    created_at_generation: u64
+    /// `read_text_file`: 1-based `[start, end)` the result shows.
+    read_range: Option<(u64, u64)>
+}
+
+fn is_directory_spanning(name: &str) -> bool {
+    name == "glob" || name == "grep"
+}
+
+/// Freshness decidable from the file itself (single-file read with a path) vs a TTL guess.
+fn is_exactly_validated(name: &str, e: &Entry) -> bool {
+    !is_directory_spanning(name) && e.file_path.is_some()
+}
+
+struct Inner {
+    /// tool -> canonical args -> entry.
+    map: Map<String, Map<String, Entry>>
+    current_turn: u64
+    edit_epochs: Map<String, u64>
+    /// Bumped by state-changing calls; gates directory-spanning entries.
+    generation: u64
+    /// Sum of `result` bytes, maintained on insert (added without subtracting a replaced
+    /// entry; recomputed by every bulk mutation).
+    bytes: usize
+    inserts_since_age_prune: u32
+    /// Bumped by every mutation; `snap` is valid while it matches.
+    version: u64
+    snap: Option<(u64, Arc<CacheSnapshot>)>
+}
+
+impl Inner {
+    fn empty() -> Inner {
+        Inner {
+            map: Map::new(),
+            current_turn: 0,
+            edit_epochs: Map::new(),
+            generation: 0,
+            bytes: 0,
+            inserts_since_age_prune: 0,
+            version: 0,
+            snap: None,
+        }
+    }
+    fn touch(&mut self) {
+        self.version = self.version.wrapping_add(1)
+    }
+    fn recount(&mut self) {
+        let mut n: usize = 0
+        for b in self.map.values() {
+            for e in b.values() {
+                n = n.saturating_add(e.result.len())
+            }
+        }
+        self.bytes = n
+        self.inserts_since_age_prune = 0
+    }
+}
+
+pub struct CrossTurnCache { inner: Mutex<Inner> }
+
+/// Modification time in epoch nanoseconds; None when unreadable.
+pub fn mtime_ns(path: &str) -> Option<u64> {
+    match std::fs::metadata(path) {
+        Ok(m) => Some(m.modified().duration_since_epoch().saturating_nanos())
+        Err(_) => None
+    }
+}
+
+fn is_fresh(inner: &Inner, name: &str, e: &Entry, current_turn: u64) -> bool {
+    if !is_exactly_validated(name, e) {
+        let behind = current_turn.saturating_sub(e.turn_created)
+        let limit = if e.result.len() > LARGE_RESULT_BYTES {
+            LARGE_RESULT_STALE_AFTER_TURNS
+        } else {
+            STALE_RESULT_AFTER_TURNS
+        }
+        if behind > u64::from(limit) {
+            return false
+        }
+    }
+    if let Some(p) = &e.file_path {
+        let Ok(m) = std::fs::metadata(p.as_str()) else {
+            return false
+        }
+        let now = m.modified().duration_since_epoch().saturating_nanos()
+        if let Some(saved) = e.file_mtime {
+            if now != saved {
+                return false
+            }
+        }
+        if let (Some(cur), Some(saved)) = (inner.edit_epochs.get(p.as_str()), e.path_epoch) {
+            if *cur != saved {
+                return false
+            }
+        }
+    }
+    let gated = is_directory_spanning(name) || (name == "bash" && e.file_path.is_none())
+    !(gated && e.created_at_generation != inner.generation)
+}
+
+fn prune_aged(inner: &mut Inner) {
+    let from = inner.current_turn.saturating_sub(u64::from(STALE_RESULT_AFTER_TURNS))
+    inner.map.retain(
+        fn(name, b) {
+            b.retain(fn(_k, e) { is_exactly_validated(name, e) || e.turn_created >= from })
+            !b.is_empty()
+        },
+    )
+    inner.recount()
+}
+
+/// Age pass, then oldest-turn-first eviction down to the byte budget.
+fn prune(inner: &mut Inner) {
+    prune_aged(inner)
+    let mut total = inner.bytes
+    if total <= CROSS_TURN_CACHE_MAX_BYTES {
+        return
+    }
+    let mut by_age: Vec<(String, String, u64, usize)> = Vec::new()
+    for (name, b) in inner.map.iter() {
+        for (args, e) in b.iter() {
+            by_age.push((name.clone(), args.clone(), e.turn_created, e.result.len()))
+        }
+    }
+    by_age.sort_by_key(fn(x) { x.2 })
+    for (name, args, _, len) in by_age {
+        if total <= CROSS_TURN_CACHE_MAX_BYTES {
+            break
+        }
+        if let Some(b) = inner.map.get_mut(name.as_str()) {
+            let _ = b.remove(args.as_str())
+        }
+        total = total.saturating_sub(len)
+    }
+    inner.map.retain(fn(_n, b) { !b.is_empty() })
+    inner.recount()
+}
+
+fn snap_entry(name: &str, args: &str, e: &Entry) -> SnapEntry {
+    SnapEntry {
+        name: name.to_string(),
+        canonical_args: args.to_string(),
+        result: String::clone(&e.result),
+        turn_created: e.turn_created,
+        file_mtime: e.file_mtime,
+        file_path: e.file_path.clone(),
+        path_epoch: e.path_epoch,
+        created_at_generation: e.created_at_generation,
+        read_range: e.read_range,
+    }
+}
+
+/// `(name, args)` of the entries the persist budget keeps: newest turn first, then smallest
+/// serialized size, skip-and-continue.
+fn persist_order(inner: &Inner, keep: &dyn Fn(&str, &Entry) -> bool) -> Vec<(String, String)> {
+    let mut order: Vec<(&String, &String, u64, usize)> = Vec::new()
+    for (name, b) in inner.map.iter() {
+        for (args, e) in b.iter() {
+            if keep(name.as_str(), e) {
+                order.push(
+                    (
+                        name,
+                        args,
+                        e.turn_created,
+                        e.result.len().saturating_add(args.len()).saturating_add(ENTRY_OVERHEAD),
+                    ),
+                )
+            }
+        }
+    }
+    order.sort_by(fn(a, b) { b.2.cmp(&a.2).then_with(fn() { a.3.cmp(&b.3) }) })
+    let mut kept: usize = 0
+    let mut out: Vec<(String, String)> = Vec::new()
+    for (name, args, _, len) in order {
+        let next = kept.saturating_add(len)
+        if next <= CROSS_TURN_PERSIST_MAX_BYTES {
+            kept = next
+            out.push((name.clone(), args.clone()))
+        }
+    }
+    out
+}
+
+fn get_entry<'a>(inner: &'a Inner, name: &str, args: &str) -> Option<&'a Entry> {
+    inner.map.get(name)?.get(args)
+}
+
+impl CrossTurnCache {
+    pub fn new() -> CrossTurnCache {
+        CrossTurnCache { inner: Mutex::new(Inner::empty()) }
+    }
+    pub fn new_shared() -> Arc<CrossTurnCache> {
+        Arc::new(CrossTurnCache::new())
+    }
+    /// Fresh entry's result and the turn it was stored in.
+    pub fn lookup_hit(&self, name: &str, args: &str, current_turn: u64) -> Option<(
+        Arc<String>,
+        u64,
+    )> {
+        let g = self.inner.lock()
+        let e = get_entry(&g, name, args)?
+        if is_fresh(&g, name, e, current_turn) {
+            Some((e.result.clone(), e.turn_created))
+        } else {
+            None
+        }
+    }
+    pub fn lookup(&self, name: &str, args: &str, current_turn: u64) -> Option<Arc<String>> {
+        self.lookup_hit(name, args, current_turn).map(fn(h) { h.0 })
+    }
+    /// Narrowest fresh cached read of `path` whose window contains `[start, end)`.
+    pub fn lookup_containing_read_hit(
+        &self,
+        path: &str,
+        start: u64,
+        end: u64,
+        current_turn: u64,
+    ) -> Option<(Arc<String>, u64)> {
+        if start >= end {
+            return None
+        }
+        let g = self.inner.lock()
+        let bucket = g.map.get(READ_TOOL)?
+        let mut best: Option<&Entry> = None
+        let mut best_w: u64 = 0
+        for e in bucket.values() {
+            if e.file_path.as_deref() != Some(path) {
+                continue
+            }
+            if let Some((s, en)) = e.read_range {
+                if s <= start && end <= en {
+                    let w = en.saturating_sub(s)
+                    if best.is_none() || w < best_w {
+                        best = Some(e)
+                        best_w = w
+                    }
+                }
+            }
+        }
+        let e = best?
+        if is_fresh(&g, READ_TOOL, e, current_turn) {
+            Some((e.result.clone(), e.turn_created))
+        } else {
+            None
+        }
+    }
+    pub fn lookup_containing_read(
+        &self,
+        path: &str,
+        start: u64,
+        end: u64,
+        current_turn: u64,
+    ) -> Option<Arc<String>> {
+        self.lookup_containing_read_hit(path, start, end, current_turn).map(fn(h) { h.0 })
+    }
+    pub fn insert(
+        &self,
+        name: &str,
+        args: &str,
+        result: Arc<String>,
+        turn_created: u64,
+        file_path: Option<String>,
+        file_mtime: Option<u64>,
+        path_epoch: Option<u64>,
+        read_range: Option<(u64, u64)>,
+    ) {
+        let mut g = self.inner.lock()
+        let len = result.len()
+        let e = Entry {
+            result,
+            turn_created,
+            file_mtime,
+            file_path,
+            path_epoch,
+            created_at_generation: g.generation,
+            read_range,
+        }
+        match g.map.get_mut(name) {
+            Some(b) => {
+                let _ = b.insert(args.to_string(), e)
+            }
+            None => {
+                let mut b: Map<String, Entry> = Map::new()
+                let _ = b.insert(args.to_string(), e)
+                let _ = g.map.insert(name.to_string(), b)
+            }
+        }
+        g.current_turn = turn_created
+        g.bytes = g.bytes.saturating_add(len)
+        g.inserts_since_age_prune = g.inserts_since_age_prune.saturating_add(1)
+        if g.bytes > CROSS_TURN_CACHE_MAX_BYTES {
+            prune(&mut g)
+        } else if g.inserts_since_age_prune >= CROSS_TURN_AGE_PRUNE_EVERY {
+            prune_aged(&mut g)
+        }
+        g.touch()
+    }
+    pub fn current_epoch(&self, path: &str) -> Option<u64> {
+        self.inner.lock().edit_epochs.get(path).copied()
+    }
+    pub fn bump_edit_epoch(&self, path: &str) {
+        let mut g = self.inner.lock()
+        let n = match g.edit_epochs.get(path) {
+            Some(n) => n.saturating_add(1)
+            None => 1
+        }
+        let _ = g.edit_epochs.insert(path.to_string(), n)
+        g.touch()
+    }
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().generation
+    }
+    pub fn bump_generation(&self) {
+        let mut g = self.inner.lock()
+        g.generation = g.generation.saturating_add(1)
+        g.touch()
+    }
+    /// Drop every entry and epoch (rewind/undo/new session); the generation only moves forward.
+    pub fn clear(&self) {
+        let mut g = self.inner.lock()
+        g.map.clear()
+        g.edit_epochs.clear()
+        g.bytes = 0
+        g.inserts_since_age_prune = 0
+        g.touch()
+    }
+    /// Session-file copy, bounded by the persist budget (the live map is untouched).
+    pub fn snapshot(&self) -> CacheSnapshot {
+        let g = self.inner.lock()
+        build_snapshot(&g)
+    }
+    /// `snapshot`, rebuilt only when the cache changed since the last call: an unchanged cache
+    /// hands the session the same `Arc` (its saver then writes no `cache_delta`).
+    pub fn snapshot_arc(&self) -> Arc<CacheSnapshot> {
+        let mut g = self.inner.lock()
+        if let Some((v, s)) = &g.snap {
+            if *v == g.version {
+                return s.clone()
+            }
+        }
+        let s = Arc::new(build_snapshot(&g))
+        g.snap = Some((g.version, s.clone()))
+        s
+    }
+    /// Entries a different session in `project_root` can re-validate from the file alone
+    /// (exactly validated, in the project, not credential material); counters zeroed.
+    pub fn snapshot_for_project(&self, project_root: &str) -> CacheSnapshot {
+        let g = self.inner.lock()
+        let keep = fn(name: &str, e: &Entry) -> bool {
+            if !is_exactly_validated(name, e) {
+                return false
+            }
+            match &e.file_path {
+                Some(p) => pkg::base::dir_grant::within_root(p, project_root) &&
+                    sensitive_reason(p).is_none()
+                None => false
+            }
+        }
+        let mut entries: Vec<SnapEntry> = Vec::new()
+        for (name, args) in persist_order(&g, &keep) {
+            if let Some(e) = get_entry(&g, &name, &args) {
+                let mut s = snap_entry(&name, &args, e)
+                s.turn_created = 0
+                s.created_at_generation = 0
+                s.path_epoch = None
+                entries.push(s)
+            }
+        }
+        CacheSnapshot {
+            entries,
+            edit_epochs: Vec::new(),
+            current_turn: 0,
+            generation: 0,
+        }
+    }
+    /// Replace the whole cache with `s` (resume, project carry-over).
+    pub fn restore(&self, s: &CacheSnapshot) {
+        let mut g = self.inner.lock()
+        let mut map: Map<String, Map<String, Entry>> = Map::new()
+        for x in &s.entries {
+            let e = Entry {
+                result: Arc::new(x.result.clone()),
+                turn_created: x.turn_created,
+                file_mtime: x.file_mtime,
+                file_path: x.file_path.clone(),
+                path_epoch: x.path_epoch,
+                created_at_generation: x.created_at_generation,
+                read_range: x.read_range,
+            }
+            match map.get_mut(x.name.as_str()) {
+                Some(b) => {
+                    let _ = b.insert(x.canonical_args.clone(), e)
+                }
+                None => {
+                    let mut b: Map<String, Entry> = Map::new()
+                    let _ = b.insert(x.canonical_args.clone(), e)
+                    let _ = map.insert(x.name.clone(), b)
+                }
+            }
+        }
+        g.map = map
+        let mut ep: Map<String, u64> = Map::new()
+        for (p, n) in &s.edit_epochs {
+            let _ = ep.insert(p.clone(), *n)
+        }
+        g.edit_epochs = ep
+        g.current_turn = s.current_turn
+        g.generation = s.generation
+        g.recount()
+        g.touch()
+    }
+    /// Session-rotation trust boundary: keep only in-project, non-credential, path-bearing entries.
+    pub fn purge_untrusted(&self, project_root: &str) {
+        let mut g = self.inner.lock()
+        g.map.retain(
+            fn(_n, b) {
+                b.retain(
+                    fn(_k, e) {
+                        match &e.file_path {
+                            Some(p) => pkg::base::dir_grant::within_root(p, project_root) &&
+                                sensitive_reason(p).is_none()
+                            None => false
+                        }
+                    },
+                )
+                !b.is_empty()
+            },
+        )
+        g.recount()
+        g.touch()
+    }
+    /// Sum of held result bytes, from the map (the ground truth the counter is checked against).
+    pub fn cached_bytes(&self) -> usize {
+        let g = self.inner.lock()
+        let mut n: usize = 0
+        for b in g.map.values() {
+            for e in b.values() {
+                n += e.result.len()
+            }
+        }
+        n
+    }
+    /// The maintained counter the byte budget acts on.
+    pub fn counted_bytes(&self) -> usize {
+        self.inner.lock().bytes
+    }
+    /// Every entry, unbounded (the tests' selection ground truth).
+    pub fn snapshot_unbounded_for_test(&self) -> Vec<SnapEntry> {
+        let g = self.inner.lock()
+        let mut out: Vec<SnapEntry> = Vec::new()
+        for (name, b) in g.map.iter() {
+            for (args, e) in b.iter() {
+                out.push(snap_entry(name, args, e))
+            }
+        }
+        out
+    }
+    pub fn len(&self) -> usize {
+        let g = self.inner.lock()
+        g.map.values().map(fn(b) { b.len() }).sum()
+    }
+}
+
+fn build_snapshot(g: &Inner) -> CacheSnapshot {
+    let keep = fn(_n: &str, _e: &Entry) -> bool { true }
+    let mut entries: Vec<SnapEntry> = Vec::new()
+    for (name, args) in persist_order(g, &keep) {
+        if let Some(e) = get_entry(g, &name, &args) {
+            entries.push(snap_entry(&name, &args, e))
+        }
+    }
+    CacheSnapshot {
+        entries,
+        edit_epochs: g.edit_epochs.iter().map(fn(x) { (x.0.clone(), *x.1) }).collect(),
+        current_turn: g.current_turn,
+        generation: g.generation,
+    }
+}
+
+/// Canonical path of a tool's path argument, against the agent's cwd (None when missing).
+pub fn canonical_arg_path(cwd: &str, p: &str) -> Option<String> {
+    // Slashed (`C:/x/y` on Windows): the cache compares this with `canon_for_access` paths and
+    // persists it as the key of `edit_epochs`, and `Path::join` / `canonicalize` hand back `\\`.
+    let joined = if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(p)) {
+        p.to_string()
+    } else {
+        pkg::base::path_access::join(cwd, p)
+    }
+    match std::fs::canonicalize(joined.as_str()) {
+        Ok(c) => Some(pkg::base::path_access::slashed(&c.to_string_lossy()))
+        Err(_) => None
+    }
+}
+
+/// Primary file of a call and its mtime.
+pub fn extract_file_info(tool: &str, args: &str, cwd: &str) -> (Option<String>, Option<u64>) {
+    let Ok(v) = std::json::parse(args) else {
+        return (None, None)
+    }
+    let window = if tool == "bash" {
+        match v.get_str("command") {
+            Some(c) => bash_read_window(c)
+            None => None
+        }
+    } else {
+        None
+    }
+    let p: Option<&str> = match tool {
+        "read_text_file" | "read_binary_file" | "symbols" => v.get_str("path")
+        "grep" | "glob" => v.get_str("path").or_else(fn() { v.get_str("pattern") })
+        "bash" => window.as_ref().map(fn(w) { w.0.as_str() })
+        _ => None
+    }
+    let Some(p) = p else {
+        return (None, None)
+    }
+    let canonical = canonical_arg_path(cwd, p)
+    let mtime = match &canonical {
+        Some(c) => mtime_ns(c)
+        None => None
+    }
+    (canonical, mtime)
+}

@@ -1,0 +1,525 @@
+//! Provider switching and the five auxiliary roles.
+//!
+//! `apply_provider`'s order is load-bearing, and it is the whole reason this
+//! function is not a handful of independent statements:
+//!
+//! 1. remember the previous pair (the recall map is what lets a switch be undone);
+//! 2. set the base URL;
+//! 3. the Copilot early return, because the device flow must start before any
+//!    model is chosen;
+//! 4. restore the saved model for the new provider, if there is one;
+//! 5. persist the pair;
+//! 6. send `SetProvider`;
+//! 7. the API-key prompt last, so it is the most recent thing on screen.
+//!
+//! Doing 1 after 2 loses the pair the switch is *from*; doing 7 before 4 buries
+//! the model line under a prompt.
+//!
+//! The four auxiliary roles (fallback, secondary fallback, subagent, vision
+//! proxy, voice) differ only in which `App` fields and settings keys they touch,
+//! so they share [`Role`] and one implementation. Six near-identical copies is
+//! how the roles drift apart.
+use std::option::Option
+use std::string::String
+use std::sync::Sender
+
+use term::Backend
+use term::Terminal
+
+use pkg::agent::doctor::DEFAULT_MODEL_PLACEHOLDER
+use pkg::config::project::Store
+use pkg::config::secrets::normalize_url
+use pkg::config::service::context_length_for
+use pkg::config::service::get_custom_system_prompt
+pub use pkg::config::service::host_of
+use pkg::config::service::model_for_provider
+use pkg::config::service::process_api_key_for
+use pkg::config::service::provider_kind_pairs
+use pkg::config::service::record_auxiliary_provider
+pub use pkg::config::service::requires_api_key
+use pkg::config::service::save_fallback_provider
+use pkg::config::service::save_secondary_fallback_provider
+use pkg::config::service::save_subagent_provider
+use pkg::config::service::save_vision_proxy_provider
+use pkg::config::service::save_voice_provider
+use pkg::front::tui::agent_handler::model_probe::spawn_list_models_probe
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::slash_commands::models::list_models_action
+pub use pkg::front::tui::slash_commands::provider::auth::spawn_copilot_login_poll
+pub use pkg::front::tui::slash_commands::provider::auth::start_copilot_login
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::AwaitingKeyReason
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::Modal
+use pkg::llm::copilot::is_copilot
+use pkg::llm::ctx::LlmContext
+use pkg::llm::spec
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+use pkg::model::event::ContextProbePurpose
+use pkg::model::event::Event
+use pkg::model::event::ListModelsResult
+
+/// The global `config.toml` path the config helpers take as `g` (a file, not its dir).
+pub fn global_dir() -> String {
+    match pkg::base::paths::global_config_path() {
+        Some(p) => p.to_string_lossy()
+        None => String::new()
+    }
+}
+
+/// The provider kind in force for `server_url`: the user's declaration if there
+/// is one, otherwise base-URL detection. A bare sniff ignores the declaration
+/// and prices the turn off the wrong table.
+pub fn kind_for(server_url: &str) -> pkg::llm::spec::ProviderKind {
+    let declared = match Store::from_env() {
+        Ok(store) => match store.load(
+            &std::env::current_dir().unwrap_or_default().to_string_lossy(),
+        ) {
+            Some(m) => provider_kind_pairs(Some(&m))
+            None => provider_kind_pairs(None)
+        }
+        Err(_) => provider_kind_pairs(None)
+    }
+    spec::detect(server_url, &declared).kind
+}
+
+pub fn apply_provider(
+    url: &str,
+    app: &mut App,
+    link: &AgentLink,
+    ctx: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let normalized = normalize_url(url)
+    if normalized.is_empty() {
+        app.push_error(format("/provider: invalid URL '{url}'"))
+        return Ok(())
+    }
+    // Step 1: the pair the switch is FROM, before anything overwrites it.
+    app.previous_model_pair = Some((app.server_url.clone(), app.model.clone()))
+    app.server_url = normalized.clone()
+    // Step 2: the base URL. The kind is recomputed from the new host, or the
+    // gateway would keep pricing off the old provider's table.
+    let mut up = pkg::llm::gateway::Upstreams::new(
+        &ctx.gateway,
+        &normalized,
+        &app.model,
+        kind_for(&normalized),
+    )
+    let _ = &mut up
+    flush_entry(app, terminal, &LogEntry::System(format("provider set to {normalized}")))?
+    // Step 3: Copilot logs in before any model is chosen — the flow is what
+    // makes a model list reachable at all.
+    if is_copilot(&normalized) && process_api_key_for(&normalized).is_none() {
+        return start_copilot_login(app, terminal, normalized)
+    }
+    // Step 4: restore the model this provider was last used with.
+    let saved_model = model_for_provider(&global_dir(), &normalized)
+    app.refresh_monthly_usage()
+    match saved_model.as_deref() {
+        Some(m) => {
+            app.record_diagnostic(&format("[diag] provider/auto-model {m} provider={normalized}"))
+            app.model = String::from(m)
+            app.last_usage = None
+            app.reset_session_tokens()
+            app.reset_turn_history()
+            // A manual `/context` for this pair survives the switch; project
+            // settings win over the global cache.
+            app.context_length = context_length_for(&global_dir(), &normalized, m)
+            flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(format("model set to {m} (last used with this provider)")),
+            )?
+            if let Some(tx) = app.agent_event_tx.clone() {
+                spawn_list_models_probe(
+                    tx,
+                    ctx.clone(),
+                    normalized.clone(),
+                    String::from(m),
+                    ContextProbePurpose::ProviderSwitch,
+                    "/provider",
+                )
+            }
+        }
+        None => {
+            flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(
+                    format(
+                        "current model is '{}' — run /models to pick one valid for this provider",
+                        app.model,
+                    ),
+                ),
+            )?
+            // Key already available (or not needed): open the picker now rather
+            // than leave the placeholder model in place.
+            let key_missing = requires_api_key(&normalized) &&
+                process_api_key_for(&normalized).is_none()
+            if app.model == DEFAULT_MODEL_PLACEHOLDER && !key_missing {
+                list_models_action(app, ctx, terminal)?
+            }
+        }
+    }
+    // Step 5: eagerly persist every scope the switch touches (model
+    // associations, recents MRU, known-providers list, project default), so a
+    // crash before clean exit does not lose the switch.
+    let report = app.persist_previous_model_pair()
+    if let Some(msg) = report.message() {
+        app.push_error(msg)
+    }
+    // Step 6.
+    let _ = link.send(
+        Command::Settings(
+            SettingsPatch {
+                server_url: Some(normalized.clone()),
+                model: saved_model.clone(),
+                ..SettingsPatch::empty()
+            },
+        ),
+    )
+    // Step 7, last.
+    if requires_api_key(&normalized) && process_api_key_for(&normalized).is_none() {
+        flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(
+                format(
+                    "{normalized} requires an API key. Type it below and press Enter to save (Esc to cancel).",
+                ),
+            ),
+        )?
+        app.mode = InputMode::AwaitingApiKey {
+            server_url: normalized,
+            reason: AwaitingKeyReason::Provider,
+        }
+        // Skip the custom-prompt hint: the API-key prompt is the immediate
+        // action, and stacking another line would bury it.
+        return Ok(())
+    }
+    // Hint only — it does not auto-apply; `/new` or `/systemprompt edit`
+    // materializes it.
+    if get_custom_system_prompt(&global_dir(), &app.server_url, &app.model).is_some() {
+        flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(
+                format(
+                    "custom system prompt exists for {} / {} — run /systemprompt to view, or /new to apply it",
+                    app.server_url,
+                    app.model,
+                ),
+            ),
+        )?
+    }
+    Ok(())
+}
+
+/// Which auxiliary role a provider switch is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Fallback
+    SecondaryFallback
+    Subagent
+    VisionProxy
+    Voice
+}
+
+impl Role {
+    /// The slash command that names this role, for error messages.
+    pub fn command(self) -> &'static str {
+        match self {
+            Role::Fallback => "/fallbackmodel"
+            Role::SecondaryFallback => "/secondaryfallbackmodel"
+            Role::Subagent => "/subagentmodel"
+            Role::VisionProxy => "/visionproxymodel"
+            Role::Voice => "/voiceprovider"
+        }
+    }
+    /// The role name for the "saving … failed" messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Fallback => "fallback provider"
+            Role::SecondaryFallback => "secondary fallback provider"
+            Role::Subagent => "subagent provider"
+            Role::VisionProxy => "vision-proxy provider"
+            Role::Voice => "voice provider"
+        }
+    }
+    pub fn reason(self) -> AwaitingKeyReason {
+        match self {
+            Role::Fallback => AwaitingKeyReason::Fallback
+            Role::SecondaryFallback => AwaitingKeyReason::SecondaryFallback
+            Role::Subagent => AwaitingKeyReason::Subagent
+            Role::VisionProxy => AwaitingKeyReason::VisionProxy
+            Role::Voice => AwaitingKeyReason::VoiceProvider
+        }
+    }
+    /// The settings keys this role writes, as `(url key, model key)`.
+    pub fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            Role::Fallback => ("fallback_server_url", "fallback_model")
+            Role::SecondaryFallback => {
+                ("secondary_fallback_server_url", "secondary_fallback_model")
+            }
+            Role::Subagent => ("subagent_server_url", "subagent_model")
+            Role::VisionProxy => ("vision_proxy_server_url", "vision_proxy_model")
+            Role::Voice => ("voice_server_url", "voice_model")
+        }
+    }
+}
+
+/// The role's configured URL and model, read off `app`.
+pub fn role_fields(app: &App, role: Role) -> (Option<String>, Option<String>) {
+    match role {
+        Role::Fallback => (app.fallback_server_url.clone(), app.fallback_model.clone())
+        Role::SecondaryFallback => (
+            app.secondary_fallback_server_url.clone(),
+            app.secondary_fallback_model.clone(),
+        )
+        Role::Subagent => (app.subagent_server_url.clone(), app.subagent_model.clone())
+        Role::VisionProxy => (app.vision_proxy_server_url.clone(), app.vision_proxy_model.clone())
+        Role::Voice => (app.voice_server_url.clone(), app.voice_model.clone())
+    }
+}
+
+/// Write the role's URL and model back onto `app`.
+pub fn set_role_fields(app: &mut App, role: Role, url: Option<String>, model: Option<String>) {
+    match role {
+        Role::Fallback => {
+            app.fallback_server_url = url
+            app.fallback_model = model
+        }
+        Role::SecondaryFallback => {
+            app.secondary_fallback_server_url = url
+            app.secondary_fallback_model = model
+        }
+        Role::Subagent => {
+            app.subagent_server_url = url
+            app.subagent_model = model
+        }
+        Role::VisionProxy => {
+            app.vision_proxy_server_url = url
+            app.vision_proxy_model = model
+        }
+        Role::Voice => {
+            app.voice_server_url = url
+            app.voice_model = model
+        }
+    }
+}
+
+fn save_role(role: Role, url: Option<&str>, model: Option<&str>) -> Result<(), String> {
+    let g = global_dir()
+    match role {
+        Role::Fallback => save_fallback_provider(&g, url, model)
+        Role::SecondaryFallback => save_secondary_fallback_provider(&g, url, model)
+        Role::Subagent => save_subagent_provider(&g, url, model)
+        Role::VisionProxy => save_vision_proxy_provider(&g, url, model)
+        Role::Voice => save_voice_provider(&g, url, model)
+    }
+}
+
+/// Set one auxiliary role's provider: persist it, record the pair, and raise the
+/// API-key prompt when the host needs one.
+pub fn apply_role_provider(
+    url: &str,
+    role: Role,
+    app: &mut App,
+    cwd: &str,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let normalized = normalize_url(url)
+    if normalized.is_empty() {
+        app.push_error(format("{}: invalid URL '{url}'", role.command()))
+        return Ok(())
+    }
+    let (_, current_model) = role_fields(app, role)
+    // Adopt the model this provider was last used with, but never overwrite one
+    // the user already chose.
+    let mut model = current_model
+    if model.is_none() {
+        model = model_for_provider(&global_dir(), &normalized)
+    }
+    set_role_fields(app, role, Some(normalized.clone()), model.clone())
+    if let Err(e) = save_role(role, Some(&normalized), model.as_deref()) {
+        app.push_error(format("saving {} failed: {e}", role.label()))
+    }
+    if let Ok(store) = Store::from_env() {
+        let (url_key, model_key) = role.keys()
+        let u = normalized.clone()
+        let m = model.clone()
+        let _ = store.update(
+            &cwd,
+            fn(settings) {
+                let _ = settings.set(url_key, std::json::Value::text(&u))
+                match m {
+                    Some(ref mm) => {
+                        let _ = settings.set(model_key, std::json::Value::text(mm))
+                    }
+                    None => settings.remove(model_key)
+                }
+                Ok(())
+            },
+        )
+    }
+    // Record the pair, not just the URL, in the recent-models picker.
+    let report = record_auxiliary_provider(&global_dir(), &normalized, model.as_deref())
+    if let Some(msg) = report.message() {
+        app.push_error(msg)
+    }
+    let model_suffix = match model.as_deref() {
+        Some(m) => format(" · {m}")
+        None => String::new()
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("{} set to {normalized}{model_suffix}", role.label())),
+    )?
+    if requires_api_key(&normalized) && process_api_key_for(&normalized).is_none() {
+        flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(
+                format(
+                    "{normalized} requires an API key. Type it below and press Enter to save (Esc to cancel).",
+                ),
+            ),
+        )?
+        app.mode = InputMode::AwaitingApiKey {
+            server_url: normalized,
+            reason: role.reason(),
+        }
+    }
+    Ok(())
+}
+
+/// Set one auxiliary role's model, keeping the provider already configured.
+pub fn apply_role_model(
+    model: &str,
+    role: Role,
+    app: &mut App,
+    cwd: &str,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let Some(model) = set_role_model_value(model, role, app, cwd) else {
+        return Ok(())
+    }
+    let (url, _) = role_fields(app, role)
+    let where_ = match url.as_deref() {
+        Some(u) => format(" for {u}")
+        None => String::new()
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("{} model set to {model}{where_}", role.label())),
+    )
+}
+
+/// Validate, store and persist a role's model without printing a line.
+///
+/// Split out because one role's line is not the generic one: voice names the
+/// HTTP shape the id selects, and a caller that prints it must not also get the
+/// generic "<role> model set to" line. Returns `None` when the id was refused.
+pub fn set_role_model_value(model: &str, role: Role, app: &mut App, cwd: &str) -> Option<String> {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        app.push_error(format("{} model: empty id", role.command()))
+        return None
+    }
+    let model = String::from(trimmed)
+    let (url, _) = role_fields(app, role)
+    set_role_fields(app, role, url.clone(), Some(model.clone()))
+    if let Err(e) = save_role(role, url.as_deref(), Some(&model)) {
+        app.push_error(format("saving {} failed: {e}", role.label()))
+    }
+    if let Ok(store) = Store::from_env() {
+        let (_, model_key) = role.keys()
+        let m = model.clone()
+        let _ = store.update(
+            &cwd,
+            fn(settings) {
+                let _ = settings.set(model_key, std::json::Value::text(&m))
+                Ok(())
+            },
+        )
+    }
+    Some(model)
+}
+
+/// Clear one auxiliary role's provider and model: back to the role's default
+/// (vision proxy → main model, subagent → chat model, fallbacks → disabled).
+///
+/// Removes both the project keys and the global ones, clears the in-memory
+/// fields, and — for the vision proxy — forgets the last recorded failure.
+pub fn clear_role(role: Role, app: &mut App, cwd: &str) -> Result<(), String> {
+    let g = global_dir()
+    set_role_fields(app, role, None, None)
+    if let Err(e) = save_role(role, None, None) {
+        app.push_error(format("saving {} failed: {e}", role.label()))
+    }
+    if let Ok(store) = Store::from_env() {
+        let (url_key, model_key) = role.keys()
+        let _ = store.update(
+            &cwd,
+            fn(settings) {
+                settings.remove(url_key)
+                settings.remove(model_key)
+                Ok(())
+            },
+        )
+    }
+    if role == Role::VisionProxy {
+        pkg::tools::media::vision::clear_last_error()
+    }
+    Ok(())
+}
+
+/// The URL a role's model listing should be fetched from: the role's own
+/// provider when it has one, otherwise the chat provider.
+pub fn role_url(app: &App, role: Role) -> String {
+    match role_fields(app, role).0 {
+        Some(u) => u
+        None => app.server_url.clone()
+    }
+}
+
+/// The event that carries a role's model listing back to the dispatcher.
+pub fn role_models_event(role: Role, server_url: String, result: ListModelsResult) -> Event {
+    match role {
+        Role::Fallback => Event::FallbackModelsListedForPicker { server_url, result }
+        Role::SecondaryFallback => {
+            Event::SecondaryFallbackModelsListedForPicker { server_url, result }
+        }
+        Role::Subagent => Event::SubagentModelsListedForPicker { server_url, result }
+        Role::VisionProxy => Event::VisionProxyModelsListedForPicker { server_url, result }
+        Role::Voice => Event::VoiceModelsListedForPicker { server_url, result }
+    }
+}
+
+/// Spawn a role's model listing. Off-thread: it is HTTP, and the key loop must
+/// never block on it.
+pub fn spawn_list_role_models_for_picker(
+    tx: Sender<Event>,
+    ctx: LlmContext,
+    server_url: String,
+    role: Role,
+) {
+    let url = server_url.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            let result = pkg::front::tui::agent_handler::model_probe::probe_models(
+                &ctx,
+                &url,
+                role.command(),
+            )
+            let _ = tx.send(role_models_event(role, url, result))
+        },
+    )
+}

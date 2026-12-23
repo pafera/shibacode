@@ -1,0 +1,270 @@
+//! Hooks: run one hook command (`sh -c`, own process group, stdin payload, bounded capture,
+//! group kill on timeout or cancel). Env is inherited.
+use std::io::{ErrorKind, Read, Write}
+use std::process::{Command, Stdio}
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, CancelToken, Sender, mpsc}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{EXEC_READ_BUF_BYTES, EXEC_REAP_GRACE_MS, HOOK_CAPTURE_MAX_BYTES, HOOK_MESSAGE_MAX_BYTES, MAX_DEADLINE_SECS}
+use pkg::base::text
+
+/// Everything one hook run produced, before anything decides what it means.
+#[derive(Clone)]
+pub struct HookRun {
+    /// `None` when a signal killed it or it never ran.
+    pub exit_status: Option<i32>
+    /// Trimmed, capped at `HOOK_MESSAGE_MAX_BYTES`.
+    pub stdout: String
+    pub stderr: String
+    /// Set when the hook could not run (spawn failure, timeout, cancel).
+    pub unrunnable: Option<String>
+}
+
+impl HookRun {
+    /// Unrunnable counts as blocking: gates fail closed.
+    pub fn blocks(&self) -> bool {
+        self.unrunnable.is_some() || self.exit_status != Some(0)
+    }
+}
+
+fn unrunnable(message: String) -> HookRun {
+    HookRun {
+        exit_status: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        unrunnable: Some(message),
+    }
+}
+
+enum Chunk {
+    Data(bool, Vec<u8>)
+    Eof(bool)
+}
+
+// Blocking reads: the deadline kills the group, which ends both pipes, so a reader never
+// has to wake up to notice one. Past the deadline `stop` keeps its bytes out of the capture.
+fn pump_out(mut pipe: std::process::ChildStdout, tx: Sender<Chunk>, stop: Arc<AtomicBool>) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                if stop.load() {
+                    break
+                }
+                if tx.send(Chunk::Data(false, buf[..n].to_vec())).is_err() {
+                    return
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let _ = tx.send(Chunk::Eof(false))
+}
+
+fn pump_err(mut pipe: std::process::ChildStderr, tx: Sender<Chunk>, stop: Arc<AtomicBool>) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                if stop.load() {
+                    break
+                }
+                if tx.send(Chunk::Data(true, buf[..n].to_vec())).is_err() {
+                    return
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let _ = tx.send(Chunk::Eof(true))
+}
+
+/// Keep the first `HOOK_CAPTURE_MAX_BYTES`, drain the rest.
+fn keep(buf: &mut Vec<u8>, chunk: &[u8]) {
+    if buf.len() >= HOOK_CAPTURE_MAX_BYTES {
+        return
+    }
+    let room = HOOK_CAPTURE_MAX_BYTES - buf.len()
+    let n = if chunk.len() < room {
+        chunk.len()
+    } else {
+        room
+    }
+    buf.extend_from_slice(&chunk[..n])
+}
+
+/// Cap a hook's message: char-boundary cut plus marker.
+pub fn truncate(mut s: String) -> String {
+    if s.len() <= HOOK_MESSAGE_MAX_BYTES {
+        return s
+    }
+    let end = text::head(&s, HOOK_MESSAGE_MAX_BYTES).len()
+    s.truncate(end)
+    s.push_str("\n… (hook output truncated)")
+    s
+}
+
+fn message_of(bytes: &[u8]) -> String {
+    truncate(String::from_utf8_lossy(bytes).trim().to_string())
+}
+
+/// Run `sh -c command` in `cwd` with the SHIBACODE_* env and `payload` on stdin.
+/// `timeout_secs` is the configured value (reported as is); the deadline saturates.
+pub fn spawn_hook(
+    command: &str,
+    cwd: &str,
+    event: &str,
+    tool: &str,
+    payload: &Arc<Vec<u8>>,
+    timeout_secs: u64,
+    cancel: Option<&CancelToken>,
+) -> HookRun {
+    if let Some(c) = cancel {
+        if c.is_cancelled() {
+            return unrunnable(format("`{command}` was cancelled before it started"))
+        }
+    }
+    let mut cmd = Command::new(&pkg::exec::host_shell::program("sh"))
+    cmd.arg("-c")
+    cmd.arg(command)
+    cmd.current_dir(cwd)
+    cmd.env("SHIBACODE_EVENT", event)
+    cmd.env("SHIBACODE_TOOL", tool)
+    cmd.env("SHIBACODE_CWD", cwd)
+    cmd.stdin(Stdio::piped())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    let mut child = match cmd.spawn() {
+        Ok(c) => c
+        Err(e) => return unrunnable(format("could not spawn `{command}`: {}", e.message()))
+    }
+    let pid = child.id()
+    let fg = pkg::exec::pgroups::Foreground::register(pid)
+    let started = Instant::now()
+    let killed = Arc::new(AtomicBool::new(false))
+    let reg = match cancel {
+        Some(c) => {
+            let k = killed.clone()
+            Some(
+                c.on_cancel(
+                    move fn() {
+                        k.store(true)
+                        let _ = pkg::exec::pgroups::kill_hard(pid)
+                    },
+                ),
+            )
+        }
+        None => None
+    }
+    // Written off-thread: a hook that never reads must not block us; EPIPE is not an error.
+    if let Some(mut stdin) = child.stdin.take() {
+        let p = payload.clone()
+        let _w = std::thread::spawn(
+            move fn() {
+                let _ = stdin.write_all(&p)
+            },
+        )
+    }
+    let stdout = child.stdout.take()
+    let stderr = child.stderr.take()
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Some(o), Some(e)) => (o, e)
+        _ => {
+            let _ = pkg::exec::pgroups::kill_hard(pid)
+            let _ = child.wait_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+            return unrunnable(format("`{command}` failed: pipe missing"))
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel(128)
+    let stop = Arc::new(AtomicBool::new(false))
+    let (tx2, stop1, stop2) = (tx.clone(), stop.clone(), stop.clone())
+    let _r1 = std::thread::spawn(move fn() { pump_out(stdout, tx, stop1) })
+    let _r2 = std::thread::spawn(move fn() { pump_err(stderr, tx2, stop2) })
+    let secs = if timeout_secs > MAX_DEADLINE_SECS {
+        MAX_DEADLINE_SECS
+    } else {
+        timeout_secs
+    }
+    let deadline = started + Duration::from_secs(secs)
+    let mut out = Vec::new()
+    let mut err = Vec::new()
+    let (mut out_eof, mut err_eof, mut timed_out) = (false, false, false)
+    while !(out_eof && err_eof) {
+        let now = Instant::now()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        match rx.recv_timeout(deadline.duration_since(now)) {
+            Ok(Chunk::Data(is_err, bytes)) => {
+                if is_err {
+                    keep(&mut err, &bytes)
+                } else {
+                    keep(&mut out, &bytes)
+                }
+            }
+            Ok(Chunk::Eof(is_err)) => {
+                if is_err {
+                    err_eof = true
+                } else {
+                    out_eof = true
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let mut status = None
+    let mut wait_err: Option<String> = None
+    if !timed_out {
+        let now = Instant::now()
+        if now >= deadline {
+            timed_out = true
+        } else {
+            match child.wait_timeout(deadline.duration_since(now)) {
+                Ok(Some(st)) => status = Some(st)
+                Ok(None) => timed_out = true
+                Err(e) => wait_err = Some(e.message())
+            }
+        }
+    }
+    drop(reg)
+    if timed_out || wait_err.is_some() {
+        let _ = pkg::exec::pgroups::kill_hard(pid)
+        stop.store(true)
+        let _ = child.wait_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+        std::mem::drop(fg)
+        if let Some(m) = wait_err {
+            return unrunnable(format("`{command}` failed: {m}"))
+        }
+        return unrunnable(format("`{command}` exceeded its {timeout_secs}s timeout"))
+    }
+    stop.store(true)
+    std::mem::drop(fg)
+    if killed.load() {
+        return unrunnable(format("`{command}` was cancelled"))
+    }
+    let code = match status {
+        Some(st) => st.code()
+        None => None
+    }
+    HookRun {
+        exit_status: code,
+        stdout: message_of(&out),
+        stderr: message_of(&err),
+        unrunnable: None,
+    }
+}

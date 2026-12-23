@@ -1,0 +1,623 @@
+//! The inbound Slack slash-command bridge's HTTP listener.
+//!
+//! `shibacode --serve-chat-bridge --port N` binds this. Request flow: size-cap the body,
+//! verify the Slack signature (`verify`), parse it, check the caller against
+//! `[chat_bridge] allowed_users`/`allow_all_workspace_users`, resolve `<alias> <prompt>`
+//! against the `repos` allow-list, ack within Slack's 3 s window with an ephemeral
+//! "queued" message, then run the turn on a bounded queue (a global semaphore plus one
+//! per repo, so two slash commands against the same repo never run concurrently) and
+//! POST the redacted summary to `response_url` — but only after checking that URL's host
+//! is exactly `hooks.slack.com` over `https`, since it arrives inside a
+//! signed-but-still-attacker-controlled request body and a forged `response_url` pointed
+//! at an internal service would be SSRF with a legitimate-looking signature on the
+//! request that triggered it.
+//!
+//! **Fails closed at startup, not per-request**, on the two things that would otherwise
+//! make every request meaningless: no signing secret (`resolve_secret`) and no caller
+//! allow-list at all (`validate_config`). A per-request check could not undo a bridge
+//! that was reachable in between.
+//!
+//! **No bypass of the normal approval policy.** `RunHeadless::run`'s `agent_mode`
+//! parameter is `true` only for aliases explicitly listed in `[chat_bridge]
+//! agent_mode_repos` — every other dispatched run gets the same headless approval gates
+//! a human-run `shibacode --headless -p …` would.
+//!
+//! Blocking throughout: `http::server::Server` runs one thread per connection, and
+//! background work runs on a `std::thread`.
+use std::sync::{Mutex, Semaphore}
+
+use pkg::base::clock::Clock
+use pkg::base::redact::redact_secrets
+use pkg::chat_bridge::verify::{parse_slash_command, verify_signature, VerifyError}
+use pkg::config::settings::Settings
+use pkg::front::headless::notify
+use pkg::front::headless::notify::{RunSummary}
+
+/// A slash command's `text` is typed into Slack's own input box — nowhere near this
+/// size. Past it is either a misconfigured client or a probe, not a real command.
+pub const MAX_BODY_BYTES: usize = 16 * 1024
+
+/// How long a signature is remembered for replay refusal. Slack retries
+/// inside the 5-minute window, and a second run of the same command in that window is a
+/// replay, not a new request.
+pub const REPLAY_WINDOW_SECS: u64 = 600
+
+/// How many dispatched runs may be in flight across every repo at once, independent of
+/// the per-repo cap below — so ten different repos cannot still add up to ten concurrent
+/// headless runs on one machine.
+pub const DEFAULT_GLOBAL_CONCURRENCY: usize = 4
+
+/// What a dispatched headless run reports back — the fields `RunSummary` needs,
+/// independent of how the run was actually driven.
+///
+/// `#[json(default)]` on every field: a verdict
+/// missing a field, or carrying one of the wrong type, reads as the default rather than
+/// failing the whole parse. `ProcessRunner` must never turn a slightly-off verdict into
+/// "the run produced no output".
+#[derive(Clone, Default, Deserialize)]
+pub struct RunOutcome {
+    #[json(default)]
+    pub ok: bool
+    #[json(default)]
+    pub cost_millicents: u64
+    #[json(default)]
+    pub elapsed_ms: u64
+    #[json(default)]
+    pub final_message: Option<String>
+    #[json(default)]
+    pub error: Option<String>
+}
+
+impl RunOutcome {
+    pub fn failed(message: &str) -> RunOutcome {
+        RunOutcome {
+            ok: false,
+            cost_millicents: 0,
+            elapsed_ms: 0,
+            final_message: None,
+            error: Some(String::from(message)),
+        }
+    }
+}
+
+/// Injected so the server's routing/auth/queueing logic is testable without spawning a
+/// real headless run against a real repo and model.
+pub trait RunHeadless {
+    /// `agent_mode` is `true` only when the dispatched alias is listed in
+    /// `[chat_bridge] agent_mode_repos`.
+    fn run(&self, repo: &str, prompt: &str, agent_mode: bool) -> RunOutcome
+}
+
+/// The real runner: re-execs this same binary with `--headless --no-slash
+/// --result-format json`, so a dispatched run goes through EXACTLY the CLI path
+/// (approval policy, config resolution, session handling) a human invocation would —
+/// no separate in-process code path to drift from it.
+///
+/// `--no-slash`: `-p` never runs a slash command, and this makes the text a prompt
+/// whatever that rule becomes. The handler also refuses a `/` prompt outright.
+pub struct ProcessRunner
+
+impl RunHeadless for ProcessRunner {
+    fn run(&self, repo: &str, prompt: &str, agent_mode: bool) -> RunOutcome {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e
+            Err(e) => return RunOutcome::failed(&format("cannot resolve current exe: {e}"))
+        }
+        let mut cmd = std::process::Command::new(&exe.to_string_lossy())
+        cmd.arg("--headless")
+        cmd.arg(&format("--print={prompt}"))
+        cmd.arg("--no-slash")
+        cmd.arg("--cwd")
+        cmd.arg(repo)
+        cmd.arg("--result-format")
+        cmd.arg("json")
+        if agent_mode {
+            cmd.arg("--agent")
+        }
+        let cancel = std::sync::CancelToken::new()
+        let out = match pkg::exec::spawn::run_command_untimed(cmd, repo, &cancel) {
+            Ok(o) => o
+            Err(e) => return RunOutcome::failed(&format("failed to spawn headless run: {e}"))
+        }
+        let stdout = String::from_utf8_lossy(out.stdout.as_slice())
+        let stderr = String::from_utf8_lossy(out.stderr.as_slice())
+        let mut last: Option<String> = None
+        for line in stdout.lines() {
+            if !line.trim().is_empty() {
+                last = Some(line.to_string())
+            }
+        }
+        let Some(line) = last else {
+            return RunOutcome::failed(
+                &format("headless run produced no output (stderr: {})", stderr.trim()),
+            )
+        }
+        // Parsed as a generic `Value` first, then into the wire struct: this is the
+        // contract across a process boundary that already went through JSON, so it is
+        // read by shape rather than coupled to the private `RunVerdict` type.
+        let v = match std::json::parse(&line) {
+            Ok(v) => v
+            Err(e) => {
+                return RunOutcome::failed(&format("could not parse run verdict: {}", e.message()))
+            }
+        }
+        match std::json::from_value::<RunOutcome>(&v) {
+            Ok(o) => o
+            Err(e) => {
+                RunOutcome::failed(&format("could not parse run verdict: {}", e.message()))
+            }
+        }
+    }
+}
+
+/// The alias -> path map and the agent-mode aliases, which the frozen `Config` does not
+/// carry.
+///
+/// Separate from `Config` because `slash_tests` builds that struct with exactly
+/// four fields and asserts `serve(&valid).is_ok()`; adding a field here would break a
+/// test this package does not own.
+pub struct Repos {
+    pub repos: Vec<(String, String)>
+    pub agent_mode_repos: Vec<String>
+}
+
+impl Repos {
+    pub fn path_of(&self, alias: &str) -> Option<String> {
+        let mut found: Option<String> = None
+        for (a, p) in self.repos.iter() {
+            if a.as_str() == alias {
+                found = Some(p.clone())
+            }
+        }
+        found
+    }
+    pub fn is_agent_mode(&self, alias: &str) -> bool {
+        let mut found = false
+        for a in self.agent_mode_repos.iter() {
+            if a.as_str() == alias {
+                found = true
+            }
+        }
+        found
+    }
+}
+
+/// Env var name -> secret value, resolved once at startup.
+///
+/// `lookup` is injected rather than reading the environment directly, so a test hands in
+/// a closure and never calls `set_var`.
+pub fn resolve_secret_with(
+    env_name: Option<&str>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let Some(var) = env_name else {
+        return Err("[chat_bridge] signing_secret_env is not set — refusing to start")
+    }
+    let value = lookup(var).unwrap_or_default()
+    if value.is_empty() {
+        return Err(
+            format(
+                "chat bridge: env var {var} (named by [chat_bridge] signing_secret_env) is unset or empty — refusing to start rather than run with no way to verify a request",
+            ),
+        )
+    }
+    Ok(value)
+}
+
+/// `resolve_secret` against the real environment.
+pub fn resolve_secret(env_name: Option<&str>) -> Result<String, String> {
+    resolve_secret_with(env_name, &fn(n: &str) -> Option<String> { std::env::var(n).ok() })
+}
+
+/// The other two fail-closed startup checks: an allow-list to dispatch into, and a
+/// caller allow-list to gate on.
+pub fn validate_config(config: &pkg::chat_bridge::Config, repos: &Repos) -> Result<(), String> {
+    if repos.repos.is_empty() {
+        return Err("[chat_bridge] repos is empty — nothing this bridge could dispatch a run into")
+    }
+    pkg::chat_bridge::validate(config)
+}
+
+/// `response_url`'s host must be exactly `hooks.slack.com` over `https`.
+///
+/// It rides inside the (signed) request body, so it is attacker-shaped even on a
+/// genuinely Slack-signed request forged by a compromised Slack app or replayed from a
+/// different command — this is the SSRF check, not a signature check.
+pub fn response_url_is_safe(raw: &str) -> bool {
+    match pkg::base::url::parse(raw) {
+        Ok(u) => u.scheme == "https" && u.host == "hooks.slack.com"
+        Err(_) => false
+    }
+}
+
+/// Everything a handler needs, shared across every request.
+pub struct State {
+    pub secret: String
+    pub config: pkg::chat_bridge::Config
+    pub repos: Repos
+    pub global: Semaphore
+    /// One permit per configured alias, built once at startup — this is what gives each
+    /// repo concurrency exactly 1, independent of the global cap.
+    pub per_repo: Vec<(String, std::sync::Arc<Semaphore>)>
+    pub runner: std::sync::Arc<dyn RunHeadless + Send + Sync>
+    /// Where a dispatched run's summary is POSTed. Injected, not called directly from
+    /// `dispatch`: a test must be able to run the whole request path without a single
+    /// byte leaving the process (no test may reach `hooks.slack.com`), and the production value is [`notify::post`].
+    pub poster: std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>
+    /// Signature -> when it was first seen.
+    pub seen: Mutex<Vec<(String, u64)>>
+}
+
+impl State {
+    pub fn new(
+        secret: &str,
+        config: &pkg::chat_bridge::Config,
+        repos: &Repos,
+        runner: std::sync::Arc<dyn RunHeadless + Send + Sync>,
+    ) -> State {
+        let mut per_repo: Vec<(String, std::sync::Arc<Semaphore>)> = Vec::new()
+        for (alias, _) in repos.repos.iter() {
+            per_repo.push((alias.clone(), std::sync::Arc::new(Semaphore::new(1))))
+        }
+        let mut r = Repos { repos: Vec::new(), agent_mode_repos: Vec::new() }
+        for (a, p) in repos.repos.iter() {
+            r.repos.push((a.clone(), p.clone()))
+        }
+        for a in repos.agent_mode_repos.iter() {
+            r.agent_mode_repos.push(a.clone())
+        }
+        State {
+            secret: String::from(secret),
+            config: pkg::chat_bridge::Config {
+                bind: config.bind.clone(),
+                signing_secret: config.signing_secret.clone(),
+                allowed_users: config.allowed_users.clone(),
+                allow_all_workspace_users: config.allow_all_workspace_users,
+            },
+            repos: r,
+            global: Semaphore::new(DEFAULT_GLOBAL_CONCURRENCY),
+            per_repo,
+            runner,
+            poster: std::sync::Arc::new(notify::post),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+    /// Replace the poster (tests inject a recorder so nothing leaves the process).
+    pub fn with_poster(
+        mut self,
+        poster: std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+    ) -> State {
+        self.poster = poster
+        self
+    }
+    pub fn user_allowed(&self, user_id: &str) -> bool {
+        if self.config.allow_all_workspace_users {
+            return true
+        }
+        let mut found = false
+        for u in self.config.allowed_users.iter() {
+            if u.as_str() == user_id {
+                found = true
+            }
+        }
+        found
+    }
+    fn repo_semaphore(&self, alias: &str) -> Option<std::sync::Arc<Semaphore>> {
+        let mut found: Option<std::sync::Arc<Semaphore>> = None
+        for (a, s) in self.per_repo.iter() {
+            if a.as_str() == alias {
+                found = Some(s.clone())
+            }
+        }
+        found
+    }
+    /// True when this signature was already seen inside the replay window.
+    fn already_seen(&self, sig: &str, now: u64) -> bool {
+        let mut held = self.seen.lock()
+        let mut keep: Vec<(String, u64)> = Vec::new()
+        for (s, t) in held.drain(..) {
+            if now.saturating_sub(t) < REPLAY_WINDOW_SECS {
+                keep.push((s, t))
+            }
+        }
+        let mut dup = false
+        for (s, _) in keep.iter() {
+            if s.as_str() == sig {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push((String::from(sig), now))
+        }
+        *held = keep
+        drop(held)
+        dup
+    }
+}
+
+/// Slack's slash-command immediate-response shape: visible only to the invoking user, so
+/// a "queued"/error message does not spam the channel.
+pub fn ephemeral(status: u16, text: &str) -> http::server::Response {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("response_type", std::json::Value::text("ephemeral"))
+    let _ = o.insert("text", std::json::Value::text(text))
+    let body = std::json::to_string(&std::json::Value::object(o))
+    // `status` is a public field, not a builder method.
+    let mut r = http::server::Response::json(&body)
+    r.status = status
+    r
+}
+
+fn text_response(status: u16, body: &str) -> http::server::Response {
+    let mut r = http::server::Response::text(body)
+    r.status = status
+    r
+}
+
+/// The reason a verification failed, for the stderr log only — the response body is the
+/// same sentence for every cause (see `a_bad_signature_is_401_with_no_detail`).
+fn reason_of(e: VerifyError) -> &'static str {
+    match e {
+        VerifyError::NotConfigured => "not configured"
+        VerifyError::BadTimestamp => "bad timestamp"
+        VerifyError::StaleTimestamp => "stale timestamp (outside the 5-minute window)"
+        VerifyError::BadSignatureFormat => "bad signature format"
+        VerifyError::Mismatch => "signature mismatch"
+    }
+}
+
+/// Handle one request.
+///
+/// The long turn never runs here: the dispatch thread is spawned and the ack returns at
+/// once, because Slack retries a command whose ack takes more than 3 s.
+pub fn handle(req: &http::server::Request, state: std::sync::Arc<State>) -> http::server::Response {
+    if req.method.as_str() != "POST" {
+        return text_response(405, "POST only")
+    }
+    let Some(t) = req.header("x-slack-request-timestamp") else {
+        return text_response(401, "missing Slack signature headers")
+    }
+    let ts = String::from(t)
+    let Some(s) = req.header("x-slack-signature") else {
+        return text_response(401, "missing Slack signature headers")
+    }
+    let sig = String::from(s)
+    // The body cap is applied by the server's `Limits` before this runs, so an oversize
+    // body never reaches here and never buffers.
+    let body = req.text()
+    let now = Clock::real().now_unix()
+    if let Err(e) = verify_signature(&state.secret, &ts, &body, &sig, i64::saturating_from(now)) {
+        eprintln(format("chat bridge: rejected request ({})", reason_of(e)).as_str())
+        return text_response(401, "signature verification failed")
+    }
+    if state.already_seen(&sig, now) {
+        return text_response(409, "duplicate request")
+    }
+    let cmd = match parse_slash_command(&body) {
+        Ok(c) => c
+        Err(e) => return text_response(400, e.0)
+    }
+    if !response_url_is_safe(&cmd.response_url) {
+        return text_response(400, "response_url must be https://hooks.slack.com/...")
+    }
+    if !state.user_allowed(&cmd.user_id) {
+        return ephemeral(403, "you are not authorized to use this bridge")
+    }
+    // `<alias> <prompt>`: split at the first whitespace, then trim both halves.
+    let Some((alias_raw, prompt_raw)) = split_once_whitespace(&cmd.text) else {
+        return ephemeral(400, "usage: <repo-alias> <prompt>")
+    }
+    let alias = alias_raw.trim()
+    let prompt = prompt_raw.trim()
+    if alias.is_empty() || prompt.is_empty() {
+        return ephemeral(400, "usage: <repo-alias> <prompt>")
+    }
+    let Some(repo_path) = state.repos.path_of(alias) else {
+        return ephemeral(404, &format("unknown repo alias '{alias}'"))
+    }
+    let Some(repo_sem) = state.repo_semaphore(alias) else {
+        // Cannot happen: `per_repo` is built from the same map as `repos` at startup.
+        // Fails the request rather than panicking a connection thread.
+        return text_response(500, "internal error")
+    }
+    // A Slack user's text reaches `-p` verbatim, and `-p` routes a
+    // `/`-line through the slash layer — so `/commands trust on`, `/secret grant …`,
+    // `/bashapproval always` would persist without any approval.
+    if prompt.starts_with('/') {
+        return ephemeral(
+            400,
+            "slash commands are not accepted over the chat bridge — send a prompt",
+        )
+    }
+    let agent_mode = state.repos.is_agent_mode(alias)
+    let ack = format("queued: {alias}")
+    let global = state.global.clone()
+    let runner = state.runner.clone()
+    let poster = state.poster.clone()
+    let response_url = cmd.response_url.clone()
+    let alias = String::from(alias)
+    let prompt = String::from(prompt)
+    let _ = std::thread::spawn(
+        move fn() {
+            dispatch(
+                &global,
+                &repo_sem,
+                runner,
+                poster.as_ref(),
+                &alias,
+                &repo_path,
+                &prompt,
+                agent_mode,
+                &response_url,
+            )
+        },
+    )
+    ephemeral(200, &ack)
+}
+
+/// Split at the first whitespace, returning both halves (the second may be empty).
+fn split_once_whitespace(s: &str) -> Option<(&str, &str)> {
+    let mut at: Option<usize> = None
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace() {
+            at = Some(i)
+            break
+        }
+    }
+    match at {
+        Some(i) => Some((&s[..i], &s[i + 1..]))
+        None => None
+    }
+}
+
+/// Runs after the ack has already gone out: acquire both the global and per-repo permits
+/// (this is the "bounded queue" — a thread waiting on `acquire` IS queued), run the turn,
+/// and POST the redacted summary to `response_url` (already host-validated by the caller).
+pub fn dispatch(
+    global: &Semaphore,
+    repo_sem: &Semaphore,
+    runner: std::sync::Arc<dyn RunHeadless + Send + Sync>,
+    poster: &dyn Fn(&str, &str) -> Result<(), String> + Send + Sync,
+    alias: &str,
+    repo_path: &str,
+    prompt: &str,
+    agent_mode: bool,
+    response_url: &str,
+) {
+    let _global_permit = global.acquire()
+    let _repo_permit = repo_sem.acquire()
+    let outcome = runner.run(repo_path, prompt, agent_mode)
+    let branch = pkg::git::query::current_branch(repo_path)
+    let summary = RunSummary {
+        event: notify::NotifyEvent::classify(outcome.ok, outcome.error.as_deref()),
+        cost_millicents: outcome.cost_millicents,
+        elapsed_ms: outcome.elapsed_ms,
+        cwd: format("{alias} ({repo_path})"),
+        branch,
+        final_message: outcome.final_message,
+        error: outcome.error,
+    }
+    // Always Slack's own shape — `response_url` IS a Slack webhook by construction
+    // (`response_url_is_safe` checked its host), independent of whatever format
+    // `[notify]` (a different, outbound-only feature) uses.
+    let payload = std::json::to_string(&notify::build_payload("slack", &summary))
+    // `build_payload` redacts; this is belt-and-braces for a message that reached the
+    // summary from somewhere that did not.
+    let safe = redact_secrets(&payload)
+    if let Err(e) = poster(response_url, safe.as_str()) {
+        eprintln(format("chat bridge: failed to post result to response_url: {e}").as_str())
+    }
+}
+
+/// Whether `bind` names a loopback address, which is the only kind that needs no
+/// warning. A hostname (not an IP literal) is not loopback: it could resolve anywhere,
+/// so it gets the same warning as a routable address.
+pub fn bind_is_loopback(bind: &str) -> bool {
+    let host = match bind.rfind(':') {
+        // `[::1]:8080` keeps its brackets; a bare `::1` has no port to strip.
+        Some(i) => {
+            let head = &bind[..i]
+            if head.ends_with(']') || !head.contains(':') {
+                head
+            } else {
+                bind
+            }
+        }
+        None => bind
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']')
+    match std::net::IpAddr::parse(host) {
+        Some(ip) => ip.is_loopback()
+        None => false
+    }
+}
+
+/// Bind and serve until `cancel`. Runs the fail-closed startup checks first, so a
+/// misconfigured bridge never opens a socket at all.
+///
+/// This is the real entry point. The frozen `serve(&Config)` cannot be it:
+/// `slash_tests` asserts `serve(&valid)` returns `Ok` without blocking, so `serve` stays
+/// the validate-and-return seam and the listener lives here.
+pub fn serve_until(
+    config: &pkg::chat_bridge::Config,
+    repos: &Repos,
+    runner: std::sync::Arc<dyn RunHeadless + Send + Sync>,
+    poster: std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+    cancel: &std::sync::CancelToken,
+) -> Result<(), String> {
+    let secret = resolve_secret(config.signing_secret.as_deref())?
+    validate_config(config, repos)?
+    // A warning, not a refusal: Slack posts a slash command's body in the clear, so a
+    // routable bind without a TLS terminator in front of it puts the signing secret's
+    // payload on the network — but an operator behind such a proxy has a legitimate
+    // reason to bind 0.0.0.0, and refusing would break them.
+    if !bind_is_loopback(&config.bind) {
+        pkg::base::log::warn(
+            "chat_bridge",
+            &format(
+                "binding {} (not loopback): Slack sends slash-command bodies in cleartext, and this listener has no TLS of its own — put a TLS-terminating reverse proxy in front of it",
+                config.bind,
+            ),
+        )
+    }
+    let state = std::sync::Arc::new(State::new(&secret, config, repos, runner).with_poster(poster))
+    let mut limits = http::server::Limits::default()
+    limits.body_bytes = MAX_BODY_BYTES
+    limits.idle = std::time::Duration::from_secs(30)
+    let server = match http::server::Server::bind(&config.bind) {
+        Ok(s) => s.limits(limits)
+        Err(e) => return Err(format("chat bridge: failed to bind {}: {e}", config.bind))
+    }
+    if let Ok(a) = server.local_addr() {
+        eprintln(format("chat bridge listening on {a}").as_str())
+    }
+    let handler: http::server::Handler = std::sync::Arc::new(
+        move fn(req: &http::server::Request) -> http::server::Response {
+            handle(req, state.clone())
+        },
+    )
+    match server.serve(handler, cancel) {
+        Ok(()) => Ok(())
+        Err(e) => Err(format("chat bridge: {e}"))
+    }
+}
+
+/// The `Settings`-resolved view of `[chat_bridge]`, for the CLI to build `Config`/`Repos`
+/// from without knowing the schema's key names.
+pub fn from_settings(s: &Settings) -> (pkg::chat_bridge::Config, Repos) {
+    let mut allowed: Vec<String> = Vec::new()
+    if let Some(l) = s.get_list("chat_bridge.allowed_users") {
+        for u in l.iter() {
+            allowed.push(u.clone())
+        }
+    }
+    let mut agent_mode: Vec<String> = Vec::new()
+    if let Some(l) = s.get_list("chat_bridge.agent_mode_repos") {
+        for u in l.iter() {
+            agent_mode.push(u.clone())
+        }
+    }
+    let mut repos: Vec<(String, String)> = Vec::new()
+    if let Some(v) = s.get("chat_bridge.repos") {
+        if let Some(o) = v.as_object() {
+            for (k, val) in o.iter() {
+                if let Some(p) = val.as_str() {
+                    repos.push((k.to_string(), String::from(p)))
+                }
+            }
+        }
+    }
+    let env_name = s.get_str("chat_bridge.signing_secret_env")
+    let allow_all = s.get_bool("chat_bridge.allow_all_workspace_users").unwrap_or(false)
+    let bind = String::from("127.0.0.1:0")
+    (
+        pkg::chat_bridge::Config {
+            bind,
+            // The secret itself is read from the env var at startup, never stored here.
+            signing_secret: env_name,
+            allowed_users: allowed,
+            allow_all_workspace_users: allow_all,
+        },
+        Repos { repos, agent_mode_repos: agent_mode },
+    )
+}

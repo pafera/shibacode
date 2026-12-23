@@ -1,0 +1,237 @@
+//! Per-process stderr redirect into the session error log.
+//!
+//! Native libraries (libvosk/Kaldi, cpal/CoreAudio, OpenSSL, …) write straight
+//! to fd 2, bypassing `tracing`/`eprintln!`; inside the inline TUI viewport
+//! those raw bytes corrupt the rendered frame. At TUI startup fd 2 is pointed
+//! at a pipe whose reader appends to the session's error log; the original fd
+//! is restored on drop.
+//!
+//! **What sits on fd 2 is a pipe, not the file.** The session log is declared
+//! `Redacted` in the redact sinks, and every other writer to it honours
+//! that by passing through `redact_secrets`. A file handle dup2'd onto fd 2
+//! honours nothing: bytes written by a C library, by `eprintln!`, or by the
+//! default panic hook's backtrace would reach the disk exactly as written, so
+//! the one writer carrying text nobody in this process composed was also the
+//! one writer with no redaction on it. Interposing a pipe puts every byte
+//! through the same pass as the rest of the file.
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::sync::Mutex
+use std::thread::JoinHandle
+use std::vec::Vec
+
+use pkg::base::limits::STDERR_PUMP_JOIN_TIMEOUT_MS
+use pkg::base::limits::STDERR_PUMP_PENDING_FLUSH_BYTES
+use pkg::base::redact::MARKER
+use pkg::base::redact::redact_secrets
+
+/// RAII handle returned by [`redirect_stderr_to`]. While alive, fd 2 points at
+/// the redirect target; restored to the original on drop.
+///
+/// Non-cloneable; constructing more than one concurrently is a logic bug.
+pub struct StderrGuard {
+    /// Points fd 2 at the pipe. Dropped first, which restores the original fd.
+    redirect: Option<std::io::RedirectGuard>
+    /// The pipe's write end. Dropped after the redirect, so that restoring
+    /// fd 2 leaves no other write end open and the pump can see EOF.
+    writer: Option<std::io::PipeWriter>
+    /// The draining thread, joined on drop *after* fd 2 is restored.
+    pump: Option<JoinHandle<()>>
+    /// Disconnects when the pump thread ends; bounds the join.
+    done: Option<std::sync::mpsc::Receiver<()>>
+}
+
+/// Read redacted-line-at-a-time from `reader` and append to `file` until EOF.
+///
+/// Never returns early on a *write* error. The write end of this pipe is fd 2
+/// of this process and of every child it spawns; if this loop stops draining
+/// while a writer is still alive, the pipe buffer fills and the next
+/// `eprintln!` anywhere in the process blocks forever. A failed write costs a
+/// lost diagnostic line, which is the cheaper outcome by a wide margin, so
+/// failures discard and keep reading.
+fn pump_redacted(reader: std::io::PipeReader, file: std::fs::File) {
+    let state = Arc::new(
+        Mutex::new(
+            PumpState {
+                pending: Vec::new(),
+                in_pem_block: false,
+            },
+        ),
+    )
+    let mut reader = reader
+    let mut file = file
+    let mut buffer = [0u8; 8192]
+    loop {
+        match std::io::Read::read(&mut reader, &mut buffer) {
+            Ok(0) => break
+            Ok(count) => {
+                state.with_mut(fn(current) { current.feed(&buffer[..count], &mut file) })
+            }
+            Err(_) => break
+        }
+    }
+    state.with_mut(fn(current) { current.flush(&mut file) })
+}
+
+/// The pump's carried state: the bytes of a line not yet terminated, and
+/// whether an unterminated private-key block is open.
+struct PumpState {
+    pending: Vec<u8>
+    /// `redact_secrets` runs per line, but a PEM/PGP private-key
+    /// block spans many lines — its BEGIN marker can arrive in one read and its
+    /// body/END in later ones, so the whole-block pattern never sees the block
+    /// as one string. This flag carries "we are inside an unterminated key
+    /// block" across reads: while set, every line is replaced outright instead
+    /// of passed through the per-line, BEGIN..END-blind pass.
+    in_pem_block: bool
+}
+
+impl PumpState {
+    /// Take `bytes` into the pending buffer, emitting each complete line.
+    fn feed(&mut self, bytes: &[u8], file: &mut std::fs::File) {
+        for &byte in bytes {
+            self.pending.push(byte)
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.pending)
+                self.emit(&line, file)
+            }
+        }
+        // A writer that never sends a newline must not grow this buffer without
+        // bound; flush what we have and carry on.
+        if self.pending.len() > STDERR_PUMP_PENDING_FLUSH_BYTES {
+            let chunk = std::mem::take(&mut self.pending)
+            self.emit(&chunk, file)
+        }
+    }
+    /// Emit whatever is left when the reader hit EOF.
+    fn flush(&mut self, file: &mut std::fs::File) {
+        if self.pending.is_empty() {
+            return
+        }
+        let chunk = std::mem::take(&mut self.pending)
+        self.emit(&chunk, file)
+    }
+    /// Redact one chunk and write it, carrying the PEM state.
+    fn emit(&mut self, bytes: &[u8], file: &mut std::fs::File) {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => String::from(text)
+            // A lossy conversion: a C library can
+            // emit a lone continuation byte, and losing the line entirely would
+            // hide the diagnostic.
+            Err(_) => String::from_utf8_lossy(bytes)
+        }
+        let has_newline = !bytes.is_empty() && bytes[bytes.len() - 1] == b'\n'
+        if self.in_pem_block {
+            if text.contains("-----END") && text.contains("PRIVATE KEY") {
+                self.in_pem_block = false
+            }
+            let _ = std::io::Write::write_all(file, MARKER.as_bytes())
+            if has_newline {
+                let _ = std::io::Write::write_all(file, b"\n")
+            }
+            return
+        }
+        let opens_block = text.contains("-----BEGIN") && text.contains("PRIVATE KEY") &&
+            !(text.contains("-----END") && text.contains("PRIVATE KEY"))
+        if opens_block {
+            self.in_pem_block = true
+        }
+        let redacted = redact_secrets(&text)
+        let _ = std::io::Write::write_all(file, redacted.as_bytes())
+    }
+}
+
+/// Point fd 2 at `path`, appending through a redacting pump.
+///
+/// Returns a guard that restores the original fd 2 and stops the pump when
+/// dropped.
+pub fn redirect_stderr_to(path: &str) -> Result<StderrGuard, String> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let parent = parent.as_str()
+        if !parent.is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return Err(format("creating the log directory {parent}: {error}"))
+            }
+        }
+    }
+    let file = open_append_private(path).map_err(fn(error) { format("opening {path}: {error}") })?
+    let (reader, writer) = std::io::pipe().map_err(
+        fn(error) { format("creating the stderr pipe: {error}") },
+    )?
+    // fd 2 now points at the pipe. Keep the writer: restoring fd 2 on drop
+    // closes only that duplicate, and the pump cannot see EOF while this one
+    // is still open.
+    let redirect = std::io::redirect_fd(2, &writer).map_err(
+        fn(error) { format("redirecting stderr: {error}") },
+    )?
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>()
+    let pump = match std::thread::spawn(
+        fn() {
+            let _done = done_tx
+            pump_redacted(reader, file)
+        },
+    ) {
+        handle => handle
+    }
+    Ok(
+        StderrGuard {
+            redirect: Some(redirect),
+            writer: Some(writer),
+            pump: Some(pump),
+            done: Some(done_rx),
+        },
+    )
+}
+
+/// Open `path` for appending, creating it 0600 — a log that can hold a leaked
+/// secret must not be world-readable.
+fn open_append_private(path: &str) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new()
+    options.append(true).create(true).mode(0o600)
+    match options.open(path) {
+        Ok(file) => Ok(file)
+        Err(error) => Err(format("{error}"))
+    }
+}
+
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        // Restore fd 2 first: that closes one write end, and the writer below
+        // closes the last, so the pump can reach EOF.
+        let redirect = self.redirect.take()
+        if let Some(guard) = redirect {
+            drop(guard)
+        }
+        let writer = self.writer.take()
+        if let Some(writer) = writer {
+            drop(writer)
+        }
+        // Join after the restore, never before: joining first would wait on a
+        // reader whose writer is still open — this thread's own fd 2.
+        //
+        // Bounded, and detaching on timeout. Restoring fd 2 closes our write
+        // end, but a child spawned while the guard was alive inherited one too
+        // (a `bash_job` still running, say), and while any of them lives the
+        // pump cannot see EOF. An unbounded join there would hang the exit path
+        // instead of leaking a thread, and exiting is the more important of the
+        // two.
+        let pump = self.pump.take()
+        if let Some(handle) = pump {
+            let timed_out = match self.done.take() {
+                Some(done) => {
+                    match done.recv_timeout(
+                        std::time::Duration::from_millis(STDERR_PUMP_JOIN_TIMEOUT_MS),
+                    ) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true
+                        _ => false
+                    }
+                }
+                None => false
+            }
+            if !timed_out {
+                let _ = handle.join()
+            }
+        }
+    }
+}

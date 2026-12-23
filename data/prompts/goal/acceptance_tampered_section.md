@@ -1,0 +1,3 @@
+Mechanical acceptance check — REFUSED, script NOT executed. The `## Acceptance` block in {plan} is no longer the script this goal run was gated on: {what}. That script was frozen when this run left planning, precisely so the gate cannot be satisfied by rewriting the gate. Editing, weakening, reordering, or deleting checks makes this gate FAIL — it can never make it pass.
+
+To proceed: restore the `## Acceptance` block to exactly the text it had when implementation began, then fix the CODE until it exits 0. If a check is genuinely unsatisfiable — it belongs to a different goal, or the plan was simply wrong — do NOT delete it: say so plainly in your reply and stop, so a human can retire it.

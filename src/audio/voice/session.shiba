@@ -1,0 +1,298 @@
+//! The two voice sessions — push-to-talk and hands-free.
+//!
+//! Threads, not tokio: each session runs on its own thread, records takes, transcribes them (HTTP
+//! or the local engine) and emits the terminal events. The WAV
+//! says 16 kHz and a hands-free stop ends the current take at once.
+use std::sync::Arc
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::sync::mpsc::Sender
+use std::time::{Duration, Instant}
+
+use pkg::audio::voice::capture::{RecordOutcome, StopSignal, record}
+use pkg::audio::voice::engine::EngineHandle
+use pkg::audio::voice::source::open_source
+use pkg::audio::voice::transcribe::transcribe_with
+use pkg::audio::voice::vad::{KeywordMode, VadConfig, VoiceAction, check_keywords_with_timing, is_exit_listening, wake_word_match, words_to_text}
+use pkg::audio::voice::wav::wav_from_samples
+use pkg::base::clock::Clock
+use pkg::base::limits::VOICE_TAKE_BACKOFF_MS
+use pkg::model::event::Event
+use pkg::slash::UserInput
+
+/// The HTTP transport one session transcribes through.
+///
+/// `http::Client` is not `Clone`, so it travels behind an `Arc` — a session thread outlives the
+/// command that started it.
+#[derive(Clone)]
+pub struct VoiceTransport {
+    pub http: Arc<http::v2::Client>
+    pub url: String
+    pub api_key: Option<String>
+    pub model: String
+    pub mode: pkg::audio::voice::transcribe::TranscriptionMode
+}
+
+/// The event sink a session emits through: the TUI's `agent_event_tx`, the GUI's forwarder.
+pub type EventSink = Sender<Event>
+
+/// `strip_trailing_cancel`, re-exported where the sessions read it.
+pub use pkg::audio::voice::keywords::strip_trailing_cancel
+
+/// Push-to-talk auto-submit escape: a final "cancel" token means "keep editing, do not submit".
+///
+/// Run one push-to-talk capture: record until the VAD ends the take or the user stops it, then
+/// transcribe (the local engine's words, else the HTTP transport) and emit the terminal event.
+///
+/// Routing: empty text → `VoiceTranscribed` (the consumer says "no
+/// speech"); `submit_pending` set (the caller's Enter) → `VoiceSubmitted`; a trailing "cancel" →
+/// `VoiceTranscribed` with the token stripped; ordinary speech → `VoiceSubmitted`. A capture the
+/// user stopped without asking to submit is discarded.
+pub fn spawn_push_to_talk(
+    sink: EventSink,
+    stop: StopSignal,
+    submit_pending: Arc<AtomicBool>,
+    transport: Option<VoiceTransport>,
+    vad_threshold: f32,
+    silence_timeout_ms: u64,
+    engine: Option<EngineHandle>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(
+        move fn() {
+            let cfg = VadConfig {
+                threshold: vad_threshold,
+                silence_timeout_ms,
+                ..VadConfig::default()
+            }
+            // The meter and the live caption ride the same sink the terminal events do, so a front
+            // end that shows a level bar or an interim caption sees them.
+            let interim_sink = sink.clone()
+            let interim_cb: Option<Arc<dyn Fn(&str) + Send + Sync>> = Some(
+                Arc::new(
+                    move fn(text: &str) {
+                        let _ = interim_sink.send(Event::VoiceInterim { text: text.to_string() })
+                    },
+                ),
+            )
+            let level_sink = sink.clone()
+            let level_cb: Option<Arc<dyn Fn(f32) + Send + Sync>> = Some(
+                Arc::new(
+                    move fn(level: f32) {
+                        let _ = level_sink.send(Event::VoiceLevel(level))
+                    },
+                ),
+            )
+            let outcome = run_take(&stop, cfg, engine.clone(), interim_cb, level_cb)
+            let outcome = match outcome {
+                Ok(o) => o
+                Err(e) => {
+                    let _ = sink.send(Event::Error(e))
+                    return
+                }
+            }
+            let submit_requested = submit_pending.swap(false)
+            if take_is_discarded(outcome.samples.len(), outcome.stopped_by_user, submit_requested) {
+                return
+            }
+            let text = match transcribe_take(&outcome, &transport, engine.is_some()) {
+                Ok(t) => t
+                Err(e) => {
+                    let _ = sink.send(Event::Error(e))
+                    return
+                }
+            }
+            let trimmed_text = text.trim().to_string()
+            if let Some(event) = push_to_talk_event(&trimmed_text, submit_requested) {
+                let _ = sink.send(event)
+            }
+        },
+    )
+}
+
+/// Which event a completed push-to-talk take emits, or `None` when the take is discarded.
+///
+/// Routing: empty text → `VoiceTranscribed` (the consumer says "no
+/// speech"); a submit request → `VoiceSubmitted`; a trailing "cancel" → `VoiceTranscribed` with
+/// the token stripped; anything else → `VoiceSubmitted`. Extracted so the decision is testable
+/// without a device, a WAV file or a server.
+pub fn push_to_talk_event(trimmed_text: &str, submit_requested: bool) -> Option<Event> {
+    if trimmed_text.is_empty() {
+        return Some(Event::VoiceTranscribed { text: String::new() })
+    }
+    if submit_requested {
+        return Some(Event::VoiceSubmitted { text: trimmed_text.to_string() })
+    }
+    match strip_trailing_cancel(trimmed_text) {
+        Some(stripped) => Some(Event::VoiceTranscribed { text: stripped })
+        None => Some(Event::VoiceSubmitted { text: trimmed_text.to_string() })
+    }
+}
+
+/// Whether a completed take is discarded without an event: the user stopped it and did not ask to
+/// submit, or the device delivered nothing.
+pub fn take_is_discarded(
+    sample_count: usize,
+    stopped_by_user: bool,
+    submit_requested: bool,
+) -> bool {
+    sample_count == 0 || (stopped_by_user && !submit_requested)
+}
+
+/// Run the continuous hands-free ("wake-word") loop: record a take, transcribe it, and classify it
+/// through `wake_word_match` then `check_keywords_with_timing`.
+///
+/// A matched submit keyword injects `UserInput::Text` directly on `user`; ordinary speech is
+/// discarded; "reverse course" or an exit ends the loop. Exactly one `HandsFreeExited` reaches the
+/// sink on any exit path, so the consumer can reset its mode and play the closing sound.
+///
+/// Every take gets the OUTER stop, so a stop ends the current take at once and the take is
+/// discarded; Esc never leaves the microphone open until VAD silence (≥ 5 s).
+pub fn spawn_hands_free(
+    sink: EventSink,
+    user: Sender<UserInput>,
+    stop: StopSignal,
+    transport: Option<VoiceTransport>,
+    vad_threshold: f32,
+    silence_timeout_ms: u64,
+    wake_word: String,
+    engine: Option<EngineHandle>,
+    submit_sound: Option<Event>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(
+        move fn() {
+            let mut played_end = false
+            // The last take error already reported. A broken source (no microphone,
+            // `SHIBACODE_NO_AUDIO`) fails every take; report it once per distinct
+            // message: the user learns why, and a permanently broken device cannot flood the stream.
+            let mut reported: Option<String> = None
+            loop {
+                if stop.is_fired() {
+                    break
+                }
+                let cfg = VadConfig {
+                    threshold: vad_threshold,
+                    silence_timeout_ms,
+                    ..VadConfig::default()
+                }
+                // The take's stop IS the outer stop: a stop ends this take now and the loop with it.
+                let outcome = match run_take(&stop, cfg, engine.clone(), None, None) {
+                    Ok(o) => o
+                    Err(e) => {
+                        let already = match &reported {
+                            Some(prev) => prev == &e
+                            None => false
+                        }
+                        if !already {
+                            let _ = sink.send(Event::Error(e.clone()))
+                            reported = Some(e)
+                        }
+                        // A broken source would spin, so back off first.
+                        let _ = stop.wait(Duration::from_millis(VOICE_TAKE_BACKOFF_MS))
+                        continue
+                    }
+                }
+                reported = None
+                if outcome.stopped_by_user || outcome.samples.is_empty() {
+                    if outcome.stopped_by_user {
+                        break
+                    }
+                    continue
+                }
+                let text = match transcribe_take(&outcome, &transport, engine.is_some()) {
+                    Ok(t) => t
+                    Err(e) => {
+                        let _ = sink.send(Event::Error(e))
+                        continue
+                    }
+                }
+                // Unconditional exit phrase — no wake word required.
+                if is_exit_listening(&text) {
+                    if !played_end {
+                        let _ = sink.send(Event::HandsFreeExited)
+                        played_end = true
+                    }
+                    break
+                }
+                let Some(command) = wake_word_match(&text, &wake_word) else {
+                    continue
+                }
+                let action = check_keywords_with_timing(
+                    &command,
+                    &outcome.words,
+                    KeywordMode::HandsFree,
+                )
+                match action {
+                    VoiceAction::Submit(rest) => {
+                        let submit_text = if rest.is_empty() {
+                            command.clone()
+                        } else {
+                            rest
+                        }
+                        if let Some(snd) = submit_sound.clone() {
+                            let _ = sink.send(snd)
+                        }
+                        // Echo the utterance so a UI that never sees this direct injection (the GUI
+                        // routes `UserInput` straight to the agent, bypassing its own echo path) can
+                        // show the prompt before the reply streams in.
+                        let _ = sink.send(Event::UserEcho { text: submit_text.clone() })
+                        let _ = user.send(UserInput::Text { text: submit_text })
+                    }
+                    VoiceAction::Cancel => {}
+                    // Ordinary speech in hands-free mode — discard silently.
+                    VoiceAction::Insert(_) => {}
+                    VoiceAction::ExitListening => {
+                        if !played_end {
+                            let _ = sink.send(Event::HandsFreeExited)
+                            played_end = true
+                        }
+                        break
+                    }
+                }
+            }
+            // Exactly one `HandsFreeExited`, whatever ended the loop.
+            if !played_end {
+                let _ = sink.send(Event::HandsFreeExited)
+            }
+        },
+    )
+}
+
+/// One take: open the source, record, and close it. A source that cannot open is the take's error.
+fn run_take(
+    stop: &StopSignal,
+    cfg: VadConfig,
+    engine: Option<EngineHandle>,
+    on_interim: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_level: Option<Arc<dyn Fn(f32) + Send + Sync>>,
+) -> Result<RecordOutcome, String> {
+    let source = open_source()?
+    record(source, stop, cfg, engine, on_interim, on_level, Instant::now())
+}
+
+/// The take's transcript: the local engine's words when one is loaded, else the HTTP upload.
+fn transcribe_take(
+    outcome: &RecordOutcome,
+    transport: &Option<VoiceTransport>,
+    local: bool,
+) -> Result<String, String> {
+    if local {
+        return Ok(words_to_text(&outcome.words))
+    }
+    match transport {
+        Some(t) => {
+            // The header says 16000 because capture asked miniaudio for 16 kHz mono.
+            let wav = wav_from_samples(&outcome.samples, pkg::base::limits::VOICE_SAMPLE_RATE)
+            transcribe_with(
+                &t.http,
+                &t.url,
+                t.api_key.as_deref(),
+                &t.model,
+                wav,
+                t.mode,
+                &Clock::real(),
+            )
+        }
+        None => Err(
+            "voice needs a provider (/voiceprovider <url>) or the local engine (/voiceprovider local parakeet)".to_string(),
+        )
+    }
+}

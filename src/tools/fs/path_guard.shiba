@@ -1,0 +1,376 @@
+//! Kernel-enforced containment for approved paths (S-3). The
+//! approved path is canonical, so walking it from the project root one `openat(O_NOFOLLOW)` at a
+//! time succeeds for every honest path and fails only for a component swapped for a symlink after
+//! approval. std `Dir::open_dir_at` omits `O_DIRECTORY` and fstat-checks the type (macOS answers
+//! `ENOTDIR`, not `ELOOP`, for `O_DIRECTORY|O_NOFOLLOW` on a link), so on macOS a swapped
+//! directory is mapped to the ENOTDIR traverse text. Every `Dir`/`File` the walk opens closes on drop.
+//! The window in which `rename` resolves the destination by name once more
+//! after `assert_destination_unchanged` is closed by `open_write_dir`: the walk that re-checks the
+//! identity hands back the destination directory's descriptor, and the write stages and renames
+//! through it (`renameat`), never the path.
+use pkg::base::dir_grant::within_root
+use pkg::base::path_access as pa
+
+/// Identity of a filesystem object: stable across renames, unique per mount.
+#[derive(Clone, PartialEq)]
+pub struct FileIdent {
+    pub dev: u64
+    pub ino: u64
+}
+
+impl FileIdent {
+    /// Identity from metadata (production gets it via `fstat` on a walk descriptor).
+    pub fn of(meta: &std::fs::Metadata) -> FileIdent {
+        FileIdent { dev: meta.dev(), ino: meta.ino() }
+    }
+}
+
+/// A path proven to lie beneath a root, with the identities established on the way.
+#[derive(Clone)]
+pub struct Verified {
+    /// Final component; `None` when it does not exist yet.
+    pub target: Option<FileIdent>
+    /// Parent directory; `None` when the directory chain does not exist yet.
+    pub parent: Option<FileIdent>
+}
+
+/// macOS: an `O_DIRECTORY|O_NOFOLLOW` walk fails a swapped directory with ENOTDIR (os error 20).
+#[cfg(target_os = "macos")]
+const SWAP_IS_ENOTDIR: bool = true
+
+#[cfg(not(target_os = "macos"))]
+const SWAP_IS_ENOTDIR: bool = false
+
+/// What the walk holds open for the final component.
+enum Handle {
+    Root(std::fs::Dir)
+    File(std::fs::File)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ENFORCED: bool = true
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const ENFORCED: bool = false
+
+/// Prove `canonical` (output of `canonicalize_for_access`) lies beneath `root` by traversal.
+/// `Ok(None)` = not enforced on this platform, never "verified".
+pub fn verify_beneath(root: &str, canonical: &str) -> Result<Option<Verified>, String> {
+    if !ENFORCED {
+        return Ok(None)
+    }
+    let (v, _h) = walk_beneath(root, canonical)?
+    Ok(Some(v))
+}
+
+/// Traverse to `canonical` and return the descriptor the walk opened for it. `Ok(None)` = not
+/// enforced or the file does not exist. The root itself yields its verified directory handle.
+pub fn open_beneath(root: &str, canonical: &str) -> Result<Option<std::fs::File>, String> {
+    if !ENFORCED {
+        return Ok(None)
+    }
+    let (_v, h) = walk_beneath(root, canonical)?
+    match h {
+        Some(Handle::File(f)) => Ok(Some(f))
+        // The root's own descriptor, re-opened and identity-checked.
+        Some(Handle::Root(d)) => {
+            let f = d.open_file_at(".").map_err(
+                fn(e) { format("cannot open project root {root}: {}", io_text(&e)) },
+            )?
+            let m = f.metadata().map_err(fn(e) { fstat_failed(&e) })?
+            if FileIdent::of(&m) != ident_of_dir(&d)? {
+                return Err(format("cannot open project root {root}: root handle changed"))
+            }
+            Ok(Some(f))
+        }
+        None => Ok(None)
+    }
+}
+
+/// `verified_read`'s descriptor half: `Ok(None)` when
+/// the walk does not apply (unresolvable, outside the root, not enforced, absent) and the caller
+/// reads by path; `Err` = the tree changed since `check_toctou`.
+pub fn open_verified(path: &str, cwd: &str) -> Result<Option<std::fs::File>, String> {
+    let Ok(c) = std::fs::canonicalize(cwd) else {
+        return Ok(None)
+    }
+    let root = c.to_string_lossy()
+    let Ok(canonical) = pa::canonicalize_for_access(path) else {
+        return Ok(None)
+    }
+    if !within_root(&canonical, &root) {
+        return Ok(None)
+    }
+    open_beneath(&root, &canonical)
+}
+
+/// Destination identity pinned before an atomic write.
+#[derive(Clone)]
+pub struct Pin {
+    pub root: String
+    pub verified: Verified
+}
+
+/// `write_target_blocking`: pin `target`'s identity; `None` when
+/// outside the root or the walk fails ("unenforced", not "verified").
+pub fn pin_destination(target: &str, cwd: &str) -> Option<Pin> {
+    let Ok(c) = std::fs::canonicalize(cwd) else {
+        return None
+    }
+    let root = c.to_string_lossy()
+    if !within_root(target, &root) {
+        return None
+    }
+    match verify_beneath(&root, target) {
+        Ok(Some(v)) => Some(Pin { root, verified: v })
+        _ => None
+    }
+}
+
+/// `assert_destination_unchanged`: re-walk and refuse when the
+/// directory or an existing file is a different inode than at pin time.
+pub fn assert_destination_unchanged(target: &str, pin: &Option<Pin>) -> Result<(), String> {
+    match open_write_dir(target, pin) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+    }
+}
+
+/// A write target's directory, open: `guarded_write` stages and renames through it, so neither
+/// the parent nor the entry is resolved by path again.
+pub struct WriteDir {
+    pub dir: std::fs::Dir
+    /// The final component's entry name inside `dir`.
+    pub name: String
+}
+
+/// `assert_destination_unchanged`, keeping the directory descriptor the identity check walked
+/// (`renameat` needs one). `Ok(None)` = nothing to check (unpinned, or not enforced) or nothing
+/// to hold (the directory chain does not exist); the caller then writes by path.
+pub fn open_write_dir(target: &str, pin: &Option<Pin>) -> Result<Option<WriteDir>, String> {
+    if !ENFORCED {
+        return Ok(None)
+    }
+    let Some(p) = pin else {
+        return Ok(None)
+    }
+    let w = walk_beneath_held(&p.root, target)?
+    if changed(&p.verified.parent, &w.verified.parent) {
+        return Err(dir_replaced(target))
+    }
+    if changed(&p.verified.target, &w.verified.target) {
+        return Err(file_replaced(target))
+    }
+    match w.parent {
+        Some(dir) => Ok(Some(WriteDir { dir, name: w.name }))
+        None => Ok(None)
+    }
+}
+
+fn dir_replaced(target: &str) -> String {
+    format(
+        "refusing to write {target}: the destination directory was replaced between resolving the target and writing to it",
+    )
+}
+
+fn file_replaced(target: &str) -> String {
+    format(
+        "refusing to write {target}: the destination file was replaced between resolving the target and writing to it",
+    )
+}
+
+fn changed(before: &Option<FileIdent>, after: &Option<FileIdent>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => b != a
+        _ => false
+    }
+}
+
+/// What `walk_beneath_held` found, plus the descriptors it used.
+struct Walked {
+    verified: Verified
+    handle: Option<Handle>
+    /// The directory holding the final component; `None` for the root itself and for a
+    /// directory chain that does not exist.
+    parent: Option<std::fs::Dir>
+    /// The final component's entry name (empty without a parent).
+    name: String
+}
+
+/// `walk_beneath`.
+fn walk_beneath(root: &str, canonical: &str) -> Result<(Verified, Option<Handle>), String> {
+    let w = walk_beneath_held(root, canonical)?
+    Ok((w.verified, w.handle))
+}
+
+/// `walk_beneath`, keeping the parent descriptor (`open_write_dir`'s `renameat` handle).
+fn walk_beneath_held(root: &str, canonical: &str) -> Result<Walked, String> {
+    // not a gate: a precondition; callers checked `within_root` already.
+    if !pa::under(root, canonical) {
+        return Err(
+            format(
+                "internal: {canonical} is not beneath {root} \u{2014} containment must be checked before traversal",
+            ),
+        )
+    }
+    let rel = if canonical.len() > root.len() {
+        &canonical[root.len()..]
+    } else {
+        ""
+    }
+    let mut comps: Vec<String> = Vec::new()
+    for s in rel.split("/") {
+        if s.is_empty() {
+            continue
+        }
+        if s == "." || s == ".." {
+            let kind = if s == "." {
+                "CurDir"
+            } else {
+                "ParentDir"
+            }
+            return Err(
+                format("internal: non-normal component {kind} in a canonical path ({canonical})"),
+            )
+        }
+        comps.push(s.to_string())
+    }
+    let mut dir = open_dir_absolute(root)?
+    if comps.is_empty() {
+        let ident = ident_of_dir(&dir)?
+        return Ok(
+            Walked {
+                verified: Verified { target: Some(ident.clone()), parent: Some(ident) },
+                handle: Some(Handle::Root(dir)),
+                parent: None,
+                name: String::new(),
+            },
+        )
+    }
+    let last = comps.len() - 1
+    for i in 0..last {
+        let next = match dir.open_dir_at(&comps[i]) {
+            Ok(d) => d
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(
+                        Walked {
+                            verified: Verified { target: None, parent: None },
+                            handle: None,
+                            parent: None,
+                            name: String::new(),
+                        },
+                    )
+                }
+                return Err(refusal(canonical, &comps[i], &e, true))
+            }
+        }
+        dir = next
+    }
+    let parent_ident = Some(ident_of_dir(&dir)?)
+    let name = comps[last].clone()
+    // O_NONBLOCK: a FIFO final component must not block the open; callers that need a regular
+    // file refuse on the fstat'd type. No effect on regular files.
+    let mut opts = std::fs::OpenOptions::new()
+    opts.read(true).nofollow(true).nonblocking(true)
+    match dir.open_file_at_with(&name, &opts) {
+        Ok(f) => {
+            let t = match f.metadata() {
+                Ok(m) => FileIdent::of(&m)
+                Err(e) => return Err(fstat_failed(&e))
+            }
+            Ok(
+                Walked {
+                    verified: Verified { target: Some(t), parent: parent_ident },
+                    handle: Some(Handle::File(f)),
+                    parent: Some(dir),
+                    name,
+                },
+            )
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(
+                    Walked {
+                        verified: Verified { target: None, parent: parent_ident },
+                        handle: None,
+                        parent: Some(dir),
+                        name,
+                    },
+                )
+            }
+            Err(refusal(canonical, &name, &e, false))
+        }
+    }
+}
+
+fn refusal(canonical: &str, comp: &str, e: &std::io::Error, intermediate: bool) -> String {
+    let c = debug_str(comp)
+    let swapped = e.kind() == std::io::ErrorKind::TooManyLinks
+    if swapped && intermediate && SWAP_IS_ENOTDIR {
+        return format(
+            "refusing to operate on {canonical}: cannot traverse {c} beneath the project root (Not a directory (os error 20))",
+        )
+    }
+    if swapped {
+        return format(
+            "refusing to operate on {canonical}: the component {c} is a symbolic link that was not there when the path was approved \u{2014} the target was swapped between the approval check and the open",
+        )
+    }
+    format(
+        "refusing to operate on {canonical}: cannot traverse {c} beneath the project root ({})",
+        io_text(e),
+    )
+}
+
+/// The root is the trust anchor, opened by path.
+fn open_dir_absolute(root: &str) -> Result<std::fs::Dir, String> {
+    match std::fs::Dir::open(root) {
+        Ok(d) => Ok(d)
+        Err(e) => Err(format("cannot open project root {root}: {}", io_text(&e)))
+    }
+}
+
+fn ident_of_dir(d: &std::fs::Dir) -> Result<FileIdent, String> {
+    match d.metadata() {
+        Ok(m) => Ok(FileIdent::of(&m))
+        Err(e) => Err(fstat_failed(&e))
+    }
+}
+
+fn fstat_failed(e: &std::io::Error) -> String {
+    format("fstat on an open descriptor failed: {}", io_text(e))
+}
+
+/// OS error Display: `<strerror> (os error N)`.
+pub fn io_text(e: &std::io::Error) -> String {
+    pa::io_text(e)
+}
+
+/// Debug-style quoting (`{:?}`) of an `OsStr`/`str`: quoted, with `\"`, `\\`, `\t`, `\r`, `\n`, `\0` and
+/// `\u{..}` escapes.
+pub fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for ch in s.chars() {
+        let c = ch as u32
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if c == 0 {
+            out.push_str("\\0")
+        } else if c < 0x20 || c == 0x7f {
+            out.push_str(&format("\\u{{{c:x}}}"))
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push('"')
+    out
+}

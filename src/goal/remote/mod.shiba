@@ -1,0 +1,683 @@
+//! `/goal --remote <target>`: run a goal on an ssh host or a docker
+//! container, then sync the result back as a local `goal-*` branch.
+//!
+//! Flow: cut the local goal branch at `HEAD` → plan locally (read-only; its `## Acceptance` script
+//! is frozen) → `git bundle` the branch → copy to the remote → clone there → run
+//! `shibacode --headless --json-events` in the checkout with the plan, streaming its events back
+//! (bounded by `timeout_secs`, cancellable) → commit leftovers → bundle `base..branch` → copy back
+//! → fast-forward-only fetch → run the frozen acceptance script locally in a temp worktree and
+//! persist the verdict for `merge_goal` → remove the remote checkout. Nothing is merged.
+//!
+//! There is no `select!`, so the two races (timeout, cancel) live in the
+//! transport (`timeout`/`cancel` → `RunOutput.stopped`) and in a cancel check around the planner and
+//! the gate.
+use std::collections::Map
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}
+use std::sync::{Arc, LazyLock, Mutex, Receiver, Sender}
+use std::time::Duration
+
+use pkg::base::durable::append_jsonl_line
+use pkg::base::limits::REMOTE_GOAL_DEFAULT_TIMEOUT_SECS
+use pkg::base::paths::{data_dir, worktree_path_for}
+use pkg::base::redact::redact_secrets
+use pkg::git::hardened::{git_hardened, GitOutput}
+use pkg::goal::acceptance::extract_acceptance_script
+use pkg::goal::plan::unique_goal_branch
+use pkg::goal::registry::{register, unregister, update_stage, GoalDriver, LiveGoal}
+use pkg::goal::remote::events::EventDigest
+use pkg::goal::remote::gate::{marker_dir, record, run_gate, Acceptance, AcceptanceMarker}
+use pkg::goal::remote::transport::{transport_for, validate_target, valid_target_name, RemoteTarget, RemoteTransport, Sink}
+use pkg::std::sync::CancelToken
+
+/// Default `timeout_secs`: 2 h.
+pub const DEFAULT_TIMEOUT_SECS: u64 = REMOTE_GOAL_DEFAULT_TIMEOUT_SECS
+
+/// Runs the local read-only planning turn; supplied by the layer that owns subagents, so `goal`
+/// need not name `agent`. Blocking, called on the run thread; it must observe the cancel token.
+///
+/// A one-field struct rather than a bare `Arc<Box<dyn Fn…>>`: shibalang will not call through an
+/// `Arc<Box<dyn Fn>>` directly, and the field deref is the shortest form that does.
+#[derive(Clone)]
+pub struct LocalPlanner(
+    pub Arc<Box<dyn Fn(&str, &str, &CancelToken) -> Result<String, String> + Send + Sync>>,
+)
+
+/// One remote run, fully resolved.
+#[derive(Clone)]
+pub struct RemoteRun {
+    pub repo: String
+    pub branch: String
+    /// Commit the branch was cut at; the result bundle is `base..branch`.
+    pub base: String
+    pub text: String
+    pub workdir: String
+    pub bin: String
+    /// Opt-in forwarded env (`forward_env`), name → value.
+    pub env: Vec<(String, String)>
+    /// Local plan sent to the remote.
+    pub plan: Option<String>
+    /// Frozen acceptance script from `plan`.
+    pub acceptance: Option<String>
+    /// Where the local gate worktree is cut.
+    pub gate_worktree: String
+    /// Where the verdict is persisted (`None`: not persisted).
+    pub marker_dir: Option<String>
+    pub timeout: Duration
+    pub keep_checkout: bool
+    pub cancel: CancelToken
+}
+
+/// What a remote run did.
+#[derive(Clone)]
+pub struct RemoteOutcome {
+    /// Commits fetched into the local branch.
+    pub commits: u32
+    pub digest: EventDigest
+    /// The remote shibacode's exit code.
+    pub remote_exit: Option<i32>
+    /// `Some("timed out …" | "cancelled")` when the remote run was stopped.
+    pub stopped: Option<String>
+    pub acceptance: Acceptance
+    pub checkout_removed: bool
+}
+
+/// `Some` when `rest` starts with `--remote`: `Ok((target, text))` or a usage error.
+pub fn parse_remote_args(rest: &str) -> Option<Result<(String, String), String>> {
+    let trimmed = rest.trim_start()
+    let after = trimmed.strip_prefix("--remote")?
+    let after = match after.strip_prefix('=') {
+        Some(a) => a
+        None => {
+            // Only whitespace may follow the flag itself; anything else is not a `--remote` call.
+            match after.chars().next() {
+                Some(c) => {
+                    if c.is_whitespace() {
+                        after.trim_start()
+                    } else {
+                        return None
+                    }
+                }
+                None => ""
+            }
+        }
+    }
+    let (target, text) = match after.find(fn(c: char) { c.is_whitespace() }) {
+        Some(i) => (after[..i].to_string(), after[i..].trim().to_string())
+        None => (after.to_string(), String::new())
+    }
+    if !valid_target_name(&target) || text.is_empty() {
+        return Some(Err("usage: /goal --remote <target> <what to build>"))
+    }
+    Some(Ok((target, text)))
+}
+
+/// The one-shot brief the remote agent receives.
+pub fn remote_prompt(text: &str, branch: &str, plan: Option<&str>) -> String {
+    let mut p = format(
+        "You are running unattended on a remote host for a `/goal --remote` run. The repository is checked out on branch `{branch}`.\n\nGoal:\n\n{text}\n\nImplement it completely, run the project's checks and tests, and commit your work on this branch with git. Do not push, switch branches, or rewrite existing commits.",
+    )
+    if let Some(pl) = plan {
+        p.push_str(
+            "\n\nFollow this plan. Its `## Acceptance` script is run verbatim on the requesting machine against your commits, and the work is not accepted unless every command in it exits 0:\n\n",
+        )
+        p.push_str(pl)
+    }
+    p
+}
+
+/// `git` + the hardening `-c` pins + `args`.
+fn rgit(args: &[&str]) -> Vec<String> {
+    let mut v = vec![String::from("git")]
+    for kv in pkg::git::hardened::HARDENED_CONFIG {
+        v.push("-c")
+        v.push(kv.to_string())
+    }
+    for a in args {
+        v.push(a.to_string())
+    }
+    v
+}
+
+fn sv(v: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for s in v {
+        out.push(s.to_string())
+    }
+    out
+}
+
+/// Run `argv` remotely and require success.
+fn rrun(t: &dyn RemoteTransport, argv: &[String], what: &str) -> Result<String, String> {
+    let mut sink = Sink::Capture
+    let o = t.run(argv, &[], None, &mut sink, None, &CancelToken::new())?
+    if !o.success {
+        return Err(format("{what} failed on the remote ({:?}): {}", o.code, o.stderr.trim()))
+    }
+    Ok(o.stdout)
+}
+
+/// Local git, hardened.
+fn local_git(repo: &str, args: &[&str], what: &str) -> Result<String, String> {
+    match git_hardened(repo, args) {
+        Ok(o) => {
+            if o.status != 0 {
+                return Err(format("{what} failed: {}", o.stderr.trim()))
+            }
+            Ok(o.stdout.trim().to_string())
+        }
+        Err(e) => Err(format("{what} failed: {e}"))
+    }
+}
+
+/// Wrapper that records the remote agent's pid so a stop can kill it on the remote side.
+const PIDFILE_WRAPPER: &str = "echo $$ > \"$0\" && exec \"$@\""
+
+const PIDFILE_KILL: &str = "kill \"$(cat \"$0\")\" 2>/dev/null; true"
+
+/// Run one goal remotely and fetch its commits into `r.branch`. The local branch must already
+/// exist at `r.base`.
+pub fn run_remote_goal(
+    t: &dyn RemoteTransport,
+    r: &RemoteRun,
+    say: &mut dyn FnMut(String),
+) -> Result<RemoteOutcome, String> {
+    let tmp = std::fs::TempDir::new().map_err(fn(e) { format("tempdir: {}", e.message()) })?
+    let in_local = tmp.path().join("in.bundle").to_string_lossy()
+    let out_local = tmp.path().join("out.bundle").to_string_lossy()
+    local_git(
+        &r.repo,
+        &["bundle", "create", in_local.as_str(), r.branch.as_str()],
+        "git bundle create",
+    )?
+    let wd = r.workdir.trim_end_matches('/')
+    let checkout = format("{wd}/{}", r.branch)
+    let in_remote = format("{checkout}.in.bundle")
+    let out_remote = format("{checkout}.out.bundle")
+    let pidfile = format("{checkout}.pid")
+    say(format("remote: uploading {} to {checkout}", r.branch))
+    rrun(t, &sv(&["mkdir", "-p", "--", wd]), "mkdir")?
+    t.copy_to(&in_local, &in_remote).map_err(fn(e) { format("upload bundle: {e}") })?
+    rrun(
+        t,
+        &rgit(
+            &[
+                "clone",
+                "--quiet",
+                "--branch",
+                r.branch.as_str(),
+                "--",
+                in_remote.as_str(),
+                checkout.as_str(),
+            ],
+        ),
+        "git clone",
+    )?
+    say(format("remote: running shibacode --headless (timeout {}s)", r.timeout.as_secs()))
+    let argv = sv(
+        &[
+            "sh",
+            "-c",
+            PIDFILE_WRAPPER,
+            pidfile.as_str(),
+            r.bin.as_str(),
+            "--headless",
+            "--json-events",
+            "--agent",
+            "--new",
+            "--cwd",
+            checkout.as_str(),
+        ],
+    )
+    let prompt = remote_prompt(&r.text, &r.branch, r.plan.as_deref())
+    let mut digest = EventDigest::default()
+    // The transport streams lines into a sink; the digest is folded from the same lines afterwards,
+    // so one closure owns the ordering.
+    let mut fed: Vec<String> = Vec::new()
+    let mut sink_fn = fn(l: &str) { fed.push(l.to_string()) }
+    let mut sink = Sink::Lines(&mut sink_fn)
+    let o = t.run(
+        argv.as_slice(),
+        r.env.as_slice(),
+        Some(prompt.as_bytes()),
+        &mut sink,
+        Some(r.timeout),
+        &r.cancel,
+    )?
+    for l in fed.iter() {
+        for d in digest.feed(l) {
+            say(d)
+        }
+    }
+    if let Some(d) = digest.flush() {
+        say(d)
+    }
+    let (remote_exit, stopped) = match o.stopped.clone() {
+        Some(why) => {
+            say(format("remote run {why}; stopping it and salvaging any commits"))
+            let mut cap = Sink::Capture
+            let _ = t.run(
+                &sv(&["sh", "-c", PIDFILE_KILL, pidfile.as_str()]),
+                &[],
+                None,
+                &mut cap,
+                None,
+                &CancelToken::new(),
+            )
+            (None, Some(why))
+        }
+        None => {
+            if !o.success {
+                say(
+                    format(
+                        "remote shibacode exited {:?}; salvaging any commits. stderr: {}",
+                        o.code,
+                        o.stderr.trim(),
+                    ),
+                )
+            }
+            (o.code, None)
+        }
+    }
+    finish_remote(
+        t,
+        r,
+        say,
+        &checkout,
+        &in_remote,
+        &out_remote,
+        &pidfile,
+        &out_local,
+        remote_exit,
+        stopped,
+        digest,
+    )
+}
+
+/// The part of the run after the remote agent exits: salvage, fetch, cleanup, gate.
+#[allow(clippy::too_many_arguments)]
+fn finish_remote(
+    t: &dyn RemoteTransport,
+    r: &RemoteRun,
+    say: &mut dyn FnMut(String),
+    checkout: &str,
+    in_remote: &str,
+    out_remote: &str,
+    pidfile: &str,
+    out_local: &str,
+    remote_exit: Option<i32>,
+    stopped: Option<String>,
+    digest: EventDigest,
+) -> Result<RemoteOutcome, String> {
+    // Salvage uncommitted work so it is not stranded on the remote.
+    let dirty = rrun(t, &rgit(&["-C", checkout, "status", "--porcelain"]), "git status")?
+    if !dirty.trim().is_empty() {
+        rrun(t, &rgit(&["-C", checkout, "add", "-A"]), "git add")?
+        rrun(
+            t,
+            &rgit(
+                &[
+                    "-C",
+                    checkout,
+                    "-c",
+                    "user.name=shibacode",
+                    "-c",
+                    "user.email=shibacode@remote.invalid",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    "remote goal: uncommitted leftovers",
+                ],
+            ),
+            "git commit",
+        )?
+        say("remote: committed uncommitted leftovers")
+    }
+    let range = format("{}..{}", r.base, r.branch)
+    let count_text = rrun(
+        t,
+        &rgit(&["-C", checkout, "rev-list", "--count", range.as_str()]),
+        "git rev-list",
+    )?
+    // A parse failure is not a failure: it reads as "no commits".
+    let count: u32 = count_text.trim().parse::<u32>().unwrap_or(0)
+    if count > 0 {
+        rrun(
+            t,
+            &rgit(&["-C", checkout, "bundle", "create", out_remote, range.as_str()]),
+            "git bundle create",
+        )?
+        t.copy_from(out_remote, out_local).map_err(fn(e) { format("download bundle: {e}") })?
+        local_git(&r.repo, &["bundle", "verify", "--quiet", out_local], "git bundle verify")?
+        // No `+`: fast-forward only, so the remote cannot rewrite the base.
+        let refspec = format("refs/heads/{0}:refs/heads/{0}", r.branch)
+        local_git(
+            &r.repo,
+            &["fetch", "--quiet", "--no-tags", out_local, refspec.as_str()],
+            "git fetch",
+        )?
+    }
+    // Only reached once the work is safely local (or there was none).
+    // `rm -rf` only on a path this run named: validated workdir + goal branch.
+    let removable = r.branch.starts_with("goal-") && !r.branch.contains('/')
+    let (cleanup, removed) = if !r.keep_checkout && removable {
+        (sv(&["rm", "-rf", "--", checkout, in_remote, out_remote, pidfile]), true)
+    } else {
+        (sv(&["rm", "-f", "--", in_remote, out_remote, pidfile]), false)
+    }
+    let mut cap = Sink::Capture
+    let cleanup_ok = match t.run(&cleanup, &[], None, &mut cap, None, &CancelToken::new()) {
+        Ok(o) => o.success
+        Err(_) => false
+    }
+    let checkout_removed = cleanup_ok && removed
+    let acceptance = local_acceptance(r, count, say)
+    Ok(
+        RemoteOutcome {
+            commits: count,
+            digest,
+            remote_exit,
+            stopped,
+            acceptance,
+            checkout_removed,
+        },
+    )
+}
+
+/// Run the frozen script against the fetched tip and persist the verdict.
+fn local_acceptance(r: &RemoteRun, count: u32, say: &mut dyn FnMut(String)) -> Acceptance {
+    let Some(script) = r.acceptance.as_deref() else {
+        return Acceptance::NoScript
+    }
+    if count == 0 {
+        return Acceptance::NotRun("no commits")
+    }
+    if r.cancel.is_cancelled() {
+        return Acceptance::NotRun("cancelled")
+    }
+    say("running the local acceptance gate on the fetched branch…")
+    let tip = local_git(
+        &r.repo,
+        &["rev-parse", r.branch.as_str()],
+        "git rev-parse",
+    ).unwrap_or_default()
+    let verdict = run_gate(&r.repo, &r.branch, &r.gate_worktree, script, &r.cancel)
+    let marker = match &verdict {
+        Acceptance::Passed => Some((true, String::new()))
+        Acceptance::Failed(d) => Some((false, d.clone()))
+        _ => None
+    }
+    if let (Some((passed, detail)), Some(dir)) = (marker, &r.marker_dir) {
+        if tip.is_empty() {
+            // A tip we could not read cannot bind a verdict to a commit.
+        } else {
+            let m = AcceptanceMarker { tip, passed, detail }
+            if let Err(e) = record(dir, &r.branch, &m) {
+                say(format("could not record the acceptance verdict: {e}"))
+            }
+        }
+    }
+    verdict
+}
+
+/// A started remote goal: progress lines arrive on `rx` (also appended to `log_path`). The run owns
+/// its own thread; dropping this does not stop it — [`Self::cancel`] does.
+pub struct RemoteGoalHandle {
+    pub branch: String
+    pub target: String
+    pub log_path: Option<String>
+    pub rx: Receiver<String>
+    cancel: Arc<CancelToken>
+    asked: Arc<AtomicBool>
+}
+
+impl RemoteGoalHandle {
+    /// Stop the run (commits are still salvaged); false if already asked.
+    pub fn cancel(&self) -> bool {
+        let first = !self.asked.swap(true)
+        if first {
+            self.cancel.cancel()
+        }
+        first
+    }
+}
+
+type CancelMap = Map<String, (Option<String>, Arc<CancelToken>, Arc<AtomicBool>)>
+
+static CANCELS: LazyLock<Mutex<CancelMap>> = LazyLock::new(new_cancels)
+
+fn new_cancels() -> Mutex<CancelMap> {
+    Mutex::new(Map::new())
+}
+
+/// Cancel every running remote goal owned by `session_id`; returns how many.
+pub fn cancel_remote_goals_for_session(session_id: &str) -> usize {
+    let mut n = 0
+    CANCELS.force().with(
+        fn(m) {
+            for (_, (sid, tok, asked)) in m.iter() {
+                if let Some(s) = sid {
+                    if s.as_str() == session_id && !asked.swap(true) {
+                        tok.cancel()
+                        n += 1
+                    }
+                }
+            }
+        },
+    )
+    n
+}
+
+/// Unregisters the branch on every exit path.
+struct Finish(String)
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        CANCELS.force().with_mut(fn(m) { m.remove(&self.0) })
+        unregister(&self.0)
+    }
+}
+
+/// The caller-facing summary, verbatim.
+pub fn describe(o: &RemoteOutcome, b: &str) -> String {
+    let stop = match o.stopped.as_deref() {
+        Some(w) => format(" (run {w})")
+        None => String::new()
+    }
+    if o.commits == 0 {
+        return format("remote goal finished with no commits{stop}; {b} is unchanged at its base")
+    }
+    let gate = match &o.acceptance {
+        Acceptance::Passed => String::from("local acceptance gate PASSED")
+        Acceptance::Failed(d) => {
+            format("local acceptance gate FAILED — merge_goal will refuse this tip:\n{d}")
+        }
+        Acceptance::NoScript => {
+            "no acceptance script (the local plan had none) — unverified"
+        }
+        Acceptance::NotRun(why) => format("acceptance gate not run ({why}) — unverified")
+    }
+    format(
+        "remote goal done{stop}: {} commit(s) fetched into {b} ({} tool calls); {gate}. Nothing was merged — review it, then merge with merge_goal.",
+        o.commits,
+        o.digest.tool_calls,
+    )
+}
+
+/// Resolve `[remote.<target>]` from the GLOBAL config.
+///
+/// Global only, deliberately: a repo-controlled file must not redirect a run to another host.
+fn global_target(target: &str) -> Result<RemoteTarget, String> {
+    let path = pkg::config::persist::global_path()?
+    let model = pkg::config::persist::load_checked(&path)?
+    let m = model.ok_or_else(
+        fn() { format("remote target {target:?} is not defined in the global config") },
+    )?
+    let table = m.get("remote").ok_or_else(
+        fn() { format("remote target {target:?} is not defined in the global config") },
+    )?
+    match table.get(target) {
+        Some(v) => RemoteTarget::from_value(v)
+        None => {
+            Err(format("remote target {target:?} is not defined in the global config"))
+        }
+    }
+}
+
+/// Cut the branch, register the run, and start it (plan → remote → gate) on its own thread.
+pub fn start_remote_goal(
+    target: &str,
+    text: String,
+    repo: &str,
+    session_id: Option<String>,
+    planner: LocalPlanner,
+) -> Result<RemoteGoalHandle, String> {
+    start_remote_goal_with(target, text, repo, session_id, planner, None)
+}
+
+/// [`start_remote_goal`] with the `[remote.<target>]` spec supplied instead of read from the global
+/// file, and the marker dir injected — the `_with` seam a test needs.
+pub fn start_remote_goal_with(
+    target: &str,
+    text: String,
+    repo: &str,
+    session_id: Option<String>,
+    planner: LocalPlanner,
+    spec: Option<RemoteTarget>,
+) -> Result<RemoteGoalHandle, String> {
+    if !valid_target_name(target) {
+        return Err(format("invalid remote target name {target:?}"))
+    }
+    let spec = match spec {
+        Some(s) => s
+        None => global_target(target)?
+    }
+    let transport = transport_for(target, &spec)?
+    let mut env: Vec<(String, String)> = Vec::new()
+    for name in &spec.forward_env {
+        let Ok(v) = std::env::var(name) else {
+            return Err(format("forward_env: {name} is not set locally"))
+        }
+        env.push((name.clone(), v))
+    }
+    let Ok(Some(base)) = pkg::git::query::rev_parse(repo, "HEAD") else {
+        return Err("remote goal needs a git repository with a HEAD commit")
+    }
+    let branch = unique_goal_branch(&text)
+    if let Err(e) = pkg::git::branch::create_branch(repo, &branch, &base) {
+        return Err(format("could not create {branch}: {e}"))
+    }
+    register(
+        LiveGoal {
+            branch: branch.clone(),
+            text: text.clone(),
+            stage: pkg::goal::stage::GoalStage::Clarifying,
+            worktree_path: None,
+            driver: GoalDriver::Remote,
+            session_id: session_id.clone(),
+            started_at_ms: pkg::goal::registry::now_ms(),
+            base_errors: None,
+        },
+    )
+    let tok = Arc::new(CancelToken::new())
+    let asked = Arc::new(AtomicBool::new(false))
+    CANCELS.force().with_mut(
+        fn(m) { m.insert(branch.clone(), (session_id.clone(), tok.clone(), asked.clone())) },
+    )
+    let log_path = match data_dir() {
+        Some(d) => Some(d.join("remote-goals").join(format("{branch}.log")).to_string_lossy())
+        None => None
+    }
+    let run = RemoteRun {
+        repo: repo.to_string(),
+        branch: branch.clone(),
+        base,
+        text,
+        workdir: spec.workdir.clone(),
+        bin: match &spec.shibacode_bin {
+            Some(b) => b.clone()
+            None => "shibacode"
+        },
+        env,
+        plan: None,
+        acceptance: None,
+        gate_worktree: worktree_path_for(repo, &branch).to_string_lossy(),
+        marker_dir: marker_dir(),
+        timeout: Duration::from_secs(
+            match spec.timeout_secs {
+                Some(s) => s
+                None => DEFAULT_TIMEOUT_SECS
+            },
+        ),
+        keep_checkout: spec.keep_checkout.unwrap_or(false),
+        cancel: (*tok).clone(),
+    }
+    let (tx, rx) = std::sync::channel::<String>()
+    let log = log_path.clone()
+    let _t = std::thread::spawn(
+        move fn() {
+            let _finish = Finish(run.branch.clone())
+            let mut say: Box<dyn FnMut(String)> = Box::new(
+                move fn(l: String) {
+                    let l = redact_secrets(&l)
+                    if let Some(p) = &log {
+                        let _ = append_jsonl_line(p, &l)
+                    }
+                    let _ = tx.send(l)
+                },
+            )
+            say("planning locally (read-only)…")
+            if run.cancel.is_cancelled() {
+                say(format("remote goal cancelled before dispatch; {} unchanged", run.branch))
+                return
+            }
+            let mut run = run
+            // `Arc<Box<dyn Fn>>` is not callable directly: deref to the trait object first.
+            let plan_fn: &dyn Fn(&str, &str, &CancelToken) -> Result<String, String> = &**planner.0
+            let planned: Result<String, String> = plan_fn(
+                run.repo.as_str(),
+                run.text.as_str(),
+                &run.cancel,
+            )
+            match planned {
+                Ok(p) => {
+                    run.acceptance = extract_acceptance_script(&p)
+                    if run.acceptance.is_none() {
+                        say(
+                            "the local plan has no `## Acceptance` script; the result will be unverified",
+                        )
+                    }
+                    run.plan = Some(p)
+                }
+                Err(e) => {
+                    say(
+                        format(
+                            "local plan stage failed ({e}); dispatching without a plan — the result will be unverified",
+                        ),
+                    )
+                }
+            }
+            update_stage(&run.branch, pkg::goal::stage::GoalStage::Implementing)
+            let msg = match run_remote_goal(&*transport, &run, &mut *say) {
+                Ok(o) => describe(&o, &run.branch)
+                Err(e) => {
+                    format(
+                        "remote goal failed: {e} ({} unchanged; the remote checkout is kept)",
+                        run.branch,
+                    )
+                }
+            }
+            say(msg)
+        },
+    )
+    Ok(
+        RemoteGoalHandle {
+            branch,
+            target: target.to_string(),
+            log_path,
+            rx,
+            cancel: tok,
+            asked,
+        },
+    )
+}

@@ -1,0 +1,484 @@
+//! Mcp: the stdio transport, its line reader and its stderr drain.
+//! A transport is newline-delimited JSON-RPC
+//! in, newline-delimited JSON-RPC out; the source (a child's pipes, or the HTTP bridge)
+//! is behind `Kind` so the client is written once.
+use std::collections::Map
+use std::io::{ErrorKind, Read, Write}
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio}
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::sync::{Arc, Mutex, mpsc}
+use std::thread::JoinHandle
+use std::time::Duration
+
+use pkg::base::limits::{MAX_MCP_LINE_BYTES, MCP_SHUTDOWN_WAIT_SECS, MCP_SPAWN_RETRY_BASE_MS, MCP_STDERR_RING_BYTES}
+use pkg::base::log
+use pkg::config::grants::Vault
+use pkg::config::grants::mcp::resolve_mcp_env
+use pkg::config::project::Store
+use pkg::exec::env::scrub_env
+use pkg::mcp::config::McpServerConfig
+
+/// One `read_line`-shaped outcome. `Oversized` means no `\n` within [`MAX_MCP_LINE_BYTES`], so the
+/// caller drops the frame and calls `skip_to_newline` rather than buffering it.
+pub enum Line {
+    Line(String)
+    Oversized
+    Eof
+}
+
+/// Where a [`LineReader`] gets its bytes: a child's pipe, or the channel an HTTP bridge writes
+/// into.
+pub enum ReadSource {
+    Bytes(Box<dyn Read + Send>)
+    Channel(mpsc::Receiver<String>)
+}
+
+/// The read half: newline-delimited frames from a byte source, capped per frame.
+pub struct LineReader {
+    source: ReadSource
+    buf: Vec<u8>
+    /// Where the next search for `\n` starts, so a long frame is not rescanned.
+    scanned: usize
+}
+
+impl LineReader {
+    pub fn new(source: Box<dyn Read + Send>) -> LineReader {
+        LineReader { source: ReadSource::Bytes(source), buf: Vec::new(), scanned: 0 }
+    }
+    /// A reader over the frames an HTTP bridge sends.
+    pub fn from_channel(rx: mpsc::Receiver<String>) -> LineReader {
+        LineReader { source: ReadSource::Channel(rx), buf: Vec::new(), scanned: 0 }
+    }
+    /// The next frame, or `Oversized`/`Eof`. A blank line is skipped.
+    pub fn next_line(&mut self) -> Line {
+        let source = match &mut self.source {
+            ReadSource::Bytes(b) => b
+            ReadSource::Channel(rx) => {
+                return match rx.recv() {
+                    Ok(s) => Line::Line(s)
+                    Err(_) => Line::Eof
+                }
+            }
+        }
+        loop {
+            if let Some(i) = find_byte(&self.buf[self.scanned..], b'\n') {
+                let end = self.scanned + i
+                let line = self.buf[..end].to_vec()
+                self.buf.drain(..end + 1)
+                self.scanned = 0
+                let text = String::from_utf8_lossy(&line)
+                let trimmed = text.trim_end_matches(['\r', '\n'])
+                if trimmed.is_empty() {
+                    continue
+                }
+                return Line::Line(trimmed.to_string())
+            }
+            self.scanned = self.buf.len()
+            if self.buf.len() >= MAX_MCP_LINE_BYTES {
+                return Line::Oversized
+            }
+            let mut chunk = vec![0u8; 64 * 1024]
+            let want = chunk.len().min(MAX_MCP_LINE_BYTES - self.buf.len())
+            match source.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return Line::Eof
+                    }
+                    // A final frame with no newline still counts as a frame.
+                    let line = self.buf.clone()
+                    self.buf.clear()
+                    self.scanned = 0
+                    let text = String::from_utf8_lossy(&line)
+                    let trimmed = text.trim_end_matches(['\r', '\n'])
+                    if trimmed.is_empty() {
+                        return Line::Eof
+                    }
+                    return Line::Line(trimmed.to_string())
+                }
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n])
+                Err(e) => {
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue
+                    }
+                    return Line::Eof
+                }
+            }
+        }
+    }
+    /// Discard buffered bytes and everything up to and including the next `\n`, in 64 KiB reads.
+    pub fn skip_to_newline(&mut self) {
+        self.buf.clear()
+        self.scanned = 0
+        let ReadSource::Bytes(source) = &mut self.source else {
+            // A channel frame is already delimited, so there is nothing to skip.
+            return
+        }
+        let mut chunk = vec![0u8; 64 * 1024]
+        loop {
+            // Search only the bytes the last read actually filled: a stale byte past `n` could
+            // otherwise look like a newline and make this keep the wrong remainder, losing the
+            // frame that followed the oversized one.
+            let n = match source.read(&mut chunk) {
+                Ok(0) => return
+                Ok(n) => n
+                Err(e) => {
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue
+                    }
+                    return
+                }
+            }
+            if let Some(i) = find_byte(&chunk[..n], b'\n') {
+                // Keep whatever followed the newline inside this chunk.
+                self.buf.extend_from_slice(&chunk[i + 1..n])
+                return
+            }
+        }
+    }
+}
+
+fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    for (i, &item) in hay.iter().enumerate() {
+        if item == needle {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Where a [`LineWriter`] puts its frames: a child's stdin, or the channel an HTTP bridge reads
+/// from.
+pub enum WriteSink {
+    Bytes(Box<dyn Write + Send>)
+    Channel(mpsc::Sender<String>)
+    /// After [`LineWriter::close`]: the bridge's `Sender` is dropped, so its `recv` ends.
+    Closed
+}
+
+/// The write half: whole frames out, one `\n` each.
+pub struct LineWriter { sink: WriteSink }
+
+impl LineWriter {
+    pub fn new(sink: Box<dyn Write + Send>) -> LineWriter {
+        LineWriter { sink: WriteSink::Bytes(sink) }
+    }
+    /// A writer over the frames an HTTP bridge consumes.
+    pub fn from_channel(tx: mpsc::Sender<String>) -> LineWriter {
+        LineWriter { sink: WriteSink::Channel(tx) }
+    }
+    /// Drop a channel sink's `Sender` so the reader on the other end sees EOF (HTTP teardown).
+    pub fn close(&mut self) {
+        if let WriteSink::Channel(_) = &self.sink {
+            self.sink = WriteSink::Closed
+        }
+    }
+    pub fn write_line(&mut self, json: &str) -> Result<(), String> {
+        let sink = match &mut self.sink {
+            WriteSink::Bytes(b) => b
+            WriteSink::Channel(tx) => {
+                return tx.send(json.to_string()).map_err(
+                    fn(_) { String::from("the MCP bridge is gone") },
+                )
+            }
+            WriteSink::Closed => return Err("the MCP bridge is gone")
+        }
+        sink.write_all(json.as_bytes()).map_err(fn(e) { e.message() })?
+        sink.write_all(b"\n").map_err(fn(e) { e.message() })?
+        sink.flush().map_err(fn(e) { e.message() })
+    }
+}
+
+/// A running remote bridge. Filled in there; until then `spawn` refuses a `url`.
+pub struct HttpHandle {
+    pub stop: Arc<AtomicBool>
+    pub thread: Option<JoinHandle<()>>
+}
+
+/// The non-I/O half, kept for shutdown: a stdio server has a child to reap, a remote one a
+/// bridge thread to stop.
+pub enum Kind {
+    Stdio(Child)
+    Http(HttpHandle)
+}
+
+/// Manages the transport to a single MCP server.
+pub struct Transport {
+    writer: LineWriter
+    reader: LineReader
+    kind: Kind
+    stderr: Arc<Mutex<Vec<u8>>>
+    server: String
+}
+
+impl Transport {
+    /// A `url` selects the remote transport, else stdio.
+    pub fn spawn(
+        store: &Store,
+        vault: &dyn Vault,
+        cwd: &str,
+        name: &str,
+        cfg: &McpServerConfig,
+    ) -> Result<Transport, String> {
+        match &cfg.url {
+            Some(url) => pkg::mcp::http::spawn_http(store, vault, cwd, name, cfg, url)
+            None => spawn_stdio(store, vault, cwd, name, cfg)
+        }
+    }
+    /// A transport over channels into an HTTP bridge.
+    pub fn from_channels(
+        writer: LineWriter,
+        reader: LineReader,
+        kind: Kind,
+        name: &str,
+    ) -> Transport {
+        Transport {
+            writer,
+            reader,
+            kind,
+            stderr: Arc::new(Mutex::new(Vec::new())),
+            server: name.to_string(),
+        }
+    }
+    /// Hand the read half out so a blocking read can run on a helper thread under a deadline
+    /// (the `initialize` handshake, which has no reader thread yet). Pair with [`put_reader`].
+    pub fn take_reader(&mut self) -> LineReader {
+        std::mem::replace(&mut self.reader, LineReader::new(Box::new(std::io::empty())))
+    }
+    /// Give the read half back after a [`take_reader`] window.
+    pub fn put_reader(&mut self, reader: LineReader) {
+        self.reader = reader
+    }
+    /// Write one JSON-RPC message plus its newline.
+    pub fn send(&mut self, json: &str) -> Result<(), String> {
+        self.writer.write_line(json)
+    }
+    /// The next frame, skipping blanks. `None` on clean EOF.
+    pub fn receive(&mut self) -> Result<Option<String>, String> {
+        loop {
+            match self.reader.next_line() {
+                Line::Line(s) => return Ok(Some(s))
+                Line::Eof => return Ok(None)
+                Line::Oversized => {
+                    return Err(
+                        format(
+                            "MCP server {}: initialize response exceeded {MAX_MCP_LINE_BYTES} bytes",
+                            self.server,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    /// The stderr captured so far (lossy UTF-8). Always empty for a remote server.
+    pub fn drain_stderr(&mut self) -> String {
+        let g = self.stderr.lock()
+        String::from_utf8_lossy(&g)
+    }
+    /// Send `shutdown` then `exit` (errors ignored), then reap or stop the transport.
+    pub fn shutdown(&mut self) {
+        let _ = self.send("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}")
+        let _ = self.send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        match &mut self.kind {
+            Kind::Stdio(child) => reap_child(child, &self.server)
+            Kind::Http(h) => {
+                h.stop.store(true)
+                self.writer.close()
+            }
+        }
+    }
+    /// Kill and reap the child, or stop the bridge, without the graceful handshake. Every
+    /// failure path after `spawn` must call it.
+    pub fn kill(&mut self) {
+        match &mut self.kind {
+            Kind::Stdio(child) => kill_child(child)
+            Kind::Http(h) => {
+                h.stop.store(true)
+                self.writer.close()
+            }
+        }
+    }
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+    /// Split into the write half, the read half and the handle, for the client's reader thread.
+    pub fn into_parts(self) -> (LineWriter, LineReader, Kind) {
+        (self.writer, self.reader, self.kind)
+    }
+}
+
+/// SIGKILL the child's process group, then reap it.
+pub fn kill_child(child: &mut Child) {
+    let _ = child.signal_group(9)
+    let _ = child.wait()
+}
+
+/// Wait `MCP_SHUTDOWN_WAIT_SECS` for the child to exit, then kill it.
+pub fn reap_child(child: &mut Child, server: &str) {
+    match child.wait_timeout(Duration::from_secs(MCP_SHUTDOWN_WAIT_SECS)) {
+        Ok(Some(status)) => {
+            if !status.success() {
+                log::warn(
+                    "mcp",
+                    &format("MCP server {server} exited with status {:?}", status.code()),
+                )
+            }
+        }
+        Ok(None) => {
+            log::warn(
+                "mcp",
+                &format("MCP server {server} did not exit within {MCP_SHUTDOWN_WAIT_SECS}s"),
+            )
+            kill_child(child)
+        }
+        Err(e) => {
+            log::warn("mcp", &format("MCP server {server} wait error: {}", e.message()))
+        }
+    }
+}
+
+/// The working directory for an MCP server: the project when its checkout is trusted, else an
+/// empty dir under the data dir.
+pub fn spawn_dir(store: &Store, cwd: &str) -> String {
+    if store.checkout_trusted(cwd) {
+        return cwd.to_string()
+    }
+    neutral_dir()
+}
+
+fn neutral_dir() -> String {
+    if let Some(d) = pkg::base::paths::data_dir() {
+        let dir = d.join("mcp-cwd")
+        if std::fs::create_dir_all(dir.as_path()).is_ok() {
+            return dir.to_string_lossy()
+        }
+    }
+    "/"
+}
+
+/// A relative command with a separator (`./bin/srv`) keeps resolving against the process cwd, as
+/// it did before `current_dir` was set.
+fn program_path(command: &str) -> String {
+    let parts = command.split('/').count()
+    if !pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(command)) &&
+        parts > 1 {
+        if let Ok(here) = std::env::current_dir() {
+            return format("{}/{command}", here.to_string_lossy())
+        }
+    }
+    command.to_string()
+}
+
+fn spawn_stdio(
+    store: &Store,
+    vault: &dyn Vault,
+    cwd: &str,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> Result<Transport, String> {
+    let Some(command) = cfg.command.clone() else {
+        return Err(format("MCP server {name}: no `command` and no `url` to reach it"))
+    }
+    // Resolve `secret://` env references BEFORE the command is built: `scrub_env` starts with
+    // `env_clear()`, so resolution cannot happen afterwards, and a reference with no grant must
+    // fail this spawn with its named remedy instead of passing the literal through.
+    let resolved = resolve_mcp_env(store, vault, cwd, name, &cfg.env)?
+    let dir = spawn_dir(store, cwd)
+    let program = program_path(&command)
+    let mut child = spawn_with_retry(&program, &dir, name, cfg, &resolved)?
+    let Some(stdin) = child.stdin.take() else {
+        kill_child(&mut child)
+        return Err(format("MCP server {name}: failed to open stdin"))
+    }
+    let Some(stdout) = child.stdout.take() else {
+        kill_child(&mut child)
+        return Err(format("MCP server {name}: failed to open stdout"))
+    }
+    let Some(stderr) = child.stderr.take() else {
+        kill_child(&mut child)
+        return Err(format("MCP server {name}: failed to open stderr"))
+    }
+    // Drain stderr from spawn onward, not lazily on error, or a chatty server wedges once the
+    // pipe's ~64 KiB kernel buffer fills.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)))
+    let ring = stderr_buf.clone()
+    let _ = std::thread::spawn(move fn() { stderr_drain(stderr, ring) })
+    Ok(
+        Transport {
+            writer: LineWriter::new(Box::new(stdin)),
+            reader: LineReader::new(Box::new(stdout)),
+            kind: Kind::Stdio(child),
+            stderr: stderr_buf,
+            server: name.to_string(),
+        },
+    )
+}
+
+fn stderr_drain(mut pipe: std::process::ChildStderr, buf: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = vec![0u8; 4096]
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                let mut g = buf.lock()
+                g.extend_from_slice(&chunk[..n])
+                if g.len() > MCP_STDERR_RING_BYTES * 2 {
+                    let drop_count = g.len() - MCP_STDERR_RING_BYTES
+                    g.drain(..drop_count)
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Up to 3 attempts, retrying only a not-found program (ENOENT under fork pressure on macOS),
+/// sleeping 50 ms then 100 ms.
+fn spawn_with_retry(
+    program: &str,
+    dir: &str,
+    name: &str,
+    cfg: &McpServerConfig,
+    resolved: &Map<String, String>,
+) -> Result<Child, String> {
+    let mut attempt = 0u32
+    loop {
+        let mut cmd = Command::new(program)
+        // Never the checkout unless trusted — npx/uvx read its node_modules/.npmrc
+        // and would run repo code.
+        cmd.current_dir(dir)
+        // The server binary is named by config (e.g. `uvx mcp-server-*`) and would otherwise
+        // inherit every exported secret before any per-tool approval fires. Scrub first, then
+        // layer the user's own `config.env` back on — reversing the order would wipe it.
+        scrub_env(&mut cmd)
+        cmd.args(&cfg.args)
+        cmd.stdin(Stdio::piped())
+        cmd.stdout(Stdio::piped())
+        cmd.stderr(Stdio::piped())
+        cmd.process_group(0)
+        for (k, v) in resolved.iter() {
+            let _ = cmd.env(k, v)
+        }
+        match cmd.spawn() {
+            Ok(child) => return Ok(child)
+            Err(e) => {
+                let not_found = e.kind() == ErrorKind::NotFound
+                if not_found && attempt < 2 {
+                    std::thread::sleep(
+                        Duration::from_millis(MCP_SPAWN_RETRY_BASE_MS * (1 << attempt)),
+                    )
+                    attempt += 1
+                    continue
+                }
+                let joined = cfg.args.join(" ")
+                return Err(
+                    format("failed to spawn MCP server {name}: {program} {joined}: {}", e.message()),
+                )
+            }
+        }
+    }
+}

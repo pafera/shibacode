@@ -1,0 +1,1233 @@
+//! Agent: one round's tool calls: hold-back, batches,
+//! parallel slots, truthful cancel, `close_undispatched`, result shaping. Gates: `dispatch_one`;
+//! execution: `dispatch_exec`; pluggable stages: `dispatch_seams`.
+use std::json::Value
+use std::sync::CancelToken
+
+pub use pkg::agent::dispatch_defaults::stage_binaries
+pub use pkg::agent::dispatch_exec::run_worker
+use pkg::agent::dispatch_exec::{spawn, wait_any, Ran, Running}
+use pkg::agent::dispatch_one::{finish, prepare, strict_value, tool_ctx, Job, Pre, Prep}
+use pkg::agent::dispatch_seams::{GateCall, LookupFn, Seams}
+use pkg::agent::outcome::TurnCarry
+use pkg::agent::run::{emit, RunCtx}
+use pkg::agent::turn_io::TurnIo
+use pkg::base::limits::MAX_TOOL_RESULT_BYTES
+use pkg::model::event::Event
+use pkg::model::message::ToolCall
+use pkg::session::undo::UndoSink
+use pkg::tools::args::Args
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::fs::write_file::canon_for_access
+use pkg::tools::registry
+use pkg::tools::registry::{Class, ToolError, ToolSpec}
+
+/// History-only answer for calls a cancelled turn never reached.
+const NEVER_DISPATCHED: &str = "the turn was cancelled before this batch started"
+
+const CANCELLED_IN_FLIGHT: &str = "cancelled in-flight turn"
+
+const PARALLEL_CANCELLED: &str = "parallel tool batch cancelled"
+
+const READ_SEARCH: [&str; 10] = [
+    "read_text_file",
+    "read_document",
+    "read_notebook",
+    "grep",
+    "glob",
+    "find_relevant",
+    "symbols",
+    "document_symbols",
+    "search_notes",
+    "session_search",
+]
+
+pub const HELD: &str = "not run — held back because this message also spawned a subagent. Read its findings first, then re-issue only the reads it did not answer."
+
+/// One answered call, in the order it is pushed into history.
+pub struct DispatchResult {
+    pub call: ToolCall
+    pub ok: bool
+    /// Model-visible text (`error: ` prefixed on failure), before storage truncation.
+    pub output: String
+    pub error_kind: Option<String>
+    pub elapsed_ms: u64
+    pub timed_out: bool
+    /// False: closed in history only (held back or never dispatched; no events were sent).
+    pub started: bool
+    pub approval_wait_ms: u64
+}
+
+/// Round counters the carry has no field for yet, for phase 2.
+pub struct RoundTally {
+    pub tool_calls: u64
+    pub subagent_wait_ms: u64
+    pub approval_wait_ms: u64
+    pub cross_turn_hits: u32
+    pub cross_turn_bytes: u64
+    pub errors: u32
+    pub gate_refusals: u32
+    /// Calls that hit the dispatcher's outer deadline.
+    pub timeouts: u32
+    /// Some tier-1 warning stands (a hinted call did not succeed): push LOOP_HINT.
+    pub loop_hint_pending: bool
+    /// Tier-2 break this round.
+    pub loop_detected: bool
+    /// The round ended in a cancel.
+    pub cancelled: Option<String>
+}
+
+pub struct RoundDispatch {
+    pub results: Vec<DispatchResult>
+    pub tally: RoundTally
+}
+
+/// Per-turn dispatcher state: the seams (caches and loop detector hold state) and run-loop latches.
+pub struct TurnTools {
+    pub seams: Seams
+    /// The tool-call budget is spent: only `write_file`/`edit_file` run.
+    pub salvage_only: bool
+    pub undo: Option<UndoSink>
+}
+
+impl TurnTools {
+    pub fn new() -> TurnTools {
+        TurnTools::with_seams(Seams::defaults())
+    }
+    pub fn with_seams(seams: Seams) -> TurnTools {
+        TurnTools {
+            seams,
+            salvage_only: false,
+            undo: None,
+        }
+    }
+}
+
+/// Result text capped for history.
+pub fn truncate_for_storage(s: &str) -> String {
+    if s.len() <= MAX_TOOL_RESULT_BYTES {
+        return s.to_string()
+    }
+    format(
+        "{}\n…[truncated; full output was {} bytes]",
+        pkg::base::text::head(s, MAX_TOOL_RESULT_BYTES),
+        s.len(),
+    )
+}
+
+pub fn refusal_message(reason: &str) -> String {
+    pkg::tools::fs::guard::refusal_message(reason)
+}
+
+/// Within-turn cache hit text.
+pub fn cache_hit_message(cached: &str) -> String {
+    pkg::agent::dispatch_one::cache_hit_message(cached, false)
+}
+
+/// Short class of a refusal reason, the tail of `refused.<tool>.<class>`.
+pub fn refusal_class(reason: &str) -> &'static str {
+    pkg::tools::approval::refusal::refusal_class(reason)
+}
+
+/// What a `git_commit` cut off by the deadline left behind, from its phase marks (empty for any other
+/// call). A landed commit was reported as a bare timeout.
+pub fn commit_state(at: &str) -> &'static str {
+    if at.starts_with(" (in phase `commit_landed`") {
+        " The commit itself LANDED (confirm with `git log -1`); only follow-up work after it was cut off, so do not commit again."
+    } else if at.starts_with(" (in phase `commit_git`") {
+        " `git commit` was running: whether it landed is not known, so check `git log -1` before retrying."
+    } else if at.starts_with(" (in phase `commit_") {
+        " Nothing had been committed when it was cut off."
+    } else {
+        ""
+    }
+}
+
+fn expiry_message(budget: std::time::Duration, phase: Option<String>) -> String {
+    let at = match phase {
+        Some(p) => {
+            pkg::base::log::warn("dispatch", &format("outer deadline fired in phase {p}"))
+            format(" (in phase {p})")
+        }
+        None => String::new()
+    }
+    let commit = commit_state(&at)
+    format(
+        "tool call timed out after {}s{at}.{commit} This is the dispatcher's outer deadline, not the tool's own — the tool did not report a timeout of its own, so the time was most likely spent in setup or teardown around the operation (e.g. process spawn under load) rather than in the operation itself. Time spent waiting for user approval is excluded from this budget. Re-running the same call verbatim is unlikely to behave differently; prefer a different approach, or check whether the machine is loaded.",
+        budget.as_secs(),
+    )
+}
+
+// ---- hold-back ---------------------------------------------------------------
+fn is_foreground_spawn(c: &ToolCall, v: &Option<Args>) -> bool {
+    if c.name != "spawn_subagent" {
+        return false
+    }
+    let bg = match v {
+        Some(a) => a.value.get("background").and_then(fn(b) { b.as_bool() }).unwrap_or(false)
+        None => false
+    }
+    !bg
+}
+
+pub fn expand(t: &str, cwd: Option<&str>) -> Option<String> {
+    if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(t)) {
+        return Some(pkg::base::path_access::slashed(t))
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return match std::env::var("HOME") {
+            Ok(h) => Some(format("{h}/{rest}"))
+            Err(_) => None
+        }
+    }
+    match cwd {
+        Some(c) => Some(format("{c}/{t}"))
+        None => None
+    }
+}
+
+/// `Path::starts_with`: component-wise prefix.
+pub fn path_starts_with(p: &str, base: &str) -> bool {
+    // Windows: one spelling (`C:/x`), and drive letters and names compare case-folded.
+    let fold = fn(s: &str) -> String {
+        let s = pkg::base::path_access::slashed(s)
+        if cfg(target_os = "windows") {
+            pkg::base::path_access::fold(&s)
+        } else {
+            s
+        }
+    }
+    let p = fold(p)
+    let base = fold(base)
+    let p = p.as_str()
+    let base = base.as_str()
+    let pc: Vec<&str> = p.split('/').filter(fn(s) { !s.is_empty() && *s != "." }).collect()
+    let bc: Vec<&str> = base.split('/').filter(fn(s) { !s.is_empty() && *s != "." }).collect()
+    if pkg::base::path_access::is_absolute(p) != pkg::base::path_access::is_absolute(base) ||
+        bc.len() > pc.len() {
+        return false
+    }
+    for (i, &item) in bc.iter().enumerate() {
+        if pc[i] != item {
+            return false
+        }
+    }
+    true
+}
+
+/// Absolute paths a spawn's prompt names.
+fn prompt_roots(v: &Option<Args>) -> Vec<String> {
+    let Some(a) = v else {
+        return Vec::new()
+    }
+    let Some(prompt) = a.value.get_str("prompt") else {
+        return Vec::new()
+    }
+    let mut out: Vec<String> = Vec::new()
+    for t in prompt.split(fn(c: char) { c.is_whitespace() || "`'\"(),;<>[]{}".contains(c) }) {
+        let t = t.trim_end_matches(fn(c: char) { c == '.' || c == ':' || c == ',' || c == ';' })
+        if t.len() > 1 {
+            if let Some(p) = expand(t, None) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a held-kind call may touch what the briefs name. Any doubt holds it.
+fn overlaps(cwd: &str, roots: &Vec<String>, v: &Option<Args>) -> bool {
+    if roots.is_empty() {
+        return true
+    }
+    let Some(a) = v else {
+        return true
+    }
+    let val = &a.value
+    let mut paths: Vec<&str> = Vec::new()
+    if let Some(p) = val.get_str("path") {
+        paths.push(p)
+    }
+    if let Some(arr) = val.get_array("paths") {
+        for e in arr {
+            let Some(p) = e.as_str().or_else(fn() { e.get_str("path") }) else {
+                return true
+            }
+            paths.push(p)
+        }
+    }
+    if paths.is_empty() {
+        return true
+    }
+    for p in paths {
+        if let Some(full) = expand(p, Some(cwd)) {
+            for r in roots {
+                if path_starts_with(&full, r) || path_starts_with(r, &full) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `(to_dispatch, held)` as call indices.
+pub fn hold_back_split(cwd: &str, calls: &[ToolCall], argv: &Vec<Option<Args>>) -> (
+    Vec<usize>,
+    Vec<usize>,
+) {
+    let mut roots: Vec<String> = Vec::new()
+    let mut any = false
+    for (i, c) in calls.iter().enumerate() {
+        if is_foreground_spawn(c, &argv[i]) {
+            any = true
+            roots.extend(prompt_roots(&argv[i]))
+        }
+    }
+    let mut run: Vec<usize> = Vec::new()
+    let mut held: Vec<usize> = Vec::new()
+    for (i, c) in calls.iter().enumerate() {
+        if any && READ_SEARCH.contains(&c.name.as_str()) && overlaps(cwd, &roots, &argv[i]) {
+            held.push(i)
+        } else {
+            run.push(i)
+        }
+    }
+    (run, held)
+}
+
+// ---- batches ------------------------------------------------------------------
+pub enum Batch {
+    Sequential(usize)
+    Parallel(Vec<usize>)
+}
+
+pub fn call_parallel_eligible(
+    name: &str,
+    tool_parallel_safe: bool,
+    subagent_fanout: bool,
+    goal_fanout: bool,
+) -> bool {
+    tool_parallel_safe || (subagent_fanout && name == "spawn_subagent") ||
+        (goal_fanout && name == "run_goal")
+}
+
+/// Greedy runs of adjacent parseable, parallel-eligible calls with disjoint target paths.
+pub fn build_batches(
+    order: &[usize],
+    calls: &[ToolCall],
+    argv: &Vec<Option<Args>>,
+    specs: &Vec<Option<&'static ToolSpec>>,
+    subagent_fanout: bool,
+    goal_fanout: bool,
+) -> Vec<Batch> {
+    let mut batches: Vec<Batch> = Vec::new()
+    let mut i = 0
+    while i < order.len() {
+        let mut taken: Vec<String> = Vec::new()
+        let mut end = i
+        while end < order.len() {
+            let k = order[end]
+            let safe = match &argv[k] {
+                None => false
+                Some(a) => match specs[k] {
+                    None => true
+                    Some(spec) => {
+                        let targets = (spec.targets)(a)
+                        let ok = call_parallel_eligible(
+                            spec.name,
+                            spec.parallel_safe,
+                            subagent_fanout,
+                            goal_fanout,
+                        ) &&
+                            !targets.iter().any(fn(p) { taken.contains(p) })
+                        if ok {
+                            taken.extend(targets)
+                        }
+                        ok
+                    }
+                }
+            }
+            if !safe {
+                break
+            }
+            end += 1
+        }
+        if end - i > 1 {
+            batches.push(Batch::Parallel(order[i..end].to_vec()))
+            i = end
+        } else {
+            batches.push(Batch::Sequential(order[i]))
+            i += 1
+        }
+    }
+    batches
+}
+
+/// Pin a `git_commit` redirect into its arguments before the gates, so they and
+/// the body see one root. A write-capable call earlier in the round could change what the paths
+/// resolve to before the commit runs: no pin then (the commit keeps the cwd and its hint).
+pub fn pin_round(calls: &mut Vec<ToolCall>, lookup: LookupFn, tctx: &ToolCtx) -> Vec<Option<(
+    String,
+    String,
+)>> {
+    let mut pins: Vec<Option<(String, String)>> = Vec::with_capacity(calls.len())
+    let mut wrote = false
+    for c in calls.iter_mut() {
+        let mut pin: Option<(String, String)> = None
+        if c.name == "git_commit" {
+            if let Some((a, n)) = pkg::tools::git::git_commit::pin_slip(&c.arguments, tctx) {
+                c.arguments = a
+                pin = Some((String::new(), n.to_string()))
+            }
+        }
+        if c.name == "git_commit" && !wrote {
+            if let Some((a, root, from)) = pkg::tools::git::git_commit::pin_redirect(
+                &c.arguments,
+                tctx,
+            ) {
+                c.arguments = a
+                pin = Some((root, from))
+            }
+        }
+        wrote = wrote || write_capable(lookup(c.name.as_str()))
+        pins.push(pin)
+    }
+    pins
+}
+
+/// Classless tools that never write (checked): `update_plan_task` may seal-commit, `bash_job`,
+/// `mcp_resource` and the subagent/goal tools may write.
+const PURE_CLASSLESS: [&str; 10] = [
+    "check",
+    "skill",
+    "load_tools",
+    "create_plan",
+    "subagent_status",
+    "expand_output",
+    "find_relevant",
+    "search_notes",
+    "session_read",
+    "session_search",
+]
+
+/// Anything but a read or an allowlisted classless tool; unknown tools count.
+fn write_capable(spec: Option<&'static ToolSpec>) -> bool {
+    match spec {
+        Some(s) => match s.class {
+            Class::Read => s.mutates_files
+            Class::None => s.mutates_files || !PURE_CLASSLESS.contains(&s.name)
+            _ => true
+        }
+        None => true
+    }
+}
+
+/// A pinned call's result with its note: leading on success, trailing on error.
+pub fn with_pin_note(ok: bool, output: String, pin: &Option<(String, String)>) -> String {
+    let Some((root, from)) = pin else {
+        return output
+    }
+    let n = pkg::tools::git::git_commit::pin_note(ok, root, from)
+    if ok {
+        format("{n}{output}")
+    } else {
+        format("{output}{n}")
+    }
+}
+
+// ---- the round -------------------------------------------------------------------------------------
+/// Everything a call's stages read, parsed once per round.
+struct Round<'a> {
+    calls: &'a [ToolCall]
+    /// Per call: `` `old` -> `new` `` notes of prefix-renamed keys.
+    key_fixes: Vec<Vec<String>>
+    /// Per call: a pinned `git_commit` redirect (root, cwd it replaced).
+    pins: Vec<Option<(String, String)>>
+    argv: Vec<Option<Args>>
+    specs: Vec<Option<&'static ToolSpec>>
+    cwd: &'a str
+}
+
+impl<'a> Round<'a> {
+    fn gate(&self, i: usize) -> GateCall {
+        GateCall {
+            call: &self.calls[i],
+            spec: self.specs[i],
+            value: match &self.argv[i] {
+                Some(a) => Some(&a.value)
+                None => None
+            },
+            cwd: self.cwd,
+        }
+    }
+}
+
+/// A call's final shape before it is emitted.
+struct Answer {
+    result: Result<String, ToolError>
+    elapsed_ms: u64
+    timed_out: bool
+    approval_ms: u64
+    load_x100: Option<u64>
+    cross_turn_hit: bool
+    cross_turn_bytes: u64
+    /// Loop-blocked refusal: no tool stats.
+    blocked: bool
+}
+
+fn answer(result: Result<String, ToolError>, prep: &Prep, elapsed_ms: u64) -> Answer {
+    Answer {
+        result,
+        elapsed_ms,
+        timed_out: false,
+        approval_ms: prep.approval_ms,
+        load_x100: prep.load_x100,
+        cross_turn_hit: prep.cross_turn_hit,
+        cross_turn_bytes: prep.cross_turn_bytes,
+        blocked: false,
+    }
+}
+
+fn refused(e: ToolError, elapsed_ms: u64) -> Answer {
+    Answer {
+        result: Err(e),
+        elapsed_ms,
+        timed_out: false,
+        approval_ms: 0,
+        load_x100: None,
+        cross_turn_hit: false,
+        cross_turn_bytes: 0,
+        blocked: false,
+    }
+}
+
+fn is_delegating_tool(name: &str) -> bool {
+    name == "spawn_subagent" || name == "run_goal" || name == "create_plan"
+}
+
+/// The tool's raw outcome as dispatch's result type.
+fn text_of(out: Result<registry::ToolResult, ToolError>) -> Result<String, ToolError> {
+    match out {
+        Ok(r) => Ok(r.text)
+        Err(e) => Err(e)
+    }
+}
+
+/// Remember what the model was shown about each target file.
+/// The canonical paths a call's output vouches for: every operand of a `bash` command, every named path
+/// of a file tool (a `paths` batch read names each one).
+pub fn seen_output_attribution(spec: &ToolSpec, a: &Args, cwd: &str) -> Vec<String> {
+    if spec.name == "bash" {
+        return match a.str("command") {
+            Some(c) => pkg::shell::api::referenced_paths(cwd, c)
+            None => Vec::new()
+        }
+    }
+    (spec.targets)(a).iter().map(fn(t) { canon_for_access(&resolve_path(cwd, t)) }).collect()
+}
+
+fn record_seen(r: &Round, i: usize, stored: &str, ctx: &RunCtx) {
+    let (Some(s), Some(a)) = (r.specs[i], &r.argv[i]) else {
+        return
+    }
+    let (spec, a) = (s, a)
+    let cwd = r.cwd
+    let paths: Vec<String> = seen_output_attribution(spec, a, cwd)
+    let c = cwd.to_string()
+    ctx.seen_output.with_mut(
+        fn(s) {
+            s.record_tool_output(
+                &fn(rel) { canon_for_access(&resolve_path(&c, rel)) },
+                paths.clone(),
+                stored,
+            )
+        },
+    )
+}
+
+struct Out<'a> {
+    ctx: &'a RunCtx
+    results: Vec<DispatchResult>
+    tally: RoundTally
+}
+
+impl<'a> Out<'a> {
+    /// Per-call ledger line (`session::tool_ledger`); best effort.
+    fn ledger(&self, call: &ToolCall, round: u32, ms: u64, ok: bool, output: &str) {
+        let Some(p) = &self.ctx.session_path else {
+            return
+        }
+        pkg::session::tool_ledger::record(
+            p,
+            &pkg::session::tool_ledger::Entry {
+                ts: self.ctx.clock.now_unix(),
+                turn: self.ctx.turn_index,
+                round,
+                tool: &call.name,
+                id: &call.id,
+                args: &call.arguments,
+                ms,
+                ok,
+                err: if ok {
+                    ""
+                } else {
+                    output
+                },
+            },
+        )
+    }
+    /// Emit the result, count it, record evidence, run the tier-2 loop check, in that order.
+    fn emit_answer(
+        &mut self,
+        r: &Round,
+        i: usize,
+        a: Answer,
+        st: &mut TurnTools,
+        carry: &mut TurnCarry,
+    ) -> bool {
+        let call = &r.calls[i]
+        let (ok, mut output, kind) = match a.result {
+            Ok(s) => {
+                let fixes = &r.key_fixes[i]
+                if fixes.is_empty() {
+                    (true, s, None)
+                } else {
+                    (true, format("{s}\n[argument key(s) read as: {}]", fixes.join(", ")), None)
+                }
+            }
+            Err(e) => {
+                self.tally.errors += 1
+                if let ToolError::Gated(_) = &e {
+                    self.tally.gate_refusals += 1
+                }
+                (false, format("error: {}", e.message()), Some(e.kind().to_string()))
+            }
+        }
+        output = with_pin_note(ok, output, &r.pins[i])
+        if !ok {
+            carry.tool_errors += 1
+        }
+        if a.timed_out {
+            carry.tool_timeouts += 1
+            self.tally.timeouts += 1
+            if let Some(s) = &self.ctx.signals {
+                s.add_tool_timeout()
+            }
+        }
+        if !a.blocked {
+            carry.tally(&call.name, u64::saturating_from(output.len()), a.elapsed_ms, ok)
+            let m = pkg::base::metrics::global()
+            m.record_tool_call(&call.name, a.elapsed_ms)
+            if !ok {
+                m.record_tool_error(&call.name)
+            }
+            if is_delegating_tool(&call.name) {
+                self.tally.subagent_wait_ms = self.tally.subagent_wait_ms.saturating_add(
+                    a.elapsed_ms,
+                )
+            }
+        }
+        self.tally.approval_wait_ms = self.tally.approval_wait_ms.saturating_add(a.approval_ms)
+        if !a.blocked && a.elapsed_ms >= pkg::base::limits::SLOW_TOOL_CALL_MS {
+            carry.note_slow(
+                pkg::agent::turn_record::SlowCall {
+                    tool: call.name.clone(),
+                    ms: a.elapsed_ms,
+                    args: truncate_for_storage(&call.arguments),
+                    id: call.id.clone(),
+                    run_ms: a.elapsed_ms.saturating_sub(a.approval_ms),
+                    approval_ms: a.approval_ms,
+                    post_ms: 0,
+                    load_x100: a.load_x100,
+                },
+            )
+        }
+        if a.cross_turn_hit {
+            self.tally.cross_turn_hits += 1
+            self.tally.cross_turn_bytes = self.tally.cross_turn_bytes.saturating_add(
+                a.cross_turn_bytes,
+            )
+        }
+        self.ledger(call, carry.round_trips, a.elapsed_ms, ok, &output)
+        emit(
+            self.ctx,
+            Event::ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok,
+                output: output.clone(),
+                error_kind: kind.clone(),
+            },
+        )
+        if ok {
+            record_seen(r, i, &truncate_for_storage(&output), self.ctx)
+        }
+        // A refused repeat counts too, or a model that keeps sending it never ends the turn.
+        if st.seams.loops.observe_result(&call.name, &call.arguments, &output, ok) {
+            self.tally.loop_detected = true
+            st.seams.loops.block(&call.name, &call.arguments)
+        }
+        // `git_commit`'s auto-run `test`: tracked like a direct call.
+        if call.name == "git_commit" {
+            if let Some(sg) = &self.ctx.signals {
+                for (args, out, good) in sg.take_suite_runs() {
+                    let _ = st.seams.loops.observe("test", &args)
+                    if st.seams.loops.observe_result("test", &args, &out, good) {
+                        self.tally.loop_detected = true
+                        st.seams.loops.block("test", &args)
+                    }
+                }
+            }
+        }
+        if !a.blocked {
+            st.seams.loops.set_cwd(r.cwd)
+            if let Some(n) = st.seams.loops.repeat_note(&call.name, &call.arguments, ok) {
+                output.push_str(&format("\n{n}"))
+            }
+        }
+        self.results.push(
+            DispatchResult {
+                call: call.clone(),
+                ok,
+                output,
+                error_kind: kind,
+                elapsed_ms: a.elapsed_ms,
+                timed_out: a.timed_out,
+                started: true,
+                approval_wait_ms: a.approval_ms,
+            },
+        )
+        ok
+    }
+    /// A call whose `ToolCall` went out but whose tool the cancel beat.
+    fn orphan(&mut self, call: &ToolCall, reason: &str, carry: &mut TurnCarry) {
+        let output = format("error: tool call cancelled before it returned — {reason}")
+        carry.tool_errors += 1
+        self.tally.errors += 1
+        self.ledger(call, carry.round_trips, 0, false, &output)
+        emit(
+            self.ctx,
+            Event::ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                output: output.clone(),
+                error_kind: Some("rejected"),
+            },
+        )
+        self.results.push(
+            DispatchResult {
+                call: call.clone(),
+                ok: false,
+                output,
+                error_kind: Some("rejected"),
+                elapsed_ms: 0,
+                timed_out: false,
+                started: true,
+                approval_wait_ms: 0,
+            },
+        )
+    }
+    /// History-only answer (never dispatched or held back).
+    fn close(&mut self, call: &ToolCall, output: String) {
+        self.results.push(
+            DispatchResult {
+                call: call.clone(),
+                ok: false,
+                output,
+                error_kind: Some("rejected"),
+                elapsed_ms: 0,
+                timed_out: false,
+                started: false,
+                approval_wait_ms: 0,
+            },
+        )
+    }
+}
+
+fn tool_call_event(ctx: &RunCtx, call: &ToolCall) {
+    emit(
+        ctx,
+        Event::ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        },
+    )
+}
+
+/// Tier-1 observation; true = a warning went out for this call.
+fn observe(ctx: &RunCtx, st: &mut TurnTools, call: &ToolCall) -> bool {
+    match st.seams.loops.observe(&call.name, &call.arguments) {
+        Some(count) => {
+            emit(
+                ctx,
+                Event::LoopDetected {
+                    tool: call.name.clone(),
+                    count,
+                },
+            )
+            true
+        }
+        None => false
+    }
+}
+
+/// Sequential batch. Returns the cancel reason when the turn must stop.
+fn sequential(
+    r: &Round,
+    i: usize,
+    out: &mut Out,
+    st: &mut TurnTools,
+    carry: &mut TurnCarry,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Option<String> {
+    let ctx = out.ctx
+    let call = &r.calls[i]
+    carry.tool_calls += 1
+    out.tally.tool_calls += 1
+    let hinted = observe(ctx, st, call)
+    tool_call_event(ctx, call)
+    if st.seams.loops.is_blocked(&call.name, &call.arguments) {
+        let msg = st.seams.loops.blocked_message(&call.name, &call.arguments)
+        let mut a = refused(ToolError::Rejected(msg), 0)
+        a.blocked = true
+        if hinted {
+            out.tally.loop_hint_pending = true
+        }
+        let _ = out.emit_answer(r, i, a, st, carry)
+        return None
+    }
+    let t0 = ctx.clock.mono_ms()
+    let gc = r.gate(i)
+    let mut late: Option<String> = None
+    let a = match prepare(&gc, &mut st.seams, st.salvage_only, ctx, carry, io, cancel) {
+        Pre::Refused(e) => refused(e, ctx.clock.mono_ms().saturating_sub(t0))
+        Pre::Answered(res, prep) => {
+            let res = finish(&gc, &prep, res, &mut st.seams, ctx, carry)
+            answer(res, &prep, ctx.clock.mono_ms().saturating_sub(t0))
+        }
+        Pre::Run(job, prep) => {
+            let tctx = tool_ctx(ctx, r.cwd, &call.id, &cancel.child(), &st.undo, &prep.hunks)
+            let budget = job.budget
+            let mut running = vec![spawn(0, job.spec, job.args, tctx, budget)]
+            let key = running[0].phase_key
+            let ran = wait_any(&mut running, ctx, cancel, io).1
+            let phase = pkg::tools::phase::take(key)
+            match ran {
+                Ran::Cancelled => {
+                    carry.tool_exec_ms += ctx.clock.mono_ms().saturating_sub(t0)
+                    out.orphan(call, CANCELLED_IN_FLIGHT, carry)
+                    return Some(String::from(CANCELLED_IN_FLIGHT))
+                }
+                Ran::TimedOut => {
+                    let mut a = answer(
+                        Err(ToolError::Timeout(expiry_message(budget, phase))),
+                        &prep,
+                        ctx.clock.mono_ms().saturating_sub(t0),
+                    )
+                    a.timed_out = true
+                    a
+                }
+                Ran::Done(o) => {
+                    let res = finish(&gc, &prep, text_of(o), &mut st.seams, ctx, carry)
+                    answer(res, &prep, ctx.clock.mono_ms().saturating_sub(t0))
+                }
+                Ran::CancelledAfter(o) => {
+                    // Its effects are real: report them, then stop the turn.
+                    late = Some(String::from(CANCELLED_IN_FLIGHT))
+                    let res = finish(&gc, &prep, text_of(o), &mut st.seams, ctx, carry)
+                    answer(res, &prep, ctx.clock.mono_ms().saturating_sub(t0))
+                }
+            }
+        }
+    }
+    carry.tool_exec_ms += a.elapsed_ms
+    let ok = out.emit_answer(r, i, a, st, carry)
+    // A repeat that just succeeded is not a loop.
+    if hinted && !ok {
+        out.tally.loop_hint_pending = true
+    }
+    late
+}
+
+/// Parallel batch: all `ToolCall`s, gates in call order on this thread, bodies on
+/// up to `parallel_tools` workers, results emitted in call order, then orphans.
+fn parallel(
+    r: &Round,
+    v: &Vec<usize>,
+    out: &mut Out,
+    st: &mut TurnTools,
+    carry: &mut TurnCarry,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Option<String> {
+    let ctx = out.ctx
+    for &i in v.iter() {
+        carry.tool_calls += 1
+        out.tally.tool_calls += 1
+        tool_call_event(ctx, &r.calls[i])
+    }
+    let mut hinted: Vec<bool> = Vec::new()
+    for &i in v.iter() {
+        hinted.push(observe(ctx, st, &r.calls[i]))
+    }
+    let blocked: Vec<bool> = v.iter().map(
+        fn(item) {
+            let &i = item
+            st.seams.loops.is_blocked(&r.calls[i].name, &r.calls[i].arguments)
+        },
+    ).collect()
+    let t_batch = ctx.clock.mono_ms()
+    let slots_cap = if ctx.settings.parallel_tools == 0 {
+        1
+    } else {
+        ctx.settings.parallel_tools
+    }
+    let n = v.len()
+    let mut slots: Vec<Option<Answer>> = Vec::new()
+    let mut preps: Vec<Option<Prep>> = Vec::new()
+    let mut starts: Vec<u64> = Vec::new()
+    let mut budgets: Vec<std::time::Duration> = Vec::new()
+    let mut keys: Vec<u64> = Vec::new()
+    for _ in 0..n {
+        slots.push(None)
+        preps.push(None)
+        starts.push(0)
+        budgets.push(std::time::Duration::from_secs(0))
+        keys.push(0)
+    }
+    let mut answered: Vec<(usize, Result<String, ToolError>)> = Vec::new()
+    let mut pending: Vec<(usize, Job)> = Vec::new()
+    let mut running: Vec<Running> = Vec::new()
+    // Gates first (in call order); a body starts as soon as a slot is free.
+    for k in 0..n {
+        if cancel.is_cancelled() {
+            break
+        }
+        let i = v[k]
+        starts[k] = ctx.clock.mono_ms()
+        if blocked[k] {
+            // A parallel blocked call is tallied and observed like any result.
+            let msg = st.seams.loops.blocked_message(&r.calls[i].name, &r.calls[i].arguments)
+            slots[k] = Some(refused(ToolError::Rejected(msg), 0))
+            continue
+        }
+        let gc = r.gate(i)
+        match prepare(&gc, &mut st.seams, st.salvage_only, ctx, carry, io, cancel) {
+            Pre::Refused(e) => slots[k] = Some(
+                refused(e, ctx.clock.mono_ms().saturating_sub(starts[k])),
+            )
+            Pre::Answered(res, prep) => {
+                preps[k] = Some(prep)
+                answered.push((k, res))
+            }
+            Pre::Run(job, prep) => {
+                let hunks = prep.hunks.clone()
+                preps[k] = Some(prep)
+                budgets[k] = job.budget
+                if running.len() < slots_cap {
+                    let tctx = tool_ctx(
+                        ctx,
+                        r.cwd,
+                        &r.calls[i].id,
+                        &cancel.child(),
+                        &st.undo,
+                        &hunks,
+                    )
+                    running.push(spawn(k, job.spec, job.args, tctx, job.budget))
+                    keys[k] = running[running.len() - 1].phase_key
+                } else {
+                    pending.push((k, job))
+                }
+            }
+        }
+    }
+    // Post stages only after every gate ran, so no call sees a sibling's cache insert.
+    for (k, res) in answered {
+        let i = v[k]
+        let prep = preps[k].take().unwrap()
+        let res = finish(&r.gate(i), &prep, res, &mut st.seams, ctx, carry)
+        slots[k] = Some(answer(res, &prep, ctx.clock.mono_ms().saturating_sub(starts[k])))
+    }
+    pending.reverse()
+    while !running.is_empty() {
+        let (k, ran) = wait_any(&mut running, ctx, cancel, io)
+        let i = v[k]
+        let phase = pkg::tools::phase::take(keys[k])
+        let elapsed = ctx.clock.mono_ms().saturating_sub(starts[k])
+        let prep = preps[k].take().unwrap()
+        match ran {
+            Ran::Cancelled => {}
+            Ran::TimedOut => {
+                let mut a = answer(
+                    Err(ToolError::Timeout(expiry_message(budgets[k], phase))),
+                    &prep,
+                    elapsed,
+                )
+                a.timed_out = true
+                slots[k] = Some(a)
+            }
+            Ran::Done(o) => {
+                let res = finish(&r.gate(i), &prep, text_of(o), &mut st.seams, ctx, carry)
+                slots[k] = Some(answer(res, &prep, elapsed))
+            }
+            Ran::CancelledAfter(o) => {
+                let res = finish(&r.gate(i), &prep, text_of(o), &mut st.seams, ctx, carry)
+                slots[k] = Some(answer(res, &prep, elapsed))
+            }
+        }
+        if !cancel.is_cancelled() {
+            if let Some((k2, job)) = pending.pop() {
+                let i2 = v[k2]
+                starts[k2] = ctx.clock.mono_ms()
+                let hunks = match &preps[k2] {
+                    Some(p) => p.hunks.clone()
+                    None => None
+                }
+                let tctx = tool_ctx(ctx, r.cwd, &r.calls[i2].id, &cancel.child(), &st.undo, &hunks)
+                running.push(spawn(k2, job.spec, job.args, tctx, job.budget))
+                keys[k2] = running[running.len() - 1].phase_key
+            }
+        }
+    }
+    // Wall clock for the batch, not the sum of its overlapping members.
+    carry.tool_exec_ms += ctx.clock.mono_ms().saturating_sub(t_batch)
+    let mut orphans: Vec<usize> = Vec::new()
+    let mut k = 0
+    for slot in slots {
+        let i = v[k]
+        match slot {
+            Some(a) => {
+                let ok = out.emit_answer(r, i, a, st, carry)
+                if hinted[k] && !ok {
+                    out.tally.loop_hint_pending = true
+                }
+            }
+            None => orphans.push(i)
+        }
+        k += 1
+    }
+    for i in orphans {
+        out.orphan(&r.calls[i], PARALLEL_CANCELLED, carry)
+    }
+    if cancel.is_cancelled() {
+        return Some(String::from(PARALLEL_CANCELLED))
+    }
+    None
+}
+
+/// Dispatch one round's calls. Results come back in the order they are pushed into history:
+/// batches in call order (a parallel batch's finished calls, then its orphans), then calls the
+/// cancel never reached (history only), then held-back reads (history only).
+pub fn dispatch_round(
+    calls: &[ToolCall],
+    ctx: &RunCtx,
+    st: &mut TurnTools,
+    carry: &mut TurnCarry,
+    cwd: &str,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> RoundDispatch {
+    // The session-wide write list is never drained (git_commit reads it), so the round's paths are what it gains.
+    let writes_before = ctx.files_changed.lock().len()
+    // The first tool call of a goal run, or a `create_plan`, arms the pre-existing-diagnostic
+    // baseline; one-shot and non-blocking. The branch is live only when
+    // this process (or another) is driving that goal, so a session merely stranded in a worktree does
+    // not arm it.
+    let goal_branch: Option<String> = pkg::tools::fs::file_ops::active_goal_branch(cwd)
+    let plan_started = calls.iter().any(fn(c) { c.name == "create_plan" })
+    if goal_branch.is_some() || plan_started {
+        if let Some(g) = &ctx.check_gate {
+            let approver = match ctx.approver.gate() {
+                Some(a) => Some(a.clone())
+                None => None
+            }
+            let events = if goal_branch.is_some() {
+                Some(ctx.events.clone())
+            } else {
+                None
+            }
+            pkg::tools::check::baseline::spawn_baseline_capture_with(
+                cwd,
+                g,
+                events,
+                goal_branch.clone(),
+                Some(pkg::goal::registry::record_base_errors),
+                &ctx.settings,
+                approver,
+            )
+        }
+    }
+    // `guid` for `guidance` failed a whole round trip. A unique prefix runs, renamed.
+    let lookup0 = st.seams.lookup
+    let mut repaired: Vec<ToolCall> = Vec::with_capacity(calls.len())
+    let mut key_fixes: Vec<Vec<String>> = Vec::with_capacity(calls.len())
+    for c in calls.iter() {
+        let fix = match lookup0(c.name.as_str()) {
+            Some(spec) => pkg::tools::args::prefix_key_repair(spec, &c.arguments)
+            None => None
+        }
+        match fix {
+            Some((a, notes)) => {
+                let mut c2 = c.clone()
+                c2.arguments = a
+                repaired.push(c2)
+                key_fixes.push(notes)
+            }
+            None => {
+                repaired.push(c.clone())
+                key_fixes.push(Vec::new())
+            }
+        }
+    }
+    let pins = pin_round(&mut repaired, lookup0, &pkg::agent::dispatch_defaults::gate_ctx(ctx, cwd))
+    let calls = repaired.as_slice()
+    let argv: Vec<Option<Args>> = calls.iter().map(
+        fn(c) {
+            match strict_value(&c.arguments) {
+                Some(v) => Some(Args::new(v))
+                None => None
+            }
+        },
+    ).collect()
+    let lookup = st.seams.lookup
+    let mut specs: Vec<Option<&'static ToolSpec>> = Vec::new()
+    for c in calls.iter() {
+        specs.push(lookup(c.name.as_str()))
+    }
+    let (order, held) = hold_back_split(cwd, calls, &argv)
+    let batches = build_batches(
+        order.as_slice(),
+        calls,
+        &argv,
+        &specs,
+        ctx.settings.parallel_subagents > 1,
+        ctx.settings.parallel_goals > 1,
+    )
+    let r = Round {
+        calls,
+        key_fixes,
+        pins,
+        argv,
+        specs,
+        cwd,
+    }
+    let mut out = Out {
+        ctx,
+        results: Vec::with_capacity(calls.len()),
+        tally: RoundTally {
+            tool_calls: 0,
+            subagent_wait_ms: 0,
+            approval_wait_ms: 0,
+            cross_turn_hits: 0,
+            cross_turn_bytes: 0,
+            errors: 0,
+            gate_refusals: 0,
+            timeouts: 0,
+            loop_hint_pending: false,
+            loop_detected: false,
+            cancelled: None,
+        },
+    }
+    for b in batches.iter() {
+        if out.tally.cancelled.is_none() && cancel.is_cancelled() {
+            out.tally.cancelled = Some(String::from(NEVER_DISPATCHED))
+        }
+        if out.tally.cancelled.is_some() {
+            let idx: Vec<usize> = match b {
+                Batch::Sequential(i) => vec![*i]
+                Batch::Parallel(v) => v.clone()
+            }
+            for i in idx {
+                out.close(
+                    &calls[i],
+                    format("error: tool call never dispatched — {NEVER_DISPATCHED}"),
+                )
+            }
+            continue
+        }
+        out.tally.cancelled = match b {
+            Batch::Sequential(i) => sequential(&r, *i, &mut out, st, carry, cancel, io)
+            Batch::Parallel(v) => parallel(&r, v, &mut out, st, carry, cancel, io)
+        }
+    }
+    for i in held {
+        out.close(&calls[i], String::from(HELD))
+    }
+    // Plan updates reopen review budgets after this round's spawns were admitted.
+    for res in out.results.iter() {
+        if res.started && res.ok &&
+            (res.call.name == "create_plan" || res.call.name == "update_plan_task") {
+            ctx.bg.reviews.plan_result(&res.call.name, &res.output)
+        }
+    }
+    // A round where every dispatched call errored (and none was a gate refusal) made no progress.
+    let t = &out.tally
+    if t.tool_calls > 0 && u64::from(t.errors) == t.tool_calls && t.gate_refusals == 0 {
+        carry.no_progress += 1
+    }
+    // So did a round of only re-reads of already-served ranges (not while waiting on background work).
+    let scope = pkg::tools::fs::reread::scope_of(
+        ctx.session_path.as_ref(),
+        ctx.in_subagent,
+        &ctx.signals,
+    )
+    let (fresh, repeats) = pkg::tools::fs::reread::take_round(u64::from(ctx.turn_index), scope)
+    let mut cached = 0u32
+    let mut expected = 0u32
+    let mut all_reads = !out.results.is_empty()
+    for res in out.results.iter() {
+        match pkg::agent::nudges::reread_kind(&res.call.name, &res.call.arguments, &res.output) {
+            Some(0) => cached += 1
+            Some(n) => expected += n
+            None => all_reads = false
+        }
+    }
+    let waiting = ctx.bg.running() > 0 || !ctx.bg.jobs.running_ids().is_empty()
+    let stale = pkg::agent::nudges::is_stale_read_round(all_reads, cached, expected, fresh, repeats)
+    if !waiting && stale {
+        carry.no_progress += 1
+        carry.stale_reads += 1
+        carry.stale_read_run += 1
+    } else {
+        carry.stale_read_run = 0
+    }
+    // Tell running language servers about every path the round wrote.
+    let written: Vec<String> = {
+        let g = ctx.files_changed.lock()
+        if g.len() > writes_before {
+            g[writes_before..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+    for p in written {
+        pkg::tools::fs::reread::forget_file(&pkg::tools::fs::guard::canon_for_access(&p))
+        if let Err(e) = pkg::lsp::registry::notify_file_changed(&p) {
+            pkg::base::log::warn("lsp", &format("LSP notify_file_changed({p}): {e}"))
+        }
+    }
+    RoundDispatch {
+        results: out.results,
+        tally: out.tally,
+    }
+}
+
+/// `dispatch_round` for callers that only need the results (the run loop).
+pub fn dispatch_calls(
+    calls: &[ToolCall],
+    ctx: &RunCtx,
+    st: &mut TurnTools,
+    carry: &mut TurnCarry,
+    cwd: &str,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Vec<DispatchResult> {
+    dispatch_round(calls, ctx, st, carry, cwd, cancel, io).results
+}
+
+/// `Ran` re-exported for callers of `run_worker`.
+pub use pkg::agent::dispatch_exec::Ran

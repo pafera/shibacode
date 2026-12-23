@@ -1,0 +1,176 @@
+//! The local-engine seam and its interim decoder.
+//!
+//! The engine is Parakeet, and it lives behind this trait so the capture
+//! loop and its tests never link the model. `InterimState` re-decodes on a worker, with
+//! the engine optional: no engine means no interim text and no word timings.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::time::{Duration, Instant}
+
+use pkg::audio::voice::vad::WordTiming
+use pkg::base::limits::{VOICE_INTERIM_INTERVAL_MS, VOICE_INTERIM_MAX_SECS, VOICE_SAMPLE_RATE}
+
+/// One decode of a whole take: the text and its per-word timings.
+pub trait LocalEngine: Send + Sync {
+    /// Transcribe `samples` (mono f32 at `VOICE_SAMPLE_RATE`). `Err` is a message for the user, not
+    /// a retryable condition: the take is over.
+    fn decode(&self, samples: &[f32]) -> Result<(String, Vec<WordTiming>), String>
+}
+
+/// A shared engine, as the session and its interim worker both hold it.
+pub type EngineHandle = Arc<dyn LocalEngine>
+
+/// The interim decoder's running state.
+///
+/// Re-decodes on one worker owned by this struct, at most every
+/// `VOICE_INTERIM_INTERVAL_MS`, skipping a tick while a decode is in flight, and records the moment
+/// the text last changed — that instant is the VAD's silence anchor, so a fresh partial extends the
+/// take past the original speech onset.
+pub struct InterimState {
+    /// The engine, or `None` for the HTTP path (no interim text, no word timings).
+    engine: Option<EngineHandle>
+    /// Called with each changed partial.
+    on_interim: Option<Arc<dyn Fn(&str) + Send + Sync>>
+    /// The newest partial, and when it last changed.
+    inner: Mutex<InterimInner>
+    /// A decode is in flight; the tick is skipped rather than queued.
+    decoding: AtomicBool
+}
+
+struct InterimInner {
+    /// The latest transcript text.
+    text: String
+    /// When `text` last changed — the VAD's silence anchor. Only a CHANGE moves this, because the
+    /// VAD's rule is "a fresh partial extends the window past the speech onset".
+    last_change: Option<Instant>
+    /// When the last decode RAN. This is the throttle's anchor, and it is deliberately not
+    /// `last_change`: anchoring the throttle on the change instant lets a take whose text has stopped
+    /// changing decode on every frame (the gap keeps growing, so the interval test never fires),
+    /// turning a 15 s take into ~300 decodes instead of the ~30 the tick allows.
+    last_attempt: Option<Instant>
+    /// The words from the latest decode; the hands-free keyword gap rule reads their times.
+    words: Vec<WordTiming>
+    /// Set when the final decode has been taken, so a late interim cannot resurrect it.
+    taken: bool
+}
+
+impl InterimState {
+    /// `None` engine or `None` callback means no interim work at all.
+    pub fn new(
+        engine: Option<EngineHandle>,
+        on_interim: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    ) -> InterimState {
+        InterimState {
+            engine,
+            on_interim,
+            inner: Mutex::new(
+                InterimInner {
+                    text: String::new(),
+                    last_change: None,
+                    last_attempt: None,
+                    words: Vec::new(),
+                    taken: false,
+                },
+            ),
+            decoding: AtomicBool::new(false),
+        }
+    }
+    /// Whether an engine is loaded. The VAD's choice of silence strategy turns on this.
+    pub fn has_engine(&self) -> bool {
+        self.engine.is_some()
+    }
+    /// When the partial text last changed, if it ever has.
+    pub fn last_partial_change(&self) -> Option<Instant> {
+        self.inner.lock().last_change
+    }
+    /// The current partial text.
+    pub fn text(&self) -> String {
+        self.inner.lock().text.clone()
+    }
+    /// Re-decode `samples` if the tick is due and no decode is in flight; emit only when the text
+    /// changed. `now` is the caller's clock, so a test drives the cadence without sleeping.
+    ///
+    /// Returns whether a decode ran. Never blocks a caller that is already decoding.
+    // A 500 ms tick, latest-wins, capped at 15 s.
+    pub fn feed_interim(&self, samples: &[f32], now: Instant) {
+        let Some(e) = &self.engine else {
+            return
+        }
+        let engine = e.clone()
+        // Past the cap a re-decode no longer fits the tick (decision record, `VOICE_INTERIM_MAX_SECS`):
+        // stop decoding for interim and keep the last text. The final decode still runs at take end.
+        let secs = samples.len() as f64 / VOICE_SAMPLE_RATE as f64
+        if secs > VOICE_INTERIM_MAX_SECS as f64 {
+            return
+        }
+        {
+            let inner = self.inner.lock()
+            if inner.taken {
+                return
+            }
+            if let Some(last) = inner.last_attempt {
+                let since = now.saturating_duration_since(last).as_millis_u64()
+                if since < VOICE_INTERIM_INTERVAL_MS {
+                    return
+                }
+            }
+        }
+        if self.decoding.swap(true) {
+            return
+        }
+        {
+            let mut inner = self.inner.lock()
+            inner.last_attempt = Some(now)
+        }
+        let result = engine.decode(samples)
+        self.decoding.store(false)
+        let Ok((text, words)) = result else {
+            return
+        }
+        let changed = {
+            let mut inner = self.inner.lock()
+            if inner.taken || inner.text == text {
+                false
+            } else {
+                inner.text = text.clone()
+                inner.words = words
+                inner.last_change = Some(now)
+                true
+            }
+        }
+        if changed {
+            if let Some(cb) = &self.on_interim {
+                cb(&text)
+            }
+        }
+    }
+    /// The take is over: decode the whole buffer once for its final text and words, and stop
+    /// accepting partials. `Err` only when an engine is loaded and its
+    /// decode failed — the caller surfaces it as the take's error.
+    pub fn take_final_words(&self, samples: &[f32]) -> Result<(String, Vec<WordTiming>), String> {
+        let Some(e) = &self.engine else {
+            let mut inner = self.inner.lock()
+            inner.taken = true
+            return Ok((String::new(), Vec::new()))
+        }
+        let engine = e.clone()
+        let result = engine.decode(samples)?
+        {
+            let mut inner = self.inner.lock()
+            inner.taken = true
+            inner.text = result.0.clone()
+            inner.words = result.1.clone()
+        }
+        Ok(result)
+    }
+}
+
+/// Wait `d` on the injected clock. Tests pass a real duration small enough not to matter; the
+/// hands-free backoff is the only production caller.
+pub fn pause(d: Duration) {
+    if d.is_zero() {
+        return
+    }
+    std::thread::sleep(d)
+}

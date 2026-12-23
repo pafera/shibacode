@@ -1,0 +1,326 @@
+//! Per-turn metadata and per-session counters.
+//!
+//! The interesting part is the cost arithmetic: a turn whose price was stored
+//! when it ran is summed as stored, and only a turn with no stored price is
+//! re-estimated at the current rate. Re-pricing a stored turn would move a past
+//! charge every time a table changed.
+use std::option::Option
+use std::string::String
+use std::vec::Vec
+
+use pkg::base::clock::Clock
+use pkg::config::budget::UsageRow
+use pkg::config::persist::global_path
+use pkg::config::service::get_provider_usage
+use pkg::llm::ledger::spend_rows
+use pkg::llm::pricing::CostInfo
+use pkg::llm::pricing::blend_recorded_cost
+use pkg::llm::pricing::calculate_cost_raw
+use pkg::llm::spec::ProviderKind
+use pkg::model::turn::TurnEndReason
+
+/// Per-turn metadata accumulated from `AgentEvent::TurnComplete` events.
+/// Displayed by the `/turns` modal.
+#[derive(Clone)]
+pub struct TurnInfo {
+    pub index: usize
+    pub prompt: String
+    pub elapsed_ms: u64
+    pub tool_call_count: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    /// Prompt tokens served from the provider's prefix cache this turn, when
+    /// reported. `None` when not surfaced; `/turns` renders a hit rate over
+    /// `prompt_tokens`.
+    pub prompt_cache_hit_tokens: Option<u64>
+    /// Milliseconds spent waiting on the LLM across all round-trips this turn.
+    pub llm_wait_ms: u64
+    /// Milliseconds spent executing tool calls this turn.
+    pub tool_exec_ms: u64
+    /// Milliseconds spent waiting for subagents. Always `0` currently —
+    /// subagent time folds into `tool_exec_ms`.
+    pub subagent_wait_ms: u64
+    /// Prompt tokens billed by spawned subagents this turn, summed across
+    /// workers, so `/turns` attributes delegated spend to the turn.
+    pub subagent_prompt_tokens: u64
+    /// Completion tokens billed by spawned subagents, summed like
+    /// `subagent_prompt_tokens`.
+    pub subagent_completion_tokens: u64
+    /// Milliseconds blocked on an unanswered approval prompt; a subset of
+    /// `tool_exec_ms`, rendered as a qualifier on it, never separately.
+    pub approval_wait_ms: u64
+    /// Slowest tool calls with load at start; empty when none were slow.
+    pub slow_tools: String
+    /// Number of LLM round-trips in this turn.
+    pub round_trip_count: u32
+    /// Bytes of stale tool-result content the pruner reclaimed during this turn.
+    pub stale_bytes_reclaimed: u64
+    /// Number of tool calls this turn served from the cross-turn cache.
+    pub cross_turn_cache_hits: u32
+    /// Total bytes of tool-result content served from the cross-turn cache.
+    pub cross_turn_bytes_saved: u64
+    /// Number of mid-turn compactions that ran during this turn.
+    pub compaction_count: u32
+    /// Net estimated tokens reclaimed by those compactions.
+    pub compaction_tokens_saved: u64
+    /// Prompt tokens the PROVIDER re-billed after dropping a prefix this client
+    /// never moved. Not an ordinary miss: nothing local could have prevented
+    /// the charge, which is why `/turns` shows it rather than folding it into
+    /// the miss column where it reads as the session's own fault.
+    pub provider_cache_collapse_tokens: u64
+    /// Collapse runs behind those tokens. Consecutive re-billed round trips
+    /// latch into one event, so this counts episodes, not requests.
+    pub provider_cache_collapses: u32
+    /// Transport-level HTTP retries that occurred during this turn.
+    pub retry_count: u32
+    /// Wall clock spent on abandoned, re-issued LLM attempts. Disjoint from
+    /// `llm_wait_ms`, so `elapsed - llm - retry - tool` is the turn's
+    /// unattributed remainder.
+    pub retry_wait_ms: u64
+    /// Abandoned attempts behind `retry_wait_ms`.
+    pub retry_attempts: u32
+    /// Number of `edit_file` calls rescued by a tolerant (fuzzy) match tier.
+    pub edit_tolerant_recoveries: u32
+    /// Number of tool calls whose JSON args only parsed after a repair pass.
+    pub json_repairs_applied: u32
+    /// Those repairs split by pass, as `(pass name, count)` pairs with
+    /// zero-count passes omitted.
+    pub json_repair_passes: Vec<(String, u32)>
+    /// Number of tool calls killed by the dispatch timeout.
+    pub tool_timeouts: u32
+    /// Number of tool calls that returned an error (timeouts included).
+    pub tool_errors: u32
+    /// Round-trips where every tool call errored.
+    pub no_progress_round_trips: u32
+    /// Peak `prompt_tokens` observed across the turn's round-trips.
+    pub context_peak_tokens: u64
+    /// Why this turn ended; `None` when not recorded.
+    pub turn_end_reason: Option<TurnEndReason>
+    /// Model id that produced this turn; `None` when not recorded.
+    pub model: Option<String>
+    pub started_at: String
+    /// Provider/server URL that served this turn.
+    pub server_url: String
+    /// Estimated cost for this turn in cents; `None` when unpriced. Rounded —
+    /// use `cost_millicents` for totals.
+    pub cost_cents: Option<u64>
+    /// Cost in thousandths of a cent, so summing sub-cent turns doesn't round
+    /// away.
+    pub cost_millicents: Option<u64>
+}
+
+/// Per-session token and request counters, plus per-turn history.
+#[derive(Clone, Default)]
+pub struct SessionMetrics {
+    /// Cumulative total tokens across the session. Resets on `/new`,
+    /// `/resume`, and model change; shown in the status bar.
+    pub session_tokens: u64
+    /// Cumulative prompt tokens for the session (separate from
+    /// `session_tokens`). Used for GitHub Models / Copilot cost formulas that
+    /// weight prompt vs completion.
+    pub session_prompt_tokens: u64
+    /// Cumulative completion tokens for the current session.
+    pub session_completion_tokens: u64
+    /// Cumulative request count for the session; used by Copilot's
+    /// per-request cost multiplier.
+    pub session_request_count: u64
+    /// Cumulative cache-hit prompt tokens (subset of
+    /// `session_prompt_tokens`). DeepSeek bills these at a fraction of the miss
+    /// rate, so omitting this would over-state a cache-heavy session's cost.
+    pub session_cached_prompt_tokens: u64
+    /// Per-turn history: accumulated `TurnComplete` events for the session.
+    /// Reset on `/new`, `/resume`, and model change.
+    pub turn_history: Vec<TurnInfo>
+    /// Monthly cumulative prompt tokens for the current provider/model.
+    /// Refreshed from the ledger on startup/model change, incremented on each
+    /// TurnDone.
+    pub monthly_prompt_tokens: u64
+    /// Monthly cumulative completion tokens for the current provider/model.
+    pub monthly_completion_tokens: u64
+    /// Monthly cumulative request count for the current provider/model.
+    pub monthly_request_count: u64
+    /// Monthly cumulative cache-hit prompt tokens.
+    pub monthly_cached_prompt_tokens: u64
+    /// Sum of `cost_millicents` actually stored (record-time price) for this
+    /// month's rows; the status bar prices only the remainder
+    /// (`monthly_*` minus `monthly_recorded_*`) at the current rate.
+    pub monthly_recorded_millicents: u64
+    pub monthly_recorded_prompt_tokens: u64
+    pub monthly_recorded_completion_tokens: u64
+    pub monthly_recorded_request_count: u64
+    pub monthly_recorded_cached_prompt_tokens: u64
+}
+
+impl SessionMetrics {
+    pub fn accumulate_session_tokens(&mut self, total_tokens: u64) {
+        self.session_tokens += total_tokens
+    }
+    /// Accumulate prompt/completion/request counts on each `TurnDone` so the
+    /// status bar can compute session cost (GitHub Models: prompt vs
+    /// completion; Copilot: request count).
+    pub fn accumulate_session_usage(
+        &mut self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        request_count: u64,
+        cached_prompt_tokens: u64,
+    ) {
+        self.session_prompt_tokens += prompt_tokens
+        self.session_completion_tokens += completion_tokens
+        self.session_request_count += request_count
+        self.session_cached_prompt_tokens += if cached_prompt_tokens < prompt_tokens {
+            cached_prompt_tokens
+        } else {
+            prompt_tokens
+        }
+    }
+    /// Refresh monthly token counts from the ledger for the current
+    /// provider/model, called on startup and provider/model change. Errors are
+    /// silently ignored (status bar shows 0/N/A until next refresh). Falls back
+    /// to the TOML all-time usage when the ledger has no rows for this pair
+    /// (e.g. right after an upgrade).
+    pub fn refresh_monthly_usage(&mut self, server_url: &str, model: &str) {
+        self.clear_monthly()
+        if let Ok(rows) = spend_rows(true) {
+            for row in &rows {
+                if row.server_url == server_url && row.model == model {
+                    self.apply_usage_row(row)
+                    return
+                }
+            }
+        }
+        let Ok(path) = global_path() else {
+            return
+        }
+        if let Some(acc) = get_provider_usage(&path, server_url, model) {
+            self.monthly_prompt_tokens = acc.prompt_tokens
+            self.monthly_completion_tokens = acc.completion_tokens
+            self.monthly_request_count = acc.request_count
+            self.monthly_cached_prompt_tokens = acc.cached_prompt_tokens
+            // The TOML usage never stored a per-row price — all of it is
+            // legacy, so it is re-priced at the current rate.
+            self.clear_monthly_recorded()
+        }
+    }
+    /// Zero every monthly counter, recorded ones included.
+    fn clear_monthly(&mut self) {
+        self.monthly_prompt_tokens = 0
+        self.monthly_completion_tokens = 0
+        self.monthly_request_count = 0
+        self.monthly_cached_prompt_tokens = 0
+        self.clear_monthly_recorded()
+    }
+    fn clear_monthly_recorded(&mut self) {
+        self.monthly_recorded_millicents = 0
+        self.monthly_recorded_prompt_tokens = 0
+        self.monthly_recorded_completion_tokens = 0
+        self.monthly_recorded_request_count = 0
+        self.monthly_recorded_cached_prompt_tokens = 0
+    }
+    /// Carry one aggregated row's totals and its recorded/legacy split.
+    fn apply_usage_row(&mut self, row: &UsageRow) {
+        self.monthly_prompt_tokens = row.prompt_tokens
+        self.monthly_completion_tokens = row.completion_tokens
+        self.monthly_request_count = row.request_count
+        self.monthly_cached_prompt_tokens = row.cached_prompt_tokens
+        self.monthly_recorded_millicents = row.rec_millicents
+        self.monthly_recorded_prompt_tokens = row.rec_prompt_tokens
+        self.monthly_recorded_completion_tokens = row.rec_completion_tokens
+        self.monthly_recorded_request_count = row.rec_request_count
+        self.monthly_recorded_cached_prompt_tokens = row.rec_cached_prompt_tokens
+    }
+    /// Add one turn's usage to monthly totals, alongside
+    /// `accumulate_session_usage`, so the status-bar month pill stays live
+    /// without re-querying the ledger each frame.
+    pub fn accumulate_monthly_usage(
+        &mut self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        request_count: u64,
+        cached_prompt_tokens: u64,
+        cost_millicents: Option<u64>,
+    ) {
+        self.monthly_prompt_tokens += prompt_tokens
+        self.monthly_completion_tokens += completion_tokens
+        self.monthly_request_count += request_count
+        let cached = if cached_prompt_tokens < prompt_tokens {
+            cached_prompt_tokens
+        } else {
+            prompt_tokens
+        }
+        self.monthly_cached_prompt_tokens += cached
+        if let Some(cost) = cost_millicents {
+            // This turn's stored price is folded in so it is never
+            // re-priced at the current rate.
+            self.monthly_recorded_millicents += cost
+            self.monthly_recorded_prompt_tokens += prompt_tokens
+            self.monthly_recorded_completion_tokens += completion_tokens
+            self.monthly_recorded_request_count += request_count
+            self.monthly_recorded_cached_prompt_tokens += cached
+        }
+    }
+    /// Reset all session-level counters. Call on `/new`, `/resume`, and model
+    /// change so stale numbers never cross session boundaries.
+    pub fn reset_session_tokens(&mut self) {
+        self.session_tokens = 0
+        self.session_prompt_tokens = 0
+        self.session_completion_tokens = 0
+        self.session_request_count = 0
+        self.session_cached_prompt_tokens = 0
+    }
+    /// Reset the per-turn history. Call on `/new`, `/resume`, and model change
+    /// so stale turn data never crosses session boundaries.
+    pub fn reset_turn_history(&mut self) {
+        self.turn_history.clear()
+    }
+    /// Session cost = stored per-turn `cost_millicents`, plus a current-rate
+    /// estimate for turns with no stored price only.
+    pub fn session_cost(&self, kind: ProviderKind, model: &str) -> CostInfo {
+        let mut recorded = 0u64
+        let mut prompt = 0u64
+        let mut completion = 0u64
+        let mut requests = 0u64
+        let mut cached = 0u64
+        for turn in &self.turn_history {
+            match turn.cost_millicents {
+                Some(cost) => recorded += cost
+                None => {
+                    prompt += turn.prompt_tokens.saturating_add(turn.subagent_prompt_tokens)
+                    completion += turn.completion_tokens.saturating_add(
+                        turn.subagent_completion_tokens,
+                    )
+                    requests += 1
+                    if let Some(hits) = turn.prompt_cache_hit_tokens {
+                        cached += hits
+                    }
+                }
+            }
+        }
+        let legacy = calculate_cost_raw(
+            kind,
+            model,
+            prompt,
+            completion,
+            requests,
+            cached,
+            &Clock::real(),
+        )
+        blend_recorded_cost(recorded, legacy)
+    }
+    /// Month cost = stored `monthly_recorded_millicents`, plus a current-rate
+    /// estimate for the unrecorded remainder only.
+    pub fn monthly_cost(&self, kind: ProviderKind, model: &str) -> CostInfo {
+        let legacy = calculate_cost_raw(
+            kind,
+            model,
+            self.monthly_prompt_tokens.saturating_sub(self.monthly_recorded_prompt_tokens),
+            self.monthly_completion_tokens.saturating_sub(self.monthly_recorded_completion_tokens),
+            self.monthly_request_count.saturating_sub(self.monthly_recorded_request_count),
+            self.monthly_cached_prompt_tokens.saturating_sub(
+                self.monthly_recorded_cached_prompt_tokens,
+            ),
+            &Clock::real(),
+        )
+        blend_recorded_cost(self.monthly_recorded_millicents, legacy)
+    }
+}

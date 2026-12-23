@@ -1,0 +1,1231 @@
+//! The `git_commit` tool: call pipeline. Pure pieces: `commit_paths`,
+//! `commit_checks`, `commit_approval`, `baseline`, `foreign`.
+use std::json::{Object, Value}
+use std::sync::{LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::base::dir_grant::within_root
+use pkg::base::limits::{AUTO_RUN_SUITE_MIN_TIMEOUT_SECS, BUILD_PERMIT_WAIT_MAX_SECS, TEST_DEFAULT_TIMEOUT_SECS, TIMEOUT_HEADROOM_SECS}
+use pkg::base::path_access::{canonicalize_for_access, extra_roots}
+use pkg::base::repo_probe::nearby_repos
+use pkg::config::settings::Settings
+use pkg::git::commit::commit_lock
+use pkg::git::hardened::{git_hardened, git_hardened_env, GitOutput}
+use pkg::git::hooks_note::repo_hooks_skipped_note
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::argty::{field, seq, Req, Ty}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::unsuited_commit::uncredited_run_hint
+use pkg::tools::fs::glob_paths::resolve
+use pkg::tools::fs::suite_inert::drop_suite_inert
+use pkg::tools::gate::check_gate::CheckGate
+use pkg::tools::git::baseline
+use pkg::tools::git::bg_claims::{claimed, Writes}
+use pkg::tools::git::commit_checks::{amend_refusal, canon_lenient, unsuited_in, version_suffix_mismatch}
+use pkg::tools::git::commit_fmt
+use pkg::tools::git::commit_paths::{addable_paths, expand_porcelain_rename, repo_root, with_rename_sources}
+use pkg::tools::git::foreign
+use pkg::tools::plan::update_plan_task
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::suite::TEST_TIMEOUT_CEILING
+
+/// SHAs this tool committed (or amended) in this process, so `amend` can be refused for a commit it
+/// did not make. Process-wide: closes the user's own last commit on a branch with
+/// no upstream.
+static OWN_COMMITS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(new_own)
+
+fn new_own() -> Mutex<Vec<String>> {
+    Mutex::new(Vec::new())
+}
+
+/// What to tell the model about a failed `.git/index.lock` creation: `age_secs` of the lock, and whether
+/// a git process is running. Commits here are serialized, so the holder is some other process.
+// index.lock failures name the lock, its age and any holder process.
+pub fn index_lock_message(lock: &str, age_secs: u64, git_running: bool) -> String {
+    if !git_running && age_secs >= pkg::base::limits::INDEX_LOCK_STALE_SECS {
+        format(
+            "git_commit: {lock} exists, is {age_secs}s old and no git process is running: a crashed git left it behind. Delete it (`rm {lock}`) and retry the commit.",
+        )
+    } else {
+        format(
+            "git_commit: another git process holds {lock} (age {age_secs}s). git_commit calls are serialized, so the holder is a different process (a bash git command, another session, an IDE); wait a few seconds and retry rather than deleting the lock.",
+        )
+    }
+}
+
+/// `(lock, age_secs, git_running)` when `stderr` is an index.lock failure.
+fn index_lock_state(root: &str, stderr: &str) -> Option<(String, u64, bool)> {
+    if !stderr.contains("index.lock") {
+        return None
+    }
+    let o = git_hardened(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index.lock"],
+    ).ok()?
+    let lock = o.stdout.trim().to_string()
+    if o.status != 0 || lock.is_empty() {
+        return None
+    }
+    let now = std::time::SystemTime::now().duration_since_epoch().as_secs()
+    let age = match std::fs::metadata(lock.as_str()) {
+        Ok(m) => now.saturating_sub(m.modified().duration_since_epoch().as_secs())
+        // Gone since: the other git finished; a retry will work.
+        Err(_) => 0
+    }
+    Some((lock, age, git_running()))
+}
+
+/// A live git process other than `git fsmonitor--daemon` (long-lived; it never holds index.lock).
+fn git_running() -> bool {
+    let Ok(p) = std::process::Command::new("pgrep").args(&["-x", "git"]).output() else {
+        return true
+    }
+    if !p.status.success() {
+        return false
+    }
+    let pids: Vec<String> = String::from_utf8_lossy(&p.stdout).split_whitespace().map(
+        fn(s) { s.to_string() },
+    ).collect()
+    match std::process::Command::new("ps").args(
+        &["-o", "command=", "-p", pids.join(",").as_str()],
+    ).output() {
+        Ok(o) if o.status.success() => any_non_daemon_git(&String::from_utf8_lossy(&o.stdout))
+        _ => true
+    }
+}
+
+/// `ps -o command=` lines: one is not an fsmonitor daemon.
+pub fn any_non_daemon_git(ps: &str) -> bool {
+    ps.lines().any(fn(l) { !l.trim().is_empty() && !l.contains("fsmonitor--daemon") })
+}
+
+/// `Some(message)` when `stderr` is an index.lock failure; reads the lock's age and looks for a live git.
+fn index_lock_report(root: &str, stderr: &str) -> Option<String> {
+    let (lock, age, running) = index_lock_state(root, stderr)?
+    Some(index_lock_message(&lock, age, running))
+}
+
+/// Remove a stale `index.lock` (old, no git running) named by `stderr`; the removal note.
+fn clear_stale_lock(root: &str, stderr: &str) -> Option<String> {
+    let (lock, age, running) = index_lock_state(root, stderr)?
+    if running || age < pkg::base::limits::INDEX_LOCK_STALE_SECS {
+        return None
+    }
+    if !std::path::Path::new(lock.as_str()).is_file() ||
+        std::fs::remove_file(lock.as_str()).is_err() {
+        return None
+    }
+    Some(format("removed stale {lock} ({age}s old, no git process running) and retried"))
+}
+
+/// Run `args`; on a stale-lock failure remove the lock and retry once, noting it in `note`.
+fn run_unlocking(root: &str, args: &[&str], note: &mut String) -> Result<GitOutput, ToolError> {
+    let out = run_literal_untimed(root, args)?
+    if out.status != 0 {
+        if let Some(n) = clear_stale_lock(root, &out.stderr) {
+            *note = n
+            return run_literal_untimed(root, args)
+        }
+    }
+    Ok(out)
+}
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+/// serde's view of `Args`.
+fn ty() -> Ty {
+    Ty::Obj(
+        "Args",
+        vec![
+            field("message", Ty::Str, Req::Required),
+            field("paths", seq(Ty::Str), Req::OptDefault),
+            field("path", Ty::Str, Req::OptDefault),
+            field("amend", Ty::Bool, Req::Default),
+            field("unverified", Ty::Untagged("Raw", vec![Ty::Bool, Ty::Str]), Req::Default),
+            field("run_tests", Ty::Bool, Req::Default),
+        ],
+    )
+}
+
+fn run(root: &str, args: &[&str]) -> Result<GitOutput, ToolError> {
+    match git_hardened(root, args) {
+        Ok(o) => Ok(o)
+        Err(e) => fail(e)
+    }
+}
+
+/// Pathspecs are literal: `id_rs?`/`.` match exactly what the model named.
+fn run_literal(root: &str, args: &[&str]) -> Result<GitOutput, ToolError> {
+    match git_hardened_env(root, args, &[("GIT_LITERAL_PATHSPECS", "1")]) {
+        Ok(o) => Ok(o)
+        Err(e) => fail(e)
+    }
+}
+
+/// `git add`/`git commit`: as [`run_literal`] with no wall-clock cap.
+fn run_literal_untimed(root: &str, args: &[&str]) -> Result<GitOutput, ToolError> {
+    match pkg::git::hardened::git_hardened_env_untimed(
+        root,
+        args,
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+    ) {
+        Ok(o) => Ok(o)
+        Err(e) => fail(e)
+    }
+}
+
+/// `r`, with the index put back to `tree` first when it is an error.
+pub fn restoring<T>(root: &str, tree: &Option<String>, r: Result<T, ToolError>) -> Result<
+    T,
+    ToolError,
+> {
+    if r.is_err() {
+        restore_index(root, tree)
+    }
+    r
+}
+
+/// The tree object for the index as it stands, or `None` when git cannot write one.
+pub fn index_tree(root: &str) -> Option<String> {
+    let out = git_hardened(root, &["write-tree"]).ok()?
+    if out.status != 0 {
+        return None
+    }
+    let tree = out.stdout.trim().to_string()
+    if tree.is_empty() {
+        None
+    } else {
+        Some(tree)
+    }
+}
+
+/// Put the index back to `tree`. Index only: `read-tree` without `-u` never touches the tree.
+pub fn restore_index(root: &str, tree: &Option<String>) {
+    if let Some(t) = tree {
+        let _ = git_hardened(root, &["read-tree", t.as_str()])
+    }
+}
+
+/// The other repo every relative `paths` entry exists under, found from files this session wrote or
+/// read.
+pub fn repo_holding(ctx: &ToolCtx, root: &str, paths: &Vec<String>) -> Option<String> {
+    repo_candidates(ctx, root, paths).into_iter().next()
+}
+
+/// `dir`'s git common dir, shared by all worktrees of one repo.
+pub fn common_dir(dir: &str) -> Option<String> {
+    let o = git_hardened(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?
+    if o.status != 0 {
+        return None
+    }
+    let p = o.stdout.trim().to_string()
+    Some(
+        match std::fs::canonicalize(p.as_str()) {
+            Ok(c) => c.to_string_lossy()
+            Err(_) => p
+        },
+    )
+}
+
+/// Every distinct other repo holding all of `paths` (see `repo_holding`).
+pub fn repo_candidates(ctx: &ToolCtx, root: &str, paths: &Vec<String>) -> Vec<String> {
+    if paths.is_empty() ||
+        paths.iter().any(
+            fn(p) { pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(p)) },
+        ) {
+        return Vec::new()
+    }
+    let mut seen: Vec<String> = ctx.files_changed.with(fn(v) { v.clone() })
+    let reads: Vec<String> = ctx.read_times.with(
+        fn(v) { v.iter().map(fn(e) { e.0.clone() }).collect() },
+    )
+    for r in reads {
+        seen.push(r)
+    }
+    let mut out: Vec<String> = Vec::new()
+    for f in &seen {
+        // Forward-slashed, like every path the model is shown and the redirect note prints.
+        let f = pkg::base::path_access::slashed(f)
+        let mut hit: Option<&String> = None
+        for p in paths {
+            if std::path::Path::new(f.as_str()).ends_with(p.as_str()) {
+                hit = Some(p)
+                break
+            }
+        }
+        let Some(p) = hit else {
+            continue
+        }
+        let n = std::path::Path::new(p.as_str()).component_list().len()
+        let mut base = f.clone()
+        for _ in 0..n {
+            match base.rsplit_once("/") {
+                Some((h, _)) => base = h.to_string()
+                None => base = String::new()
+            }
+        }
+        if base.is_empty() {
+            base = "/"
+        }
+        if base == root || !std::fs::exists(format("{}/.git", base.trim_end_matches("/"))) {
+            continue
+        }
+        let all = paths.iter().all(
+            fn(q) {
+                std::fs::symlink_metadata(format("{}/{q}", base.trim_end_matches("/"))).is_ok()
+            },
+        )
+        if all && !out.contains(&base) {
+            out.push(base)
+        }
+    }
+    out
+}
+
+/// `args` as the call will run: no `path`, every path only in one other qualifying repo
+/// (`redirect_root_with`) → that repo as `path`, plus the root it replaced. Gates and body share it.
+pub fn redirected(args: &Value, ctx: &ToolCtx) -> Option<(Value, String)> {
+    redirected_with(args, ctx, &extra_roots())
+}
+
+/// Dispatch, before any gate: `arguments` with the redirect root pinned as `path`, the root, and the
+/// cwd it replaced. Gates and body then judge and commit the same root.
+pub fn pin_redirect(arguments: &str, ctx: &ToolCtx) -> Option<(String, String, String)> {
+    let v = std::json::parse(arguments).ok()?
+    let (pinned, from) = redirected(&v, ctx)?
+    let r = pinned.get("path")?.as_str()?.to_string()
+    Some((pinned.to_string(), r, from))
+}
+
+/// What a pinned call's result says: where it committed, or where it tried.
+pub fn pin_note(ok: bool, root: &str, from: &str) -> String {
+    // A slip pin has no root; `from` carries the file count.
+    if root.is_empty() {
+        let n = slip_note(from.parse::<usize>().unwrap_or(0))
+        return if ok {
+            n
+        } else {
+            format("\n{}", n.trim_end())
+        }
+    }
+    if ok {
+        format("note: committed in {root} — every path was there, not in {from}\n")
+    } else {
+        format("\n[note: `path` was set to {root} — every path was there, not in {from}]")
+    }
+}
+
+/// `redirected` with the `--add-dir` roots explicit (tests).
+pub fn redirected_with(args: &Value, ctx: &ToolCtx, roots: &[String]) -> Option<(Value, String)> {
+    if args.get("path").is_some() {
+        return None
+    }
+    let mut paths: Vec<String> = Vec::new()
+    for v in args.get("paths")?.as_array()? {
+        paths.push(v.as_str()?.to_string())
+    }
+    let r = redirect_root_with(ctx, &ctx.cwd, &paths, roots)?
+    let mut o = args.as_object()?.clone()
+    let _ = o.insert("path", Value::text(&r))
+    Some((Value::object(o), ctx.cwd.clone()))
+}
+
+/// The one other repo holding every path, when it is a worktree of this repo, or each path is a
+/// file this session wrote or lies in an `--add-dir` root. `None` when any path
+/// exists or is tracked here, or more than one repo holds them.
+pub fn redirect_root_with(
+    ctx: &ToolCtx,
+    root: &str,
+    paths: &Vec<String>,
+    roots: &[String],
+) -> Option<String> {
+    let canon = fn(p: &str) -> String { canonicalize_for_access(p).unwrap_or(p.to_string()) }
+    if paths.is_empty() ||
+        paths.iter().any(
+            fn(p) { pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(p)) },
+        ) {
+        return None
+    }
+    let base = root.trim_end_matches('/')
+    if paths.iter().any(fn(p) { std::fs::symlink_metadata(format("{base}/{p}")).is_ok() }) {
+        return None
+    }
+    // A pending deletion here is this repo's path.
+    let mut ls: Vec<&str> = vec!["ls-files", "--"]
+    for p in paths {
+        ls.push(p.as_str())
+    }
+    match run_literal(root, &ls) {
+        Ok(o) if o.status == 0 && o.stdout.trim().is_empty() => {}
+        Ok(o) if o.status != 0 => {}
+        _ => return None
+    }
+    let mut c = repo_candidates(ctx, root, paths)
+    for e in roots {
+        let Some(top) = toplevel(e) else {
+            continue
+        }
+        let held = paths.iter().all(
+            fn(q) { std::fs::symlink_metadata(format("{}/{q}", top.trim_end_matches("/"))).is_ok() },
+        )
+        if held && canon(&top) != canon(root) && !c.iter().any(fn(x) { canon(x) == canon(&top) }) {
+            c.push(top)
+        }
+    }
+    if c.len() != 1 {
+        return None
+    }
+    let r = c.remove(0)
+    let here = common_dir(root)
+    if here.is_some() && common_dir(&r) == here {
+        return Some(r)
+    }
+    let cr = canon(&r)
+    let written: Vec<String> = ctx.files_changed.with(
+        fn(v) { v.iter().map(fn(f) { canon(f) }).collect() },
+    )
+    let granted: Vec<String> = roots.iter().map(fn(e) { canon(e) }).collect()
+    let all = paths.iter().all(
+        fn(q) {
+            let f = canon(&format("{}/{q}", cr.trim_end_matches('/')))
+            written.contains(&f) || granted.iter().any(fn(e) { within_root(&f, e) })
+        },
+    )
+    if all {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+/// Canonical changed files of the work tree holding `root` (None: git cannot say).
+fn changed_files(root: &str) -> Option<Vec<String>> {
+    let top = toplevel(root)?
+    let rel = pkg::git::query::changed_paths(root)?
+    Some(
+        rel.iter().map(
+            fn(r) { canon_lenient(&format("{}/{r}", top.trim_end_matches('/'))) },
+        ).collect(),
+    )
+}
+
+/// `dir`'s work-tree root.
+fn toplevel(dir: &str) -> Option<String> {
+    let o = git_hardened(dir, &["rev-parse", "--show-toplevel"]).ok()?
+    if o.status != 0 {
+        return None
+    }
+    Some(o.stdout.trim().to_string())
+}
+
+pub fn own_has(sha: &str) -> bool {
+    OWN_COMMITS.with(fn(v) { v.iter().any(fn(s) { s.as_str() == sha }) })
+}
+
+fn own_add(sha: &str) {
+    let s = sha.to_string()
+    OWN_COMMITS.with_mut(
+        fn(v) {
+            if !v.contains(&s) {
+                v.push(s.clone())
+            }
+        },
+    )
+}
+
+/// What the locked half hands to the notes.
+struct Landed {
+    stage_paths: Vec<String>
+    text: String
+    predating: Vec<String>
+    foreign: Vec<String>
+}
+
+/// `locked`'s outcome: committed, or refused for a stale suite credit (the refusal text).
+enum Step {
+    Done(Landed)
+    Stale(String)
+}
+
+/// Paths the call will stage, for the deny-rule and path gates.
+pub fn targets(args: &Args) -> Vec<String> {
+    pkg::tools::git::commit_approval::target_paths(&args.value)
+}
+
+/// `unverified`: a bool, or a reason string; a reason means true.
+pub struct Unverified {
+    pub on: bool
+    pub reason: Option<String>
+}
+
+pub fn unverified_of(args: &Args) -> Unverified {
+    match args.get("unverified") {
+        None => Unverified { on: false, reason: None }
+        Some(v) => match v.as_str() {
+            Some(r) => match r.trim() {
+                "" | "false" | "no" | "0" => Unverified { on: false, reason: None }
+                "true" | "yes" | "1" => Unverified { on: true, reason: None }
+                t => Unverified { on: true, reason: Some(t.to_string()) }
+            }
+            None => Unverified { on: v.as_bool().unwrap_or(false), reason: None }
+        }
+    }
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    call_with(args, ctx, ctx.bg_writes.as_ref())
+}
+
+/// `call` with the subagent's own background-write set (`ToolCtx.bg_writes`): it may commit its files.
+pub fn call_with(args: &Args, ctx: &ToolCtx, bg_writes: Option<&Writes>) -> Result<
+    ToolResult,
+    ToolError,
+> {
+    let text = commit(args, ctx, bg_writes, &whole_suite)?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// Dispatcher budget: the auto-run's `test` budget (configured, else default), floored at
+/// [`AUTO_RUN_SUITE_MIN_TIMEOUT_SECS`], plus build-lock wait and git headroom, never below
+/// `tool_timeout`; None when the call cannot auto-run.
+pub fn dispatch_budget(a: &Args, s: &Settings) -> Option<Duration> {
+    if a.bool("run_tests") == Some(false) || unverified_of(a).on {
+        return None
+    }
+    let test = suite_budget_secs(s)
+    let secs = test.saturating_add(BUILD_PERMIT_WAIT_MAX_SECS).saturating_add(
+        2 * TIMEOUT_HEADROOM_SECS,
+    )
+    Some(Duration::from_secs(secs).max(s.tool_timeout))
+}
+
+/// The whole suite's own budget for the auto-run: `[timeouts] test` (else the default), floored so
+/// a cold suite is not killed mid-run and the commit refused for a timeout.
+pub fn suite_budget_secs(s: &Settings) -> u64 {
+    s.timeout_secs_of("test").unwrap_or(TEST_DEFAULT_TIMEOUT_SECS).max(
+        AUTO_RUN_SUITE_MIN_TIMEOUT_SECS,
+    ).min(TEST_TIMEOUT_CEILING)
+}
+
+/// `test` arguments for the whole suite at `root`: `path` and the auto-run budget, no filter.
+fn suite_args(root: &str, s: &Settings) -> Args {
+    let mut o = Object::new()
+    let _ = o.insert("path", Value::text(root))
+    let _ = o.insert("timeout_seconds", suite_budget_secs(s).to_json())
+    Args::new(Value::object(o))
+}
+
+/// The `test` tool on `suite_args`: the same run, isolation, lock queueing and credit recording.
+fn whole_suite(ctx: &ToolCtx, root: &str) -> Result<String, ToolError> {
+    pkg::tools::suite::tool::call(&suite_args(root, &ctx.settings), ctx).map(fn(r) { r.text })
+}
+
+/// Why `test` may not run unasked here: disabled, no suite at `root`, approval needed, or a
+/// `PreToolUse` hook said no. Hooks run last: they are external commands.
+fn auto_run_blocker(ctx: &ToolCtx, root: &str) -> Option<String> {
+    let reg = pkg::tools::registry::lookup("test")
+    if pkg::tools::registry::disabled_blocker(
+        ctx.settings.disabled_tools.as_slice(),
+        reg,
+        "test",
+    ).is_some() {
+        return Some("the `test` tool is disabled for this project.".to_string())
+    }
+    if pkg::lang::detect(root).is_none() {
+        return Some(format("no test suite was detected at {root}."))
+    }
+    let a = suite_args(root, &ctx.settings)
+    let writes = ctx.files_changed.lock().clone()
+    if let Some(ap) = pkg::tools::suite::tool::approval_for(&ctx.cwd, &a, writes.as_slice()) {
+        return Some(ap.reason)
+    }
+    let json = a.value.to_string()
+    if let Some(m) = pkg::agent::hooks_seams::pre_tool_block(
+        &ctx.settings,
+        &ctx.cwd,
+        &ctx.cancel,
+        "test",
+        &json,
+    ) {
+        return Some(format("a PreToolUse hook blocked `test`: {m}"))
+    }
+    None
+}
+
+/// `call` with a stand-in for the whole-suite run.
+#[cfg(test)]
+pub fn call_with_suite<S>(args: &Args, ctx: &ToolCtx, suite: &S) -> Result<
+    String,
+    ToolError,
+> where S: Fn(&ToolCtx, &str) -> Result<String, ToolError> {
+    commit(args, ctx, ctx.bg_writes.as_ref(), suite)
+}
+
+/// Whitespace-separated tokens of `p`: 2+, each relative, without `..`, existing and inside `cwd`
+/// (symlinks resolved). Anything else is not a file list.
+pub fn split_path_list(cwd: &str, p: &str) -> Vec<String> {
+    let toks: Vec<String> = p.split_whitespace().map(fn(t) { t.to_string() }).collect()
+    if toks.len() < 2 {
+        return Vec::new()
+    }
+    let base = std::path::Path::new(cwd)
+    // The whole string names a real entry (a dir with a space): it is the repo, not a list.
+    if base.join(p).exists() {
+        return Vec::new()
+    }
+    let Ok(cbase) = std::fs::canonicalize(cwd) else {
+        return Vec::new()
+    }
+    // Compared in the slashed spelling (`C:/x`): `canonicalize` returns `\\?\C:\x` on Windows.
+    let cbase = pkg::base::path_access::slashed(&cbase.to_string_lossy()).trim_end_matches(
+        '/',
+    ).to_string()
+    for t in &toks {
+        if t.starts_with('/') || t.starts_with('\\') ||
+            pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(t)) ||
+            (cfg(target_os = "windows") && t.contains(':')) ||
+            t.split('/').any(fn(c) { c == ".." }) {
+            return Vec::new()
+        }
+        let full = base.join(t.as_str())
+        if !full.exists() {
+            return Vec::new()
+        }
+        let Ok(c) = std::fs::canonicalize(full.to_string_lossy()) else {
+            return Vec::new()
+        }
+        if !pkg::base::path_access::slashed(&c.to_string_lossy()).starts_with(
+            format("{cbase}/").as_str(),
+        ) {
+            return Vec::new()
+        }
+    }
+    toks
+}
+
+/// `args` with a file list slipped into `path` (and no `paths`) rewritten to `paths`, plus the count.
+/// Run before every gate so approval sees the paths the body will stage.
+pub fn split_path_slip(args: &Value, cwd: &str) -> Option<(Value, usize)> {
+    let p = args.get("path")?.as_str()?
+    let has_paths = match args.get("paths").and_then(fn(v) { v.as_array() }) {
+        Some(a) => !a.is_empty()
+        None => args.get("paths").is_some()
+    }
+    if has_paths {
+        return None
+    }
+    let toks = split_path_list(cwd, p)
+    if toks.is_empty() {
+        return None
+    }
+    let mut o = args.as_object()?.clone()
+    let _ = o.remove("path")
+    let _ = o.insert("paths", Value::array(toks.iter().map(fn(t) { Value::text(t) }).collect()))
+    Some((Value::object(o), toks.len()))
+}
+
+/// Dispatch, before any gate: `arguments` with the slip rewritten, and the file count.
+pub fn pin_slip(arguments: &str, ctx: &ToolCtx) -> Option<(String, usize)> {
+    let v = std::json::parse(arguments).ok()?
+    let (r, n) = split_path_slip(&v, &ctx.cwd)?
+    Some((r.to_string(), n))
+}
+
+/// The note for a rewritten slip of `n` file names.
+pub fn slip_note(n: usize) -> String {
+    format(
+        "[note] `path` held {n} file names; read as `paths` (`path` is the repo, files go in `paths`)\n",
+    )
+}
+
+fn commit<S>(args: &Args, ctx: &ToolCtx, bg_writes: Option<&Writes>, suite: &S) -> Result<
+    String,
+    ToolError,
+> where S: Fn(&ToolCtx, &str) -> Result<String, ToolError> {
+    // Idempotent with the dispatch rewrite; covers direct calls.
+    if let Some((v, n)) = split_path_slip(&args.value, &ctx.cwd) {
+        let note = slip_note(n)
+        let text = commit(&Args::new(v), ctx, bg_writes, suite)?
+        return Ok(format("{note}{text}"))
+    }
+    if let Err(m) = pkg::tools::argty::check(&args.value, &ty()) {
+        return fail(m)
+    }
+    let mut message = args.str("message").unwrap_or("").to_string()
+    let mut arg_paths: Vec<String> = Vec::new()
+    if let Some(a) = args.get("paths").and_then(fn(v) { v.as_array() }) {
+        for v in a {
+            if let Some(s) = v.as_str() {
+                arg_paths.push(s.to_string())
+            }
+        }
+    }
+    let amend = args.bool("amend").unwrap_or(false)
+    let run_tests = args.bool("run_tests").unwrap_or(true)
+    let un = unverified_of(args)
+    let unverified = un.on
+    let has_reason = un.reason.as_ref().map(
+        fn(r) { pkg::tools::gate::check_gate_credit::substantial_reason(r) },
+    ).unwrap_or(false)
+    if let Some(r) = un.reason {
+        if !message.contains(r.as_str()) {
+            message = format("{}\n\nUnverified: {r}", message.trim_end())
+        }
+    }
+    if message.trim().is_empty() {
+        return fail(
+            "git_commit: `message` is empty. A commit with no message is not recoverable information — say what changed and why.".to_string(),
+        )
+    }
+    if arg_paths.is_empty() {
+        return fail(
+            "git_commit: `paths` is empty. Name the files to commit — there is deliberately no 'commit everything' mode, because the working tree can hold edits this session did not make. `git status --porcelain` through `bash` lists candidates.".to_string(),
+        )
+    }
+    // A redirect was pinned into `path` at dispatch (`pin_redirect`), before the gates.
+    let root_buf = repo_root(&ctx.cwd, args.str("path"))
+    let root = root_buf.as_str()
+    // Said here rather than letting `git add` say "fatal: not a git repository" (names no remedy).
+    let inside = match git_hardened(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(o) => o.status == 0 && o.stdout.starts_with("true")
+        Err(_) => false
+    }
+    if !inside {
+        return fail(
+            format(
+                "git_commit: {root} is not a git repository. Pass `path` naming the repo — the same argument `check` and `test` take — rather than falling back to `git` through `bash`, which skips the commit lock, the index snapshot and the amend guard. `path` is the repo directory, not a file list; files go in `paths`.{}",
+                nearby_repos(root),
+            ),
+        )
+    }
+    if let Some(reason) = version_suffix_mismatch(root, &message) {
+        return fail(format("git_commit: {reason}"))
+    }
+    // Serialize: add→commit is not atomic. Released before the plan notes: `update_plan_task` may
+    // seal a task through `add_and_commit`, which takes the same (non-reentrant) lock.
+    let first = {
+        let _guard = commit_lock()
+        locked(ctx, root, &message, &arg_paths, amend, unverified, has_reason, bg_writes)?
+    }
+    let mut ran_note = String::new()
+    let landed = match first {
+        Step::Done(l) => l
+        Step::Stale(refusal) => {
+            if !run_tests {
+                return Err(ToolError::Gated(refusal))
+            }
+            if let Some(why) = auto_run_blocker(ctx, root) {
+                return Err(
+                    ToolError::Gated(
+                        format(
+                            "{refusal}\n\nThe suite was not run automatically: {why} Run `test` yourself.",
+                        ),
+                    ),
+                )
+            }
+            let started = std::time::Instant::now()
+            let ran = suite(ctx, root)
+            // Seen by loop detection as the `test` call it is.
+            if let Some(s) = &ctx.signals {
+                let text = match &ran {
+                    Ok(t) => t.clone()
+                    Err(e) => e.message()
+                }
+                s.push_suite_run(
+                    suite_args(root, &ctx.settings).value.to_string(),
+                    text,
+                    ran.is_ok(),
+                )
+            }
+            let out = match ran {
+                Ok(t) => t
+                Err(ToolError::Cancelled) => return Err(ToolError::Cancelled)
+                Err(e) => format("error: {}", e.message())
+            }
+            // Dispatcher deadline or turn cancel during the run: commit nothing.
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled)
+            }
+            // Re-gated under the lock: only the credit that run recorded (unraced) passes.
+            let again = {
+                let _guard = commit_lock()
+                locked(ctx, root, &message, &arg_paths, amend, unverified, has_reason, bg_writes)?
+            }
+            match again {
+                Step::Done(l) => {
+                    ran_note = format(
+                        "\n\nnote: ran the whole `test` suite first ({}s): green.",
+                        started.elapsed().as_secs(),
+                    )
+                    l
+                }
+                Step::Stale(r) => return Err(
+                    ToolError::Gated(
+                        format(
+                            "{r}\n\ngit_commit ran the whole `test` suite itself and it earned no credit (red, raced by a write, or not run):\n\n{}",
+                            out.trim_end(),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    let mut result = landed.text.clone()
+    result.push_str(&ran_note)
+    if unverified && !pkg::tools::git::commit_checks::docs_only_in(root, &landed.stage_paths) {
+        let note = "UNVERIFIED COMMIT: the whole-suite gate was bypassed with `unverified`; nothing vouches for these paths. Tell the user."
+        result = format("{note}\n\n{result}")
+        if let Some(s) = &ctx.signals {
+            s.add_gate_event("commit.unverified")
+            let short = match git_hardened(root, &["rev-parse", "--short", "HEAD"]) {
+                Ok(o) if !o.stdout.trim().is_empty() => o.stdout.trim().to_string()
+                _ => "?".to_string()
+            }
+            s.push_unverified_commit(&format("{short} {}", message.lines().next().unwrap_or("")))
+        }
+        if let Some(tx) = &ctx.events {
+            let _ = tx.try_send(
+                Event::Warning(
+                    format(
+                        "UNVERIFIED COMMIT: git_commit bypassed the suite gate ({})",
+                        message.lines().next().unwrap_or(""),
+                    ),
+                ),
+            )
+        }
+    }
+    // Notes, in fixed order.
+    if !landed.predating.is_empty() {
+        result.push_str(
+            &format(
+                "\n\nnote: this commit also carries changes that were already in the working tree before this session first edited the file — {}. Name them in the message or tell the user; if they were not meant to land, `git reset HEAD~1` restores the tree.",
+                landed.predating.join(", "),
+            ),
+        )
+    }
+    if !landed.foreign.is_empty() {
+        result.push_str(
+            &format(
+                "\n\nnote: {} of these were not written by this session — {}. If that was not intended, `git reset HEAD~1` restores the tree.",
+                landed.foreign.len(),
+                foreign::names(&landed.foreign),
+            ),
+        )
+    }
+    // A subject led by task ids marks them done (through the done-gates).
+    if let Some(plan) = &ctx.plan {
+        let lesson = match &ctx.check_gate {
+            Some(g) => g.lesson_pending()
+            None => false
+        }
+        if let Some((plan_id, ids)) = plan.open_tasks_led_by(&message) {
+            if !lesson {
+                let tasks: Vec<Value> = ids.iter().map(
+                    fn(id) {
+                        let mut t = Object::new()
+                        let _ = t.insert("task_id", Value::text(id))
+                        let _ = t.insert("status", Value::text("done"))
+                        let _ = t.insert("note", Value::text("committed"))
+                        Value::object(t)
+                    },
+                ).collect()
+                let mut o = Object::new()
+                let _ = o.insert("plan_id", Value::text(&plan_id))
+                let _ = o.insert("tasks", Value::array(tasks))
+                // A commit subject leading with a task id marks that task done.
+                if update_plan_task::call(&Args::new(Value::object(o)), ctx).is_ok() {
+                    result.push_str(
+                        &format(
+                            "\n\nplan '{plan_id}': marked {} done, since the subject leads with its id. If this commit did not finish it, set it back with `update_plan_task`.",
+                            ids.join(", "),
+                        ),
+                    )
+                }
+            }
+        }
+        if let Some((plan_id, ids)) = plan.open_tasks_named_in(&message) {
+            result.push_str(
+                &format(
+                    "\n\nnote: this message names open task(s) {} of plan '{plan_id}'. If this commit finishes them, mark them `done` with `update_plan_task` now, so the plan shows real progress instead of jumping to done at the end.",
+                    ids.join(", "),
+                ),
+            )
+        }
+    }
+    // The hook bypass is deliberate; a user relying on a pre-commit scanner must be told.
+    if let Some(note) = repo_hooks_skipped_note(root) {
+        result.push_str("\n\n")
+        result.push_str(&note)
+    }
+    Ok(result)
+}
+
+/// Everything from the amend guard to the baseline bookkeeping, under `commit_lock`.
+fn locked(
+    ctx: &ToolCtx,
+    root: &str,
+    message: &str,
+    arg_paths: &Vec<String>,
+    amend: bool,
+    unverified: bool,
+    has_reason: bool,
+    bg_writes: Option<&Writes>,
+) -> Result<Step, ToolError> {
+    if amend {
+        if let Some(reason) = amend_refusal(root) {
+            return fail(format("git_commit: {reason}"))
+        }
+        // The upstream check alone lets amend rewrite the user's own last commit on a branch with no
+        // upstream; only a commit this tool made is ours to rewrite.
+        let head = match git_hardened(root, &["rev-parse", "HEAD"]) {
+            Ok(o) => if o.status == 0 {
+                o.stdout.trim().to_string()
+            } else {
+                String::new()
+            }
+            Err(_) => String::new()
+        }
+        if !own_has(&head) {
+            return fail(
+                format(
+                    "git_commit: refusing to amend {head} — it was not made by git_commit in this session. Make a new commit instead.",
+                ),
+            )
+        }
+    }
+    // A `git status --porcelain` rename entry names two files in one string.
+    let mut stage_paths: Vec<String> = Vec::new()
+    for p in arg_paths {
+        for q in expand_porcelain_rename(root, p) {
+            stage_paths.push(q)
+        }
+    }
+    let stage_paths = with_rename_sources(root, stage_paths)
+    // `docs/notes-f1211.md` on a case-insensitive FS names the tracked `docs/notes-F1211.md`, but
+    // git's pathspec is literal.
+    let mut respelled: Vec<String> = Vec::new()
+    for p in &stage_paths {
+        respelled.push(pkg::tools::git::commit_case::on_disk(root, p))
+    }
+    let stage_paths = respelled
+    // A running background subagent's files are half-written until it reports.
+    let owner = match &ctx.session_path {
+        Some(p) => pkg::tools::exec::terminal::session_key(p)
+        None => None
+    }
+    let targets: Vec<String> = stage_paths.iter().map(fn(p) { resolve(root, p) }).collect()
+    let held = claimed(
+        match &owner {
+            Some(o) => Some(o.as_str())
+            None => None
+        },
+        &targets,
+        bg_writes,
+    )
+    if !held.is_empty() {
+        let croot = match std::fs::canonicalize(root) {
+            Ok(c) => c.to_string_lossy()
+            Err(_) => root.to_string()
+        }
+        let list: Vec<String> = held.iter().map(
+            fn(h) {
+                let rel = match std::path::Path::new(h.1.as_str()).strip_prefix(croot.as_str()) {
+                    Some(r) => r.to_string()
+                    None => h.1.clone()
+                }
+                format("#{}: {rel}", h.0)
+            },
+        ).collect()
+        return fail(
+            format(
+                "git_commit: still being edited by a running background subagent — {}. Its result arrives as a system message after the round it finishes in; commit these then, or commit the other paths now without them.",
+                list.join(", "),
+            ),
+        )
+    }
+    pkg::tools::phase::mark("commit_checks")
+    // After a red whole-suite run no green followed, `unverified` lands only when every failure was
+    // pre-existing at HEAD and a reason comes with it (the bash `git commit` guard applies the same rule).
+    if unverified && !pkg::tools::git::commit_checks::docs_only_in(root, &stage_paths) {
+        if let Some(why) = ctx.check_gate.as_ref().and_then(
+            fn(g) { g.unverified_refusal(has_reason, "pass `unverified: \"<reason>\"`") },
+        ) {
+            return fail(format("git_commit: {why}"))
+        }
+        // 12 commits went out under a bare `true`, and no report said why.
+        if !has_reason {
+            return fail(
+                "git_commit: `unverified` needs a reason of at least three words, which goes into the commit message: pass `unverified: \"<why the suite was not run>\"`, or run `test` with no filter first.".to_string(),
+            )
+        }
+    }
+    // A review record may not claim a verdict the reviewer did not give.
+    if let Some(s) = &ctx.signals {
+        let wanted: Vec<String> = targets.iter().map(
+            fn(t) { pkg::tools::git::commit_checks::canon_lenient(t) },
+        ).collect()
+        let named = fn(top: &str, rel: &str) -> bool {
+            let file = format("{top}/{rel}")
+            wanted.iter().any(fn(t) { std::path::Path::new(file.as_str()).starts_with(t.as_str()) })
+        }
+        if let Some(why) = pkg::tools::gate::review_verdict::record_conflict(s, root, &named) {
+            return fail(format("git_commit: nothing was committed — {why}"))
+        }
+    }
+    // Every repo is gated, a sibling too: the auto-run tests `root` itself.
+    let mut since_green: Vec<String> = Vec::new()
+    if let Some(gate) = &ctx.check_gate {
+        if !unverified && !pkg::tools::git::commit_checks::docs_only_in(root, &stage_paths) {
+            since_green = drop_suite_inert(root, gate.unsuited_writes())
+        }
+    }
+    // A path already equal to HEAD was refused here, then its `unverified` retry
+    // failed "already committed". Gate changed files only; a directory target holds its files.
+    let dirty: Option<Vec<String>> = if since_green.is_empty() {
+        None
+    } else {
+        changed_files(root)
+    }
+    if let Some(list) = unsuited_in(root, &targets, &since_green, dirty.as_ref()) {
+        return Ok(
+            Step::Stale(
+                format(
+                    "git_commit: nothing was committed — {list} changed since the last green whole-suite `test` run, and a package-scoped run can miss a failure elsewhere (a formatter fixed-point test, a guard). Run `test` with no filter first, or pass `unverified: \"<reason>\"`.{}{}",
+                    CheckGate::after_green_hint(&ctx.check_gate),
+                    uncredited_run_hint(&ctx.check_gate, root),
+                ),
+            ),
+        )
+    }
+    // Canonical form is gate-checked; a formatter rewrite is not a behaviour change, so the green
+    // credit above stands (the rewrite is not recorded as a session write).
+    pkg::tools::phase::mark("commit_format")
+    let mut fmt_note = String::new()
+    // One lookup (it probes the hit by spawning it, so calling it twice paid twice).
+    let formatter = commit_fmt::program()
+    let shiba = match &formatter {
+        Some(_) => commit_fmt::changed_shiba(root, &stage_paths)
+        None => Vec::new()
+    }
+    if !shiba.is_empty() {
+        match commit_fmt::format_files(&formatter.unwrap_or_default(), root, &shiba) {
+            Ok(done) => if !done.is_empty() {
+                let names: Vec<String> = done.iter().map(
+                    fn(f) {
+                        f.strip_prefix(root).unwrap_or(f.as_str()).trim_start_matches(
+                            '/',
+                        ).to_string()
+                    },
+                ).collect()
+                fmt_note = format(
+                    "\n\nformatted {} file(s) before committing: {}",
+                    names.len(),
+                    names.join(", "),
+                )
+            }
+            Err(e) => return fail(
+                format(
+                    "git_commit: nothing was committed — `shibac fmt` failed on the staged .shiba files: {e}",
+                ),
+            )
+        }
+    }
+    // Snapshot the index so every failure below can put it back exactly as it was.
+    pkg::tools::phase::mark("commit_index")
+    let mut lock_note = String::new()
+    let snapshot = index_tree(root)
+    // A deletion already staged (`git rm`/`git mv`) is gone from disk AND index: `git add` rejects it.
+    let add_paths = addable_paths(root, &stage_paths)
+    if !add_paths.is_empty() {
+        let mut add: Vec<&str> = vec!["add", "--"]
+        for p in &add_paths {
+            add.push(p.as_str())
+        }
+        let out = restoring(root, &snapshot, run_unlocking(root, &add, &mut lock_note))?
+        if out.status != 0 {
+            restore_index(root, &snapshot)
+            let elsewhere = match repo_holding(ctx, root, &stage_paths) {
+                _ if out.stderr.contains(
+                    "is in submodule",
+                ) => " — a submodule has its own commits: commit there first (`path`: the submodule, `paths` relative to it), then commit the submodule path here".to_string()
+                Some(r) => format(
+                    " — `paths` resolved against {root}, but every one of them exists under {r}: pass `path: \"{r}\"`",
+                )
+                None => String::new()
+            }
+            // The 22-space run is part of the text.
+            let split = if stage_paths.len() > arg_paths.len() {
+                " (one or more arguments looked like a `git status --porcelain`                      rename entry and were split on ` -> `)"
+            } else {
+                ""
+            }
+            if let Some(m) = index_lock_report(root, &out.stderr) {
+                return fail(m)
+            }
+            return fail(
+                format("git_commit: staging failed — {}{split}{elsewhere}", out.stderr.trim()),
+            )
+        }
+    }
+    // Empty index must be detected explicitly; git's exit code alone misleads.
+    let mut diff: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--cached",
+        "--name-only",
+        "--",
+    ]
+    for p in &stage_paths {
+        diff.push(p.as_str())
+    }
+    let staged = restoring(root, &snapshot, run_literal(root, &diff))?
+    if !amend && staged.stdout.trim().is_empty() {
+        restore_index(root, &snapshot)
+        let mut ls: Vec<&str> = vec!["ls-files", "-s", "--"]
+        for p in &stage_paths {
+            ls.push(p.as_str())
+        }
+        if let Ok(o) = run_literal(root, &ls) {
+            let sub = o.stdout.lines().find(fn(l) { l.starts_with("160000 ") }).and_then(
+                fn(l) { l.split_once("\t") },
+            )
+            if let Some((_, p)) = sub {
+                return fail(
+                    format(
+                        "git_commit: nothing to record — `{p}` is a submodule and its checked-out commit is the one already recorded. Edits inside it are not included: commit them there first (`path: \"{p}\"`, `paths` relative to it), then commit `{p}` here.",
+                    ),
+                )
+            }
+        }
+        return fail(
+            "git_commit: those paths are already committed — nothing changed between the working tree and HEAD, so there is nothing to record. The previous commit may already contain this work.".to_string(),
+        )
+    }
+    // Lines HEAD lacks that were already there when this session first wrote the path; read before
+    // the commit moves HEAD.
+    let mut predating: Vec<String> = Vec::new()
+    for p in &stage_paths {
+        let Some(Some(before)) = baseline::get(ctx, &resolve(root, p)) else {
+            continue
+        }
+        let spec = format("HEAD:./{p}")
+        let head = match git_hardened(root, &["cat-file", "blob", spec.as_str()]) {
+            Ok(o) => if o.status == 0 {
+                o.stdout
+            } else {
+                String::new()
+            }
+            Err(_) => String::new()
+        }
+        let n = baseline::foreign_lines(&head, &before)
+        if n > 0 {
+            predating.push(format("{p} ({n} line(s))"))
+        }
+    }
+    // Message to a file avoids shell quoting issues; removed on drop.
+    let msg_file = match std::fs::NamedTempFile::new() {
+        Ok(f) => f
+        Err(e) => return restoring(root, &snapshot, fail(e.message()))
+    }
+    if let Err(e) = std::fs::write(msg_file.path(), message) {
+        return restoring(root, &snapshot, fail(e.message()))
+    }
+    // A deadline or cancel now must not land a commit the caller is told failed.
+    if ctx.cancel.is_cancelled() {
+        restore_index(root, &snapshot)
+        return Err(ToolError::Cancelled)
+    }
+    let msg_path = msg_file.path().to_string_lossy()
+    let mut cm: Vec<&str> = vec!["commit", "-F", msg_path.as_str()]
+    if amend {
+        cm.push("--amend")
+    }
+    // Pathspec = `--only`: whatever else the user had staged stays staged, uncommitted. A merge in
+    // progress forbids it ("cannot do a partial commit"): commit the whole index then.
+    let merging = match git_hardened(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+    if !merging {
+        cm.push("--")
+        for p in &stage_paths {
+            cm.push(p.as_str())
+        }
+    }
+    pkg::tools::phase::mark("commit_git")
+    let out = restoring(root, &snapshot, run_unlocking(root, &cm, &mut lock_note))?
+    if out.status != 0 {
+        restore_index(root, &snapshot)
+        if let Some(m) = index_lock_report(root, &out.stderr) {
+            return fail(m)
+        }
+        return fail(
+            format("git_commit: commit failed — {}{}", out.stderr.trim(), out.stdout.trim()),
+        )
+    }
+    pkg::tools::phase::mark("commit_landed")
+    // Confirm from git; avoids a separate "did it land" round trip.
+    if let Ok(o) = git_hardened(root, &["rev-parse", "HEAD"]) {
+        if o.status == 0 {
+            own_add(o.stdout.trim())
+        }
+    }
+    let show = run(
+        root,
+        &["show", "--no-ext-diff", "--no-textconv", "--stat", "--oneline", "--no-color", "HEAD"],
+    )?
+    // A suite credit earned with pre-existing failures is not a green: say so.
+    let suite_note = match &ctx.check_gate {
+        Some(g) if !unverified => {
+            let red = g.suite_baseline_red()
+            if red.is_empty() {
+                String::new()
+            } else {
+                format(
+                    " (suite: {} pre-existing failures, no new failures: {})",
+                    red.len(),
+                    pkg::tools::gate::check_gate_credit::listed(&red),
+                )
+            }
+        }
+        _ => String::new()
+    }
+    let mut text = format(
+        "committed {} path(s){suite_note}\n\n{}",
+        stage_paths.len(),
+        show.stdout.trim(),
+    )
+    text.push_str(&fmt_note)
+    if !lock_note.is_empty() {
+        text.push_str(&format("\n\nnote: {lock_note}"))
+    }
+    if merging {
+        text.push_str(
+            "\n\nnote: a merge is in progress (MERGE_HEAD) and git refuses a partial commit then, so the WHOLE index was committed as the merge commit, not only the named paths.",
+        )
+    }
+    for p in &stage_paths {
+        baseline::forget(ctx, &resolve(root, p))
+    }
+    // Foreign writes: the commit's own file list (a directory names no file), canonical on both sides.
+    let known: Vec<String> = ctx.files_changed.with(
+        fn(v) {
+            v.iter().map(
+                fn(f) { canonicalize_for_access(f).unwrap_or_else(fn(_) { f.clone() }) },
+            ).collect()
+        },
+    )
+    let mut foreign_files: Vec<String> = Vec::new()
+    for p in foreign::committed_files(root) {
+        if let Ok(c) = canonicalize_for_access(&resolve(root, &p)) {
+            if !known.contains(&c) {
+                foreign_files.push(p)
+            }
+        }
+    }
+    Ok(Step::Done(Landed { stage_paths, text, predating, foreign: foreign_files }))
+}

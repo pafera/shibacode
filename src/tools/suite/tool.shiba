@@ -1,0 +1,1065 @@
+//! The `test` tool: runs the project's test suite and returns a parsed summary.
+//! The whole-suite pre-passes and post-run extras are `extras.shiba` seams.
+use std::json::Value
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{HEAD_CHECK_BUDGET_SECS, HEAD_CHECK_MAX_NAMES, TEST_DEFAULT_TIMEOUT_SECS}
+use pkg::base::path_access::worktree_origin_root
+use pkg::base::redact
+use pkg::exec::build::cargo_lock_wait_note
+use pkg::exec::sandbox::notes as sandbox_notes
+use pkg::git::tree_id::working_tree_id
+use pkg::lang
+use pkg::lang::command::LangCommand
+use pkg::lang::{Backend, TestSummary, TestTarget, rust}
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::distill::store_omitted
+use pkg::tools::exec::devcontainer
+use pkg::tools::fs::guard::Approval
+use pkg::tools::fs::path_guard::debug_str
+use pkg::tools::gate::check_gate_credit::{RedRun, SuiteVerdict}
+use pkg::tools::gate::check_gate_rerun::{note_narrowed, refusal, with_failures}
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::subagent::jobs::collect_instructions
+use pkg::tools::suite::commands::{Done, Ran, Runner, build_narrowed_command, build_retarget_command, build_test_command, run_plain, spawn_background}
+use pkg::tools::suite::extras
+use pkg::tools::suite::filters::{TestArgs, foreign_path_note, is_path_shaped_at, narrow_name_filter, parse_args, resolve_target, shiba_file_filter, split_target_filter, vitest_at_cargo_root}
+use pkg::tools::suite::head_baseline
+use pkg::tools::suite::render::{import_dominated_note, import_dominated_timeout_note, matched_nothing, ran_no_tests, render_run_outcome, verified_nothing}
+use pkg::tools::suite::{TEST_MAX_FAILURES_SHOWN, TEST_TIMEOUT_CEILING, doctests, ledger, package, selection}
+
+/// The `test` handler.
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let text = run(args, ctx)?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// `approval` over explicit inputs: `runner_config_approval` of the resolved `path`. The
+/// dispatcher passes the session's writes (`RunCtx.files_changed`).
+pub fn approval_for(cwd: &str, args: &Args, writes: &[String]) -> Option<Approval> {
+    pkg::tools::fs::runner_config::runner_config_approval_in(
+        &resolve_target(cwd, args.str("path")),
+        writes,
+    )
+}
+
+/// `Tool::approval` with a `ToolCtx`.
+pub fn approval(args: &Value, ctx: &ToolCtx) -> Result<Option<Approval>, ToolError> {
+    let writes = ctx.files_changed.lock().clone()
+    Ok(approval_for(&ctx.cwd, &Args::new(args.clone()), writes.as_slice()))
+}
+
+/// The run budget: the request, else `[timeouts] test`, else the default. Capped at the
+/// registry's 86,400 s.
+pub fn timeout_secs(requested: Option<u64>, ctx: &ToolCtx) -> u64 {
+    let secs = match requested {
+        Some(s) => s
+        None => ctx.settings.timeout_secs_of("test").unwrap_or(TEST_DEFAULT_TIMEOUT_SECS)
+    }
+    secs.min(TEST_TIMEOUT_CEILING)
+}
+
+/// Everything a run knows once the arguments are read and the backend is chosen.
+struct Call {
+    backend: Backend
+    filters: Vec<String>
+    selection: Vec<String>
+    whole_suite: bool
+    timeout: Duration
+    target: String
+    target_first: Option<(Vec<String>, TestTarget)>
+    narrowed: Option<(String, Vec<String>)>
+    is_rust: bool
+    stages: Vec<Vec<String>>
+    writes_at_start: Option<u64>
+    started: Instant
+    tree_note: String
+    ceilings_red: bool
+    pre_fp: Option<u64>
+    /// The tree a whole-suite run started on (HEAD sha, dirty), for judging a red run.
+    start: Option<head_baseline::SuiteStart>
+}
+
+impl Call {
+    /// The one filter the advisory notes reason about: a list has already taken the "pass the file
+    /// instead of the name" advice, so `None` is the honest answer for one.
+    fn hint(&self) -> Option<&str> {
+        if self.filters.len() == 1 {
+            Some(self.filters[0].as_str())
+        } else {
+            None
+        }
+    }
+    fn root(&self) -> &str {
+        self.backend.workspace_root()
+    }
+    /// A red whole suite's failures (`items`, every one, name and raw message) against the HEAD it
+    /// started on (`self.start`; HEAD moved since: unchecked): the cached HEAD failing set, or this run
+    /// itself when the tree was clean at start and end and no write raced; else up to
+    /// `HEAD_CHECK_MAX_NAMES` names re-run one by one at HEAD; more than that and the whole suite runs
+    /// once at HEAD, its failing set cached on disk per sha. Same name AND same normalised message, and
+    /// never a LOC-ceiling ratchet, makes a failure pre-existing.
+    fn judge(
+        &self,
+        ctx: &ToolCtx,
+        runner: &Runner,
+        items: &[(String, String)],
+        unraced: bool,
+    ) -> head_baseline::Judged {
+        let root = self.root()
+        let Some(start) = &self.start else {
+            return head_baseline::Judged::unchecked_because(
+                items,
+                "the run's start state was not recorded",
+            )
+        }
+        let Some(sha) = start.sha_now() else {
+            return head_baseline::Judged::unchecked_because(items, head_baseline::WHY_HEAD_MOVED)
+        }
+        if (unraced && start.clean_throughout()) ||
+            head_baseline::cached_failing_set(&start.root, &sha).is_some() {
+            // The suite is flaky under load, so a failure absent from HEAD's cached failing set
+            // (HEAD's recorded run happened to pass it) may still be HEAD's. Those names are re-run
+            // alone at HEAD (at most `HEAD_CHECK_MAX_NAMES`): one that fails there with the same
+            // message is pre-existing, and one that passes there stays new.
+            return head_baseline::judge_cached_rechecking_new(
+                start,
+                items,
+                unraced,
+                fn(miss) { run_at_head(ctx, runner, root, &sha, miss) },
+            )
+        }
+        if items.len() <= HEAD_CHECK_MAX_NAMES {
+            let at_head = head_baseline::failing_at_head(
+                root,
+                &sha,
+                items,
+                false,
+                fn(miss) { run_at_head(ctx, runner, root, &sha, miss) },
+            )
+            let set: head_baseline::FailSet = items.iter().filter(
+                fn(i) { at_head.contains(&i.0) },
+            ).map(
+                fn(i) { (i.0.clone(), head_baseline::normalize(&i.1).replace('\t', " ")) },
+            ).collect()
+            return head_baseline::classify(items, &set)
+        }
+        // Another session's HEAD run of this sha is waited for only within this call's budget.
+        let j = match head_baseline::failing_set_at(
+            &start.root,
+            &sha,
+            self.timeout.checked_sub(self.started.elapsed()).unwrap_or(Duration::ZERO),
+            fn() { ctx.cancel.is_cancelled() },
+            fn() { run_suite_at_head(ctx, runner, root, &sha) },
+        ) {
+            Some(set) => head_baseline::classify(items, &set)
+            None => head_baseline::Judged::unchecked_because(items, WHY_HEAD_RUN_FAILED)
+        }
+        // The HEAD run once was one flaky run too: its "new" names are re-run alone at HEAD.
+        head_baseline::recheck_new_at_head(
+            j,
+            items,
+            fn(miss) { run_at_head(ctx, runner, root, &sha, miss) },
+        )
+    }
+}
+
+/// The whole suite at HEAD (the fallback when no HEAD failing set is cached) gave nothing.
+const WHY_HEAD_RUN_FAILED: &str = "the whole suite run once at HEAD in a temporary worktree beside the repo did not finish within this call's remaining time (it needs about as long as the suite itself), could not reach a `../` path dependency, or did not name every failure. Rerun `test` with no filter on a clean tree (commit or set aside your edits) and no writes while it runs: that run records HEAD's failing set itself; or raise `timeout_seconds` to about twice the suite's time"
+
+/// The run's HEAD verdict, for the result.
+pub fn head_check_note(j: &head_baseline::Judged) -> String {
+    let total = j.old.len() + j.new.len()
+    if !j.checked {
+        return format(
+            "[HEAD check: the {total} failing test(s) could not be checked against HEAD ({}); none is verified pre-existing]\n",
+            if j.why.is_empty() {
+                "no HEAD baseline could be established"
+            } else {
+                j.why.as_str()
+            },
+        )
+    }
+    if j.new.is_empty() {
+        return format(
+            "[HEAD check: all {total} failing test(s) also fail at HEAD without this session's edits — pre-existing]\n",
+        )
+    }
+    format(
+        "[HEAD check: {} of {total} failing test(s) also fail at HEAD without this session's edits; NOT failing at HEAD (not verified pre-existing): {}]\n",
+        j.old.len(),
+        pkg::tools::gate::check_gate_credit::listed(&j.new),
+    )
+}
+
+/// The whole suite once, unfiltered, in a detached worktree at `sha`: every failure (name, message),
+/// `None` when it could not run there (a `../` path dependency the worktree cannot reach), did not
+/// complete, or did not name every failure.
+fn run_suite_at_head(ctx: &ToolCtx, runner: &Runner, root: &str, sha: &str) -> Option<Vec<(
+    String,
+    String,
+)>> {
+    let wt = head_baseline::HeadWorktree::create(root, sha)?
+    let dir = wt.suite_dir(root)
+    if !wt.deps_resolve(&dir) {
+        return None
+    }
+    let backend = lang::detect(&dir)?
+    let cmd = build_test_command(&backend, None)
+    match runner.run_once(ctx, &cmd) {
+        Ok(Ran::Completed(d)) => head_run_failures(&backend, &d)
+        _ => None
+    }
+}
+
+/// A finished HEAD run's failures: none when green; `None` when its output was cut or does not name
+/// every failure.
+pub fn head_run_failures(backend: &Backend, d: &Done) -> Option<Vec<(String, String)>> {
+    if d.success() {
+        return Some(Vec::new())
+    }
+    let (out, err) = (String::from_utf8_lossy(&d.stdout), String::from_utf8_lossy(&d.stderr))
+    if head_baseline::output_cut(&out) || head_baseline::output_cut(&err) {
+        return None
+    }
+    head_baseline::complete_failures(&backend.parse_test_output(&d.stdout, &d.stderr))
+}
+
+/// What a background `test` start says; the unsandboxed note when `cmd` carries the flag.
+pub fn background_started_message(id: u64, label: &str, cmd: &LangCommand) -> String {
+    let msg = format("started background job [{id}]: {label}\n{}", collect_instructions(id))
+    pkg::lang::command::with_unsandboxed_note(msg, pkg::lang::command::has_unsandboxed_flag(cmd))
+}
+
+/// The unsandboxed note on `r`: an `Ok` text, or an error message, whenever a run carried the flag.
+fn noted(r: Result<String, ToolError>, runner: &Runner) -> Result<String, ToolError> {
+    pkg::tools::check::tool::note_result(r, runner.unsandboxed.load())
+}
+
+fn run(args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let a: TestArgs = parse_args(args)?
+    let mut filters = a.filters.clone()
+    let target = resolve_target(&ctx.cwd, a.path.as_deref())
+    let _ = devcontainer::ensure_ready(&target)
+    let Some(backend) = lang::detect(&target) else {
+        return Ok(lang::NON_RUST_MESSAGE.to_string())
+    }
+    if let Some(p) = a.path.as_deref() {
+        if let Some(note) = foreign_path_note(p, &target, &backend) {
+            return Ok(note)
+        }
+    }
+    let backend = vitest_at_cargo_root(backend, &filters)
+    // shibac takes test names, not files: map `src/…/x_tests.shiba` to its module filter.
+    if backend.name() == "shiba" &&
+        filters.iter().any(fn(f) { is_path_shaped_at(backend.workspace_root(), f) }) {
+        let root = backend.workspace_root()
+        filters = filters.iter().map(
+            fn(f) {
+                if is_path_shaped_at(backend.workspace_root(), f) {
+                    shiba_file_filter(root, f).unwrap_or_else(fn() { f.clone() })
+                } else {
+                    f.clone()
+                }
+            },
+        ).collect()
+    }
+    let selection = selection::cargo_flags(
+        &a.features,
+        a.no_default_features,
+        a.test_target.as_deref(),
+        backend.name(),
+    )?
+    // Pre-passes, sibling suites and the baseline describe the default suite only.
+    let whole_suite = filters.is_empty() && selection.is_empty()
+    // Run the last red run's failures alone first.
+    if whole_suite {
+        if let Some(r) = refusal(&ctx.check_gate) {
+            return Ok(r)
+        }
+    }
+    let timeout = Duration::from_secs(timeout_secs(a.timeout_seconds, ctx))
+    // Several filters mean several test FILES and nothing else; a list of names runs one pass each.
+    if filters.len() > 1 {
+        if filters.iter().all(fn(f) { !is_path_shaped_at(backend.workspace_root(), f) }) {
+            // One background job cannot hold several passes: run foreground and say so.
+            let mut out = String::new()
+            if a.run_in_background {
+                if let Some(s) = &ctx.signals {
+                    s.add_gate_event("test.name_list_foregrounded")
+                }
+                out.push_str(
+                    "[note: ran in the foreground — a list of test names is several passes, which one background job cannot represent]\n",
+                )
+            }
+            for f in &filters {
+                let mut one = args.value.clone()
+                if let Some(m) = one.as_object_mut() {
+                    let _ = m.insert("filter".to_string(), Value::text(f))
+                    let _ = m.remove("run_in_background")
+                }
+                let body = run(&Args::new(one), ctx)?
+                out.push_str(&format("=== filter {} ===\n{body}\n\n", debug_str(f)))
+            }
+            return Ok(out.trim_end().to_string())
+        }
+        if backend.test_target().is_none() {
+            return Err(
+                ToolError::Other(
+                    format(
+                        "the {} backend cannot take test FILES as filters, so this list of {} cannot run — pass test names, or call `test` once with no filter for the whole suite",
+                        backend.name(),
+                        filters.len(),
+                    ),
+                ),
+            )
+        }
+        for f in &filters {
+            if !is_path_shaped_at(backend.workspace_root(), f) {
+                return Err(
+                    ToolError::Other(
+                        format(
+                            "a list `filter` mixes test FILES with {}, which is not path-shaped. Make every element a file path, or every element a test name",
+                            debug_str(f),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    // A path-shaped filter is a test TARGET, not a test name: try that reading first.
+    let target_first: Option<(Vec<String>, TestTarget)> = match backend.test_target() {
+        Some(t) => if !filters.is_empty() &&
+            filters.iter().all(fn(f) { is_path_shaped_at(backend.workspace_root(), f) }) {
+            Some((filters.clone(), t))
+        } else {
+            None
+        }
+        None => None
+    }
+    // A NAME filter on a runner that imports before it filters: resolve it to the files that mention it.
+    let mut narrowed: Option<(String, Vec<String>)> = None
+    if filters.len() == 1 && target_first.is_none() && !filters[0].starts_with('-') &&
+        backend.test_target() == Some(TestTarget::Positional) {
+        if let Some(files) = narrow_name_filter(
+            backend.workspace_root(),
+            backend.test_file_patterns(),
+            &filters[0],
+        ) {
+            narrowed = Some((filters[0].clone(), files))
+        }
+    }
+    let mut cmd = match (&target_first, &narrowed) {
+        (Some((files, t)), _) => build_retarget_command(&backend, *t, files)
+        (None, Some((filter, files))) => build_narrowed_command(&backend, filter, files)
+        (None, None) => build_test_command(&backend, filters.first().map(fn(f) { f.as_str() }))
+    }
+    for s in &selection {
+        cmd.args.push(s.clone())
+    }
+    // Detached: the agent keeps working while the suite runs.
+    if a.run_in_background {
+        let label = if filters.is_empty() {
+            "test".to_string()
+        } else {
+            format("test {}", filters.join(" "))
+        }
+        let id = spawn_background(&cmd, &label, ctx, whole_suite)?
+        return Ok(background_started_message(id, &label, &cmd))
+    }
+    let stages = ledger::stages(&target, &args.value)
+    if let Some(gate) = &ctx.check_gate {
+        if let Some(answer) = ledger::answer(gate, &ctx.cwd, &stages) {
+            return Ok(answer)
+        }
+    }
+    let started = Instant::now()
+    let writes_at_start: Option<u64> = match &ctx.check_gate {
+        Some(g) => Some(g.writes_total())
+        None => None
+    }
+    let is_rust = backend.name() == "rust"
+    let runner = Runner::new(timeout, is_rust)
+    // nextest does not run doctests; said once, and only on a whole-suite run.
+    let doctest_note = if is_rust && whole_suite && rust::nextest_available() &&
+        doctests::has_runnable_doctests(&target) {
+        "[note: run with cargo nextest, which does not execute doctests — `cargo test --workspace --doc` covers those]\n"
+    } else {
+        ""
+    }
+    // Once a turn: `signals` is None in subagent and test contexts, where every build gets it.
+    let mut tree_note = String::new()
+    if worktree_origin_root(&target).is_some() {
+        let first = match &ctx.signals {
+            Some(s) => s.take_worktree_build_notice()
+            None => true
+        }
+        if first {
+            tree_note = format(
+                "[note: built in this run's own goal worktree ({target}), which is already your cwd — keep using repo-relative paths and your edits land in this build]\n",
+            )
+        }
+    }
+    let mut call = Call {
+        backend,
+        filters,
+        selection,
+        whole_suite,
+        timeout,
+        target,
+        target_first,
+        narrowed,
+        is_rust,
+        stages,
+        writes_at_start,
+        started,
+        tree_note,
+        ceilings_red: false,
+        pre_fp: None,
+        start: None,
+    }
+    let early = match call.pre_passes(ctx, &runner) {
+        Ok(e) => e
+        Err(e) => return noted(Err(e), &runner)
+    }
+    if let Some(early) = early {
+        return noted(Ok(early), &runner)
+    }
+    call.start = if whole_suite {
+        Some(head_baseline::suite_start(call.root()))
+    } else {
+        None
+    }
+    call.pre_fp = if whole_suite {
+        extras::fingerprint(call.root(), call.backend.name())
+    } else {
+        None
+    }
+    let result = match runner.run_once(ctx, &cmd) {
+        Ok(Ran::Completed(output)) => call.completed(ctx, &runner, output, doctest_note)
+        Ok(Ran::TimedOut) => Ok(call.timed_out(ctx, &runner))
+        Err(e) => Err(e)
+    }
+    noted(result, &runner)
+}
+
+impl Call {
+    /// Guards, scoped check and lint before a whole-suite run; `Some(text)` returns instead of running
+    /// the suite.
+    fn pre_passes(&mut self, ctx: &ToolCtx, runner: &Runner) -> Result<Option<String>, ToolError> {
+        if !self.whole_suite {
+            return Ok(None)
+        }
+        if let Some(pre) = extras::guard_command(&self.backend) {
+            let Ran::Completed(o) = runner.run_once(ctx, &pre)? else {
+                return Ok(
+                    Some(
+                        format(
+                            "{}guards pre-pass (`{}`) timed out after {}s, so the full suite was not run.",
+                            self.tree_note,
+                            extras::GUARD_TARGET,
+                            self.timeout.as_secs(),
+                        ),
+                    ),
+                )
+            }
+            if !o.success() {
+                if let Some(gate) = &ctx.check_gate {
+                    gate.record_failed_verification("test: guards pre-pass failing")
+                }
+                let s = self.backend.parse_test_output(&o.stdout, &o.stderr)
+                let body = render_run_outcome(
+                    &s,
+                    false,
+                    o.code,
+                    &o.stderr,
+                    None,
+                    self.backend.test_filter_hint(),
+                    TEST_MAX_FAILURES_SHOWN,
+                )
+                if !extras::ceiling_only(&s) {
+                    return Ok(Some(format("{}{}{body}", self.tree_note, extras::GUARD_FAIL_NOTE)))
+                }
+                self.ceilings_red = true
+                self.tree_note = format("{}{}{body}\n\n", self.tree_note, extras::CEILING_ONLY_NOTE)
+            }
+        }
+        // Then the changed crates alone.
+        if self.is_rust && rust::is_cargo_workspace_root(self.root()) {
+            if let Some(pkgs) = extras::changed_packages(self.root()) {
+                let pre = extras::scoped_command(&self.backend, &pkgs)
+                let Ran::Completed(o) = runner.run_once(ctx, &pre)? else {
+                    return Ok(
+                        Some(
+                            format(
+                                "{}scoped pre-pass ({}) timed out after {}s, so the full suite was not run.",
+                                self.tree_note,
+                                pkgs.join(", "),
+                                self.timeout.as_secs(),
+                            ),
+                        ),
+                    )
+                }
+                if !o.success() {
+                    if let Some(gate) = &ctx.check_gate {
+                        gate.record_failed_verification("test: scoped pre-pass failing")
+                    }
+                    if let Some(s) = &ctx.signals {
+                        s.add_gate_event("test.scoped_red")
+                    }
+                    let body = extras::scoped_red_body(&self.backend, &o)
+                    return Ok(
+                        Some(format("{}{}{body}", self.tree_note, extras::scoped_fail_note(&pkgs))),
+                    )
+                }
+            }
+        }
+        // Then the lint the model gates on.
+        if self.is_rust && ctx.check_gate.is_some() {
+            match extras::lint_prepass(ctx, runner, self.root(), self.timeout)? {
+                Ok(notes) => self.tree_note.push_str(&notes)
+                Err(refusal) => return Ok(Some(format("{}{refusal}", self.tree_note)))
+            }
+        }
+        Ok(None)
+    }
+    /// Whether `o` ran or matched nothing: both exit non-zero, and the recovery is gated on this rather
+    /// than on `success()` alone.
+    fn ran_or_empty(&self, o: &Done) -> bool {
+        o.success() || matched_nothing(&o.stdout, &o.stderr)
+    }
+    /// The finished-run branch.
+    fn completed(&self, ctx: &ToolCtx, runner: &Runner, first: Done, doctest_note: &str) -> Result<
+        String,
+        ToolError,
+    > {
+        let backend = &self.backend
+        let filter_hint = self.hint()
+        let mut summary = backend.parse_test_output(&first.stdout, &first.stderr)
+        let mut output = first
+        // Zero-match recovery: whichever reading of `filter` did NOT run first gets its turn.
+        let mut retarget_note = String::new()
+        // Narrowing is a substring search, so it can miss a file: a narrowed run that found nothing is
+        // re-checked against the whole suite BEFORE any other reading of the filter.
+        let mut narrowing_missed = false
+        if let Some((filter, files)) = &self.narrowed {
+            if self.ran_or_empty(&output) && verified_nothing(&summary) {
+                let mut wide = build_test_command(backend, Some(filter.as_str()))
+                for s in &self.selection {
+                    wide.args.push(s.clone())
+                }
+                if let Ok(Ran::Completed(wider)) = runner.run_once(ctx, &wide) {
+                    let wider_summary = backend.parse_test_output(&wider.stdout, &wider.stderr)
+                    if !verified_nothing(&wider_summary) {
+                        narrowing_missed = true
+                        retarget_note = format(
+                            "[filter {} matched no test in the {} file(s) whose source mentions it, so the whole suite was run — the name is probably built at runtime rather than written out]\n",
+                            debug_str(filter),
+                            files.len(),
+                        )
+                        summary = wider_summary
+                        output = wider
+                    }
+                }
+            }
+        }
+        // Single filter only: re-reading four file paths as one test NAME has no meaning.
+        let single = match (filter_hint, backend.test_target()) {
+            (Some(f), Some(t)) => Some((f, t))
+            _ => None
+        }
+        let retry_now = match single {
+            Some((f, _)) => !narrowing_missed && !f.starts_with('-') &&
+                self.ran_or_empty(&output) &&
+                verified_nothing(&summary)
+            None => false
+        }
+        if retry_now {
+            let (filter, target) = single.unwrap()
+            let mut retry = if self.target_first.is_some() {
+                build_test_command(backend, Some(filter))
+            } else {
+                build_retarget_command(backend, target, &[filter.to_string()])
+            }
+            for s in &self.selection {
+                retry.args.push(s.clone())
+            }
+            if let Ok(Ran::Completed(retried)) = runner.run_once(ctx, &retry) {
+                let retried_summary = backend.parse_test_output(&retried.stdout, &retried.stderr)
+                if !verified_nothing(&retried_summary) {
+                    retarget_note = if self.target_first.is_some() {
+                        format(
+                            "[filter {} looks like a path but matched no test FILE, so it was re-read as a test name]\n",
+                            debug_str(filter),
+                        )
+                    } else {
+                        let how = match target {
+                            TestTarget::Flag(f) => format("`{f} {filter}`")
+                            TestTarget::Positional => format("the file pattern `{filter}`")
+                        }
+                        format(
+                            "[filter {} matched no test NAME, so it was read as a test target and run with {how}]\n",
+                            debug_str(filter),
+                        )
+                    }
+                    summary = retried_summary
+                    output = retried
+                }
+            }
+        } else if let Some((files, target)) = &self.target_first {
+            // The pre-route worked. Say which reading was used.
+            let joined = files.join(" ")
+            let how = match target {
+                TestTarget::Flag(f) => {
+                    let mut parts: Vec<String> = Vec::new()
+                    for x in files {
+                        parts.push(
+                            match split_target_filter(self.root(), x) {
+                                (t, Some(tail)) => format("`{f} {t} {tail}`")
+                                (t, None) => format("`{f} {t}`")
+                            },
+                        )
+                    }
+                    parts.join(" ")
+                }
+                TestTarget::Positional => format("the file pattern(s) `{joined}`")
+            }
+            retarget_note = format(
+                "[filter {} was read as {} test target(s) and run with {how} — one pass over all of them]\n",
+                debug_str(&joined),
+                files.len(),
+            )
+        } else if let Some((_, files)) = &self.narrowed {
+            if !narrowing_missed {
+                // Say the run was narrowed, so a green is not mistaken for one on the whole suite.
+                retarget_note = format(
+                    "[name filter resolved to {} test file(s) before the run, so only those were loaded: {}]\n",
+                    files.len(),
+                    files.join(", "),
+                )
+            }
+        }
+        // A filter naming a workspace package: rerun as `-p`.
+        if let Some(f) = filter_hint {
+            if self.is_rust && self.ran_or_empty(&output) && verified_nothing(&summary) {
+                if let Some((note, s, r)) = package::retry(
+                    backend,
+                    f,
+                    &self.selection,
+                    ctx,
+                    runner,
+                )? {
+                    retarget_note = note
+                    summary = s
+                    output = r
+                }
+            }
+        }
+        // A name that matched nothing: offer the nearest real ones.
+        let mut suggest_note = String::new()
+        if let Some(f) = filter_hint {
+            if self.is_rust && rust::nextest_available() && self.ran_or_empty(&output) &&
+                verified_nothing(&summary) {
+                let list = extras::list_command(self.root())
+                if let Some(l) = run_plain(ctx, &list, self.timeout) {
+                    let names = extras::closest_names(&String::from_utf8_lossy(&l.stdout), f)
+                    suggest_note = extras::suggestion_note(&names)
+                }
+            }
+            if self.ran_or_empty(&output) && verified_nothing(&summary) {
+                suggest_note.push_str(&extras::fixture_note(self.root(), f))
+            }
+        }
+        // C/C++: neither make nor a zero-test ctest gives counts, and only make compiled anything.
+        let no_counts = backend.name() == "cpp" && output.success() &&
+            summary.passed + summary.failed + summary.ignored == 0
+        let make = pkg::lang::cpp::make_test_argv(self.root())
+        let exit_ok = output.success() && !(no_counts && self.whole_suite && make.is_none())
+        let exit_code = output.code
+        let matched_none = !self.whole_suite && !exit_ok &&
+            ran_no_tests(&summary, exit_code, &output.stdout, &output.stderr)
+        // Whole-suite run: sibling suites the root cannot reach.
+        let (sub_ok, sub_body) = if self.whole_suite {
+            extras::subsuite_run(backend, ctx, runner)?
+        } else {
+            (true, String::new())
+        }
+        if self.whole_suite && exit_ok {
+            extras::subsuite_record_green(self.root(), self.pre_fp)
+        }
+        // Whole suite: diff its failures against the previous full run's (informational only).
+        let names: Vec<String> = summary.failures.iter().map(fn(f) { f.name.clone() }).collect()
+        let baseline = if self.whole_suite && sub_ok {
+            extras::baseline_compare(self.root(), summary.failed, &names)
+        } else {
+            None
+        }
+        let mut baseline_note = match baseline {
+            Some((_, n)) => n
+            None => String::new()
+        }
+        // Credit and refusal relief need failures verified at HEAD, not "same as last run": every failure
+        // by name (a count the names do not reach is never judged).
+        let cut = head_baseline::output_cut(&String::from_utf8_lossy(&output.stdout)) ||
+            head_baseline::output_cut(&String::from_utf8_lossy(&output.stderr))
+        let unraced = match (&ctx.check_gate, self.writes_at_start) {
+            (Some(g), Some(at)) => g.unraced_in(at, self.root())
+            _ => false
+        }
+        let judged: Option<head_baseline::Judged> = if self.whole_suite && sub_ok && !exit_ok &&
+            summary.failed > 0 &&
+            !cut {
+            match head_baseline::complete_failures(&summary) {
+                Some(all) => Some(self.judge(ctx, runner, &all, unraced))
+                None => None
+            }
+        } else {
+            None
+        }
+        if let Some(j) = &judged {
+            baseline_note.push_str(&head_check_note(j))
+        }
+        let ran_text = format(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+        self.record(ctx, exit_ok, sub_ok, judged.as_ref(), matched_none, &summary, &ran_text)
+        let lock_note = if runner.lock_waited() {
+            cargo_lock_wait_note(false)
+        } else {
+            ""
+        }
+        let full = render_run_outcome(
+            &summary,
+            exit_ok,
+            exit_code,
+            &output.stderr,
+            filter_hint,
+            backend.test_filter_hint(),
+            usize::MAX,
+        )
+        let mut truncated = render_run_outcome(
+            &summary,
+            exit_ok,
+            exit_code,
+            &output.stderr,
+            filter_hint,
+            backend.test_filter_hint(),
+            TEST_MAX_FAILURES_SHOWN,
+        )
+        if no_counts && (make.is_some() || self.whole_suite) {
+            truncated = cpp_no_counts_text(make, filter_hint.is_some(), &output)
+        }
+        // The model saw only `truncated`: park the full render in the distill store and hand back its
+        // `expand_output` ref.
+        if !no_counts && full.len() != truncated.len() {
+            let id = store_omitted(full.clone())
+            truncated.push_str(
+                &format(
+                    "\n\n[shiba#{id} — full per-failure detail; expand with expand_output ref=\"{id}\"]",
+                ),
+            )
+            if let Some(tx) = &ctx.events {
+                let _ = tx.try_send(
+                    Event::ToolOutputOverflow {
+                        name: "test".to_string(),
+                        full_output: redact::redact_known_secrets(&full),
+                    },
+                )
+            }
+        }
+        let import_note = import_dominated_note(
+            backend,
+            filter_hint,
+            self.target_first.is_some() || !retarget_note.is_empty(),
+            &summary,
+        )
+        // Mirrors the "before any tests executed" predicate in `render_run_outcome`: the build tool died
+        // before compiling, so a refused target-dir redirect is worth surfacing.
+        let target_dir_note = if !exit_ok &&
+            summary.passed + summary.failed + summary.ignored == 0 &&
+            summary.failures.is_empty() &&
+            !matched_nothing(&[], &output.stderr) &&
+            exit_code != Some(5) {
+            match sandbox_notes::target_dir_note(&std::path::PathBuf::from(&self.target)) {
+                Some(why) => format("\n[note: {why}]")
+                None => String::new()
+            }
+        } else {
+            String::new()
+        }
+        Ok(
+            format(
+                "{doctest_note}{}{lock_note}{retarget_note}{import_note}{baseline_note}{truncated}{suggest_note}{target_dir_note}{sub_body}",
+                self.tree_note,
+            ),
+        )
+    }
+    /// Gate events, the verification record and the done-gate credit.
+    fn record(
+        &self,
+        ctx: &ToolCtx,
+        exit_ok: bool,
+        sub_ok: bool,
+        judged: Option<&head_baseline::Judged>,
+        matched_none: bool,
+        summary: &TestSummary,
+        ran_text: &str,
+    ) {
+        let known_red = judged.map(fn(j) { j.all_old() }).unwrap_or(false)
+        // A narrowed run's passes clear the red-run redirect.
+        if !self.whole_suite {
+            note_narrowed(&ctx.check_gate, ran_text)
+        }
+        // Whether a turn ever ran the whole suite, for session reports.
+        if let Some(s) = &ctx.signals {
+            let event = if self.whole_suite {
+                if exit_ok && sub_ok {
+                    "test.full_suite_green"
+                } else if known_red {
+                    "test.full_suite_red_known"
+                } else {
+                    "test.full_suite_red"
+                }
+            } else if exit_ok && sub_ok {
+                "test.filtered_green"
+            } else if matched_none {
+                "test.filtered_empty"
+            } else {
+                "test.filtered_red"
+            }
+            s.add_gate_event(event)
+            let scope = if self.whole_suite {
+                "test".to_string()
+            } else {
+                selection::scope_label(&self.filters, &self.selection)
+            }
+            if !matched_none {
+                let red = if exit_ok && sub_ok {
+                    if self.ceilings_red {
+                        Some("LOC ceilings exceeded".to_string())
+                    } else {
+                        None
+                    }
+                } else if exit_ok {
+                    Some("sibling sub-project suite failing".to_string())
+                } else if summary.failed == 0 {
+                    Some("did not run to completion".to_string())
+                } else {
+                    Some(format("{} failing", summary.failed))
+                }
+                s.record_verification(&scope, red)
+            }
+        }
+        if let Some(gate) = &ctx.check_gate {
+            if exit_ok && sub_ok && !self.ceilings_red {
+                gate.record_clean_build()
+                if self.whole_suite {
+                    if let Some(at) = self.writes_at_start {
+                        gate.record_full_suite_green_unraced_under(at, self.root())
+                    }
+                }
+                let ms = u64::saturating_from(self.started.elapsed().as_millis())
+                ledger::record(gate, &ctx.cwd, self.stages.clone(), ms)
+            } else if exit_ok && sub_ok {
+                gate.record_failed_verification("test: LOC ceilings exceeded")
+            } else if exit_ok {
+                gate.record_failed_verification("test: sibling sub-project suite failing")
+            } else if !matched_none {
+                if self.whole_suite && summary.failed > 0 {
+                    let run = with_failures(
+                        RedRun {
+                            label: "test".to_string(),
+                            dir: ctx.cwd.clone(),
+                            writes_at_end: gate.writes_total(),
+                            tree: working_tree_id(&ctx.cwd),
+                            failing: Vec::new(),
+                            nextest: false,
+                            rerun_refused: false,
+                            known: known_red,
+                            old: judged.map(fn(j) { j.old.clone() }).unwrap_or_default(),
+                        },
+                        ran_text,
+                    )
+                    match judged {
+                        Some(j) => gate.record_red_suite_judged(
+                            run,
+                            SuiteVerdict {
+                                raced: match self.writes_at_start {
+                                    Some(at) => !gate.unraced_in(at, self.root())
+                                    None => true
+                                },
+                                ceilings_red: self.ceilings_red,
+                                why: j.why.clone(),
+                                ..SuiteVerdict::new(summary.failed, j.new.clone(), j.checked)
+                            },
+                        )
+                        None => gate.record_red_run(run)
+                    }
+                } else if self.whole_suite {
+                    gate.record_suite_red(0)
+                }
+                // Every failure verified at HEAD (not just repeated from the last run): credit as a green.
+                if self.whole_suite && known_red && !self.ceilings_red {
+                    if let (Some(at), Some(j)) = (self.writes_at_start, judged) {
+                        gate.record_full_suite_baseline_red_unraced_under(at, self.root(), &j.old)
+                    }
+                }
+                gate.record_failed_verification(&failure_label(summary))
+            }
+        }
+    }
+    /// The killed-at-the-budget branch.
+    fn timed_out(&self, ctx: &ToolCtx, runner: &Runner) -> String {
+        ctx.note_self_timeout()
+        if self.whole_suite {
+            if let Some(gate) = &ctx.check_gate {
+                gate.record_suite_red(0)
+            }
+        }
+        let lock_note = if runner.lock_waited() {
+            cargo_lock_wait_note(true)
+        } else {
+            ""
+        }
+        // `target_first`/`narrowed` alone: a run killed mid-flight never reached the zero-match recovery.
+        let import_note = import_dominated_timeout_note(
+            &self.backend,
+            self.hint(),
+            self.target_first.is_some() || self.narrowed.is_some(),
+        )
+        timeout_text(
+            &self.tree_note,
+            self.timeout.as_secs(),
+            lock_note,
+            &runner.phase.timeout_note(),
+            &import_note,
+        )
+    }
+}
+
+/// A C/C++ run that exited 0 without per-test counts.
+pub fn cpp_no_counts_text(
+    make: Option<&'static [&'static str]>,
+    filtered: bool,
+    o: &Done,
+) -> String {
+    let Some(argv) = make else {
+        return "ctest found no tests (0 ran) and compiles nothing, so this run verified nothing and earns no commit credit. Build where ctest runs (the project root) so it finds the tests, or say why the commit is unverified.".to_string()
+    }
+    let note = if filtered {
+        "[note: `make` cannot select tests, so `filter` was ignored]\n"
+    } else {
+        ""
+    }
+    if argv.len() == 1 {
+        return format(
+            "{note}`make` succeeded. The Makefile has no `test` or `check` target, so no tests ran.",
+        )
+    }
+    let text = String::from_utf8_lossy(&o.stdout)
+    let lines: Vec<&str> = text.lines().collect()
+    let start = lines.len().saturating_sub(20)
+    format(
+        "{note}`{}` succeeded (exit 0; per-test counts unknown). Last output lines:\n{}",
+        argv.join(" "),
+        lines[start..].join("\n"),
+    )
+}
+
+/// The text of a run killed at its budget. The build reading REPLACES the
+/// hanging-test reading, and the import reading comes next: the remedies point opposite ways.
+pub fn timeout_text(
+    tree_note: &str,
+    secs: u64,
+    lock_note: &str,
+    build_note: &str,
+    import_note: &str,
+) -> String {
+    if !build_note.is_empty() {
+        return format(
+            "{tree_note}test run timed out after {secs}s and was killed.{build_note}{lock_note}",
+        )
+    }
+    if !import_note.is_empty() {
+        return format(
+            "{tree_note}test run timed out after {secs}s and was killed.{import_note}{lock_note}",
+        )
+    }
+    format(
+        "{tree_note}test run timed out after {secs}s and was killed — a test is likely hanging (deadlock, blocking I/O, or waiting on a port/lock). Narrow the run with `filter`, or raise `timeout_seconds` if the suite is legitimately slow.{lock_note}",
+    )
+}
+
+/// The label a red run records: three different failures must not all read "test: 1 failing".
+pub fn failure_label(summary: &TestSummary) -> String {
+    if summary.failed == 0 {
+        return "test: suite did not run to completion".to_string()
+    }
+    let n = summary.failed
+    match summary.failures.first() {
+        Some(f) => {
+            let mut first = ""
+            for l in f.message.lines() {
+                if !l.trim().is_empty() {
+                    first = l.trim()
+                    break
+                }
+            }
+            let clipped: String = first.chars().take(100).collect()
+            format("test: {n} failing ({}: {clipped})", f.name)
+        }
+        None => format("test: {n} failing")
+    }
+}
+
+/// `names` run one by one in a detached worktree at `sha`: (name, outcome, message there). Nothing is
+/// verified when the worktree cannot be made or the budget is spent.
+fn run_at_head(ctx: &ToolCtx, runner: &Runner, root: &str, sha: &str, names: &[String]) -> Vec<(
+    String,
+    u8,
+    String,
+)> {
+    let mut out: Vec<(String, u8, String)> = Vec::new()
+    let Some(wt) = head_baseline::HeadWorktree::create(root, sha) else {
+        return out
+    }
+    let dir = wt.suite_dir(root)
+    // A `../` dependency the worktree cannot reach fails every test there for a reason HEAD lacks.
+    if !wt.deps_resolve(&dir) {
+        return out
+    }
+    let Some(backend) = lang::detect(&dir) else {
+        return out
+    }
+    let started = Instant::now()
+    let budget = Duration::from_secs(HEAD_CHECK_BUDGET_SECS)
+    for n in names {
+        // Bound each run by what is left of the budget (not just the loop check before it) and
+        // stop on a cancel, so a recheck cannot outlive the call.
+        let Some(left) = budget.checked_sub(started.elapsed()) else {
+            break
+        }
+        if left.is_zero() || ctx.cancel.is_cancelled() {
+            break
+        }
+        let cmd = build_test_command(&backend, Some(n.as_str()))
+        match runner.run_once_within(ctx, &cmd, left) {
+            Ok(Ran::Completed(d)) => {
+                let s = backend.parse_test_output(&d.stdout, &d.stderr)
+                match s.failures.iter().find(fn(f) { f.name == *n }) {
+                    Some(f) => out.push((n.clone(), head_baseline::FAIL, f.message.clone()))
+                    None => if s.passed > 0 && s.failed == 0 {
+                        out.push((n.clone(), head_baseline::PASS, String::new()))
+                    }
+                }
+            }
+            Err(ToolError::Cancelled) => break
+            _ => {}
+        }
+    }
+    out
+}

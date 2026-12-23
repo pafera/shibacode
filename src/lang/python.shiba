@@ -1,0 +1,418 @@
+//! Python backend: pyright stderr parser, pytest parser, pyproject/setup.py map.
+use std::path::Path
+
+use pkg::base::limits::PROJECT_MAP_MAX_LINES
+use pkg::base::path_access::join
+use pkg::lang::spec
+use pkg::lang::walk::{append_file_section, push_capped}
+use pkg::lang::{Backend, Diagnostic, Severity, TestFailure, TestSummary}
+
+pub fn detect(cwd: &str) -> Option<Backend> {
+    Backend::detect_spec(cwd, &spec::PYTHON_SPEC)
+}
+
+/// Byte index of the first severity marker: error, then warning, then information.
+fn severity_at(line: &str) -> Option<usize> {
+    if let Some(i) = line.find(" - error: ") {
+        return Some(i)
+    }
+    if let Some(i) = line.find(" - warning: ") {
+        return Some(i)
+    }
+    line.find(" - information: ")
+}
+
+/// pyright stderr: `path:line:col - severity: message (rule)`; continuation lines skipped.
+/// Lossy: one bad byte must not zero the parse.
+pub fn parse_check_output(_stdout: &[u8], stderr: &[u8]) -> Vec<Diagnostic> {
+    let text = String::from_utf8_lossy(stderr)
+    if !text.contains(" - error:") && !text.contains(" - warning:") &&
+        !text.contains(" - information:") {
+        return Vec::new()
+    }
+    let mut out: Vec<Diagnostic> = Vec::new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let severity = if line.contains(" - error:") {
+            Severity::Error
+        } else if line.contains(" - warning:") {
+            Severity::Warning
+        } else if line.contains(" - information:") {
+            Severity::Note
+        } else {
+            continue
+        }
+        let code = extract_pyright_code(line)
+        let message = extract_pyright_message(line)
+        let (path, line_no, character) = extract_pyright_location(line)
+        out.push(
+            Diagnostic {
+                severity,
+                message,
+                path: path.unwrap_or("unknown.py".to_string()),
+                line: line_no.unwrap_or(0),
+                character: character.unwrap_or(0),
+                code,
+                rendered: None,
+            },
+        )
+    }
+    out
+}
+
+/// pytest `-v` output. Lossy.
+pub fn parse_test_output(stdout: &[u8]) -> TestSummary {
+    let text = String::from_utf8_lossy(stdout)
+    let lines: Vec<&str> = text.lines().collect()
+    let mut summary = TestSummary::default()
+    // Summary line from the end, e.g. `== 1 failed, 2 passed in 0.23s ==`.
+    let mut k = lines.len()
+    while k > 0 {
+        k -= 1
+        let l = lines[k].trim()
+        let inner = l.trim_start_matches('=').trim_end_matches('=').trim()
+        if !inner.contains(" in ") {
+            continue
+        }
+        if !(inner.contains("passed") || inner.contains("failed")) {
+            continue
+        }
+        let Some((result_part, duration_part)) = inner.split_once(" in ") else {
+            break
+        }
+        for token in result_part.split(',') {
+            let mut words = token.trim().split_whitespace()
+            let Some(w) = words.next() else {
+                continue
+            }
+            let Ok(n) = w.parse::<u32>() else {
+                continue
+            }
+            let Some(keyword) = words.next() else {
+                continue
+            }
+            // Exact keyword: `xfailed`/`xpassed` contain "failed"/"passed" and are counted as neither.
+            if keyword == "passed" {
+                summary.passed = n
+            } else if keyword == "failed" || keyword == "error" || keyword == "errors" {
+                summary.failed = summary.failed.saturating_add(n)
+            } else if keyword == "skipped" {
+                summary.ignored = n
+            }
+        }
+        let dur = duration_part.trim_end_matches('=').trim()
+        if let Some(s_idx) = dur.find('s') {
+            if let Ok(secs) = dur[..s_idx].parse::<f64>() {
+                summary.duration_ms = u64::saturating_from(secs * 1000.0)
+            }
+        }
+        break
+    }
+    // Failure details: underscore-wrapped header, body, `E ...` lines, `path:line: ErrorType` trailer.
+    let mut i = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with('_') && trimmed.ends_with('_') && trimmed.len() > 4 {
+            let inner = trimmed.trim_start_matches('_').trim_end_matches('_').trim()
+            if inner.is_empty() || inner.starts_with("short test summary") {
+                i += 1
+                continue
+            }
+            let name = inner.to_string()
+            i += 1
+            let mut body_lines: Vec<String> = Vec::new()
+            while i < lines.len() {
+                let bl = lines[i].trim()
+                if (bl.starts_with('_') && bl.ends_with('_') && bl.len() > 4) ||
+                    bl.starts_with("====") ||
+                    bl.contains("short test summary info") {
+                    break
+                }
+                if !bl.is_empty() {
+                    body_lines.push(lines[i].to_string())
+                }
+                i += 1
+            }
+            let body = body_lines.join("\n")
+            let mut msgs: Vec<String> = Vec::new()
+            for l in &body_lines {
+                let t = l.trim()
+                if t.starts_with("E ") {
+                    msgs.push(t[2..].trim().to_string())
+                }
+            }
+            let message = msgs.join("\n")
+            let (path, line_no) = extract_pytest_failure_location(&body)
+            summary.failures.push(
+                TestFailure {
+                    name,
+                    path,
+                    line: line_no,
+                    message: if message.is_empty() {
+                        body
+                    } else {
+                        message
+                    },
+                },
+            )
+            continue
+        }
+        i += 1
+    }
+    summary
+}
+
+/// Parsed `pyproject.toml` of `root`: `None` when absent; `Err` is the error context text.
+fn read_pyproject(root: &str) -> Result<Option<toml::Value>, String> {
+    let path = join(root, "pyproject.toml")
+    if !Path::new(path.as_str()).is_file() {
+        return Ok(None)
+    }
+    let Ok(src) = std::fs::read_to_string(path.as_str()) else {
+        return Err(format("reading {path}"))
+    }
+    match toml::parse(&src) {
+        Ok(v) => Ok(Some(v))
+        Err(_) => Err(format("parsing {path}"))
+    }
+}
+
+/// Python project map.
+pub fn project_map(root: &str) -> Result<String, String> {
+    let max = PROJECT_MAP_MAX_LINES
+    let pyproject = read_pyproject(root)?
+    let (pkg_name, pkg_desc) = project_name_and_desc(root, &pyproject)
+    let mut lines: Vec<String> = Vec::new()
+    match pkg_desc {
+        Some(d) => lines.push(format("# Project: {pkg_name} (Python) — {d}"))
+        None => lines.push(format("# Project: {pkg_name} (Python)"))
+    }
+    lines.push(format("Root: {root}"))
+    lines.push("Build: npx -y pyright, python3 -m pytest".to_string())
+    if let Some(tbl) = &pyproject {
+        append_pyproject_deps(tbl, &mut lines, max)
+    }
+    let req_path = join(root, "requirements.txt")
+    if Path::new(req_path.as_str()).is_file() && lines.len() < max {
+        if let Ok(src) = std::fs::read_to_string(req_path.as_str()) {
+            let mut reqs: Vec<&str> = Vec::new()
+            for l in src.lines() {
+                let t = l.trim()
+                if !t.is_empty() && !t.starts_with('#') {
+                    reqs.push(t)
+                }
+            }
+            if !reqs.is_empty() {
+                lines.push("Requirements:".to_string())
+                let mut n = 0
+                for req in &reqs {
+                    if n >= 10 {
+                        break
+                    }
+                    n += 1
+                    if !push_capped(&mut lines, format("  - {req}"), max) {
+                        break
+                    }
+                }
+                if reqs.len() > 10 && lines.len() < max {
+                    lines.push(format("  [{} more hidden]", reqs.len() - 10))
+                }
+            }
+        }
+    }
+    // Relative paths so the agent reads them directly instead of globbing.
+    append_file_section(root, "src", "Source files", &["py"], &mut lines, max)
+    for d in ["tests", "test"] {
+        append_file_section(root, d, "Tests", &["py"], &mut lines, max)
+    }
+    Ok(lines.join("\n").trim_end().to_string())
+}
+
+/// Name and description from `pyproject.toml` (preferred), else `setup.py`.
+fn project_name_and_desc(root: &str, pyproject: &Option<toml::Value>) -> (String, Option<String>) {
+    if let Some(tbl) = pyproject {
+        let name = match tbl.path(&["project", "name"]) {
+            Some(n) => n.as_str().unwrap_or("(unknown)").to_string()
+            None => "(unknown)".to_string()
+        }
+        let desc = match tbl.path(&["project", "description"]) {
+            Some(d) => match d.as_str() {
+                Some(s) if !s.is_empty() => Some(s.to_string())
+                _ => None
+            }
+            None => None
+        }
+        return (name, desc)
+    }
+    let setup_path = join(root, "setup.py")
+    if Path::new(setup_path.as_str()).is_file() {
+        if let Ok(src) = std::fs::read_to_string(setup_path.as_str()) {
+            if let Some(name) = extract_setup_name(&src) {
+                return (name, None)
+            }
+        }
+    }
+    ("(unknown)".to_string(), None)
+}
+
+/// Dependency sections of a parsed `pyproject.toml`.
+pub fn append_pyproject_deps(tbl: &toml::Value, lines: &mut Vec<String>, max: usize) {
+    if let Some(toml::Value::Array(deps)) = tbl.path(&["project", "dependencies"]) {
+        if !deps.is_empty() && lines.len() < max {
+            lines.push("Dependencies:".to_string())
+            let mut n = 0
+            for dep in deps {
+                if n >= 10 {
+                    break
+                }
+                n += 1
+                if lines.len() + 1 >= max {
+                    lines.push("  [truncated]".to_string())
+                    break
+                }
+                if let Some(s) = dep.as_str() {
+                    lines.push(format("  - {s}"))
+                }
+            }
+            if deps.len() > 10 && lines.len() < max {
+                lines.push(format("  [{} more hidden]", deps.len() - 10))
+            }
+        }
+    }
+    if let Some(toml::Value::Table(opt)) = tbl.path(&["project", "optional-dependencies"]) {
+        // serde's table is a `BTreeMap`: key order.
+        let mut groups: Vec<String> = Vec::new()
+        for k in opt.keys() {
+            groups.push(k.to_string())
+        }
+        groups.sort()
+        if !groups.is_empty() && lines.len() < max {
+            lines.push("Optional dependencies:".to_string())
+            let mut n = 0
+            for g in &groups {
+                if n >= 5 {
+                    break
+                }
+                n += 1
+                if lines.len() + 1 >= max {
+                    lines.push("  [truncated]".to_string())
+                    break
+                }
+                let count = match opt.get(g) {
+                    Some(v) => match v.as_array() {
+                        Some(a) => a.len()
+                        None => 0
+                    }
+                    None => 0
+                }
+                lines.push(format("  {g}: {count} packages"))
+            }
+            if groups.len() > 5 && lines.len() < max {
+                lines.push(format("  [{} more groups hidden]", groups.len() - 5))
+            }
+        }
+    }
+}
+
+/// Rule name (`reportUnusedImport`) in the trailing parentheses of a pyright line.
+pub fn extract_pyright_code(line: &str) -> Option<String> {
+    let line = line.trim_end()
+    if let Some(idx) = line.rfind(" (") {
+        let candidate = &line[idx + 2..]
+        if let Some(close) = candidate.rfind(')') {
+            let rule = &candidate[..close]
+            if !rule.is_empty() && !rule.contains(' ') {
+                return Some(rule.to_string())
+            }
+        }
+    }
+    None
+}
+
+/// The message of a pyright line, trailing `(rule)` removed.
+pub fn extract_pyright_message(line: &str) -> String {
+    let Some(idx) = severity_at(line) else {
+        return String::new()
+    }
+    let after = &line[idx + 3..]
+    let msg_start = match after.find(':') {
+        Some(i) => i + 2
+        None => 0
+    }
+    let msg = after[msg_start..].trim()
+    if let Some(paren) = msg.rfind(" (") {
+        if msg[paren..].ends_with(')') {
+            return msg[..paren].trim().to_string()
+        }
+    }
+    msg.to_string()
+}
+
+/// `(path, line, character)` of `path:line:col - severity: message`.
+pub fn extract_pyright_location(line: &str) -> (Option<String>, Option<u32>, Option<u32>) {
+    let Some(idx) = severity_at(line) else {
+        return (None, None, None)
+    }
+    let parts: Vec<&str> = line[..idx].splitn(3, ':').collect()
+    if parts.len() < 3 {
+        return (None, None, None)
+    }
+    (Some(parts[0].to_string()), parts[1].parse::<u32>().ok(), parts[2].parse::<u32>().ok())
+}
+
+/// `(path, line)` from the last `path/to/file.py:N: ErrorType` line of a failure body.
+pub fn extract_pytest_failure_location(body: &str) -> (Option<String>, Option<u32>) {
+    let lines: Vec<&str> = body.lines().collect()
+    let mut k = lines.len()
+    while k > 0 {
+        k -= 1
+        let trimmed = lines[k].trim()
+        let Some(colon_idx) = trimmed.rfind(':') else {
+            continue
+        }
+        let before_colon = &trimmed[..colon_idx]
+        let Some(second_colon) = before_colon.rfind(':') else {
+            continue
+        }
+        if let Ok(ln) = before_colon[second_colon + 1..].parse::<u32>() {
+            return (Some(before_colon[..second_colon].to_string()), Some(ln))
+        }
+    }
+    (None, None)
+}
+
+/// The package name of a minimal `setup.py` by heuristic.
+pub fn extract_setup_name(src: &str) -> Option<String> {
+    for line in src.lines() {
+        let trimmed = line.trim()
+        let after = match nth1(trimmed, "name=") {
+            Some(a) => a
+            None => match nth1(trimmed, "name = ") {
+                Some(a) => a
+                None => continue
+            }
+        }
+        let val = after.trim().trim_start_matches('"').trim_start_matches('\'')
+        let end = val.find(
+            fn(c: char) { c == '"' || c == '\'' || c == ',' || c == ')' },
+        ).unwrap_or_else(fn() { val.len() })
+        let extract = &val[..end]
+        if !extract.is_empty() && extract.len() < 100 {
+            return Some(extract.to_string())
+        }
+    }
+    None
+}
+
+/// `s.split(sep).nth(1)`: the text between the first and second `sep`.
+fn nth1<'a>(s: &'a str, sep: &str) -> Option<&'a str> {
+    let i = s.find(sep)?
+    let rest = &s[i + sep.len()..]
+    match rest.find(sep) {
+        Some(j) => Some(&rest[..j])
+        None => Some(rest)
+    }
+}

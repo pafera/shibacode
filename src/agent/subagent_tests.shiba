@@ -1,0 +1,1381 @@
+//! Tests: subagent result shaping, scripted runs, the hard-timeout
+//! salvage and cancel propagation. Every wait blocks on an event, never on the clock.
+use std::json::Value
+use std::sync::{Arc, CancelToken, Mutex, Receiver, Select, Sender}
+use std::time::Duration
+
+use pkg::agent::background::Background
+use pkg::agent::run::RunCtx
+use pkg::agent::subagent
+use pkg::agent::subagent::{SubagentError, SubagentSummary}
+use pkg::agent::subagent::{format_partial_result, format_spend_cap_result, one_line, split_findings, tool_log_entry, SalvageBuffer, StartFn}
+use pkg::agent::subagent::{format_partial_result_with, is_partial_result}
+use pkg::agent::subagent_spawn
+use pkg::agent::subagent_spawn::HostParts
+use pkg::agent::subagent_status::{status_block, tool_fact, ToolFact}
+use pkg::base::clock::Clock
+use pkg::base::text::untrusted_frame
+use pkg::config::settings::Settings
+use pkg::llm::stream::{StreamEvent, StreamItem}
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::model::message::FinishReason
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::git::bg_claims
+use pkg::tools::registry::ToolError
+use pkg::tools::subagent::spawn_subagent::SubagentArgs
+
+// ---- result shaping ----
+#[test]
+fn parse_findings_extracts_well_formed_block() {
+    let output = "Here is what I found.\n\n```findings\n[\n  {\"path\": \"src/foo.rs\", \"line\": 42, \"snippet\": \"fn foo()\", \"why_relevant\": \"definition\"},\n  {\"path\": \"src/bar.rs\", \"line\": 7, \"snippet\": \"foo()\", \"why_relevant\": \"call site\"}\n]\n```\n\nDone."
+    let (prose, findings) = split_findings(output)
+    assert(prose.contains("Here is what I found.") && prose.contains("Done."), prose.as_str())
+    assert(!prose.contains("```findings"), prose.as_str())
+    let f = findings.unwrap()
+    assert_eq(f.len(), 2)
+    assert_eq(f[0].get_str("path"), Some("src/foo.rs"))
+}
+
+#[test]
+fn parse_findings_absent_block_passes_prose_through() {
+    let (prose, findings) = split_findings("Just prose, no block.")
+    assert_eq(prose, String::from("Just prose, no block."))
+    assert(findings.is_none(), "no block")
+}
+
+#[test]
+fn parse_findings_malformed_json_falls_through() {
+    let (prose, findings) = split_findings("Prose.\n\n```findings\nnot json at all\n```\n")
+    assert(prose.contains("Prose."), prose.as_str())
+    assert(findings.is_none(), "malformed")
+}
+
+#[test]
+fn partial_result_carries_text_and_tool_log() {
+    let log = vec![
+        String::from("grep: 3 matches in shibacode-agent/src/agent"),
+        "bash (error): error: cargo check timed out",
+    ]
+    let msg = format_partial_result(600, "Reviewed 4 of 7 files so far.", log.as_slice())
+    assert(
+        msg.starts_with("[Subagent hit its 600s time budget; partial results follow]\n"),
+        msg.as_str(),
+    )
+    assert(msg.contains("Reviewed 4 of 7 files so far."), msg.as_str())
+    assert(msg.contains("Tool calls made (2):"), msg.as_str())
+    assert(msg.contains("- grep: 3 matches in shibacode-agent/src/agent"), msg.as_str())
+    assert(msg.contains("- bash (error): error: cargo check timed out"), msg.as_str())
+}
+
+#[test]
+fn partial_result_without_text_or_calls_says_so() {
+    let msg = format_partial_result(600, "  ", &[])
+    assert(msg.contains("NO ANSWER") && !msg.contains("Tool calls made"), msg.as_str())
+}
+
+#[test]
+fn a_budget_that_produced_no_answer_leads_with_that() {
+    let log = vec![String::from("grep: src/game/spawn.ts:576:    tower: { tier: 1 }")]
+    let msg = format_partial_result(600, "", log.as_slice())
+    let no_answer = msg.find("NO ANSWER").unwrap()
+    let log_at = msg.find("Tool calls made").unwrap()
+    assert(no_answer < log_at, msg.as_str())
+    assert(msg.contains("re-dispatch ONE narrower question"), msg.as_str())
+}
+
+#[test]
+fn a_read_entry_previews_the_file_not_the_frame() {
+    let read = format("{}\n", untrusted_frame("file content", "export function spawnBuilding("))
+    assert_eq(
+        tool_log_entry("read_text_file", true, &read),
+        String::from("read_text_file: export function spawnBuilding("),
+    )
+    let windowed = format(
+        "(cached from an earlier turn)\n[showing lines 520-799 of 1120 total]\n{}\n",
+        untrusted_frame("file content", "  tower: { tier: 1 }"),
+    )
+    assert_eq(
+        tool_log_entry("read_text_file", true, &windowed),
+        String::from("read_text_file: tower: { tier: 1 }"),
+    )
+}
+
+#[test]
+fn an_all_boilerplate_result_still_produces_an_entry() {
+    let frame = pkg::base::text::untrusted_header("file content")
+    assert_eq(tool_log_entry("read_text_file", true, &frame), format("read_text_file: {frame}"))
+}
+
+#[test]
+fn a_grep_entry_is_unchanged_by_the_boilerplate_skip() {
+    assert_eq(
+        tool_log_entry("grep", true, "src/game/spawn.ts:576:    tower: { tier: 1 }\nmore\n"),
+        String::from("grep: src/game/spawn.ts:576:    tower: { tier: 1 }"),
+    )
+}
+
+#[test]
+fn partial_result_elides_old_log_entries() {
+    let log: Vec<String> = (0..50).map(fn(i) { format("bash: echo {i}") }).collect()
+    let msg = format_partial_result(600, "text", log.as_slice())
+    assert(msg.contains("Tool calls made (50):"), msg.as_str())
+    assert(msg.contains("… 10 earlier calls elided …"), msg.as_str())
+    assert(msg.contains("- bash: echo 49") && !msg.contains("- bash: echo 0\n"), msg.as_str())
+}
+
+#[test]
+fn spend_cap_result_carries_the_prefix_run_goal_matches() {
+    let msg = format_spend_cap_result(
+        "daily spend cap reached: $5.00 of $5.00 used.",
+        "Reviewed 4 of 7 files so far.",
+        vec![String::from("grep: 3 matches in shibacode-agent/src/agent")].as_slice(),
+    )
+    assert(
+        msg.starts_with("[Subagent stopped:") && msg.contains("daily spend cap reached"),
+        msg.as_str(),
+    )
+    assert(
+        msg.contains("Reviewed 4 of 7 files so far.") && msg.contains("- grep: 3 matches"),
+        msg.as_str(),
+    )
+}
+
+#[test]
+fn salvage_buffer_empty_formats_placeholder() {
+    let buf = SalvageBuffer::new()
+    assert(buf.is_empty(), "empty")
+    let msg = buf.format_hard_timeout(630)
+    assert(
+        msg.starts_with("[Subagent hit the 630s hard timeout; partial results follow]\n"),
+        msg.as_str(),
+    )
+    assert(
+        msg.contains("NO ANSWER") && !msg.contains("Tool calls made") && msg.contains("preserved"),
+        msg.as_str(),
+    )
+}
+
+#[cfg(test)]
+fn tcall(id: &str, name: &str) -> SubagentEvent {
+    SubagentEvent::ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: "{}",
+    }
+}
+
+#[test]
+fn salvage_buffer_mirrors_text_tool_log_and_stats() {
+    let mut buf = SalvageBuffer::new()
+    buf.observe(&SubagentEvent::Token("Reviewed "))
+    buf.observe(&SubagentEvent::Token("2 files."))
+    buf.observe(&tcall("1", "grep"))
+    buf.observe(
+        &SubagentEvent::ToolResult {
+            id: "1",
+            name: "grep",
+            ok: true,
+            output: "3 matches\nnoise line",
+            error_kind: None,
+        },
+    )
+    buf.observe(&tcall("2", "bash"))
+    buf.observe(
+        &SubagentEvent::ToolResult {
+            id: "2",
+            name: "bash",
+            ok: false,
+            output: "error: cargo check timed out",
+            error_kind: Some("timeout"),
+        },
+    )
+    buf.observe(
+        &SubagentEvent::TokenCount {
+            prompt: 100,
+            completion: 40,
+            cached: 64,
+            cost_millicents: None,
+        },
+    )
+    assert(!buf.is_empty(), "filled")
+    let msg = buf.format_hard_timeout(630)
+    assert(msg.contains("Reviewed 2 files.") && msg.contains("Tool calls made (2):"), msg.as_str())
+    assert(
+        msg.contains("- grep: 3 matches") &&
+            msg.contains("- bash (error): error: cargo check timed out"),
+        msg.as_str(),
+    )
+    let s = buf.summary()
+    assert_eq(s.prompt_tokens, 100)
+    assert_eq(s.cached_prompt_tokens, 64)
+    assert_eq(s.completion_tokens, 40)
+    assert_eq(s.tool_call_count, 2)
+    assert_eq(s.findings_count, 0)
+}
+
+#[test]
+fn salvage_buffer_prefers_in_flight_text_over_flushed() {
+    let mut buf = SalvageBuffer::new()
+    buf.observe(&SubagentEvent::Token("old round text"))
+    buf.observe(&tcall("1", "grep"))
+    buf.observe(&SubagentEvent::Token("newest partial text"))
+    let msg = buf.format_hard_timeout(630)
+    assert(msg.contains("newest partial text") && !msg.contains("old round text"), msg.as_str())
+}
+
+#[test]
+fn salvage_buffer_falls_back_to_flushed_text() {
+    let mut buf = SalvageBuffer::new()
+    buf.observe(&SubagentEvent::Token("previous round text"))
+    buf.observe(&tcall("1", "grep"))
+    assert(buf.format_hard_timeout(630).contains("previous round text"), "flushed")
+}
+
+#[test]
+fn salvage_buffer_crash_header() {
+    let mut buf = SalvageBuffer::new()
+    buf.observe(&SubagentEvent::Token("partial"))
+    let msg = buf.format_crash()
+    assert(
+        msg.starts_with("[Subagent crashed mid-run; partial results follow]\n") &&
+            msg.contains("partial"),
+        msg.as_str(),
+    )
+}
+
+#[test]
+fn one_line_takes_first_nonblank_line_and_truncates() {
+    assert_eq(one_line("\n\n  hello world  \nsecond"), String::from("hello world"))
+    let c = one_line(&"x".repeat(200))
+    assert_eq(c.chars().count(), 121)
+    assert(c.ends_with('…'), c.as_str())
+    assert_eq(one_line(""), String::new())
+}
+
+#[test]
+fn the_subagent_tool_set_withholds_delegation_and_plans() {
+    assert(subagent::subagent_lookup("spawn_subagent").is_none(), "no nesting")
+    assert(subagent::subagent_lookup("create_plan").is_none(), "no plans")
+    assert(subagent::subagent_lookup("update_plan_task").is_none(), "no plan updates")
+    // A worker's registry is the shared base set, so the agent-crate tools are all absent.
+    assert(subagent::subagent_lookup("run_goal").is_none(), "no nested goal loop")
+    assert(subagent::subagent_lookup("delegate_edit").is_none(), "no nested editor")
+    assert(subagent::subagent_lookup("subagent_status").is_none(), "no nested supervision")
+    assert(subagent::subagent_lookup("message_subagent").is_none(), "no nested steering")
+    assert(subagent::subagent_lookup("grep").is_some(), "grep stays")
+}
+
+// ---- scripted runs ----
+#[cfg(test)]
+fn parent_ctx(cwd: &str, events: Sender<Event>) -> RunCtx {
+    let mut c = pkg::agent::run::test_ctx(Settings::defaults(cwd), events)
+    c.cwd = cwd.to_string()
+    c
+}
+
+/// One round streaming `text`; `hold` keeps the stream open until the round is cancelled, and fires
+/// `stopped` when it sees that cancel.
+#[cfg(test)]
+fn scripted(text: &str, hold: bool, stopped: CancelToken) -> StartFn {
+    let text = text.to_string()
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(_c: &RunCtx, _o: &mut pkg::llm::outbound::Outbound, cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            pkg::llm::net::LlmError,
+        > {
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            let _ = tx.send(StreamItem::Event(StreamEvent::Text(text.clone())))
+            if hold {
+                let (c, s) = (cancel.clone(), stopped.clone())
+                let _ = std::thread::spawn(
+                    move fn() {
+                        let mut sel = Select::new()
+                        let _ = sel.recv(&c)
+                        let _ = sel.wait()
+                        s.cancel()
+                        drop(tx)
+                    },
+                )
+            } else {
+                let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)))
+                let _ = tx.send(StreamItem::End(Ok(())))
+            }
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+/// A deadline the test fires by hand.
+#[cfg(test)]
+fn manual_deadline(tok: CancelToken) -> subagent_spawn::DeadlineFn {
+    let b: Box<dyn Fn(Duration) -> CancelToken + Send + Sync> = Box::new(
+        move fn(_d: Duration) -> CancelToken { tok.clone() },
+    )
+    Arc::new(b)
+}
+
+#[cfg(test)]
+fn args(prompt: &str) -> SubagentArgs {
+    SubagentArgs {
+        prompt: prompt.to_string(),
+        working_directory: None,
+        subagent_type: None,
+        model: None,
+        budget_seconds: Some(600),
+        max_tool_calls: None,
+        sandbox: false,
+        no_bypass: false,
+        worktree: false,
+        background: false,
+        reasoning: None,
+    }
+}
+
+#[cfg(test)]
+struct Rig {
+    dir: std::fs::TempDir
+    rx: Receiver<Event>
+    host: pkg::tools::subagent::spawn_subagent::SharedHost
+    tctx: ToolCtx
+    bg: Arc<Background>
+}
+
+#[cfg(test)]
+fn rig(start: StartFn, deadline: CancelToken) -> Rig {
+    rig_with(start, deadline, Vec::new())
+}
+
+#[cfg(test)]
+fn rig_with(start: StartFn, deadline: CancelToken, set: Vec<(&str, &str)>) -> Rig {
+    rig_slots(start, deadline, set, 1)
+}
+
+#[cfg(test)]
+fn rig_slots(start: StartFn, deadline: CancelToken, set: Vec<(&str, &str)>, slots: usize) -> Rig {
+    rig_full(start, manual_deadline(deadline), set, slots)
+}
+
+#[cfg(test)]
+fn rig_full(
+    start: StartFn,
+    deadline: subagent_spawn::DeadlineFn,
+    set: Vec<(&str, &str)>,
+    slots: usize,
+) -> Rig {
+    let dir = std::fs::TempDir::new().unwrap()
+    let cwd = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let (tx, rx) = std::sync::channel::<Event>()
+    let mut parent = parent_ctx(&cwd, tx)
+    if !set.is_empty() {
+        let mut st = (*parent.settings).clone()
+        for (k, v) in set {
+            let val = if v.starts_with("[") {
+                std::json::parse(v).unwrap()
+            } else {
+                std::json::Value::text(v)
+            }
+            st = (*st.with_value(k, &val).unwrap()).clone()
+        }
+        parent.settings = Arc::new(st)
+    }
+    let bg = Background::shared(Clock::real(), slots)
+    let parts = HostParts {
+        bg: bg.clone(),
+        start,
+        spend: None,
+        deadline,
+        recent_pairs: Some(Arc::new(Vec::new())),
+    }
+    let host = subagent_spawn::host_for(&parent, parts)
+    let tctx = ToolCtx::for_test(&cwd)
+    Rig { dir, rx, host, tctx, bg }
+}
+
+/// Spawn on a thread; the result arrives on the returned channel.
+#[cfg(test)]
+fn spawn_async(r: &Rig, a: SubagentArgs) -> Receiver<Result<String, ToolError>> {
+    let (tx, rx) = std::sync::channel()
+    let (h, cwd, cancel) = (r.host.clone(), r.tctx.cwd.clone(), r.tctx.cancel.clone())
+    let _ = std::thread::spawn(
+        move fn() {
+            let mut t = ToolCtx::for_test(&cwd)
+            t.cancel = cancel
+            let _ = tx.send(h.spawn(&a, &t))
+        },
+    )
+    rx
+}
+
+/// Block until the parent sees the subagent's first streamed token.
+#[cfg(test)]
+fn await_token(rx: &Receiver<Event>) -> Vec<Event> {
+    let mut seen: Vec<Event> = Vec::new()
+    loop {
+        let e = rx.recv().unwrap()
+        let hit = match &e {
+            Event::SubagentProgress { subagent_id: _, event: SubagentEvent::Token(_) } => true
+            _ => false
+        }
+        seen.push(e)
+        if hit {
+            return seen
+        }
+    }
+}
+
+#[cfg(test)]
+fn drain(rx: &Receiver<Event>) -> Vec<Event> {
+    let mut v: Vec<Event> = Vec::new()
+    while let Ok(e) = rx.try_recv() {
+        v.push(e)
+    }
+    v
+}
+
+#[cfg(test)]
+fn has_done(v: &[Event]) -> bool {
+    v.iter().any(
+        fn(e) {
+            match e {
+                Event::SubagentDone { .. } => true
+                _ => false
+            }
+        },
+    )
+}
+
+/// The envelope's `cwd:` line is the worker's cwd as `resolve_within` canonicalized it
+/// (backslashed on Windows) while the caller holds its slashed spelling; `strip_cwd_envelope` must
+/// strip it either way, or the architect's editor note keeps the `cwd:` and `model:` lines.
+#[test]
+#[cfg(target_os = "windows")]
+fn strip_cwd_envelope_matches_a_slashed_cwd_against_a_backslashed_line() {
+    let msg = format("cwd: {}\nmodel: m-1\nall done", "C:/w/tree".replace("/", "\\"))
+    assert_eq(subagent_spawn::strip_cwd_envelope("C:/w/tree", &msg), "all done")
+    let msg = "cwd: /w/tree\nmodel: m-1\nall done"
+    assert_eq(subagent_spawn::strip_cwd_envelope("/w/tree", msg), "all done")
+    // A different cwd leaves the envelope alone; so does a message without one.
+    let other = "cwd: C:\\elsewhere\nmodel: m-1\nall done"
+    assert_eq(subagent_spawn::strip_cwd_envelope("C:/w/tree", other), other.to_string())
+    assert_eq(subagent_spawn::strip_cwd_envelope("/w/tree", "just text"), "just text")
+}
+
+#[test]
+fn a_scripted_run_returns_its_answer_in_the_cwd_envelope() {
+    let r = rig(scripted("the answer", false, CancelToken::new()), CancelToken::new())
+    let out = r.host.spawn(&args("find it"), &r.tctx).unwrap()
+    assert(out.contains("the answer"), out.as_str())
+    let ev = drain(&r.rx)
+    assert(
+        ev.iter().any(
+            fn(e) {
+                match e {
+                    Event::SubagentStarted { .. } => true
+                    _ => false
+                }
+            },
+        ),
+        "started",
+    )
+    assert(has_done(ev.as_slice()), "done")
+    let _ = &r.dir
+}
+
+#[test]
+fn the_hard_timeout_salvages_what_the_parent_saw() {
+    let deadline = CancelToken::new()
+    let stopped = CancelToken::new()
+    let r = rig(scripted("halfway there", true, stopped.clone()), deadline.clone())
+    let res = spawn_async(&r, args("slow task"))
+    let _ = await_token(&r.rx)
+    deadline.cancel()
+    let out = res.recv().unwrap().unwrap()
+    assert(
+        out.contains("[Subagent hit the 630s hard timeout; partial results follow]"),
+        out.as_str(),
+    )
+    assert(out.contains("halfway there"), out.as_str())
+    // The run itself is stopped, not abandoned.
+    let mut sel = Select::new()
+    let _ = sel.recv(&stopped)
+    let _ = sel.wait()
+    assert(has_done(drain(&r.rx).as_slice()), "a timeout still reports SubagentDone")
+}
+
+#[test]
+fn a_parent_cancel_stops_the_subagent_and_reports_cancelled() {
+    let stopped = CancelToken::new()
+    let r = rig(scripted("working", true, stopped.clone()), CancelToken::new())
+    let res = spawn_async(&r, args("long task"))
+    let _ = await_token(&r.rx)
+    r.tctx.cancel.cancel()
+    match res.recv().unwrap() {
+        Err(ToolError::Cancelled) => {}
+        Err(e) => assert(false, subagent_spawn::tool_error_text(&e).as_str())
+        Ok(s) => assert(false, s.as_str())
+    }
+    let mut sel = Select::new()
+    let _ = sel.recv(&stopped)
+    let _ = sel.wait()
+    assert(!has_done(drain(&r.rx).as_slice()), "a cancelled run sends no SubagentDone")
+}
+
+#[cfg(test)]
+fn status_args(json: &str) -> pkg::tools::args::Args {
+    pkg::tools::args::Args::new(std::json::parse(json).unwrap())
+}
+
+#[test]
+fn status_wait_returns_at_once_with_nothing_running() {
+    let r = rig(scripted("x", false, CancelToken::new()), CancelToken::new())
+    let out = r.host.subagent_status(&status_args("{\"wait_seconds\":600}"), &r.tctx).unwrap()
+    assert(out.contains("No background subagents"), out.as_str())
+}
+
+#[test]
+fn status_wait_returns_when_a_subagent_finishes() {
+    let r = rig(scripted("x", false, CancelToken::new()), CancelToken::new())
+    r.bg.register(7, "job", None, CancelToken::new())
+    let bg = r.bg.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(100))
+            bg.finish(7, "done", SubagentSummary::zero())
+        },
+    )
+    let out = r.host.subagent_status(&status_args("{\"wait_seconds\":600}"), &r.tctx).unwrap()
+    assert(out.contains("#7 finished"), out.as_str())
+}
+
+#[test]
+fn status_wait_times_out_and_is_cancellable() {
+    let r = rig(scripted("x", false, CancelToken::new()), CancelToken::new())
+    r.bg.register(8, "job", None, CancelToken::new())
+    assert(r.bg.wait_any(0, &CancelToken::new()), "a zero wait is a poll")
+    let out = r.host.subagent_status(&status_args("{\"wait_seconds\":1}"), &r.tctx).unwrap()
+    assert(out.contains("#8 running"), out.as_str())
+    r.tctx.cancel.cancel()
+    match r.host.subagent_status(&status_args("{\"wait_seconds\":600}"), &r.tctx) {
+        Err(ToolError::Cancelled) => {}
+        _ => assert(false, "cancel ends the wait")
+    }
+}
+
+#[test]
+fn a_background_run_lands_as_a_system_notice() {
+    let r = rig(scripted("bg answer", false, CancelToken::new()), CancelToken::new())
+    let mut a = args("in the background")
+    a.background = true
+    let landed = r.bg.jobs.landed_token()
+    let started = r.host.spawn(&a, &r.tctx).unwrap()
+    assert(started.starts_with("Started background subagent #"), started.as_str())
+    let mut sel = Select::new()
+    let _ = sel.recv(&landed)
+    let _ = sel.wait()
+    assert(r.bg.wait_all(&CancelToken::new()), "nothing left running")
+    let (notices, _) = r.bg.take_finished()
+    assert_eq(notices.len(), 1)
+    assert(
+        notices[0].contains("finished after") && notices[0].contains("bg answer"),
+        notices[0].as_str(),
+    )
+}
+
+#[test]
+fn abort_running_cancels_a_background_run() {
+    let stopped = CancelToken::new()
+    let r = rig(scripted("forever", true, stopped.clone()), CancelToken::new())
+    let mut a = args("background forever")
+    a.background = true
+    let _ = r.host.spawn(&a, &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    assert_eq(r.bg.running(), 1)
+    assert_eq(r.bg.abort_running(), 1)
+    let mut sel = Select::new()
+    let _ = sel.recv(&stopped)
+    let _ = sel.wait()
+    assert_eq(r.bg.running(), 0)
+}
+
+#[cfg(test)]
+fn bg_args(p: &str) -> SubagentArgs {
+    let mut a = args(p)
+    a.background = true
+    a
+}
+
+#[test]
+fn two_background_spawns_in_one_round_both_return_at_once_even_with_one_slot() {
+    let stopped = CancelToken::new()
+    let r = rig(scripted("forever", true, stopped.clone()), CancelToken::new())
+    let first = spawn_async(&r, bg_args("first"))
+    let second = spawn_async(&r, bg_args("second"))
+    // Both tool calls return while neither subagent has finished (the first still holds the only slot).
+    let a = first.recv_timeout(Duration::from_secs(30)).expect("the first call returned")
+    let b = second.recv_timeout(Duration::from_secs(30)).expect("the second call returned")
+    // Whichever call won the slot started; the other queued behind it.
+    let (a, b) = (a.unwrap(), b.unwrap())
+    let started = [&a, &b].iter().filter(
+        fn(t) { t.starts_with("Started background subagent #") },
+    ).count()
+    let queued = [&a, &b].iter().filter(
+        fn(t) { t.starts_with("Queued background subagent #") },
+    ).count()
+    assert_eq(started, 1)
+    assert_eq(queued, 1)
+    assert_eq(r.bg.running(), 2)
+    assert_eq(r.bg.abort_running(), 2)
+}
+
+#[test]
+fn two_background_spawns_both_run_before_either_finishes_with_two_slots() {
+    let stopped = CancelToken::new()
+    let r = rig_slots(scripted("forever", true, stopped.clone()), CancelToken::new(), Vec::new(), 2)
+    let first = spawn_async(&r, bg_args("first"))
+    let second = spawn_async(&r, bg_args("second"))
+    assert(first.recv_timeout(Duration::from_secs(30)).is_ok(), "first returned")
+    assert(second.recv_timeout(Duration::from_secs(30)).is_ok(), "second returned")
+    // Two streamed tokens (one per run) while both are still running.
+    let _ = await_token(&r.rx)
+    let _ = await_token(&r.rx)
+    assert_eq(r.bg.running(), 2)
+    assert_eq(r.bg.abort_running(), 2)
+}
+
+#[test]
+fn a_foreground_spawn_still_waits_for_a_free_slot_behind_a_background_one() {
+    // Mixed round, background first: the background call returns at once; the foreground call
+    // (in order after it) blocks until a slot frees, as before.
+    let stopped = CancelToken::new()
+    let r = rig(scripted("forever", true, stopped.clone()), CancelToken::new())
+    let bgres = r.host.spawn(&bg_args("background"), &r.tctx).unwrap()
+    assert(bgres.starts_with("Started background subagent #"), bgres.as_str())
+    let _ = await_token(&r.rx)
+    let fg = spawn_async(&r, args("foreground"))
+    assert(fg.recv_timeout(Duration::from_millis(400)).is_err(), "the foreground call waits")
+    assert_eq(r.bg.abort_running(), 1)
+    // The freed slot goes to the foreground run: it streams, and only then do we cancel it.
+    let _ = await_token(&r.rx)
+    r.tctx.cancel.cancel()
+    match fg.recv_timeout(Duration::from_secs(30)).expect("the foreground call ended") {
+        Err(ToolError::Cancelled) => {}
+        _ => assert(false, "a cancelled foreground run reports Cancelled")
+    }
+}
+
+/// Streams `text`; the FIRST run holds its stream until `gate` fires (or its run is cancelled), later
+/// runs finish at once. `starts` counts every start.
+#[cfg(test)]
+fn gated(text: &str, gate: CancelToken, starts: Arc<Mutex<usize>>) -> StartFn {
+    let text = text.to_string()
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(_c: &RunCtx, _o: &mut pkg::llm::outbound::Outbound, cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            pkg::llm::net::LlmError,
+        > {
+            let n = starts.with_mut(
+                fn(k) {
+                    *k += 1
+                    *k
+                },
+            )
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            let _ = tx.send(StreamItem::Event(StreamEvent::Text(text.clone())))
+            if n == 1 {
+                let (c, g) = (cancel.clone(), gate.clone())
+                let _ = std::thread::spawn(
+                    move fn() {
+                        let mut sel = Select::new()
+                        let _ = sel.recv(&c)
+                        let _ = sel.recv(&g)
+                        let _ = sel.wait()
+                        if g.is_cancelled() {
+                            let _ = tx.send(
+                                StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)),
+                            )
+                            let _ = tx.send(StreamItem::End(Ok(())))
+                        }
+                        drop(tx)
+                    },
+                )
+            } else {
+                let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)))
+                let _ = tx.send(StreamItem::End(Ok(())))
+            }
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+#[cfg(test)]
+fn started_ids(ev: &[Event]) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new()
+    for e in ev {
+        if let Event::SubagentStarted { subagent_id, .. } = e {
+            v.push(*subagent_id)
+        }
+    }
+    v
+}
+
+#[test]
+fn a_queued_background_run_is_reported_queued_then_starts_after_the_first_finishes() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let first = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    assert(first.starts_with("Started background subagent #"), first.as_str())
+    let _ = await_token(&r.rx)
+    let second = r.host.spawn(&bg_args("second"), &r.tctx).unwrap()
+    assert(second.starts_with("Queued background subagent #"), second.as_str())
+    assert(second.contains("parallel_subagents = 1"), second.as_str())
+    assert_eq(r.bg.queued(), 1)
+    assert_eq(r.bg.running(), 2)
+    assert_eq(r.bg.free_slots(), 0)
+    // `subagent_status` says so.
+    let none = pkg::tools::args::Args::new(std::json::parse("{}").unwrap())
+    let text = r.host.subagent_status(&none, &r.tctx).unwrap()
+    assert(text.contains("queued") && text.contains("running"), text.as_str())
+    // The queued run has not started: one start so far, and one SubagentStarted event.
+    assert_eq(starts.with(fn(k) { *k }), 1)
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "both finish")
+    assert_eq(starts.with(fn(k) { *k }), 2)
+    assert_eq(r.bg.queued(), 0)
+    assert_eq(r.bg.free_slots(), 1)
+    // The first run's SubagentStarted was consumed by `await_token`; the queued run's arrives only now.
+    assert_eq(started_ids(drain(&r.rx).as_slice()).len(), 1)
+}
+
+#[test]
+fn a_queued_runs_hard_deadline_is_created_when_it_starts_not_when_it_was_queued() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let calls = Arc::new(Mutex::new(0usize))
+    let deadline: subagent_spawn::DeadlineFn = {
+        let c = calls.clone()
+        let b: Box<dyn Fn(Duration) -> CancelToken + Send + Sync> = Box::new(
+            move fn(_d: Duration) -> CancelToken {
+                c.with_mut(fn(k) { *k += 1 })
+                CancelToken::new()
+            },
+        )
+        Arc::new(b)
+    }
+    let r = rig_full(gated("done", gate.clone(), starts.clone()), deadline, Vec::new(), 1)
+    let _ = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    let second = r.host.spawn(&bg_args("second"), &r.tctx).unwrap()
+    assert(second.starts_with("Queued"), second.as_str())
+    // The queued run waits without a deadline of its own running.
+    assert_eq(calls.with(fn(k) { *k }), 1)
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "both finish")
+    assert_eq(calls.with(fn(k) { *k }), 2)
+}
+
+#[test]
+fn queued_background_runs_start_in_spawn_order() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let mut ids: Vec<u64> = Vec::new()
+    for p in ["a", "b", "c", "d"] {
+        let t = r.host.spawn(&bg_args(p), &r.tctx).unwrap()
+        let n = t.split('#').nth(1).unwrap().split(
+            fn(c) { c == ';' || c == '.' || c == ' ' },
+        ).next().unwrap()
+        ids.push(n.parse::<u64>().unwrap())
+    }
+    assert_eq(r.bg.queued(), 3)
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "all finish")
+    assert_eq(started_ids(drain(&r.rx).as_slice()), ids)
+}
+
+#[test]
+fn a_dropped_queue_ticket_never_blocks_later_spawns() {
+    let starts = Arc::new(Mutex::new(0usize))
+    // The gate is already open: the first run does not hold.
+    let gate = CancelToken::new()
+    gate.cancel()
+    let r = rig(gated("done", gate, starts.clone()), CancelToken::new())
+    // A ticket taken and abandoned (a failed thread start, a panic) leaves the line when dropped.
+    let t = pkg::agent::background::enqueue(&r.bg)
+    assert(pkg::agent::background::try_acquire(&r.bg).is_none(), "someone is queued ahead")
+    drop(t)
+    assert(pkg::agent::background::try_acquire(&r.bg).is_some(), "the line is clear again")
+    assert_eq(r.bg.free_slots(), 1)
+    let t2 = pkg::agent::background::enqueue(&r.bg)
+    drop(t2)
+    let out = spawn_async(&r, bg_args("later")).recv_timeout(
+        Duration::from_secs(30),
+    ).unwrap().unwrap()
+    assert(out.starts_with("Started background subagent #"), out.as_str())
+    assert(r.bg.wait_all(&CancelToken::new()), "it runs")
+}
+
+#[test]
+fn a_queued_run_cancelled_by_abort_running_never_starts_and_frees_its_place() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let _ = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    let second = r.host.spawn(&bg_args("second"), &r.tctx).unwrap()
+    assert(second.starts_with("Queued"), second.as_str())
+    assert_eq(r.bg.abort_running(), 2)
+    // Both unwind; the slot comes back and nothing was left waiting in line.
+    let mut left = 3000
+    while r.bg.free_slots() != 1 && left > 0 {
+        std::thread::sleep(Duration::from_millis(10))
+        left -= 1
+    }
+    assert_eq(r.bg.free_slots(), 1)
+    assert_eq(starts.with(fn(k) { *k }), 1)
+    // A later foreground spawn gets the slot at once and is the second start overall.
+    let out = r.host.spawn(&args("later"), &r.tctx).unwrap()
+    assert(out.contains("done"), out.as_str())
+    assert_eq(starts.with(fn(k) { *k }), 2)
+}
+
+/// The subagent id a spawn's reply names (`#123` after the head).
+#[cfg(test)]
+fn spawned_id(text: &str) -> u64 {
+    text.split('#').nth(1).unwrap().split(
+        fn(c) { c == ';' || c == '.' || c == ' ' },
+    ).next().unwrap().parse::<u64>().unwrap()
+}
+
+#[test]
+fn a_queued_background_run_holds_no_write_claims_until_it_starts() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let first = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let first_id = spawned_id(&first)
+    assert(bg_claims::registered(first_id), "the running one holds its claim")
+    let _ = await_token(&r.rx)
+    let second = r.host.spawn(&bg_args("second"), &r.tctx).unwrap()
+    assert(second.starts_with("Queued"), second.as_str())
+    let second_id = spawned_id(&second)
+    // Nobody is editing the queued run's files yet, so it must not refuse another writer.
+    assert(!bg_claims::registered(second_id), "queued: no claim yet")
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "both finish")
+    // The claim came with the slot, and the run's end released it.
+    assert(!bg_claims::registered(second_id), "released at the end")
+}
+
+/// Like `gated`, but the SECOND run (the queued one) reports, from inside its own model start —
+/// i.e. while it is running — whether `bg_claims::registered` sees its id. `id` carries the id the
+/// test learned from the "Queued background subagent #N" message; `obs` collects one entry per look.
+#[cfg(test)]
+fn gated_probe(
+    text: &str,
+    gate: CancelToken,
+    starts: Arc<Mutex<usize>>,
+    id: Arc<Mutex<Option<u64>>>,
+    obs: Arc<Mutex<Vec<bool>>>,
+) -> StartFn {
+    let text = text.to_string()
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(_c: &RunCtx, _o: &mut pkg::llm::outbound::Outbound, cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            pkg::llm::net::LlmError,
+        > {
+            let n = starts.with_mut(
+                fn(k) {
+                    *k += 1
+                    *k
+                },
+            )
+            if n == 2 {
+                let mut seen = false
+                if let Some(x) = id.with(fn(v) { *v }) {
+                    seen = bg_claims::registered(x)
+                }
+                obs.with_mut(fn(v) { v.push(seen) })
+            }
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            let _ = tx.send(StreamItem::Event(StreamEvent::Text(text.clone())))
+            if n == 1 {
+                let (c, g) = (cancel.clone(), gate.clone())
+                let _ = std::thread::spawn(
+                    move fn() {
+                        let mut sel = Select::new()
+                        let _ = sel.recv(&c)
+                        let _ = sel.recv(&g)
+                        let _ = sel.wait()
+                        if g.is_cancelled() {
+                            let _ = tx.send(
+                                StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)),
+                            )
+                            let _ = tx.send(StreamItem::End(Ok(())))
+                        }
+                        drop(tx)
+                    },
+                )
+            } else {
+                let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)))
+                let _ = tx.send(StreamItem::End(Ok(())))
+            }
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+#[test]
+fn a_queued_background_run_holds_a_write_claim_while_it_runs() {
+    // The claim is taken when the slot is granted, so the run sees its own claim from inside and
+    // another writer is refused for its files meanwhile. `registered` from outside only tells us
+    // about the time before the start and after the end, which a missing call still satisfies.
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let queued_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None))
+    let obs: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()))
+    let r = rig(
+        gated_probe("done", gate.clone(), starts.clone(), queued_id.clone(), obs.clone()),
+        CancelToken::new(),
+    )
+    let _ = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    let second_id = spawned_id(&r.host.spawn(&bg_args("second"), &r.tctx).unwrap())
+    assert(!bg_claims::registered(second_id), "queued: no claim yet")
+    queued_id.with_mut(fn(v) { *v = Some(second_id) })
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "both finish")
+    assert_eq(starts.with(fn(k) { *k }), 2, "the queued run ran")
+    let seen: Vec<bool> = obs.with(fn(v) { v.clone() })
+    assert_eq(seen.len(), 1, "the queued run looked once, while running")
+    assert(seen[0], "the queued run holds its write claim while it runs")
+    assert(!bg_claims::registered(second_id), "and released its claim")
+}
+
+#[test]
+fn a_queued_background_run_claims_when_it_takes_its_slot() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let _ = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    let second_id = spawned_id(&r.host.spawn(&bg_args("second"), &r.tctx).unwrap())
+    assert(!bg_claims::registered(second_id), "queued: no claim yet")
+    gate.cancel()
+    assert(r.bg.wait_all(&CancelToken::new()), "both finish")
+    assert_eq(starts.with(fn(k) { *k }), 2, "it ran")
+    assert(!bg_claims::registered(second_id), "and released its claim")
+}
+
+#[test]
+fn a_cancelled_queued_run_leaves_no_write_claim() {
+    let gate = CancelToken::new()
+    let starts = Arc::new(Mutex::new(0usize))
+    let r = rig(gated("done", gate.clone(), starts.clone()), CancelToken::new())
+    let _ = r.host.spawn(&bg_args("first"), &r.tctx).unwrap()
+    let _ = await_token(&r.rx)
+    let second_id = spawned_id(&r.host.spawn(&bg_args("second"), &r.tctx).unwrap())
+    assert_eq(r.bg.abort_running(), 2)
+    // The queued run never starts, and nothing of it stays claimed.
+    let mut left = 3000
+    while r.bg.running() != 0 && left > 0 {
+        std::thread::sleep(Duration::from_millis(10))
+        left -= 1
+    }
+    assert_eq(r.bg.running(), 0)
+    assert_eq(starts.with(fn(k) { *k }), 1, "only the first ran")
+    assert(!bg_claims::registered(second_id), "a cancelled queued run leaves no claim")
+    gate.cancel()
+}
+
+/// Replaced the stub refusal: `isolation:"worktree"` is implemented, so outside a git
+/// repository the error names the REAL reason instead of "not available in this build".
+#[test]
+fn worktree_isolation_asks_for_a_git_repository() {
+    let r = rig(scripted("x", false, CancelToken::new()), CancelToken::new())
+    let mut a = args("isolated")
+    a.worktree = true
+    match r.host.spawn(&a, &r.tctx) {
+        Err(ToolError::Other(m)) => {
+            assert(m.contains("isolation \"worktree\" needs a git repository"), m.as_str())
+        }
+        _ => assert(false, "expected refusal")
+    }
+}
+
+#[test]
+fn an_unknown_model_lists_the_choices() {
+    let r = rig(scripted("x", false, CancelToken::new()), CancelToken::new())
+    let mut a = args("routed")
+    a.model = Some("nope-model")
+    match r.host.spawn(&a, &r.tctx) {
+        Err(ToolError::Other(m)) => assert(m.contains("nope-model"), m.as_str())
+        _ => assert(false, "expected unknown model")
+    }
+}
+
+#[test]
+fn a_transcript_is_private_and_redacted() {
+    let d = std::fs::TempDir::new().unwrap()
+    let sess = format("{}/s.json", d.path().to_string_lossy())
+    let t = pkg::agent::subagent_transcript::Transcript::open(Some(sess.as_str()), 7)
+    let p = t.path().unwrap().to_string()
+    let mut o = pkg::agent::subagent_transcript::ev("start")
+    pkg::agent::subagent_transcript::put_str(&mut o, "task", "hi")
+    t.log(o, 1)
+    let body = std::fs::read_to_string(p.as_str()).unwrap()
+    assert(body.contains("\"start\"") && body.ends_with("\n"), body.as_str())
+    assert_eq(std::fs::metadata(p.as_str()).unwrap().mode() & 0o777, 0o600)
+    let _ = Value::Null
+}
+
+#[test]
+fn a_dead_subagent_thread_is_an_error_result_not_a_deadline_wait() {
+    let (tx, rx) = std::sync::channel::<Result<(String, SubagentSummary), SubagentError>>()
+    drop(tx)
+    let deadline = CancelToken::new()
+    // Safety net only: a regression ends at the deadline with `None` instead of hanging.
+    deadline.cancel_after(Duration::from_secs(20))
+    let cancel = CancelToken::new()
+    match subagent_spawn::await_result(&rx, &deadline, &cancel) {
+        Some(Err(SubagentError::Other(m))) => assert(m.contains("panicked"), m.as_str())
+        _ => assert(false, "the dead thread is reported as a panic, not as a timeout")
+    }
+    assert(!deadline.is_cancelled(), "answered before the deadline")
+}
+
+#[cfg(test)]
+fn length_stop(prompt: u64) -> StartFn {
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(
+            _c: &RunCtx,
+            _o: &mut pkg::llm::outbound::Outbound,
+            _cancel: &CancelToken,
+        ) -> Result<Receiver<StreamItem>, pkg::llm::net::LlmError> {
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            let mut u = pkg::model::usage::Usage::zero()
+            u.prompt_tokens = prompt
+            u.completion_tokens = 10
+            u.total_tokens = prompt + 10
+            let _ = tx.send(StreamItem::Event(StreamEvent::Text("partial")))
+            let _ = tx.send(StreamItem::Event(StreamEvent::Usage(u)))
+            let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Length)))
+            let _ = tx.send(StreamItem::End(Ok(())))
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+#[test]
+fn a_length_stop_still_reports_its_usage() {
+    let r = rig(length_stop(5000), CancelToken::new())
+    let res = spawn_async(&r, args("go"))
+    let out = res.recv().unwrap()
+    assert(out.is_err() || out.unwrap_or_default().contains("limit"), "a length stop is fatal")
+    let mut billed = 0u64
+    for e in drain(&r.rx) {
+        if let Event::SubagentProgress { subagent_id: _, event: SubagentEvent::TokenCount { prompt, completion: _, cached: _, .. } } = e {
+            billed = billed.max(prompt)
+        }
+    }
+    assert_eq(billed, 5000)
+}
+
+#[test]
+fn background_usage_keeps_reported_cost() {
+    let bg = Background::shared(Clock::real(), 1)
+    bg.register(9_000_101, String::new(), None, CancelToken::new())
+    let mut s = SubagentSummary::zero()
+    s.prompt_tokens = 7
+    s.reported_cost_usd = 0.25
+    s.reported_cost_requests = 3
+    s.reported_cost_byok_requests = 1
+    bg.finish(9_000_101, "done", s)
+    let (notices, usage) = bg.take_finished()
+    assert_eq(notices.len(), 1)
+    assert_eq(usage.prompt_tokens, 7)
+    assert(usage.reported_cost_usd > 0.249999 && usage.reported_cost_usd < 0.250001, "cost dropped")
+    assert_eq(usage.reported_cost_requests, 3)
+    assert_eq(usage.reported_cost_byok_requests, 1)
+}
+
+/// A round that answers once a request carries `STEER-XYZ` and otherwise holds until cut; every
+/// request's text goes to `seen`.
+#[cfg(test)]
+fn steerable(seen: Sender<String>) -> StartFn {
+    let b: Box<dyn Fn(&RunCtx, &mut pkg::llm::outbound::Outbound, &CancelToken) -> Result<
+        Receiver<StreamItem>,
+        pkg::llm::net::LlmError,
+    > + Send + Sync> = Box::new(
+        move fn(_c: &RunCtx, o: &mut pkg::llm::outbound::Outbound, cancel: &CancelToken) -> Result<
+            Receiver<StreamItem>,
+            pkg::llm::net::LlmError,
+        > {
+            let req: Vec<String> = o.messages.iter().map(
+                fn(m) { format("{}", m.to_json()) },
+            ).collect()
+            let req = req.join("\n")
+            let _ = seen.send(req.clone())
+            let (tx, rx) = std::sync::channel::<StreamItem>()
+            if req.contains("STEER-XYZ") {
+                let _ = tx.send(StreamItem::Event(StreamEvent::Text("steered")))
+                let _ = tx.send(StreamItem::Event(StreamEvent::Finish(FinishReason::Stop)))
+                let _ = tx.send(StreamItem::End(Ok(())))
+            } else {
+                // Never answer: the round hangs until the interrupt.
+                let c = cancel.clone()
+                let _ = std::thread::spawn(
+                    move fn() {
+                        let mut sel = Select::new()
+                        let _ = sel.recv(&c)
+                        let _ = sel.wait()
+                        drop(tx)
+                    },
+                )
+            }
+            Ok(rx)
+        },
+    )
+    Arc::new(b)
+}
+
+/// The parent's interrupt cancels a hung round trip, and its message is in the very next request.
+#[test]
+fn interrupt_cancels_the_round_and_the_steer_reaches_the_next_request() {
+    let (seen_tx, seen_rx) = std::sync::channel::<String>()
+    let r = rig(steerable(seen_tx), CancelToken::new())
+    let mut a = args("go")
+    a.background = true
+    let landed = r.bg.jobs.landed_token()
+    let started = r.host.spawn(&a, &r.tctx).unwrap()
+    let id: u64 = started.trim_start_matches("Started background subagent #").split(
+        '.',
+    ).next().unwrap().parse().unwrap()
+    let _ = seen_rx.recv().unwrap()
+    assert(r.bg.message(id, Some("STEER-XYZ"), true).is_ok(), "steer accepted")
+    let mut sel = Select::new()
+    let _ = sel.recv(&landed)
+    let _ = sel.wait()
+    let (notices, _) = r.bg.take_finished()
+    assert_eq(notices.len(), 1)
+    assert(notices[0].contains("steered"), notices[0].as_str())
+    let second = seen_rx.recv().unwrap()
+    assert(second.contains("interrupted your current step"), second.as_str())
+    assert(r.bg.message(id, Some("late"), false).is_err(), "closed after the run")
+}
+
+/// Status follows progress events and a message reaches the inbox. The registry is per session, so
+/// there is no other-owner case.
+#[test]
+fn status_tracks_progress_and_message_reaches_the_inbox() {
+    let bg = Background::shared(Clock::real(), 1)
+    let inbox = pkg::agent::inbox::Inbox::new()
+    bg.register(9_000_004, "label", Some(inbox.clone()), CancelToken::new())
+    bg.observe(9_000_004, &tcall("c", "grep"))
+    let st = bg.status()
+    assert_eq(st.len(), 1)
+    assert(st[0].running && st[0].tool_calls == 1, "running, one call")
+    assert_eq(st[0].last_tool.clone(), Some(String::from("grep")))
+    assert(bg.message(9_000_005, Some("x"), false).is_err(), "unknown id")
+    assert(bg.message(9_000_004, Some("hi"), false).is_ok(), "queued")
+    assert_eq(inbox.take(), vec![String::from("hi")])
+    let _ = bg.abort_running()
+    assert(bg.message(9_000_004, None, true).is_err(), "aborted run refuses")
+}
+
+#[test]
+fn the_tool_cap_follows_the_per_spawn_value() {
+    use pkg::base::limits::SALVAGE_TOOL_ALLOWANCE
+    assert(!subagent::cap_reached(199, 200), "default: below")
+    assert(subagent::cap_reached(200, 200), "default: at")
+    assert(!subagent::cap_reached(299, 300), "custom 300: below")
+    assert(subagent::cap_reached(300, 300), "custom 300: at")
+    assert(!subagent::salvage_spent(300 + SALVAGE_TOOL_ALLOWANCE - 1, 300), "allowance left")
+    assert(subagent::salvage_spent(300 + SALVAGE_TOOL_ALLOWANCE, 300), "allowance used")
+    assert(!subagent::salvage_spent(200, 300), "the default cap no longer applies")
+}
+
+#[test]
+fn a_salvage_commit_is_due_after_the_cap_or_the_time_budget_only() {
+    let done = "cwd: /x\nmodel: m\nall done"
+    assert(!subagent_spawn::salvage_due(done, 50, 200), "finished normally")
+    assert(subagent_spawn::salvage_due(done, 200, 200), "tool cap")
+    assert(!subagent_spawn::salvage_due(done, 200, 300), "custom cap not reached")
+    let timed = format_partial_result(60, "t", &[])
+    assert(subagent_spawn::salvage_due(&timed, 1, 200), "time budget")
+    let spend = format_spend_cap_result("cap", "t", &[])
+    assert(!subagent_spawn::salvage_due(&spend, 1, 200), "spend cap")
+}
+
+#[test]
+fn the_no_write_nudge_repeats_each_threshold_up_to_its_max_without_writes() {
+    use pkg::base::limits::SUBAGENT_NO_WRITE_NUDGE_CALLS as N
+    use pkg::base::limits::SUBAGENT_NO_WRITE_NUDGE_MAX as M
+    assert(!subagent::no_write_nudge_due(N - 1, false, 0, true), "below")
+    assert(subagent::no_write_nudge_due(N, false, 0, true), "at")
+    assert(!subagent::no_write_nudge_due(N + 5, false, 1, true), "already sent")
+    assert(subagent::no_write_nudge_due(2 * N, false, 1, true), "again")
+    assert(!subagent::no_write_nudge_due(9 * N, false, M, true), "max sent")
+    assert(!subagent::no_write_nudge_due(N, true, 0, true), "a write happened")
+    assert(!subagent::no_write_nudge_due(N, false, 0, false), "read-only run")
+    assert(subagent::no_write_nudge_text(N).contains("without changing a file"), "text")
+}
+
+#[test]
+fn the_commit_nudge_waits_for_its_share_of_a_long_budget() {
+    assert(!subagent::commit_nudge_due(719000, 1800000), "39.9%")
+    assert(subagent::commit_nudge_due(720000, 1800000), "40%")
+    assert(!subagent::commit_nudge_due(500000, 600000), "a short budget gets none")
+    assert(subagent::commit_nudge_text(9, false).starts_with("No file has changed yet"), "no write")
+    let t = subagent::commit_nudge_text(1080, true)
+    assert(t.starts_with("you have"), t.as_str())
+    assert(t.contains("1080s") && t.contains("commit them on your branch"), t.as_str())
+}
+
+#[test]
+fn a_configured_subagent_model_overrides_a_different_per_call_model() {
+    let set = vec![
+        ("subagent_server_url", "http://sub.example/v1"),
+        ("subagent_model", "cfg-model"),
+    ]
+    let r = rig_with(scripted("ok", false, CancelToken::new()), CancelToken::new(), set)
+    let mut a = args("find it")
+    a.model = Some("other-model".to_string())
+    let out = r.host.spawn(&a, &r.tctx).unwrap()
+    assert(out.contains("model: cfg-model\n"), out.as_str())
+    assert(out.contains("note: model \"other-model\" ignored"), out.as_str())
+    let mut same = args("find it")
+    same.model = Some("cfg-model".to_string())
+    let out2 = r.host.spawn(&same, &r.tctx).unwrap()
+    assert(!out2.contains("note:"), out2.as_str())
+}
+
+#[test]
+fn without_a_subagent_model_the_per_call_model_is_still_validated() {
+    let r = rig(scripted("ok", false, CancelToken::new()), CancelToken::new())
+    let mut a = args("find it")
+    a.model = Some("no-such-model-xyz".to_string())
+    assert(r.host.spawn(&a, &r.tctx).is_err(), "unknown model refused as before")
+}
+
+#[test]
+fn the_ignored_model_note_names_the_model_a_type_actually_ran_on() {
+    let set = vec![
+        ("subagent_server_url", "http://sub.example/v1"),
+        ("subagent_model", "cfg-model"),
+        ("subagent_types", "[{\"name\":\"t\",\"description\":\"d\",\"model\":\"type-model\"}]"),
+    ]
+    let r = rig_with(scripted("ok", false, CancelToken::new()), CancelToken::new(), set)
+    let mut a = args("find it")
+    a.model = Some("other-model".to_string())
+    a.subagent_type = Some("t".to_string())
+    let out = r.host.spawn(&a, &r.tctx).unwrap()
+    assert(out.contains("model: type-model\n"), out.as_str())
+    assert(out.contains("ran on \"type-model\""), out.as_str())
+    let mut b = args("find it")
+    b.subagent_type = Some("t".to_string())
+    assert(!r.host.spawn(&b, &r.tctx).unwrap().contains("note:"), "no per-call model, no note")
+}
+
+#[cfg(test)]
+fn fact(name: &str, ok: bool, args: &str) -> ToolFact {
+    tool_fact(name, ok, args)
+}
+
+#[test]
+fn status_says_edits_made_but_not_built() {
+    let facts = vec![
+        fact("read_file", true, "{\"path\":\"a.shiba\"}"),
+        fact(
+            "edit_file",
+            true,
+            "{\"path\":\"src/a.shiba\",\"old_string\":\"x\",\"new_string\":\"y\"}",
+        ),
+        fact("edit_file", true, "{\"path\":\"src/a.shiba\"}"),
+        fact("write_file", true, "{\"path\":\"src/b.shiba\",\"content\":\"\"}"),
+        fact("edit_file", false, "{\"path\":\"src/never.shiba\"}"),
+    ]
+    let s = status_block(facts.as_slice())
+    assert(s.contains("2 file(s) edited (src/a.shiba, src/b.shiba)"), s.as_str())
+    assert(!s.contains("never.shiba"), s.as_str())
+    assert(s.contains("build/check: not run") && s.contains("tests: not run"), s.as_str())
+    assert(s.contains("commit: none"), s.as_str())
+}
+
+#[test]
+fn status_reads_check_test_and_commit_outcomes() {
+    let facts = vec![
+        fact("check", false, "{}"),
+        fact("check", true, "{}"),
+        fact(
+            "bash",
+            false,
+            "{\"command\":\"TMPDIR=x  shibac  test --allow-unsandboxed-build foo\"}",
+        ),
+        fact("bash", true, "{\"command\":\"git commit -am wip\"}"),
+    ]
+    let s = status_block(facts.as_slice())
+    assert(s.contains("no files edited"), s.as_str())
+    assert(s.contains("build/check: last run passed"), s.as_str())
+    assert(s.contains("tests: last run failed"), s.as_str())
+    assert(s.contains("commit: made"), s.as_str())
+    let by_tool = vec![fact("git_commit", true, "{}"), fact("test", true, "{}")]
+    let t = status_block(by_tool.as_slice())
+    assert(t.contains("commit: made") && t.contains("tests: last run passed"), t.as_str())
+}
+
+#[test]
+fn status_caps_the_path_list_and_edit_files_lists_every_path() {
+    let files = "{\"files\":[{\"path\":\"a\"},{\"path\":\"b\"},{\"path\":\"c\"},{\"path\":\"d\"},{\"path\":\"e\"},{\"path\":\"f\"},{\"path\":\"g\"}]}"
+    let s = status_block(vec![fact("edit_files", true, files)].as_slice())
+    assert(s.contains("7 file(s) edited (a, b, c, d, e, +2 more)"), s.as_str())
+    assert(status_block(&[]).is_empty(), "no calls, no block")
+}
+
+#[test]
+fn a_timeout_result_carries_the_status_and_stays_partial() {
+    let facts = vec![fact("edit_file", true, "{\"path\":\"src/a.shiba\"}")]
+    let msg = format_partial_result_with(60, "half done", &["edit_file: ok"], facts.as_slice())
+    assert(is_partial_result(&msg), msg.as_str())
+    assert(msg.contains("Status: 1 file(s) edited (src/a.shiba)"), msg.as_str())
+    assert(msg.contains("Tool calls made (1):"), msg.as_str())
+}
+
+#[test]
+fn the_salvage_buffer_pairs_results_with_their_call_arguments() {
+    let mut b = SalvageBuffer::new()
+    b.observe(
+        &SubagentEvent::ToolCall {
+            id: "c1",
+            name: "edit_file",
+            arguments: "{\"path\":\"src/z.shiba\"}",
+        },
+    )
+    b.observe(
+        &SubagentEvent::ToolResult {
+            id: "c1",
+            name: "edit_file",
+            ok: true,
+            output: "edited",
+            error_kind: None,
+        },
+    )
+    let msg = b.format_hard_timeout(30)
+    assert(msg.contains("Status: 1 file(s) edited (src/z.shiba)"), msg.as_str())
+}

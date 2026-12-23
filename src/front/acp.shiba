@@ -1,0 +1,1153 @@
+//! `--acp`: run as an Agent Client Protocol agent over stdio.
+//!
+//! ACP lets an editor that speaks it (Zed today) host shibacode as the agent,
+//! driving this process over stdin/stdout and rendering streamed updates and
+//! permission prompts in its own UI. Nothing here is a second agent — it plugs into
+//! the same seam the TUI/GUI/headless use (`pkg::agent::actor`, `Msg` in, `Event`
+//! out, an approval channel back); this module adds only the transport.
+//!
+//! `acp_update` projects the shared `WireEvent` rather than matching `Event`
+//! directly, exhaustively and with no catch-all, so a new event variant is a compile
+//! error here in the same commit it is one in the GUI's and headless's consumers.
+//!
+//! Protocol shape: JSON-RPC 2.0, one object per line, both directions. stdout is the
+//! protocol channel; diagnostics go to stderr. Handled from the client:
+//! `initialize`, `authenticate`, `session/new`, `session/prompt`, `session/cancel`.
+//! Sent to the client: `session/update` notifications and a
+//! `session/request_permission` request — stdin is read by its own thread because a
+//! permission answer can arrive while a prompt is still in flight, and a loop that
+//! only read between turns would deadlock on it.
+//!
+//! The app is blocking throughout: concurrency is `std::thread` and
+//! `std::sync::Select`.
+use std::json::{Object, Value}
+use std::sync::{Mutex, Sender}
+
+use pkg::model::command::ApprovalDecision
+use pkg::model::event::{Event, ToolApprovalRequest}
+use pkg::model::wire::WireEvent
+
+/// The protocol version this agent implements.
+pub const PROTOCOL_VERSION: u64 = 1
+
+/// Option ids offered on every permission request. Named constants because they are
+/// matched on the way back in — a typo would silently read as a rejection, which is
+/// the safe direction but not the intended one.
+pub const OPT_ALLOW_ONCE: &str = "allow_once"
+
+pub const OPT_ALLOW_ALWAYS: &str = "allow_always"
+
+pub const OPT_REJECT: &str = "reject_once"
+
+/// Argument fields that best name what a call does, in lookup order.
+pub const TITLE_FIELDS: [&str; 7] = [
+    "command",
+    "path",
+    "file_path",
+    "url",
+    "query",
+    "pattern",
+    "message",
+]
+
+/// Cap on the headline argument in a permission title.
+pub const TITLE_DETAIL_MAX: usize = 80
+
+/// Cap on the readable text of a permission request.
+pub const PERMISSION_TEXT_MAX: usize = 8 * 1024
+
+/// Serve the ACP protocol on `io` until the peer closes it.
+///
+/// Replays a finite input: every line `io` yields is dispatched and every outbound
+/// line written back through `io`. That is enough for a test or a recorded
+/// transcript, and it is the frozen shape the CLI dispatches to.
+///
+/// The real interactive loop is `serve_stdio`, which reads stdin on its own thread:
+/// this one cannot read a permission answer *while* a turn streams, so a live editor
+/// driving it would deadlock on the first approval.
+pub fn serve(io: &mut dyn ReadWrite) -> Result<(), String> {
+    let mut lines: Vec<String> = Vec::new()
+    loop {
+        match io.read_line() {
+            Ok(Some(l)) => lines.push(l)
+            Ok(None) => break
+            Err(e) => return Err(e)
+        }
+    }
+    let out = run_lines(lines.as_slice())?
+    for line in out.iter() {
+        io.write_all(line.as_bytes())?
+        io.write_all(b"\n")?
+    }
+    io.flush()
+}
+
+/// What `serve` needs of its transport: read a request, write a response.
+///
+/// A trait rather than a concrete socket so a test drives it over a pair of buffers
+pub trait ReadWrite {
+    fn read_line(&mut self) -> Result<Option<String>, String>
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String>
+    fn flush(&mut self) -> Result<(), String>
+}
+
+/// Dispatch `lines` and return what would be written, without an agent behind it.
+///
+/// Every line that is not valid JSON is ignored, with no reply.
+pub fn run_lines(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new()
+    for line in lines.iter() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let Ok(msg) = std::json::parse(line) else {
+            eprintln("acp: ignoring unparseable line")
+            continue
+        }
+        if let Some(reply) = dispatch_offline(&msg) {
+            out.push(reply)
+        }
+    }
+    Ok(out)
+}
+
+/// The arms that need no agent: `initialize`, `authenticate`, and the errors for
+/// everything else.
+///
+/// Split out so `serve` can answer a transcript without opening a session; the live
+/// loop (`run_loop`) handles `session/new` and `session/prompt` itself.
+pub fn dispatch_offline(msg: &Value) -> Option<String> {
+    let Some(m) = msg.get("method").and_then(fn(v) { v.as_str() }) else {
+        return None
+    }
+    let method = String::from(m)
+    let id = msg.get("id").cloned()
+    match method {
+        "initialize" => match id {
+            Some(i) => Some(encode(&respond(i, initialize_result())))
+            None => None
+        }
+        "authenticate" => match id {
+            Some(i) => Some(encode(&respond(i, empty_object())))
+            None => None
+        }
+        "session/cancel" => None
+        // Known methods that need a live agent. Answering -32601 "unknown method"
+        // would be a lie, and returning nothing would leave an editor waiting for a
+        // reply that never comes, so say which transport can serve them.
+        "session/new" | "session/prompt" => match id {
+            Some(i) => {
+                Some(
+                    encode(
+                        &respond_error(
+                            i,
+                            -32603,
+                            &format("{method} needs a live agent; run with --acp"),
+                        ),
+                    ),
+                )
+            }
+            None => None
+        }
+        _ => match id {
+            Some(i) => {
+                Some(encode(&respond_error(i, -32601, &format("unknown method: {method}"))))
+            }
+            None => None
+        }
+    }
+}
+
+/// What `initialize` answers.
+pub fn initialize_result() -> Value {
+    let mut caps = Object::new()
+    let _ = caps.insert("loadSession", Value::boolean(false))
+    let mut prompt_caps = Object::new()
+    let _ = prompt_caps.insert("image", Value::boolean(false))
+    let _ = prompt_caps.insert("audio", Value::boolean(false))
+    let _ = prompt_caps.insert("embeddedContext", Value::boolean(false))
+    let _ = caps.insert("promptCapabilities", Value::object(prompt_caps))
+    let mut out = Object::new()
+    let _ = out.insert("protocolVersion", PROTOCOL_VERSION.to_json())
+    let _ = out.insert("agentCapabilities", Value::object(caps))
+    // No auth step: shibacode resolves provider credentials from its own config and
+    // keyring, so there is nothing for the editor to authenticate against.
+    let _ = out.insert("authMethods", Value::array(Vec::new()))
+    Value::object(out)
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+/// A JSON-RPC success envelope.
+pub fn respond(id: Value, result: Value) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("jsonrpc", Value::text("2.0"))
+    let _ = o.insert("id", id)
+    let _ = o.insert("result", result)
+    Value::object(o)
+}
+
+/// A JSON-RPC error envelope.
+pub fn respond_error(id: Value, code: i64, message: &str) -> Value {
+    let mut err = Object::new()
+    let _ = err.insert("code", code.to_json())
+    let _ = err.insert("message", Value::text(message))
+    let mut o = Object::new()
+    let _ = o.insert("jsonrpc", Value::text("2.0"))
+    let _ = o.insert("id", id)
+    let _ = o.insert("error", Value::object(err))
+    Value::object(o)
+}
+
+/// A JSON-RPC notification (no id).
+pub fn notify_msg(method: &str, params: Value) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("jsonrpc", Value::text("2.0"))
+    let _ = o.insert("method", Value::text(method))
+    let _ = o.insert("params", params)
+    Value::object(o)
+}
+
+/// A JSON-RPC request (id + method), for `session/request_permission`.
+pub fn request_msg(id: i64, method: &str, params: Value) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("jsonrpc", Value::text("2.0"))
+    let _ = o.insert("id", id.to_json())
+    let _ = o.insert("method", Value::text(method))
+    let _ = o.insert("params", params)
+    Value::object(o)
+}
+
+fn encode(v: &Value) -> String {
+    std::json::to_string(v)
+}
+
+/// Project one wire event into an ACP `session/update`, or `None` when it has no
+/// representation in the protocol.
+///
+/// Exhaustive over `WireEvent` with no catch-all — see the module docs. The "no
+/// representation" arm is a named list for the same reason it is one in
+/// `headless::json_events`: the answer may well be "nothing", but a new variant has
+/// to give it.
+pub fn acp_update(ev: &WireEvent) -> Option<Value> {
+    match ev {
+        WireEvent::Token { text } => Some(text_chunk("agent_message_chunk", text))
+        WireEvent::Thinking { text } => Some(text_chunk("agent_thought_chunk", text))
+        WireEvent::ToolCall { id, name, arguments } => {
+            let mut o = Object::new()
+            let _ = o.insert("sessionUpdate", Value::text("tool_call"))
+            let _ = o.insert("toolCallId", Value::text(id))
+            let _ = o.insert("title", Value::text(name))
+            let _ = o.insert("kind", Value::text(acp_tool_kind(name)))
+            let _ = o.insert("status", Value::text("in_progress"))
+            // Parsed when it parses: an editor renders structured input far better
+            // than a JSON string, and a model's arguments are not reliably valid
+            // JSON, so both cases have to be expressible.
+            let _ = o.insert("rawInput", raw_input(arguments))
+            Some(Value::object(o))
+        }
+        WireEvent::ToolResult { id, ok, output, .. } => {
+            let mut o = Object::new()
+            let _ = o.insert("sessionUpdate", Value::text("tool_call_update"))
+            let _ = o.insert("toolCallId", Value::text(id))
+            let _ = o.insert(
+                "status",
+                Value::text(
+                    if *ok {
+                        "completed"
+                    } else {
+                        "failed"
+                    },
+                ),
+            )
+            let _ = o.insert("content", tool_content(output))
+            Some(Value::object(o))
+        }
+        // Live output while a long tool runs. Sent as a content update on the same
+        // tool call rather than as agent text: an editor groups it under the call,
+        // which is where a `cargo test` tail belongs.
+        WireEvent::ToolProgress { id, line, .. } => {
+            let mut o = Object::new()
+            let _ = o.insert("sessionUpdate", Value::text("tool_call_update"))
+            let _ = o.insert("toolCallId", Value::text(&id.clone().unwrap_or_default()))
+            let _ = o.insert("status", Value::text("in_progress"))
+            let _ = o.insert("content", tool_content(line))
+            Some(Value::object(o))
+        }
+        WireEvent::PlanUpdate { task_id, status, description, note, .. } => {
+            let content = match description {
+                Some(d) => d.clone()
+                None => {
+                    match note {
+                        Some(n) => n.clone()
+                        None => task_id.clone()
+                    }
+                }
+            }
+            let mut entry = Object::new()
+            let _ = entry.insert("content", Value::text(&content))
+            let _ = entry.insert("priority", Value::text("medium"))
+            let _ = entry.insert("status", Value::text(acp_plan_status(status)))
+            let mut o = Object::new()
+            let _ = o.insert("sessionUpdate", Value::text("plan"))
+            let _ = o.insert("entries", Value::array(vec![Value::object(entry)]))
+            Some(Value::object(o))
+        }
+        // Runtime notices the TUI prints inline. An editor has no system-line
+        // surface of its own, so they go through the agent message stream — visible,
+        // which is the point of emitting them at all.
+        WireEvent::System { text } => Some(text_chunk("agent_message_chunk", &format("\n{text}\n")))
+        WireEvent::Notice { text, .. } => {
+            Some(text_chunk("agent_message_chunk", &format("\n{text}\n")))
+        }
+        // Same treatment as the inline notices above. The abandoned attempt's chunks
+        // are already on screen and cannot be retracted; naming the re-issue is what
+        // stops them reading as a stutter.
+        WireEvent::RoundReissued { cause, attempt, max } => {
+            Some(
+                text_chunk(
+                    "agent_message_chunk",
+                    &format("\n{cause} — re-issuing the round trip (attempt {attempt}/{max})\n"),
+                ),
+            )
+        }
+        // No representation in the protocol, by name.
+        //
+        // The turn-terminal events (`TurnDone`, `Error`, `TurnCancelled`,
+        // `TurnPanicked`, `ApiKeyRequired`) are deliberately here: ACP reports the end
+        // of a turn as the `session/prompt` *result*, not as an update, so publishing
+        // them twice would make an editor render a finished turn and then a second,
+        // empty one. `pump_turn` reads them from the wire event directly.
+        //
+        // The rest are surfaces this transport does not have: approvals go out as a
+        // `session/request_permission` request, voice and sound are local hardware,
+        // mode toggles and MCP status belong to a settings UI, and per-turn metrics
+        // have no ACP shape.
+        WireEvent::TurnDone => None
+        WireEvent::TurnCancelled { .. } => None
+        WireEvent::TurnPanicked { .. } => None
+        WireEvent::Error { .. } => None
+        WireEvent::ApiKeyRequired { .. } => None
+        WireEvent::ToolApprovalRequested { .. } => None
+        WireEvent::Usage { .. } => None
+        WireEvent::BackgroundWorkReady { .. } => None
+        WireEvent::TurnComplete { .. } => None
+        WireEvent::FileChange { .. } => None
+        WireEvent::SubagentStarted { .. } => None
+        WireEvent::SubagentDone { .. } => None
+        WireEvent::CompactStarted { .. } => None
+        WireEvent::CompactDone { .. } => None
+        WireEvent::UserEcho { .. } => None
+        WireEvent::McpStatus { .. } => None
+        WireEvent::VoiceInterim { .. } => None
+        WireEvent::VoiceTranscribed { .. } => None
+        WireEvent::VoiceSubmitted { .. } => None
+        WireEvent::VoiceLevel { .. } => None
+        WireEvent::VoiceModelDownload { .. } => None
+        WireEvent::HandsFreeExited => None
+        WireEvent::SubagentToken { .. } => None
+        WireEvent::SubagentToolCall { .. } => None
+        WireEvent::SubagentToolResult { .. } => None
+        WireEvent::SubagentError { .. } => None
+        WireEvent::SubagentThinking { .. } => None
+        WireEvent::SubagentTokenCount { .. } => None
+        WireEvent::PlanModeChanged { .. } => None
+        WireEvent::AutoApproveModeChanged { .. } => None
+        WireEvent::AgentModeChanged { .. } => None
+        WireEvent::SandboxModeChanged { .. } => None
+        // The editor renders the completed tool call; a per-fragment preview is a
+        // TUI affordance for a slow local model, and ACP has no notion of a
+        // partially-formed call to attach it to.
+        WireEvent::ToolCallProgress { .. } => None
+        WireEvent::Ignored => None
+    }
+}
+
+fn text_chunk(kind: &str, text: &str) -> Value {
+    let mut content = Object::new()
+    let _ = content.insert("type", Value::text("text"))
+    let _ = content.insert("text", Value::text(text))
+    let mut o = Object::new()
+    let _ = o.insert("sessionUpdate", Value::text(kind))
+    let _ = o.insert("content", Value::object(content))
+    Value::object(o)
+}
+
+/// `[{ "type": "content", "content": { "type": "text", "text": … } }]`
+fn tool_content(text: &str) -> Value {
+    let mut inner = Object::new()
+    let _ = inner.insert("type", Value::text("text"))
+    let _ = inner.insert("text", Value::text(text))
+    let mut outer = Object::new()
+    let _ = outer.insert("type", Value::text("content"))
+    let _ = outer.insert("content", Value::object(inner))
+    Value::array(vec![Value::object(outer)])
+}
+
+/// Parsed arguments, or `{ "raw": <text> }` when they are not valid JSON.
+pub fn raw_input(arguments: &str) -> Value {
+    match std::json::parse(arguments) {
+        Ok(v) => v
+        Err(_) => {
+            let mut o = Object::new()
+            let _ = o.insert("raw", Value::text(arguments))
+            Value::object(o)
+        }
+    }
+}
+
+/// ACP's tool-call kind, which drives the icon an editor shows.
+///
+/// A best-effort mapping from shibacode's tool names; anything unrecognised is
+/// `other`, which renders as a generic tool rather than mislabelling itself.
+pub fn acp_tool_kind(name: &str) -> &'static str {
+    match name {
+        "read_text_file" | "read_binary_file" | "read_image" | "session_read" => "read"
+        "write_file" | "rename" | "batch_rename" => "edit"
+        "edit_file" => "edit"
+        "bash" | "bash_job" | "terminal" | "check" | "test" | "run_recipe" => "execute"
+        "glob" | "grep" | "find_relevant" | "symbols" | "document_symbols" | "session_search" => {
+            "search"
+        }
+        "search_notes" => "search"
+        "web_fetch" | "web_search" => "fetch"
+        "create_plan" | "update_plan_task" => "think"
+        _ => "other"
+    }
+}
+
+/// ACP's plan-entry status. `failed` and `blocked` have no ACP equivalent, and both
+/// mean "this is not going to happen as written" — reporting them as `completed`
+/// would be a lie, so they read as still pending.
+pub fn acp_plan_status(status: &str) -> &'static str {
+    match status {
+        "in_progress" => "in_progress"
+        "done" => "completed"
+        _ => "pending"
+    }
+}
+
+/// The `stopReason` a turn-terminal wire event implies.
+pub fn stop_reason(ev: &WireEvent) -> Option<&'static str> {
+    match ev {
+        WireEvent::TurnDone => Some("end_turn")
+        WireEvent::TurnCancelled { .. } => Some("cancelled")
+        WireEvent::Error { .. } => Some("refusal")
+        WireEvent::TurnPanicked { .. } => Some("refusal")
+        WireEvent::ApiKeyRequired { .. } => Some("refusal")
+        _ => None
+    }
+}
+
+/// The human-readable text of a failing terminal event.
+pub fn wire_error_text(ev: &WireEvent) -> Option<String> {
+    match ev {
+        WireEvent::Error { message } => Some(message.clone())
+        WireEvent::TurnPanicked { message } => Some(format("internal error: {message}"))
+        WireEvent::ApiKeyRequired { server_url, .. } => {
+            Some(format("authentication required by {server_url} — supply an API key"))
+        }
+        _ => None
+    }
+}
+
+/// Extract the text of an ACP prompt: the concatenation of its `text` blocks.
+///
+/// Non-text blocks (images, resource links) are skipped rather than rendered as
+/// placeholder text — an empty prompt is a visible failure, while a prompt silently
+/// containing the word "image" is not.
+pub fn prompt_text(params: &Value) -> String {
+    let Some(blocks) = params.get("prompt").and_then(fn(p) { p.as_array() }) else {
+        return String::new()
+    }
+    let mut out = String::new()
+    for b in blocks.iter() {
+        let is_text = match b.get("type").and_then(fn(v) { v.as_str() }) {
+            Some("text") => true
+            _ => false
+        }
+        if !is_text {
+            continue
+        }
+        if let Some(t) = b.get("text").and_then(fn(v) { v.as_str() }) {
+            out.push_str(t)
+        }
+    }
+    out
+}
+
+/// The decision an editor's permission answer maps to.
+///
+/// Anything that is not an explicit allow is a deny. That includes an unknown option
+/// id and a cancelled outcome: consent has to be given, never inferred from a
+/// message this agent failed to understand.
+pub fn decision_from_outcome(result: &Value) -> ApprovalDecision {
+    let Some(outcome) = result.get("outcome") else {
+        return ApprovalDecision::Deny
+    }
+    let selected = match outcome.get("outcome").and_then(fn(v) { v.as_str() }) {
+        Some("selected") => true
+        _ => false
+    }
+    if !selected {
+        return ApprovalDecision::Deny
+    }
+    let Some(option) = outcome.get("optionId").and_then(fn(v) { v.as_str() }) else {
+        return ApprovalDecision::Deny
+    }
+    match option {
+        OPT_ALLOW_ONCE => ApprovalDecision::AllowOnce
+        OPT_ALLOW_ALWAYS => ApprovalDecision::AllowAlways
+        _ => ApprovalDecision::Deny
+    }
+}
+
+/// The permission options offered for one tool call. ACP has no per-hunk answer, so
+/// edits here are whole-call only.
+pub fn permission_options() -> Value {
+    let mut allow = Object::new()
+    let _ = allow.insert("optionId", Value::text(OPT_ALLOW_ONCE))
+    let _ = allow.insert("name", Value::text("Allow"))
+    let _ = allow.insert("kind", Value::text("allow_once"))
+    let mut always = Object::new()
+    let _ = always.insert("optionId", Value::text(OPT_ALLOW_ALWAYS))
+    let _ = always.insert("name", Value::text("Always allow"))
+    let _ = always.insert("kind", Value::text("allow_always"))
+    let mut reject = Object::new()
+    let _ = reject.insert("optionId", Value::text(OPT_REJECT))
+    let _ = reject.insert("name", Value::text("Reject"))
+    let _ = reject.insert("kind", Value::text("reject_once"))
+    Value::array(vec![Value::object(allow), Value::object(always), Value::object(reject)])
+}
+
+/// `s` cut to at most `max` chars, with `…` when cut.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    let mut n = 0
+    for (at, _) in s.char_indices() {
+        if n == max {
+            let mut out = String::from(&s[..at])
+            out.push('…')
+            return out
+        }
+        n += 1
+    }
+    String::from(s)
+}
+
+/// `tool: <headline arg>`, e.g. `bash: cargo test`; bare tool name otherwise.
+pub fn permission_title(tool: &str, args: &Value) -> String {
+    let mut detail: Option<String> = None
+    for k in TITLE_FIELDS.iter() {
+        if detail.is_some() {
+            continue
+        }
+        if let Some(raw) = args.get(*k).and_then(fn(v) { v.as_str() }) {
+            let joined = split_ws_join(raw)
+            if !joined.is_empty() {
+                detail = Some(joined)
+            }
+        }
+    }
+    match detail {
+        Some(d) => format("{tool}: {}", truncate_chars(&d, TITLE_DETAIL_MAX))
+        None => String::from(tool)
+    }
+}
+
+/// Words of `s` joined by single spaces.
+fn split_ws_join(s: &str) -> String {
+    let mut out = String::new()
+    for w in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ')
+        }
+        out.push_str(w)
+    }
+    out
+}
+
+/// The permission request's `toolCall`, carrying the arguments (as `rawInput` and
+/// readable `content`) so the editor can judge the call. Unredacted, like the TUI
+/// modal and this module's own `tool_call` update.
+pub fn permission_tool_call(req: &ToolApprovalRequest) -> Value {
+    let raw = raw_input(&req.arguments)
+    let pretty = std::json::to_string_pretty(&raw)
+    let text = if req.reason.is_empty() {
+        pretty
+    } else {
+        format("{}\n\n{pretty}", req.reason)
+    }
+    let mut o = Object::new()
+    // `toolCallId` is the tool *name*, not the call id: the request is
+    // about the tool, and the editor has no call id to correlate yet.
+    let _ = o.insert("toolCallId", Value::text(&req.tool_name))
+    let _ = o.insert("title", Value::text(&permission_title(&req.tool_name, &raw)))
+    let _ = o.insert("kind", Value::text(acp_tool_kind(&req.tool_name)))
+    let _ = o.insert("rawInput", raw)
+    let _ = o.insert("content", tool_content(&truncate_chars(&text, PERMISSION_TEXT_MAX)))
+    Value::object(o)
+}
+
+/// A pending request's answer, keyed by the id this agent asked under.
+pub struct Pending { table: Mutex<Vec<(i64, Sender<Value>)>> }
+
+impl Pending {
+    pub fn new() -> Pending {
+        Pending { table: Mutex::new(Vec::new()) }
+    }
+    pub fn insert(&self, id: i64, tx: Sender<Value>) {
+        self.table.lock().push((id, tx))
+    }
+    /// Route a client response to whoever is waiting for it.
+    pub fn resolve(&self, id: i64, result: Value) {
+        let mut taken: Option<Sender<Value>> = None
+        let mut held = self.table.lock()
+        let mut keep: Vec<(i64, Sender<Value>)> = Vec::new()
+        for (k, tx) in held.drain(..) {
+            if k == id && taken.is_none() {
+                taken = Some(tx)
+            } else {
+                keep.push((k, tx))
+            }
+        }
+        *held = keep
+        drop(held)
+        if let Some(tx) = taken {
+            let _ = tx.send(result)
+        }
+    }
+    /// Answer every outstanding request as `cancelled`, so a cancelled turn never
+    /// waits on a permission modal. Reads as a deny.
+    pub fn cancel_all(&self) {
+        let cancelled = cancelled_outcome()
+        let mut held = self.table.lock()
+        let drained: Vec<(i64, Sender<Value>)> = held.drain(..).collect()
+        drop(held)
+        for (_, tx) in drained {
+            let _ = tx.send(cancelled.clone())
+        }
+    }
+}
+
+/// `{"outcome":{"outcome":"cancelled"}}` — what a released prompt answers.
+pub fn cancelled_outcome() -> Value {
+    let mut inner = Object::new()
+    let _ = inner.insert("outcome", Value::text("cancelled"))
+    let mut o = Object::new()
+    let _ = o.insert("outcome", Value::object(inner))
+    Value::object(o)
+}
+
+/// Whether an inbound message is a `session/cancel` for `session_id` (or names no
+/// session — there is only ever one).
+pub fn is_cancel_for(msg: &Value, session_id: &str) -> bool {
+    if !is_cancel(msg) {
+        return false
+    }
+    let sid = msg.get("params").and_then(fn(p) { p.get("sessionId") }).and_then(
+        fn(v) { v.as_str() },
+    )
+    match sid {
+        Some(s) => s == session_id
+        None => true
+    }
+}
+
+pub fn is_cancel(msg: &Value) -> bool {
+    match msg.get("method").and_then(fn(v) { v.as_str() }) {
+        Some("session/cancel") => true
+        _ => false
+    }
+}
+
+/// Project one agent event the way `pump_turn` does.
+pub fn update_for(ev: &Event) -> Option<Value> {
+    acp_update(&pkg::model::wire::project(ev))
+}
+
+// ---- the live connection -------------------------------------------------------
+/// The stdout half of the connection, plus the table of requests this agent is waiting
+/// on answers to.
+pub struct Peer {
+    out: Sender<String>
+    pub pending: Pending
+    next_id: Mutex<i64>
+}
+
+impl Peer {
+    pub fn new(out: Sender<String>) -> Peer {
+        Peer {
+            out,
+            pending: Pending::new(),
+            next_id: Mutex::new(1),
+        }
+    }
+    /// Queue one message. A closed stdout means the editor went away; the run is
+    /// ending either way, so there is nothing useful to do with the error.
+    pub fn send(&self, msg: Value) {
+        let _ = self.out.send(encode(&msg))
+    }
+    pub fn notify(&self, method: &str, params: Value) {
+        self.send(notify_msg(method, params))
+    }
+    pub fn respond(&self, id: Value, result: Value) {
+        self.send(respond(id, result))
+    }
+    pub fn respond_error(&self, id: Value, code: i64, message: &str) {
+        self.send(respond_error(id, code, message))
+    }
+    fn next_request_id(&self) -> i64 {
+        let mut held = self.next_id.lock()
+        let id = *held
+        *held = id + 1
+        drop(held)
+        id
+    }
+    /// Send a request to the client and wait for its result.
+    ///
+    /// `None` when the connection dropped before answering — treated by every caller
+    /// as "no consent given", which is the direction a lost answer must fail in.
+    pub fn request(&self, method: &str, params: Value) -> Option<Value> {
+        let id = self.next_request_id()
+        let (tx, rx) = std::sync::mpsc::channel::<Value>()
+        self.pending.insert(id, tx)
+        self.send(request_msg(id, method, params))
+        match rx.recv() {
+            Ok(v) => Some(v)
+            Err(_) => None
+        }
+    }
+}
+
+/// One live ACP session: the agent's handle, plus the id the editor knows it by.
+///
+/// The handle is kept whole rather than destructured: `AgentHandle` implements `Drop`
+/// (it cancels the agent), so its fields cannot be moved out — and keeping it whole is
+/// what makes dropping the session stop the agent.
+pub struct Session {
+    pub id: String
+    pub handle: pkg::agent::actor::AgentHandle
+}
+
+/// Fire the turn's cancel and release any permission prompt it waits on.
+pub fn cancel_turn(session: &Session, peer: &Peer) {
+    session.handle.cancel.cancel()
+    peer.pending.cancel_all()
+}
+
+/// What a finished turn reports.
+///
+/// No `deferred` field: the caller owns the `&mut Vec<Value>` it passed in, and a
+/// second copy here would be a second source of truth that can silently disagree
+/// with it (it did, returning an empty list while the caller's held the messages).
+pub struct TurnOutcome { pub stop_reason: &'static str }
+
+/// Drive one turn: send the prompt, stream updates, return the stop reason.
+///
+/// `inbox` is read while the turn runs, so a `session/cancel` lands mid-turn; any other
+/// message goes to `deferred` for the dispatcher to handle once the turn is over.
+/// Messages left in `inbox` when the turn ends are drained into `deferred` too, so
+/// nothing an editor sent during a turn is ever dropped.
+pub fn pump_turn(
+    session: &Session,
+    peer: &Peer,
+    text: String,
+    inbox: &std::sync::mpsc::Receiver<Value>,
+    deferred: &mut Vec<Value>,
+) -> TurnOutcome {
+    pump_turn_over(
+        &session.id,
+        &session.handle.inbox,
+        &session.handle.events,
+        &session.handle.cancel,
+        peer,
+        text,
+        inbox,
+        deferred,
+    )
+}
+
+/// `pump_turn` over the four things it actually uses.
+///
+/// Split out because `AgentHandle` implements `Drop` and cannot be built by a test: a
+/// turn is a function of the agent's three channels plus the editor's inbox, so a test
+/// hands in plain ones and exercises the real pump.
+pub fn pump_turn_over(
+    session_id: &str,
+    user_tx: &Sender<pkg::agent::actor::Msg>,
+    events: &std::sync::mpsc::Receiver<Event>,
+    cancel: &std::sync::CancelToken,
+    peer: &Peer,
+    text: String,
+    inbox: &std::sync::mpsc::Receiver<Value>,
+    deferred: &mut Vec<Value>,
+) -> TurnOutcome {
+    if user_tx.send(
+        pkg::agent::actor::Msg::Command(pkg::model::command::Command::Message(text)),
+    ).is_err() {
+        return TurnOutcome { stop_reason: "refusal" }
+    }
+    let mut sel = std::sync::Select::new()
+    let s_inbox = sel.recv(inbox)
+    let s_events = sel.recv(events)
+    // `None` once the token has fired and been taken back out of the select: a
+    // cancelled token is ready *forever*, so leaving it in would spin this loop.
+    let mut s_cancel: Option<usize> = Some(sel.recv(cancel))
+    loop {
+        // Inbox first: a cancel that arrived before
+        // the next event must be acted on before that event is reported.
+        let mut fired = false
+        while let Ok(m) = inbox.try_recv() {
+            if is_cancel_for(&m, session_id) {
+                cancel.cancel()
+                peer.pending.cancel_all()
+                fired = true
+            } else if is_cancel(&m) {
+                // A cancel for a session that is not live has nothing to stop.
+            } else {
+                deferred.push(m)
+            }
+        }
+        if fired {
+            if let Some(i) = s_cancel {
+                sel.remove(i)
+                s_cancel = None
+            }
+        }
+        let ready = sel.wait()
+        if ready == s_inbox {
+            continue
+        }
+        if Some(ready) == s_cancel {
+            // A cancel the reader fired directly: the agent's own terminal event
+            // follows, so keep waiting for it rather than inventing one here.
+            cancel.cancel()
+            peer.pending.cancel_all()
+            if let Some(i) = s_cancel {
+                sel.remove(i)
+                s_cancel = None
+            }
+            continue
+        }
+        let Ok(ev) = events.try_recv() else {
+            // The agent dropped its sender without a terminal event.
+            break
+        }
+        let wire = pkg::model::wire::project(&ev)
+        // Approvals are a *request*, not an update: the editor shows its own modal and
+        // answers. Spawned rather than awaited inline so the event stream keeps flowing
+        // while the human thinks — a blocked pump here would stall the very tool output
+        // the decision is being made about.
+        if let Event::ToolApprovalRequested(req) = &ev {
+            let params = approval_params(session_id, req)
+            let pending = &peer.pending
+            let id = peer.next_request_id()
+            let (tx, rx) = std::sync::mpsc::channel::<Value>()
+            pending.insert(id, tx)
+            peer.send(request_msg(id, "session/request_permission", params))
+            let reason = req.reason.clone()
+            let inbox = user_tx.clone()
+            let approval_id = req.id.clone()
+            let _ = std::thread::spawn(
+                move fn() {
+                    let decision = match rx.recv() {
+                        Ok(v) => decision_from_outcome(&v)
+                        // The editor disconnected mid-decision. Deny: an unanswered
+                        // prompt must never read as consent.
+                        Err(_) => ApprovalDecision::Deny
+                    }
+                    if decision == ApprovalDecision::Deny {
+                        eprintln(format("acp: denied tool use ({reason})").as_str())
+                    }
+                    let _ = inbox.send(
+                        pkg::agent::actor::Msg::Approval { id: approval_id, decision },
+                    )
+                },
+            )
+        }
+        if let Some(update) = acp_update(&wire) {
+            let mut params = Object::new()
+            let _ = params.insert("sessionId", Value::text(session_id))
+            let _ = params.insert("update", update)
+            peer.notify("session/update", Value::object(params))
+        }
+        if let Some(reason) = stop_reason(&wire) {
+            // Errors are worth saying out loud: an editor shows a stop reason, not a
+            // message, so without this the user sees a turn that just stopped.
+            if reason == "refusal" {
+                if let Some(text) = wire_error_text(&wire) {
+                    let mut params = Object::new()
+                    let _ = params.insert("sessionId", Value::text(session_id))
+                    let _ = params.insert(
+                        "update",
+                        text_chunk("agent_message_chunk", &format("\n{text}\n")),
+                    )
+                    peer.notify("session/update", Value::object(params))
+                }
+            }
+            // Anything that arrived after the terminal event is still the
+            // dispatcher's to handle.
+            while let Ok(m) = inbox.try_recv() {
+                if !is_cancel(&m) {
+                    deferred.push(m)
+                }
+            }
+            return TurnOutcome { stop_reason: reason }
+        }
+    }
+    TurnOutcome { stop_reason: "refusal" }
+}
+
+/// The `session/request_permission` params for one approval request.
+fn approval_params(session_id: &str, req: &ToolApprovalRequest) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("sessionId", Value::text(session_id))
+    let _ = o.insert("toolCall", permission_tool_call(req))
+    let _ = o.insert("options", permission_options())
+    Value::object(o)
+}
+
+/// What `run_loop` needs to open a session: the launch's settings and its cwd.
+pub struct Launch {
+    pub cwd: String
+    /// The resolved settings for the launch cwd; a `session/new` re-resolves from them.
+    pub settings: std::sync::Arc<pkg::config::settings::Settings>
+}
+
+/// Resolve config for the *session's* cwd — its per-project settings and repo policy —
+/// with the launch's explicit flags on top.
+pub fn session_config(launch: &Launch, cwd: &str) -> Result<
+    std::sync::Arc<pkg::config::settings::Settings>,
+    String,
+> {
+    let base = &launch.settings
+    let cli = pkg::config::settings::CliOverrides {
+        server_url: Some(base.server_url.clone()),
+        model: Some(base.model.clone()),
+        cwd: Some(String::from(cwd)),
+        session_dir: base.session_dir.clone(),
+        system_prompt: base.system_prompt.clone(),
+        agent_mode: Some(base.agent_mode),
+        auto_approve: Some(base.auto_approve),
+        plan_mode: Some(base.plan_mode),
+    }
+    pkg::config::settings::Settings::resolve_with(&cli, &pkg::config::settings::CliExtra::none())
+}
+
+/// Open the agent for a `session/new`.
+pub fn open_session(launch: &Launch, cwd: &str) -> Result<Session, String> {
+    let settings = session_config(launch, cwd)?
+    let opened = pkg::session::select::open(settings.clone(), &pkg::session::select::Resume::New)?
+    let id = opened.session.id.clone()
+    // `--acp` builds the system prompt without `$HOME/SHIBACODE.md`.
+    pkg::config::prompt::set_home_omitted(true)
+    let handle = pkg::agent::actor::spawn(
+        pkg::agent::actor::AgentConfig {
+            settings: settings.clone(),
+            session: opened.session,
+            // `false`: a live editor answers approvals through
+            // `session/request_permission`. `true` would auto-deny every one.
+            headless: false,
+            frontend: pkg::agent::actor::Frontend::Acp,
+            browser: None,
+        },
+    )
+    Ok(
+        Session {
+            // The ACP session id is the shibacode session id, so an editor's
+            // transcript and the file on disk name the same run.
+            id,
+            handle,
+        },
+    )
+}
+
+/// Dispatch one inbound message against the live state, returning nothing (replies go
+/// out through `peer`).
+///
+/// `out_deferred` collects messages that arrived mid-turn, so the loop can handle them
+/// before reading stdin again.
+pub fn dispatch(
+    peer: &Peer,
+    launch: &Launch,
+    session: &mut Option<Session>,
+    msg: &Value,
+    inbox: &std::sync::mpsc::Receiver<Value>,
+    out_deferred: &mut Vec<Value>,
+) {
+    let Some(m) = msg.get("method").and_then(fn(v) { v.as_str() }) else {
+        // A response with no method resolves a pending request instead.
+        let id = msg.get("id").and_then(fn(v) { v.as_i64() })
+        if let Some(i) = id {
+            let result = msg.get("result").cloned().unwrap_or(Value::Null)
+            peer.pending.resolve(i, result)
+        }
+        return
+    }
+    let method = String::from(m)
+    let id = msg.get("id").cloned()
+    let params = msg.get("params").cloned().unwrap_or(Value::Null)
+    match method {
+        "initialize" => if let Some(i) = id {
+            peer.respond(i, initialize_result())
+        }
+        "authenticate" => if let Some(i) = id {
+            peer.respond(i, empty_object())
+        }
+        "session/new" => {
+            let Some(i) = id else {
+                return
+            }
+            let cwd = match params.get("cwd").and_then(fn(v) { v.as_str() }) {
+                Some(c) => String::from(c)
+                None => launch.cwd.clone()
+            }
+            match open_session(launch, &cwd) {
+                Ok(s) => {
+                    let sid = s.id.clone()
+                    *session = Some(s)
+                    let mut r = Object::new()
+                    let _ = r.insert("sessionId", Value::text(&sid))
+                    peer.respond(i, Value::object(r))
+                }
+                Err(e) => peer.respond_error(i, -32603, &format("could not start a session: {e}"))
+            }
+        }
+        "session/prompt" => {
+            let Some(i) = id else {
+                return
+            }
+            let Some(s) = session.as_mut() else {
+                peer.respond_error(i, -32602, "no session — call session/new first")
+                return
+            }
+            let text = prompt_text(&params)
+            if text.trim().is_empty() {
+                // An empty prompt is answered, not driven: sending it would spend a
+                // round trip on nothing.
+                let mut r = Object::new()
+                let _ = r.insert("stopReason", Value::text("end_turn"))
+                peer.respond(i, Value::object(r))
+                return
+            }
+            let mut deferred: Vec<Value> = Vec::new()
+            let outcome = pump_turn(s, peer, text, inbox, &mut deferred)
+            // Hand the mid-turn messages back to the loop: `run_loop` keeps
+            // `deferred` at loop scope and pops from it before reading stdin again.
+            for m in deferred.iter() {
+                out_deferred.push(m.clone())
+            }
+            let mut r = Object::new()
+            let _ = r.insert("stopReason", Value::text(outcome.stop_reason))
+            peer.respond(i, Value::object(r))
+        }
+        // A notification, so there is no response to send.
+        "session/cancel" => if let Some(s) = session.as_ref() {
+            s.handle.cancel.cancel()
+        }
+        _ => if let Some(i) = id {
+            peer.respond_error(i, -32601, &format("unknown method: {method}"))
+        }
+    }
+}
+
+/// Serve the ACP protocol on stdin/stdout until the client disconnects.
+///
+/// This is the real entry point (`--acp`), and the reason `serve` is not it: stdin is
+/// read on its own thread because a permission answer arrives *while* a prompt is in
+/// flight, so a loop that only read between turns would deadlock on the first
+/// approval.
+pub fn serve_stdio(launch: &Launch) -> Result<(), String> {
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>()
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<Value>()
+    let peer = std::sync::Arc::new(Peer::new(out_tx))
+    let session_cancel = std::sync::Arc::new(Mutex::new(std::sync::CancelToken::new()))
+    // One writer owns stdout, so a `session/update` emitted from the pump and a
+    // response emitted from the dispatcher can never interleave mid-line.
+    let writer = std::thread::spawn(
+        move fn() {
+            loop {
+                let Ok(line) = out_rx.recv() else {
+                    break
+                }
+                let mut body = line
+                body.push('\n')
+                if !pkg::front::headless::signals::write_out(&body) {
+                    break
+                }
+            }
+        },
+    )
+    let reader_peer = peer.clone()
+    let reader_in = in_tx.clone()
+    let reader_cancel = session_cancel.clone()
+    let reader = std::thread::spawn(
+        move fn() {
+            loop {
+                let mut line = String::new()
+                match std::io::stdin().read_line(&mut line) {
+                    Ok(0) => break
+                    Ok(_) => {}
+                    Err(_) => break
+                }
+                if line.trim().is_empty() {
+                    continue
+                }
+                let Ok(msg) = std::json::parse(&line) else {
+                    eprintln("acp: ignoring unparseable line")
+                    continue
+                }
+                // A message with an `id` and no `method` is a response to something
+                // this agent asked; everything else is inbound work.
+                if msg.get("method").is_none() {
+                    if let Some(id) = msg.get("id").and_then(fn(v) { v.as_i64() }) {
+                        let result = msg.get("result").cloned().unwrap_or(Value::Null)
+                        reader_peer.pending.resolve(id, result)
+                        continue
+                    }
+                }
+                if is_cancel(&msg) {
+                    let held = reader_cancel.lock()
+                    held.cancel()
+                    drop(held)
+                    reader_peer.pending.cancel_all()
+                }
+                if reader_in.send(msg).is_err() {
+                    break
+                }
+            }
+        },
+    )
+    let mut session: Option<Session> = None
+    let mut deferred: Vec<Value> = Vec::new()
+    loop {
+        // Messages that arrived mid-turn are handled before stdin is read again.
+        let msg = if !deferred.is_empty() {
+            deferred.remove(0)
+        } else {
+            let Ok(m) = in_rx.recv() else {
+                break
+            }
+            m
+        }
+        // A new session replaces the cancel token the reader fires.
+        if msg.get("method").and_then(fn(v) { v.as_str() }) == Some("session/new") {
+            // Cleared before the open, so a cancel for the previous session cannot
+            // stop the new one.
+            let mut held = session_cancel.lock()
+            *held = std::sync::CancelToken::new()
+            drop(held)
+        }
+        dispatch(&peer, launch, &mut session, &msg, &in_rx, &mut deferred)
+        if let Some(s) = session.as_ref() {
+            let mut held = session_cancel.lock()
+            *held = s.handle.cancel.clone()
+        }
+    }
+    drop(peer)
+    let _ = reader.join()
+    let _ = writer.join()
+    Ok(())
+}

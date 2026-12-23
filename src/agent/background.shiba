@@ -1,0 +1,515 @@
+//! Agent: a session's background work and job registry: bash jobs, background subagents, the subagent concurrency slots, and the approval taps a
+//! running subagent listens on. One per session (the actor owns it); nothing is process-global.
+use std::sync::{Arc, CancelToken, Mutex, Select, Sender}
+use std::time::Duration
+
+use pkg::agent::actor::Msg
+use pkg::agent::inbox::Inbox
+use pkg::agent::subagent::SubagentSummary
+use pkg::base::clock::Clock
+use pkg::exec::terminal::TerminalTable
+use pkg::model::event::SubagentEvent
+use pkg::tools::subagent::jobs::JobTable
+
+struct Entry {
+    id: u64
+    started_ms: u64
+    /// Waiting for a subagent slot; cleared by `mark_started`, which also restarts the clock.
+    queued: bool
+    done: Option<(String, SubagentSummary)>
+    /// How long it ran, once it is done.
+    ran_secs: Option<u64>
+    /// Cancels the run (`abort_running`, session end).
+    cancel: CancelToken
+    /// Head of the task prompt, so a status line says which run it is.
+    label: String
+    inbox: Option<Arc<Inbox>>
+    tool_calls: u64
+    last_tool: Option<String>
+    prompt_tokens: u64
+    completion_tokens: u64
+}
+
+/// One row of `subagent_status`.
+pub struct Status {
+    pub id: u64
+    pub label: String
+    pub running: bool
+    /// Not started yet: waiting for a slot (`running` is also true).
+    pub queued: bool
+    pub secs: u64
+    pub tool_calls: u64
+    pub last_tool: Option<String>
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+}
+
+pub struct Background {
+    pub jobs: Arc<JobTable>
+    /// The session's pty terminals; killed with the session.
+    pub terminals: Arc<TerminalTable>
+    /// This user turn's foreground subagent spend (reset per turn; the turn record reads it).
+    pub ledger: Arc<pkg::agent::turn_record::SubagentLedger>
+    subagents: Mutex<Vec<Entry>>
+    clock: Clock
+    /// Free subagent slots (`parallel_subagents`); `freed` is replaced and cancelled on each release.
+    slots: Mutex<usize>
+    /// `parallel_subagents`.
+    cap: usize
+    /// Tickets of the callers waiting for a slot, oldest first: slots go out in this order (FIFO).
+    waiters: Mutex<Vec<u64>>
+    tickets: Mutex<u64>
+    freed: Mutex<CancelToken>
+    /// Subagents waiting for an approval answer: (subagent id, its inbox).
+    taps: Mutex<Vec<(u64, Sender<Msg>)>>
+    /// Review spawns per tree (per session, reset per turn).
+    pub reviews: pkg::agent::review_brief::ReviewCap
+}
+
+/// Wake every waiter for a slot (each re-checks whether it is first in line).
+fn wake(bg: &Arc<Background>) {
+    let old = bg.freed.with_mut(fn(t) { std::mem::replace(t, CancelToken::new()) })
+    old.cancel()
+}
+
+/// A held subagent slot; released on drop.
+pub struct Slot { bg: Arc<Background> }
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.bg.slots.with_mut(fn(n) { *n = n.saturating_add(1) })
+        wake(&self.bg)
+    }
+}
+
+impl Background {
+    pub fn new(clock: Clock, parallel_subagents: usize) -> Background {
+        let jobs = JobTable::shared(clock.clone())
+        let terminals = TerminalTable::shared()
+        // `pgroups::kill_under_all(dir)` also kills this session's jobs and terminals under `dir`.
+        {
+            let j = jobs.clone()
+            pkg::exec::pgroups::register_kill_hook(
+                "jobs",
+                Arc::new(move fn(dir: &str) -> usize { j.kill_under(dir) }),
+            )
+        }
+        {
+            let t = terminals.clone()
+            pkg::exec::pgroups::register_kill_hook(
+                "terminals",
+                Arc::new(move fn(dir: &str) -> usize { t.kill_under(dir) }),
+            )
+        }
+        Background {
+            jobs,
+            terminals,
+            ledger: Arc::new(pkg::agent::turn_record::SubagentLedger::new()),
+            subagents: Mutex::new(Vec::new()),
+            clock,
+            slots: Mutex::new(parallel_subagents.max(1)),
+            cap: parallel_subagents.max(1),
+            waiters: Mutex::new(Vec::new()),
+            tickets: Mutex::new(0),
+            freed: Mutex::new(CancelToken::new()),
+            taps: Mutex::new(Vec::new()),
+            reviews: pkg::agent::review_brief::ReviewCap::new(),
+        }
+    }
+    pub fn shared(clock: Clock, parallel_subagents: usize) -> Arc<Background> {
+        Arc::new(Background::new(clock, parallel_subagents))
+    }
+    // ---- background subagents ----
+    /// Register a started background run; `finish` records its result.
+    pub fn register(&self, id: u64, label: String, inbox: Option<Arc<Inbox>>, cancel: CancelToken) {
+        self.register_as(id, label, inbox, cancel, false)
+    }
+    /// `register`, with `queued`: the run waits for a slot and starts later (`mark_started`).
+    pub fn register_as(
+        &self,
+        id: u64,
+        label: String,
+        inbox: Option<Arc<Inbox>>,
+        cancel: CancelToken,
+        queued: bool,
+    ) {
+        let now = self.clock.mono_ms()
+        self.subagents.with_mut(
+            fn(v) {
+                v.push(
+                    Entry {
+                        id,
+                        started_ms: now,
+                        queued,
+                        done: None,
+                        ran_secs: None,
+                        cancel,
+                        label,
+                        inbox,
+                        tool_calls: 0,
+                        last_tool: None,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                    },
+                )
+            },
+        )
+    }
+    /// A queued run got its slot: it is running now, and its clock starts here.
+    pub fn mark_started(&self, id: u64) {
+        let now = self.clock.mono_ms()
+        self.subagents.with_mut(
+            fn(v) {
+                if let Some(e) = v.iter_mut().find(fn(e) { e.id == id }) {
+                    e.queued = false
+                    e.started_ms = now
+                }
+            },
+        )
+    }
+    /// Runs waiting for a slot.
+    pub fn queued(&self) -> usize {
+        self.subagents.with(
+            fn(v) { v.iter().filter(fn(e) { e.done.is_none() && e.queued }).count() },
+        )
+    }
+    /// `parallel_subagents`.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+    /// Slots not held right now.
+    pub fn free_slots(&self) -> usize {
+        self.slots.with(fn(n) { *n })
+    }
+    /// Fold a progress event into run `id`'s status; no-op for a foreground run.
+    pub fn observe(&self, id: u64, ev: &SubagentEvent) {
+        match ev {
+            SubagentEvent::ToolCall { name, .. } => {
+                self.subagents.with_mut(
+                    fn(v) {
+                        if let Some(e) = v.iter_mut().find(fn(e) { e.id == id }) {
+                            e.tool_calls = e.tool_calls.saturating_add(1)
+                            e.last_tool = Some(name.clone())
+                        }
+                    },
+                )
+            }
+            SubagentEvent::TokenCount { prompt, completion, cached: _, .. } => {
+                self.subagents.with_mut(
+                    fn(v) {
+                        if let Some(e) = v.iter_mut().find(fn(e) { e.id == id }) {
+                            e.prompt_tokens = *prompt
+                            e.completion_tokens = *completion
+                        }
+                    },
+                )
+            }
+            _ => {}
+        }
+    }
+    /// This session's background subagents, oldest first.
+    pub fn status(&self) -> Vec<Status> {
+        let now = self.clock.mono_ms()
+        let mut out: Vec<Status> = self.subagents.with(
+            fn(v) {
+                v.iter().map(
+                    fn(e) {
+                        let running = e.done.is_none()
+                        Status {
+                            id: e.id,
+                            label: e.label.clone(),
+                            running,
+                            queued: running && e.queued,
+                            secs: if running && !e.queued {
+                                now.saturating_sub(e.started_ms) / 1000
+                            } else {
+                                e.ran_secs.unwrap_or(0)
+                            },
+                            tool_calls: e.tool_calls,
+                            last_tool: e.last_tool.clone(),
+                            prompt_tokens: e.prompt_tokens,
+                            completion_tokens: e.completion_tokens,
+                        }
+                    },
+                ).collect()
+            },
+        )
+        out.sort_by_key(fn(s) { s.id })
+        out
+    }
+    /// Steer running subagent `id`: queue `msg`, and/or interrupt its current step.
+    pub fn message(&self, id: u64, msg: Option<String>, interrupt: bool) -> Result<(), String> {
+        let found: Option<(bool, Option<Arc<Inbox>>)> = self.subagents.with(
+            fn(v) {
+                v.iter().find(fn(e) { e.id == id }).map(
+                    fn(e) { (e.done.is_some(), e.inbox.clone()) },
+                )
+            },
+        )
+        let (done, inbox) = found.ok_or_else(
+            fn() { format("no background subagent #{id} in this session") },
+        )?
+        if done {
+            return Err(format("subagent #{id} has already finished"))
+        }
+        let i = inbox.ok_or_else(fn() { format("subagent #{id} cannot be steered") })?
+        i.send(msg, interrupt).map_err(fn(why) { format("subagent #{id}: {why}") })
+    }
+    /// A background run finished: keep its result for the next round, wake waiters.
+    pub fn finish(&self, id: u64, msg: String, s: SubagentSummary) {
+        let mut found = false
+        let now = self.clock.mono_ms()
+        self.subagents.with_mut(
+            fn(v) {
+                if let Some(e) = v.iter_mut().find(fn(e) { e.id == id }) {
+                    if let Some(i) = &e.inbox {
+                        i.close()
+                    }
+                    e.ran_secs = Some(now.saturating_sub(e.started_ms) / 1000)
+                    e.done = Some((msg, s))
+                    found = true
+                }
+            },
+        )
+        if found {
+            self.jobs.signal_landed()
+        }
+    }
+    /// Runs not finished, queued ones included (the turn must still wait for them); see `queued`.
+    pub fn running(&self) -> usize {
+        self.subagents.with(fn(v) { v.iter().filter(fn(e) { e.done.is_none() }).count() })
+    }
+    pub fn finished_count(&self) -> usize {
+        self.subagents.with(fn(v) { v.iter().filter(fn(e) { e.done.is_some() }).count() })
+    }
+    /// Finished runs' notices, oldest id first, and their summed usage.
+    pub fn take_finished(&self) -> (Vec<String>, SubagentSummary) {
+        let now = self.clock.mono_ms()
+        let mut done: Vec<(u64, u64, String, SubagentSummary)> = Vec::new()
+        self.subagents.with_mut(
+            fn(v) {
+                let mut keep: Vec<Entry> = Vec::new()
+                for e in v.drain(..) {
+                    match e.done {
+                        Some((m, s)) => done.push((e.id, e.started_ms, m, s))
+                        None => keep.push(e)
+                    }
+                }
+                *v = keep
+            },
+        )
+        done.sort_by_key(fn(d) { d.0 })
+        let mut total = SubagentSummary::zero()
+        let mut notices: Vec<String> = Vec::new()
+        for (id, started, msg, s) in done {
+            total.prompt_tokens = total.prompt_tokens.saturating_add(s.prompt_tokens)
+            total.cached_prompt_tokens = total.cached_prompt_tokens.saturating_add(
+                s.cached_prompt_tokens,
+            )
+            total.completion_tokens = total.completion_tokens.saturating_add(s.completion_tokens)
+            total.reported_cost_usd += s.reported_cost_usd
+            total.reported_cost_requests = total.reported_cost_requests.saturating_add(
+                s.reported_cost_requests,
+            )
+            total.reported_cost_byok_requests = total.reported_cost_byok_requests.saturating_add(
+                s.reported_cost_byok_requests,
+            )
+            notices.push(
+                format(
+                    "Background subagent #{id} finished after {}s. Its result:\n{msg}",
+                    now.saturating_sub(started) / 1000,
+                ),
+            )
+        }
+        (notices, total)
+    }
+    /// Block until no background subagent runs; false when `cancel` fired first.
+    pub fn wait_all(&self, cancel: &CancelToken) -> bool {
+        loop {
+            // Token first, then the count: a landing in between still wakes the wait.
+            let landed = self.jobs.landed_token()
+            if self.running() == 0 {
+                return true
+            }
+            if cancel.is_cancelled() {
+                return false
+            }
+            let mut sel = Select::new()
+            let _ = sel.recv(&landed)
+            let _ = sel.recv(cancel)
+            let _ = sel.wait()
+        }
+    }
+    /// Block until one running subagent finishes or `secs` pass; false when `cancel` fired first.
+    pub fn wait_any(&self, secs: u64, cancel: &CancelToken) -> bool {
+        let start = self.running()
+        let deadline = self.clock.mono_ms().saturating_add(secs.saturating_mul(1000))
+        loop {
+            // Token first, then the count: a landing in between still wakes the wait.
+            let landed = self.jobs.landed_token()
+            if start == 0 || self.running() < start {
+                return true
+            }
+            if cancel.is_cancelled() {
+                return false
+            }
+            let now = self.clock.mono_ms()
+            if now >= deadline {
+                return true
+            }
+            let mut sel = Select::new()
+            let _ = sel.recv(&landed)
+            let _ = sel.recv(cancel)
+            let _ = sel.wait_timeout(Duration::from_millis(deadline - now))
+        }
+    }
+    /// Cancel and forget every running background subagent; how many.
+    pub fn abort_running(&self) -> usize {
+        let gone: Vec<CancelToken> = self.subagents.with_mut(
+            fn(v) {
+                let mut out: Vec<CancelToken> = Vec::new()
+                let mut keep: Vec<Entry> = Vec::new()
+                for e in v.drain(..) {
+                    if e.done.is_none() {
+                        // The run never reaches its own finish; release its claims here.
+                        pkg::tools::git::bg_claims::finish(e.id)
+                        if let Some(i) = &e.inbox {
+                            i.close()
+                        }
+                        out.push(e.cancel)
+                    } else {
+                        keep.push(e)
+                    }
+                }
+                *v = keep
+                out
+            },
+        )
+        // Newest first: a queued run must see its cancel before a running one's slot frees up for it.
+        for c in gone.iter().rev() {
+            c.cancel()
+        }
+        gone.len()
+    }
+    /// Session end: background subagents, jobs (process groups too) and pty terminals.
+    pub fn shutdown(&self) -> usize {
+        self.abort_running() + self.jobs.kill_all() + self.terminals.kill_all()
+    }
+    // ---- approval taps ----
+    pub fn add_tap(&self, id: u64, tx: Sender<Msg>) {
+        self.taps.with_mut(fn(v) { v.push((id, tx)) })
+    }
+    pub fn remove_tap(&self, id: u64) {
+        self.taps.with_mut(fn(v) { v.retain(fn(t) { t.0 != id }) })
+    }
+    /// Hand an approval answer to every running subagent (each matches its own request id).
+    pub fn route_approval(&self, id: &str, decision: &pkg::model::command::ApprovalDecision) {
+        self.taps.with(
+            fn(v) {
+                for (_, tx) in v.iter() {
+                    let _ = tx.send(
+                        Msg::Approval { id: id.to_string(), decision: decision.clone() },
+                    )
+                }
+            },
+        )
+    }
+}
+
+fn take_slot(bg: &Arc<Background>) -> bool {
+    bg.slots.with_mut(
+        fn(n) {
+            if *n > 0 {
+                *n -= 1
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
+/// A slot only if one is free and nobody is queued ahead of this caller; never waits. The queue check
+/// and the slot take are one critical section (lock order: waiters, then slots).
+pub fn try_acquire(bg: &Arc<Background>) -> Option<Slot> {
+    let got = bg.waiters.with(fn(w) { w.is_empty() && take_slot(bg) })
+    if got {
+        Some(Slot { bg: bg.clone() })
+    } else {
+        None
+    }
+}
+
+/// A place in the slot queue. Dropping it (taken a slot, cancelled, panicked, never used) leaves the
+/// queue, so an abandoned ticket can never block the callers behind it.
+pub struct Ticket {
+    bg: Arc<Background>
+    id: u64
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let id = self.id
+        self.bg.waiters.with_mut(fn(w) { w.retain(fn(x) { *x != id }) })
+        wake(&self.bg)
+    }
+}
+
+/// Join the back of the slot queue (taken at once so spawn order is start order). Pair with `wait_turn`.
+pub fn enqueue(bg: &Arc<Background>) -> Ticket {
+    let id = bg.tickets.with_mut(
+        fn(t) {
+            *t += 1
+            *t
+        },
+    )
+    bg.waiters.with_mut(fn(w) { w.push(id) })
+    Ticket { bg: bg.clone(), id }
+}
+
+/// Wait in line (FIFO by ticket) for a subagent slot; `None` when `cancel` fired first. The ticket is
+/// consumed: it leaves the queue when this returns, however it returns.
+pub fn wait_turn(ticket: Ticket, cancel: &CancelToken) -> Option<Slot> {
+    let bg = ticket.bg.clone()
+    let id = ticket.id
+    loop {
+        // Token first, then the count: a release in between still wakes the wait.
+        let freed = bg.freed.with(fn(t) { t.clone() })
+        if cancel.is_cancelled() {
+            return None
+        }
+        let got = bg.waiters.with(fn(w) { !w.is_empty() && w[0] == id && take_slot(&bg) })
+        if got {
+            return Some(Slot { bg: bg.clone() })
+        }
+        let mut sel = Select::new()
+        let _ = sel.recv(&freed)
+        let _ = sel.recv(cancel)
+        let _ = sel.wait()
+    }
+}
+
+/// Wait for a subagent slot, behind everyone already waiting; `None` when `cancel` fired first.
+pub fn acquire(bg: &Arc<Background>, cancel: &CancelToken) -> Option<Slot> {
+    wait_turn(enqueue(bg), cancel)
+}
+
+/// `StopBackgroundAgents` reply.
+pub fn stopped_text(n: usize) -> String {
+    match n {
+        0 => "no background subagents were running"
+        1 => "stopped 1 background subagent"
+        _ => format("stopped {n} background subagents")
+    }
+}
+
+/// The settle step before a turn ends with background subagents running: with wake on, the turn ends and a wake resumes it; else it waits.
+pub fn settle_text_waiting(n: usize) -> String {
+    format("waiting for {n} background subagent(s) before ending the turn")
+}
+
+pub fn settle_text_wake(n: usize) -> String {
+    format("{n} background subagent(s) still running — the agent resumes when they finish")
+}
+
+pub const CANCELLED_WAITING: &str = "cancelled while waiting for background subagents"

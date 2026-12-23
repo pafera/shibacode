@@ -1,0 +1,593 @@
+//! Model pickers — `/models`, the four auxiliary model pickers, the per-model
+//! options dialog and the Ctrl+M recent-pair picker.
+//!
+//! Every handler here is two-phase: the `match` over `app.modal` decides, and
+//! the effect runs after the borrow is dropped, because the effects
+//! (`apply_*_model`, `apply_provider`) need `&mut App` themselves. Separating
+//! them is also what makes the "which picker, which action" pair readable.
+use std::option::Option
+use std::string::String
+
+use term::ALT
+use term::Backend
+use term::CONTROL
+use term::KeyCode
+use term::KeyEvent
+use term::Terminal
+
+use pkg::config::model_options::ModelInput
+use pkg::config::model_options::apply_model_options
+use pkg::config::model_options::model_options
+use pkg::config::service::Paths
+use pkg::front::tui::agent_handler::errors::flash_error
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::key_handler::modals::action::is_typed_char
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::model_options_picker::ModelOptionsPicker
+use pkg::front::tui::model_options_picker::OptionsScope
+use pkg::front::tui::slash_commands::models::set_model_action
+use pkg::front::tui::slash_commands::provider::apply_provider
+use pkg::front::tui::slash_commands::provider::clear_role
+use pkg::front::tui::slash_commands::provider::fallback::apply_fallback_model
+use pkg::front::tui::slash_commands::provider::fallback::apply_secondary_fallback_model
+use pkg::front::tui::slash_commands::provider::subagent::apply_subagent_model
+use pkg::front::tui::slash_commands::provider::vision_proxy::apply_vision_proxy_model
+use pkg::front::tui::slash_commands::provider::voice::apply_voice_model
+use pkg::front::tui::slash_commands::upstreams::chained_upstreams_picker
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::Modal
+use pkg::llm::ctx::LlmContext
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+
+/// `true` when the composer is waiting for an API key, in which case a
+/// follow-up model picker is skipped: the key prompt is the immediate action.
+fn awaiting_api_key(app: &App) -> bool {
+    match app.mode {
+        pkg::front::tui::state::input_mode::InputMode::AwaitingApiKey { .. } => true
+        _ => false
+    }
+}
+
+/// Open the per-model options dialog for the pair a picker just applied.
+///
+/// Resolved through the same core function the GUI's dialog uses, so the two
+/// front ends cannot answer "what is in force for this model" differently. A
+/// scope whose own pair is unset (a disabled fallback) opens nothing rather than
+/// falling back to the chat model's options, which would be a different model's
+/// settings under this scope's title.
+pub fn open_model_options(app: &mut App, scope: OptionsScope) {
+    let pair = match scope {
+        OptionsScope::Chat => Some((app.server_url.clone(), app.model.clone()))
+        OptionsScope::Fallback => match &app.fallback_model {
+            Some(m) => Some(
+                (
+                    match &app.fallback_server_url {
+                        Some(u) => u.clone()
+                        None => String::new()
+                    },
+                    m.clone(),
+                ),
+            )
+            None => None
+        }
+        OptionsScope::SecondaryFallback => match &app.secondary_fallback_model {
+            Some(m) => Some(
+                (
+                    match &app.secondary_fallback_server_url {
+                        Some(u) => u.clone()
+                        None => String::new()
+                    },
+                    m.clone(),
+                ),
+            )
+            None => None
+        }
+    }
+    let Some((url, model)) = pair else {
+        return
+    }
+    if url.is_empty() || model.is_empty() {
+        return
+    }
+    let Ok(paths) = Paths::real(Some(app.cwd.as_str())) else {
+        return
+    }
+    let options = model_options(&paths, &url, &model)
+    app.modal = Some(Modal::ModelOptions(ModelOptionsPicker::new(url, model, scope, options)))
+}
+
+/// `/models` — pick the chat model.
+///
+/// Enter applies the model AND opens its options dialog: the two questions
+/// ("which model" then "how should it behave") are one decision, and asking them
+/// in separate commands is how a user ends up on a model with the previous one's
+/// reasoning level.
+pub fn handle_models_key(
+    key: KeyEvent,
+    page: usize,
+    app: &mut App,
+    link: &AgentLink,
+    ctx: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let mut chosen: Option<String> = None
+    // The picked row's advertised context length, if the provider lists one.
+    let mut chosen_ctx: Option<u64> = None
+    let mut cancelled = false
+    let Some(Modal::Models(picker)) = &mut app.modal else {
+        return Ok(())
+    }
+    match key.code {
+        KeyCode::Esc => cancelled = true
+        KeyCode::Up => picker.move_up(page)
+        KeyCode::Down => picker.move_down(page)
+        KeyCode::PageUp => picker.page_up(page)
+        KeyCode::PageDown => picker.page_down(page)
+        KeyCode::Left => picker.cycle_sort(-1)
+        KeyCode::Right => picker.cycle_sort(1)
+        KeyCode::Backspace => picker.pop_filter_char()
+        KeyCode::Enter => if let Some(model) = picker.selected_model() {
+            chosen = Some(model.id.clone())
+            chosen_ctx = model.context_length
+        }
+        KeyCode::Char(c) => {
+            if is_typed_char(key, c) {
+                picker.push_filter_char(c)
+            }
+        }
+        _ => {}
+    }
+    if cancelled {
+        app.modal = None
+        return flush_entry(app, terminal, &LogEntry::System("/models cancelled"))
+    }
+    let Some(id) = chosen else {
+        return Ok(())
+    }
+    // The context length travels with the model, so the session does not wait for a probe
+    // to learn a number it already has: a manual `/context` for this pair first (project
+    // settings win over the global cache, as on a provider switch), else the picked row's.
+    // `app.context_length` still holds the *previous* model's here, so it is no fallback.
+    let reported = pkg::config::service::context_length_for(
+        &pkg::front::tui::slash_commands::provider::global_dir(),
+        &app.server_url,
+        &id,
+    ).or(chosen_ctx)
+    app.record_diagnostic(&format("[diag] picker/enter {id} provider={}", app.server_url))
+    app.previous_model_pair = Some((app.server_url.clone(), app.model.clone()))
+    app.model = id.clone()
+    app.context_length = reported
+    // Picked from the provider's own list, so it is served: a `ModelNotFound` left by the
+    // previous model (the footer names `app.model`) must not carry over to this one.
+    app.context_probe_status = pkg::front::tui::state::ContextProbeStatus::Ok
+    app.probe_error = None
+    app.last_usage = None
+    app.reset_session_tokens()
+    app.reset_turn_history()
+    app.refresh_monthly_usage()
+    let report = app.persist_previous_model_pair()
+    app.modal = None
+    app.dismiss_completions()
+    if let Some(msg) = report.message() {
+        flash_error(app, terminal, msg)?
+    }
+    let _ = link.send(
+        Command::Settings(
+            SettingsPatch {
+                server_url: Some(app.server_url.clone()),
+                model: Some(id.clone()),
+                // Only a known length: `Some(None)` would erase one the agent has.
+                context_length: reported.map(fn(n) { Some(n) }),
+                ..SettingsPatch::empty()
+            },
+        ),
+    )
+    flush_entry(app, terminal, &LogEntry::System(format("model set to {id}")))?
+    // Several upstreams: choose them first; their Enter opens the options.
+    if let Some(p) = chained_upstreams_picker(app, ctx) {
+        app.modal = Some(Modal::Upstreams(p))
+        return Ok(())
+    }
+    open_model_options(app, OptionsScope::Chat)
+    Ok(())
+}
+
+/// The auxiliary model pickers, one implementation for all five.
+///
+/// They differ only in which `apply_*_model` they call and which
+/// `Set*Provider` they follow it with; six near-copies is how the roles drifted
+/// apart in the first place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AuxRole {
+    Voice
+    Subagent
+    VisionProxy
+    Fallback
+    SecondaryFallback
+}
+
+impl AuxRole {
+    fn cancelled_line(self) -> &'static str {
+        match self {
+            AuxRole::Voice => "/voiceprovider model cancelled"
+            AuxRole::Subagent => "/subagentmodel model cancelled"
+            AuxRole::VisionProxy => "/visionproxymodel model cancelled"
+            AuxRole::Fallback => "/fallbackmodel model cancelled"
+            AuxRole::SecondaryFallback => "/secondaryfallbackmodel model cancelled"
+        }
+    }
+    /// The `Role` the shared role helpers take.
+    fn tui_role(self) -> pkg::front::tui::slash_commands::provider::Role {
+        match self {
+            AuxRole::Voice => pkg::front::tui::slash_commands::provider::Role::Voice
+            AuxRole::Subagent => pkg::front::tui::slash_commands::provider::Role::Subagent
+            AuxRole::VisionProxy => pkg::front::tui::slash_commands::provider::Role::VisionProxy
+            AuxRole::Fallback => pkg::front::tui::slash_commands::provider::Role::Fallback
+            AuxRole::SecondaryFallback => {
+                pkg::front::tui::slash_commands::provider::Role::SecondaryFallback
+            }
+        }
+    }
+    /// The noun the "reset to default" line uses.
+    fn noun(self) -> &'static str {
+        match self {
+            AuxRole::Voice => "voice"
+            AuxRole::Subagent => "subagent"
+            AuxRole::VisionProxy => "vision proxy"
+            AuxRole::Fallback => "fallback"
+            AuxRole::SecondaryFallback => "secondary fallback"
+        }
+    }
+    /// Whether the chosen model opens the options dialog. Voice never does (it
+    /// is a transcription model, not a chat one) and neither do the subagent or
+    /// vision-proxy roles, whose options have no rows of their own yet.
+    fn options_scope(self) -> Option<OptionsScope> {
+        match self {
+            AuxRole::Fallback => Some(OptionsScope::Fallback)
+            AuxRole::SecondaryFallback => Some(OptionsScope::SecondaryFallback)
+            _ => None
+        }
+    }
+}
+
+/// The `SettingsPatch` that carries one role's provider pair to the agent.
+pub fn aux_provider_patch(
+    role: AuxRole,
+    url: Option<String>,
+    model: Option<String>,
+) -> SettingsPatch {
+    match role {
+        AuxRole::Subagent => SettingsPatch {
+            subagent_provider: Some((url, model)),
+            ..SettingsPatch::empty()
+        }
+        AuxRole::VisionProxy => SettingsPatch {
+            vision_proxy_provider: Some((url, model)),
+            ..SettingsPatch::empty()
+        }
+        AuxRole::Fallback => SettingsPatch {
+            fallback_provider: Some((url, model)),
+            ..SettingsPatch::empty()
+        }
+        AuxRole::SecondaryFallback => SettingsPatch {
+            secondary_fallback_provider: Some((url, model)),
+            ..SettingsPatch::empty()
+        }
+        // Voice has no provider variant: it is a transcription role the agent
+        // never consults mid-turn.
+        AuxRole::Voice => SettingsPatch::empty()
+    }
+}
+
+pub fn handle_aux_models_key(
+    role: AuxRole,
+    key: KeyEvent,
+    page: usize,
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let mut chosen: Option<String> = None
+    let mut cancelled = false
+    let mut clear_requested = false
+    match &mut app.modal {
+        Some(Modal::VoiceModels(picker)) => if let AuxRole::Voice = role {
+            apply_model_picker_key(
+                key,
+                page,
+                picker,
+                &mut chosen,
+                &mut cancelled,
+                &mut clear_requested,
+            )
+        }
+        Some(Modal::SubagentModels(picker)) => if let AuxRole::Subagent = role {
+            apply_model_picker_key(
+                key,
+                page,
+                picker,
+                &mut chosen,
+                &mut cancelled,
+                &mut clear_requested,
+            )
+        }
+        Some(Modal::VisionProxyModels(picker)) => if let AuxRole::VisionProxy = role {
+            apply_model_picker_key(
+                key,
+                page,
+                picker,
+                &mut chosen,
+                &mut cancelled,
+                &mut clear_requested,
+            )
+        }
+        Some(Modal::FallbackModels(picker)) => if let AuxRole::Fallback = role {
+            apply_model_picker_key(
+                key,
+                page,
+                picker,
+                &mut chosen,
+                &mut cancelled,
+                &mut clear_requested,
+            )
+        }
+        Some(Modal::SecondaryFallbackModels(picker)) => if let AuxRole::SecondaryFallback = role {
+            apply_model_picker_key(
+                key,
+                page,
+                picker,
+                &mut chosen,
+                &mut cancelled,
+                &mut clear_requested,
+            )
+        }
+        _ => return Ok(())
+    }
+    if cancelled {
+        app.modal = None
+        return flush_entry(app, terminal, &LogEntry::System(String::from(role.cancelled_line())))
+    }
+    let picked_default = match &chosen {
+        Some(id) => id == pkg::front::tui::models_picker::DEFAULT_ROW_ID
+        None => false
+    }
+    if chosen.is_none() && !clear_requested {
+        return Ok(())
+    }
+    app.modal = None
+    app.dismiss_completions()
+    let cwd = app.cwd.clone()
+    if clear_requested || picked_default {
+        let tui_role = role.tui_role()
+        clear_role(tui_role, app, &cwd)?
+        if role != AuxRole::Voice {
+            let _ = link.send(Command::Settings(aux_provider_patch(role, None, None)))
+        }
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(format("{} reset to default", role.noun())),
+        )
+    }
+    let Some(id) = chosen else {
+        return Ok(())
+    }
+    match role {
+        AuxRole::Voice => apply_voice_model(&id, app, &cwd, terminal)?
+        AuxRole::Subagent => apply_subagent_model(&id, app, &cwd, terminal)?
+        AuxRole::VisionProxy => apply_vision_proxy_model(&id, app, &cwd, terminal)?
+        AuxRole::Fallback => apply_fallback_model(&id, app, &cwd, terminal)?
+        AuxRole::SecondaryFallback => apply_secondary_fallback_model(&id, app, &cwd, terminal)?
+    }
+    let (url, model) = match role {
+        AuxRole::Voice => (app.voice_server_url.clone(), app.voice_model.clone())
+        AuxRole::Subagent => (app.subagent_server_url.clone(), app.subagent_model.clone())
+        AuxRole::VisionProxy => (
+            app.vision_proxy_server_url.clone(),
+            app.vision_proxy_model.clone(),
+        )
+        AuxRole::Fallback => (app.fallback_server_url.clone(), app.fallback_model.clone())
+        AuxRole::SecondaryFallback => (
+            app.secondary_fallback_server_url.clone(),
+            app.secondary_fallback_model.clone(),
+        )
+    }
+    let patch = aux_provider_patch(role, url, model)
+    // Voice has no provider variant on `SettingsPatch`, so there is nothing to
+    // send for it; the other four always carry a pair.
+    if role != AuxRole::Voice {
+        let _ = link.send(Command::Settings(patch))
+    }
+    if let Some(scope) = role.options_scope() {
+        open_model_options(app, scope)
+    }
+    Ok(())
+}
+
+/// One shared key body for a `ModelsPicker`: the pickers are the same type, so
+/// the navigation is written once and the caller decides what Enter means.
+fn apply_model_picker_key(
+    key: KeyEvent,
+    page: usize,
+    picker: &mut pkg::front::tui::models_picker::ModelsPicker,
+    chosen: &mut Option<String>,
+    cancelled: &mut bool,
+    clear_requested: &mut bool,
+) {
+    if (key.modifiers & CONTROL) != 0 &&
+        (key.code == KeyCode::Char('d') || key.code == KeyCode::Char('D')) {
+        *clear_requested = true
+        return
+    }
+    match key.code {
+        KeyCode::Esc => *cancelled = true
+        KeyCode::Up => picker.move_up(page)
+        KeyCode::Down => picker.move_down(page)
+        KeyCode::PageUp => picker.page_up(page)
+        KeyCode::PageDown => picker.page_down(page)
+        KeyCode::Left => picker.cycle_sort(-1)
+        KeyCode::Right => picker.cycle_sort(1)
+        KeyCode::Backspace => picker.pop_filter_char()
+        KeyCode::Enter => if let Some(model) = picker.selected_model() {
+            if picker.selected_default() {
+                *clear_requested = true
+            } else {
+                *chosen = Some(model.id.clone())
+            }
+        }
+        KeyCode::Char(c) => {
+            if (key.modifiers & (CONTROL | ALT)) == 0 {
+                picker.push_filter_char(c)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The per-model options dialog.
+///
+/// Esc says "unchanged" out loud: the dialog has no dirty marker of its own, so
+/// a silent close would leave the user unsure whether the arrows they pressed
+/// were saved.
+pub fn handle_model_options_key(
+    key: KeyEvent,
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let mut close = false
+    let mut commit: Option<(String, String, pkg::config::model_options::ModelOptionsPatch)> = None
+    let Some(Modal::ModelOptions(picker)) = &mut app.modal else {
+        return Ok(())
+    }
+    match key.code {
+        KeyCode::Esc => close = true
+        KeyCode::Up => picker.move_up()
+        KeyCode::Char('k') => picker.move_up()
+        KeyCode::Down => picker.move_down()
+        KeyCode::Char('j') => picker.move_down()
+        KeyCode::Left => picker.adjust(-1)
+        KeyCode::Char('h') => picker.adjust(-1)
+        KeyCode::Right => picker.adjust(1)
+        KeyCode::Char('l') => picker.adjust(1)
+        KeyCode::Enter => {
+            commit = Some((picker.server_url.clone(), picker.model.clone(), picker.patch()))
+        }
+        _ => {}
+    }
+    if close {
+        app.modal = None
+        return flush_entry(app, terminal, &LogEntry::System("model options unchanged"))
+    }
+    let Some((url, model, patch)) = commit else {
+        return Ok(())
+    }
+    app.modal = None
+    let paths = match Paths::real(Some(app.cwd.as_str())) {
+        Ok(p) => p
+        Err(e) => return flash_error(app, terminal, format("model options: {e}"))
+    }
+    let out = apply_model_options(&paths, &url, &model, &patch)
+    // Surfaced, not swallowed: a dialog that says "saved" over a write that
+    // never landed is the failure this hoist is about.
+    if let Some(msg) = out.report.message() {
+        flash_error(app, terminal, msg)?
+    }
+    for input in &out.inputs {
+        match input {
+            ModelInput::SetAutocompactThreshold(t) => {
+                let _ = link.send(
+                    Command::Settings(
+                        SettingsPatch {
+                            autocompact_threshold: Some(
+                                match t {
+                                    Some(v) => Some(u32::saturating_from(*v))
+                                    None => None
+                                },
+                            ),
+                            ..SettingsPatch::empty()
+                        },
+                    ),
+                )
+            }
+            // `SetReasoning`, `SetSampling`, `SetContextLength`,
+            // `SetBashApprovalMode` and `SetPruneFloor` have no `SettingsPatch`
+            // carrier: the agent reads each off the global config at round start,
+            // which `apply_model_options` has just written.
+            ModelInput::SetReasoning(_) => {}
+            ModelInput::SetSampling(_) => {}
+            ModelInput::SetContextLength(_) => {}
+            ModelInput::SetBashApprovalMode(_) => {}
+            ModelInput::SetPruneFloor(_) => {}
+            ModelInput::SetDisabledTools(_) => {}
+            ModelInput::SetVisionSupport(b) => {
+                let _ = link.send(
+                    Command::Settings(
+                        SettingsPatch {
+                            model_supports_vision: Some(*b),
+                            ..SettingsPatch::empty()
+                        },
+                    ),
+                )
+            }
+            ModelInput::SetBudget(_) => {}
+        }
+    }
+    flush_entry(app, terminal, &LogEntry::System(format("model options saved for {model}")))
+}
+
+/// Ctrl+M — the recently-used `(provider, model)` pairs.
+pub fn handle_recent_models_key(
+    key: KeyEvent,
+    page: usize,
+    app: &mut App,
+    link: &AgentLink,
+    ctx: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let mut chosen: Option<(String, String)> = None
+    let mut cancelled = false
+    let Some(Modal::RecentModels(picker)) = &mut app.modal else {
+        return Ok(())
+    }
+    match key.code {
+        KeyCode::Esc => cancelled = true
+        KeyCode::Up => picker.move_up(page)
+        KeyCode::Down => picker.move_down(page)
+        KeyCode::PageUp => picker.page_up(page)
+        KeyCode::PageDown => picker.page_down(page)
+        KeyCode::Backspace => picker.pop_filter_char()
+        KeyCode::Enter => if let Some((url, model)) = picker.selected_entry() {
+            chosen = Some((String::from(url), String::from(model)))
+        }
+        KeyCode::Char('q') => cancelled = true
+        KeyCode::Char('k') => picker.move_up(page)
+        KeyCode::Char('j') => picker.move_down(page)
+        KeyCode::Char(c) => {
+            if is_typed_char(key, c) {
+                picker.push_filter_char(c)
+            }
+        }
+        _ => {}
+    }
+    if cancelled {
+        app.modal = None
+        return flush_entry(app, terminal, &LogEntry::System("recent models cancelled"))
+    }
+    let Some((url, model)) = chosen else {
+        return Ok(())
+    }
+    // Drop the modal borrow before the switch, which needs `&mut app`.
+    app.modal = None
+    app.dismiss_completions()
+    apply_provider(&url, app, link, ctx, terminal)?
+    // The provider switch restores the model it was last used with. When that
+    // differs from the row the user picked, the user's choice wins.
+    if app.model != model {
+        set_model_action(&model, app, link, ctx, terminal)?
+    }
+    open_model_options(app, OptionsScope::Chat)
+    Ok(())
+}

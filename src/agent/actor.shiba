@@ -1,0 +1,1819 @@
+//! Agent: session actor thread, inbox, deferred queue, outer loop; the front-end handle.
+//! Threads: a supervisor joins the actor and reports its end (`exit`, `finished`), panics included.
+//! Per turn the actor lends `&mut Session` to a scoped turn thread and moves its inbox to a scoped
+//! pump thread (commands are deferred, other messages go to the turn's `TurnIo`); a turn panic
+//! comes back from `join` as `TurnStatus::Panicked`. Shutdown: front end cancels the root, sends
+//! `Shutdown`, drains events until `exit`; the actor skips queued prompts once the root is cancelled.
+use std::sync::atomic::AtomicU64
+use std::sync::{Arc, CancelToken, Mutex, Receiver, Select, Sender, TryRecvError}
+use std::time::{Duration, Instant}
+
+use pkg::agent::finalize
+use pkg::agent::hooks_seams
+use pkg::agent::outcome::{format_unix_secs, TurnCarry, TurnOutcome, TurnStatus}
+use pkg::agent::run::RunCtx
+use pkg::agent::turn_io::TurnIo
+use pkg::base::clock::Clock
+use pkg::base::limits::{EVENT_CHANNEL_BOUND, MAX_CHAINED_WAKES, MAX_TURN_END_STOPS, SESSION_TURN_FLUSH_MS}
+use pkg::config::prompt::build_system_prompt
+use pkg::config::settings::Settings
+use pkg::model::command::{ApprovalDecision, Command}
+use pkg::model::event::Event
+use pkg::model::message::{ContentPart, Message, Role, SyntheticKind, ToolCall}
+use pkg::model::turn::TurnEndReason
+use pkg::session::Session
+
+/// Everything the actor waits on (one `Select` over inbox + llm_rx + timer).
+pub enum Msg {
+    Command(Command)
+    Approval {
+        id: String
+        decision: ApprovalDecision
+    }
+    /// A tool worker finished (call id, result already folded).
+    ToolDone { call_id: String }
+    Wake
+}
+
+/// (turns held before this run, the session's turn records at exit), or the actor's panic text.
+pub type ActorExit = Result<(usize, Vec<Arc<pkg::model::turn::TurnRecord>>), String>
+
+/// The running turn's token; a cancel with no turn running is kept for the next one.
+pub struct TurnSlot {
+    token: CancelToken
+    running: bool
+    pending: bool
+}
+
+impl TurnSlot {
+    /// A cancel arrived with no turn running and waits for the next one.
+    pub fn pending_cancel(&self) -> bool {
+        self.pending
+    }
+    /// A slot with no actor behind it, for a front end driven by a test.
+    pub fn for_tests() -> TurnSlot {
+        TurnSlot {
+            token: CancelToken::new(),
+            running: false,
+            pending: false,
+        }
+    }
+    /// Whether a turn is running, and whether a cancel is waiting for the next one.
+    pub fn running(&self) -> bool {
+        self.running
+    }
+    /// Cancel the running turn, or mark the cancel to apply to the next one.
+    pub fn cancel_or_pending(&mut self) {
+        if self.running {
+            self.token.cancel()
+        } else {
+            self.pending = true
+        }
+    }
+}
+
+/// Held by the front end; the actor owns the `Session`. Dropping it cancels everything.
+pub struct AgentHandle {
+    pub inbox: Sender<Msg>
+    /// Bounded EVENT_CHANNEL_BOUND. Tool workers never hold a sender of it past their call, but
+    /// do not wait for it to close: `finished` is the end.
+    pub events: Receiver<Event>
+    /// Session-lifetime token. A turn's own token is a child of it; `cancel()` is out-of-band,
+    /// not queued behind commands.
+    pub cancel: CancelToken
+    pub turn_cancel: Arc<Mutex<TurnSlot>>
+    /// One `()` per finished turn, sent after that turn's last event.
+    pub turn_ends: Receiver<()>
+    /// The actor's end, sent once by its supervisor.
+    pub exit: Receiver<ActorExit>
+    /// Cancelled once the actor thread ended, however it ended.
+    pub finished: CancelToken
+    /// The session's turn records as of the last finished turn: readable even when the
+    /// actor panicked.
+    pub turns: Arc<Mutex<Vec<Arc<pkg::model::turn::TurnRecord>>>>
+    /// Turns the session held before this actor ran (`spawn` sets it).
+    pub turns_baseline: usize
+    /// The session's background jobs and subagents (replaced on /new and /resume).
+    pub background: BgCell
+    /// The live mode flags, shared with the actor and its approver.
+    /// A front end writes these directly rather than queueing a command: they are read on the
+    /// approval and wake paths, where a queue round trip would be too late.
+    pub modes: Arc<pkg::config::settings::Modes>
+}
+
+pub type BgCell = Arc<Mutex<Arc<pkg::agent::background::Background>>>
+
+/// The front end driving a session.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Frontend {
+    Tui
+    Gui
+    Acp
+    Headless
+}
+
+pub struct AgentConfig {
+    pub settings: std::sync::Arc<Settings>
+    pub session: Session
+    /// Headless: approval requests are denied automatically, never sent.
+    pub headless: bool
+    pub frontend: Frontend
+    /// The pane the browser tool drives (GUI only; None in the TUI, headless, ACP, subagents and tests).
+    pub browser: Option<pkg::tools::browser::host::BrowserHandle>
+}
+
+/// The actor's side of an `AgentHandle`.
+pub struct ActorEnds {
+    pub inbox: Receiver<Msg>
+    pub events: Sender<Event>
+    pub turn_ends: Sender<()>
+    pub exit: Sender<ActorExit>
+    pub finished: CancelToken
+    pub root: CancelToken
+    pub slot: Arc<Mutex<TurnSlot>>
+    pub turns: Arc<Mutex<Vec<Arc<pkg::model::turn::TurnRecord>>>>
+    pub background: BgCell
+    pub modes: Arc<pkg::config::settings::Modes>
+}
+
+/// A handle and the ends an actor (or a test standing in for one) drives.
+pub fn wire() -> (AgentHandle, ActorEnds) {
+    let (itx, irx) = std::sync::channel::<Msg>()
+    let (etx, erx) = std::sync::sync_channel::<Event>(EVENT_CHANNEL_BOUND)
+    let (ttx, trx) = std::sync::channel::<()>()
+    let (xtx, xrx) = std::sync::sync_channel::<ActorExit>(1)
+    let root = CancelToken::new()
+    let finished = CancelToken::new()
+    let turns = Arc::new(Mutex::new(Vec::new()))
+    let background: BgCell = Arc::new(
+        Mutex::new(pkg::agent::background::Background::shared(Clock::real(), 1)),
+    )
+    let modes = Arc::new(
+        pkg::config::settings::Modes::from_settings(
+            &pkg::config::settings::Settings::defaults("/tmp"),
+        ),
+    )
+    let slot = Arc::new(
+        Mutex::new(
+            TurnSlot {
+                token: root.child(),
+                running: false,
+                pending: false,
+            },
+        ),
+    )
+    let ends = ActorEnds {
+        inbox: irx,
+        events: etx,
+        turn_ends: ttx,
+        exit: xtx,
+        finished: finished.clone(),
+        root: root.clone(),
+        slot: slot.clone(),
+        turns: turns.clone(),
+        background: background.clone(),
+        modes: modes.clone(),
+    }
+    let h = AgentHandle {
+        inbox: itx,
+        events: erx,
+        cancel: root,
+        turn_cancel: slot,
+        turn_ends: trx,
+        exit: xrx,
+        finished,
+        turns,
+        turns_baseline: 0,
+        background,
+        modes,
+    }
+    (h, ends)
+}
+
+/// Spawn the actor (under a supervisor that reports its end); returns at once.
+pub fn spawn(cfg: AgentConfig) -> AgentHandle {
+    let (mut h, mut e) = wire()
+    h.turns_baseline = cfg.session.turns.len()
+    // Unset is not recorded: the first call wins, and a later session may name an image.
+    if let Some(i) = cfg.settings.values.get("sandbox_container_image").and_then(
+        fn(v) { v.as_str() },
+    ) {
+        pkg::exec::sandbox::detect::set_container_image(Some(i.to_string()))
+    }
+    // Set before the thread starts, so the handle's registry is the actor's from the first command.
+    let bg = pkg::agent::background::Background::shared(
+        Clock::real(),
+        cfg.settings.parallel_subagents,
+    )
+    e.background.with_mut(fn(b) { *b = bg.clone() })
+    let cell = e.background
+    // The handle's flags are the actor's from the first command, and start from the settings.
+    let modes = Arc::new(pkg::config::settings::Modes::from_settings(&cfg.settings))
+    h.modes = modes.clone()
+    e.modes = modes.clone()
+    let xtx = e.exit
+    let fin = e.finished
+    let (irx, etx, ttx, root, slot, turns, ends_modes) = (
+        e.inbox,
+        e.events,
+        e.turn_ends,
+        e.root,
+        e.slot,
+        e.turns,
+        e.modes,
+    )
+    let _sup = std::thread::spawn(
+        move fn() {
+            let inner = std::thread::spawn(
+                move fn() { actor_main(cfg, irx, etx, ttx, root, slot, turns, cell, ends_modes) },
+            )
+            let r = match inner.join() {
+                Ok(v) => Ok(v)
+                Err(p) => Err(p.message().to_string())
+            }
+            let _ = xtx.send(r)
+            fin.cancel()
+        },
+    )
+    h
+}
+
+impl Drop for AgentHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel()
+    }
+}
+
+impl AgentHandle {
+    pub fn send(&self, c: Command) -> Result<(), String> {
+        match self.inbox.send(Msg::Command(c)) {
+            Ok(_) => Ok(())
+            Err(_) => Err("agent is not running")
+        }
+    }
+    /// Cancel the running turn (flag + registered hooks: socket shutdown, killpg); with none
+    /// running, the next turn starts cancelled.
+    pub fn cancel(&self) {
+        self.turn_cancel.with_mut(
+            fn(t) {
+                if t.running {
+                    t.token.cancel()
+                } else {
+                    t.pending = true
+                }
+            },
+        )
+    }
+    /// Shutdown and wait; Err when the actor panicked or did not stop within `limit`.
+    pub fn shutdown(&self, limit: Duration) -> Result<(), String> {
+        self.shutdown_turns(limit).map(fn(_) { () })
+    }
+    /// Cancel the root (a running turn ends, queued prompts are dropped), send `Shutdown`, and
+    /// wait for the actor's end while discarding events, so it can never block on a full channel.
+    pub fn shutdown_turns(&self, limit: Duration) -> ActorExit {
+        self.cancel.cancel()
+        let _ = self.inbox.send(Msg::Command(Command::Shutdown))
+        let deadline = Instant::now() + limit
+        loop {
+            match self.exit.try_recv() {
+                Ok(r) => return r
+                Err(TryRecvError::Disconnected) => return Err("agent exit was already taken")
+                Err(TryRecvError::Empty) => {}
+            }
+            while self.events.try_recv().is_ok() {}
+            let now = Instant::now()
+            if now >= deadline {
+                return Err(format("agent did not stop within {}s", limit.as_secs()))
+            }
+            let mut sel = Select::new()
+            let _ = sel.recv(&self.exit)
+            let _ = sel.recv(&self.events)
+            let _ = sel.wait_timeout(deadline.duration_since(now))
+        }
+    }
+}
+
+/// Ids for `RunBash` passthrough calls, unique within the process so a front end can pair each
+/// `ToolResult` with its `ToolCall`.
+static NEXT_LOCAL_BASH: AtomicU64 = AtomicU64::new(1)
+
+struct Actor {
+    session: Session
+    settings: Arc<Settings>
+    headless: bool
+    frontend: Frontend
+    /// The pane the browser tool drives (GUI only; None in the TUI, headless, ACP, subagents and tests).
+    browser: Option<pkg::tools::browser::host::BrowserHandle>
+    events: Sender<Event>
+    turn_ends: Sender<()>
+    /// Moved to the pump thread while a turn runs.
+    inbox: Receiver<Msg>
+    root: CancelToken
+    slot: Arc<Mutex<TurnSlot>>
+    read_times: Arc<Mutex<Vec<(String, u64)>>>
+    files_changed: Arc<Mutex<Vec<String>>>
+    /// One per session, shared with subagents.
+    check_gate: Arc<pkg::tools::gate::check_gate::CheckGate>
+    /// One per session, reset per user input.
+    signals: Arc<pkg::tools::signals::ToolSignals>
+    seen_output: Arc<Mutex<pkg::tools::seen_output::SeenOutput>>
+    cache_gen: Arc<Mutex<u64>>
+    vision_down: Arc<Mutex<Option<(String, String)>>>
+    plan: Arc<pkg::tools::plan::state::PlanCtx>
+    /// Cross-turn result cache; the session file and `cache.json` carry snapshots of it.
+    cross_cache: Arc<pkg::agent::cache::CrossTurnCache>
+    deferred: Vec<Command>
+    last_prompt: Option<String>
+    disclosure: Arc<pkg::tools::disclosure::ToolDisclosure>
+    /// One per session: breakers, refusals and retry counters are not process-wide.
+    llm: pkg::llm::ctx::LlmContext
+    last_request_ms: Arc<Mutex<Option<u64>>>
+    gates: Arc<Mutex<pkg::agent::round_accounting::CostGates>>
+    /// Session-scoped prune index and compaction state.
+    compact: Arc<Mutex<pkg::agent::compact_run::CompactState>>
+    shared_turns: Arc<Mutex<Vec<Arc<pkg::model::turn::TurnRecord>>>>
+    /// This session's background jobs and subagents; stopped when the session ends.
+    bg: Arc<pkg::agent::background::Background>
+    /// The handle's view of `bg`.
+    bg_cell: BgCell
+    /// Bumped when a background job or subagent finishes: wakes the idle loop.
+    wake_rx: std::sync::watch::Receiver<u64>
+    /// A `BackgroundWorkReady` offer is out for this idle period.
+    wake_announced: bool
+    /// Wake turns run back to back (bounded by MAX_CHAINED_WAKES).
+    chained_wakes: u32
+    /// When a pending auto-resume (transient provider error) fires.
+    resume_at: Option<Instant>
+    /// Consecutive auto-resumes; reset by a user turn or a completed turn.
+    resume_n: u32
+    /// The queued retry is an auto-resume, not a user turn.
+    resume_auto: bool
+    /// Diffs of failed attempts of the current user turn (`agent::undo`).
+    undo_state: pkg::agent::undo::UndoState
+    /// Session approver: grants and caches outlive a turn (headless denies).
+    approver: pkg::agent::turn_io::SharedApprover
+    /// The live mode flags the front end writes.
+    modes: Arc<pkg::config::settings::Modes>
+    /// Every connected MCP server. Empty in a headless session.
+    mcp: pkg::mcp::manager::McpManager
+    /// The session's `mcp_servers` map, mutable so enable/disable can flip `enabled` in
+    /// memory without rewriting the user's config file behind their back.
+    mcp_configs: std::collections::Map<String, pkg::mcp::config::McpServerConfig>
+}
+
+fn actor_main(
+    cfg: AgentConfig,
+    inbox: Receiver<Msg>,
+    events: Sender<Event>,
+    turn_ends: Sender<()>,
+    root: CancelToken,
+    slot: Arc<Mutex<TurnSlot>>,
+    shared_turns: Arc<Mutex<Vec<Arc<pkg::model::turn::TurnRecord>>>>,
+    bg_cell: BgCell,
+    modes: Arc<pkg::config::settings::Modes>,
+) -> (usize, Vec<Arc<pkg::model::turn::TurnRecord>>) {
+    let baseline = cfg.session.turns.len()
+    let cwd0 = cfg.settings.cwd.clone()
+    let bg = bg_cell.with(fn(b) { b.clone() })
+    let files_changed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let plan = Arc::new(
+        pkg::agent::plan::session_plan_ctx(
+            cfg.settings.plan_mode,
+            cfg.session.path.clone(),
+            cfg.settings.git_auto_commit,
+            &files_changed,
+        ),
+    )
+    let mut a = Actor {
+        session: cfg.session,
+        settings: cfg.settings,
+        headless: cfg.headless,
+        frontend: cfg.frontend,
+        browser: cfg.browser,
+        events,
+        turn_ends,
+        inbox,
+        root,
+        slot,
+        read_times: Arc::new(Mutex::new(Vec::new())),
+        files_changed,
+        check_gate: Arc::new(pkg::tools::gate::check_gate::CheckGate::new()),
+        signals: Arc::new(pkg::tools::signals::ToolSignals::new()),
+        seen_output: Arc::new(Mutex::new(pkg::tools::seen_output::SeenOutput::new())),
+        cache_gen: Arc::new(Mutex::new(0)),
+        vision_down: Arc::new(Mutex::new(None)),
+        plan,
+        cross_cache: pkg::agent::cache::CrossTurnCache::new_shared(),
+        deferred: Vec::new(),
+        last_prompt: None,
+        disclosure: Arc::new(pkg::tools::disclosure::ToolDisclosure::new()),
+        llm: pkg::llm::ctx::LlmContext::new(),
+        last_request_ms: Arc::new(Mutex::new(None)),
+        gates: Arc::new(Mutex::new(pkg::agent::round_accounting::CostGates::new())),
+        compact: Arc::new(Mutex::new(pkg::agent::compact_run::CompactState::new(&cwd0))),
+        shared_turns,
+        wake_rx: bg.jobs.changes(),
+        bg,
+        bg_cell,
+        wake_announced: false,
+        chained_wakes: 0,
+        resume_at: None,
+        resume_n: 0,
+        resume_auto: false,
+        undo_state: pkg::agent::undo::UndoState::new(),
+        approver: pkg::agent::turn_io::headless_approver(),
+        modes,
+        mcp: pkg::mcp::manager::McpManager::empty(),
+        mcp_configs: std::collections::Map::new(),
+    }
+    a.approver = a.build_approver()
+    // The initial plan context gets the verifier too (needs the approver, so rebuilt here).
+    a.reset_plan()
+    // Warm the cache from this project's carry-over file (a startup resume does
+    // not restore the session's own snapshot).
+    pkg::agent::cache_store::load_into(&a.settings.cwd, &a.cross_cache)
+    a.publish_turns()
+    a.install_route()
+    a.warm_start()
+    // Connect the configured servers and advertise their tools. Before the first paint:
+    // the first request's `load_tools` description must already list them.
+    a.start_mcp()
+    pkg::agent::lsp_startup::startup(&a.settings)
+    a.ensure_root()
+    a.fire_session_start()
+    loop {
+        let cmd = if a.deferred.is_empty() {
+            a.announce_background()
+            // A finished background run also wakes the loop, to re-run the offer check.
+            let mut sel = Select::new()
+            let i = sel.recv(&a.inbox)
+            let _ = sel.recv(&a.wake_rx)
+            let woke = match a.resume_wait() {
+                Some(d) => sel.wait_timeout(d)
+                None => Some(sel.wait())
+            }
+            if woke != Some(i) {
+                if woke.is_some() {
+                    let _ = a.wake_rx.borrow_and_update()
+                }
+                a.resume_tick()
+                continue
+            }
+            match a.inbox.try_recv() {
+                Ok(Msg::Command(c)) => c
+                // Out-of-turn approvals are answered via `Command::Approval`; the rest has no reader.
+                Ok(_) => continue
+                Err(TryRecvError::Empty) => continue
+                Err(TryRecvError::Disconnected) => break
+            }
+        } else {
+            a.deferred.remove(0)
+        }
+        // Shutting down: queued prompts do not run.
+        if a.root.is_cancelled() && starts_turn(&cmd) {
+            continue
+        }
+        if !a.handle(cmd) {
+            break
+        }
+    }
+    // Nothing the session started outlives it.
+    // MCP servers are reaped first, so their children are gone before the background pool
+    // is torn down and nothing is left holding a pipe.
+    pkg::agent::mcp_control::shutdown(&a.mcp)
+    let _ = a.bg.shutdown()
+    // SessionEnd fires once, when the loop exits, before the final flush.
+    a.fire_session_end()
+    // Final save on every exit path, once a session exists.
+    if a.session.tree.nodes.len() > 1 || !a.session.turns.is_empty() || a.session.has_saved() {
+        a.save()
+    }
+    // Moved out once the session (and its saver's plans) are gone: no record is copied.
+    let turns = std::mem::replace(&mut a.session.turns, Arc::new(Vec::new()))
+    drop(a)
+    let turns = match Arc::try_unwrap(turns) {
+        Ok(v) => v
+        Err(shared) => Vec::clone(&shared)
+    }
+    (baseline, turns)
+}
+
+fn starts_turn(c: &Command) -> bool {
+    match c {
+        Command::Message(_) => true
+        Command::Steer(_) => true
+        Command::MessageWithImage { .. } => true
+        Command::RetryLastTurn => true
+        Command::BackgroundWake => true
+        _ => false
+    }
+}
+
+/// The inbox while a turn runs: commands are deferred, everything else goes to the turn. A front
+/// end that went away cancels the turn. Hands the inbox back when `stop` fires.
+fn pump_inbox(
+    inbox: Receiver<Msg>,
+    to_turn: Sender<Msg>,
+    stop: CancelToken,
+    turn: CancelToken,
+    pending: pkg::agent::steer::SharedPending,
+    bg: Arc<pkg::agent::background::Background>,
+) -> Receiver<Msg> {
+    loop {
+        match inbox.try_recv() {
+            // An answer to an open prompt goes to the turn, not behind it.
+            Ok(Msg::Command(Command::Approval { id, decision })) => {
+                // Subagents match their own request ids; the turn ignores theirs.
+                bg.route_approval(&id, &decision)
+                let _ = to_turn.send(Msg::Approval { id, decision })
+            }
+            Ok(Msg::Command(c)) => pending.with_mut(fn(p) { p.cmds.push_back(c) })
+            Ok(m) => {
+                let _ = to_turn.send(m)
+            }
+            Err(TryRecvError::Disconnected) => {
+                turn.cancel()
+                stop.wait()
+                break
+            }
+            Err(TryRecvError::Empty) => {
+                if stop.is_cancelled() {
+                    break
+                }
+                let mut sel = Select::new()
+                let _ = sel.recv(&inbox)
+                let _ = sel.recv(&stop)
+                let _ = sel.wait()
+            }
+        }
+    }
+    inbox
+}
+
+/// `turn` on a scoped thread borrowing `session`, the inbox on a pump thread meanwhile (commands
+/// come back deferred, other messages reach the turn's `TurnIo`). Err carries a panic's message.
+pub fn run_isolated<F>(
+    session: &mut Session,
+    inbox: Receiver<Msg>,
+    cancel: &CancelToken,
+    bg: Arc<pkg::agent::background::Background>,
+    turn: F,
+) -> (
+    Result<TurnOutcome, String>,
+    Receiver<Msg>,
+    Vec<Command>,
+    Vec<pkg::model::command::SettingsPatch>,
+) where F: FnOnce(&mut Session, &mut TurnIo) -> TurnOutcome + Send {
+    let (ttx, trx) = std::sync::channel::<Msg>()
+    let mut io = TurnIo::new(trx)
+    let pending = pkg::agent::steer::shared()
+    io.pending = Some(pending.clone())
+    let pending2 = pending.clone()
+    let stop = CancelToken::new()
+    let stop2 = stop.clone()
+    let tok = cancel.clone()
+    let mut joined: Option<Result<TurnOutcome, String>> = None
+    let mut pumped: Option<Receiver<Msg>> = None
+    std::thread::scope(
+        fn(s) {
+            let pump = s.spawn(move fn() { pump_inbox(inbox, ttx, stop2, tok, pending2, bg) })
+            let t = s.spawn(
+                move fn() {
+                    let mut io = io
+                    turn(session, &mut io)
+                },
+            )
+            joined = Some(
+                match t.join() {
+                    Ok(o) => Ok(o)
+                    Err(p) => Err(p.message().to_string())
+                },
+            )
+            stop.cancel()
+            pumped = pump.join().ok()
+        },
+    )
+    let rx = pumped.unwrap_or_else(closed_inbox)
+    let (cmds, applied) = pending.with_mut(
+        fn(p) { (p.cmds.drain(..).collect::<Vec<Command>>(), std::mem::take(&mut p.applied)) },
+    )
+    let r = joined.unwrap_or_else(fn() { Err("turn thread did not report") })
+    (r, rx, cmds, applied)
+}
+
+/// A receiver with no sender (the actor's inbox while the real one is on the pump thread).
+fn closed_inbox() -> Receiver<Msg> {
+    let (_tx, rx) = std::sync::channel::<Msg>()
+    rx
+}
+
+impl Actor {
+    /// A front end that stopped listening ends everything.
+    fn say(&self, ev: Event) {
+        if self.events.send(ev).is_err() {
+            self.root.cancel()
+        }
+    }
+    /// Install the new turn's token; a cancel that arrived between turns applies to it.
+    fn begin_turn(&self) -> CancelToken {
+        let tok = self.root.child()
+        self.slot.with_mut(
+            fn(s) {
+                if s.pending {
+                    tok.cancel()
+                    s.pending = false
+                }
+                s.token = tok.clone()
+                s.running = true
+            },
+        )
+        tok
+    }
+    /// Mirror the session's turn records into the handle's shared list (appends; a replaced session resets it).
+    fn publish_turns(&self) {
+        let turns = &self.session.turns
+        self.shared_turns.with_mut(
+            fn(v) {
+                if v.len() > turns.len() {
+                    v.clear()
+                }
+                let from = v.len()
+                for t in &turns[from..] {
+                    v.push(Arc::clone(t))
+                }
+            },
+        )
+    }
+    fn republish_turns(&self) {
+        self.shared_turns.with_mut(fn(v) { v.clear() })
+        self.publish_turns()
+    }
+    fn end_turn_slot(&self) {
+        self.slot.with_mut(fn(s) { s.running = false })
+    }
+    /// Saves before an abnormal turn is recorded; the record rides the next (final) save.
+    fn abandon_save(&mut self) {
+        self.save()
+    }
+    /// Forced save on the session's saver thread, waited for (bounded); a failure is reported
+    /// with the saver's error text (`Saver::record_error`).
+    fn save(&mut self) {
+        self.session.cross_turn_cache = Some(self.cross_cache.snapshot_arc())
+        self.session.save_async()
+        let _ = self.session.flush_saves(Duration::from_millis(SESSION_TURN_FLUSH_MS))
+        if let Some(e) = self.session.take_save_error() {
+            self.say(Event::Warning(e))
+        }
+    }
+    /// A fresh session starts with the system prompt as its root.
+    fn ensure_root(&mut self) {
+        // The (empty) cache block is always written.
+        if self.session.cross_turn_cache.is_none() {
+            self.session.cross_turn_cache = Some(
+                Arc::new(pkg::session::cache::CacheSnapshot::empty()),
+            )
+        }
+        if self.session.tree.nodes.is_empty() {
+            let sys = pkg::config::skills::append_catalog(
+                build_system_prompt(&self.settings),
+                &self.settings.cwd,
+            )
+            let _ = self.session.append(Message::system(&sys), None)
+        }
+    }
+    /// False ends the actor.
+    fn handle(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Message(t) => {
+                self.advertise_media(&t)
+                self.user_turn(Message::user(&t), t)
+            }
+            Command::Steer(t) => self.user_turn(Message::user(&t), t)
+            Command::MessageWithImage { text, data_url } => {
+                let rc = self.run_ctx(&CancelToken::new())
+                let m = pkg::agent::vision_port::pasted_message(&rc, &text, &data_url)
+                self.user_turn(m, text)
+            }
+            Command::Settings(p) => {
+                self.compact_before_switch(&p)
+                self.settings = self.settings.with_patch(&p)
+                // A proxy or vision-support change may fix what broke the session breaker.
+                if p.vision_proxy_provider.is_some() || p.model_supports_vision.is_some() {
+                    self.vision_down.with_mut(fn(g) { *g = None })
+                    pkg::tools::media::vision::clear_last_error()
+                }
+                pkg::agent::lsp_startup::apply_timeouts(&self.settings)
+                // `SetParallelTools` rebuilds the registry.
+                if p.parallel_tools.is_some() {
+                    self.rebuild_mcp()
+                }
+                if p.model.is_some() || p.server_url.is_some() {
+                    self.install_route()
+                    // The ratio and the session header follow the pair.
+                    let g = pkg::config::persist::global_path().unwrap_or_default()
+                    self.settings = pkg::agent::route_rekey::rekey_route_state(
+                        &self.settings,
+                        &mut self.session,
+                        &g,
+                    )
+                }
+                if let Some(g) = self.approver.gate() {
+                    if let Some(b) = p.agent_mode {
+                        g.set_agent_mode(b)
+                    }
+                    if let Some(b) = p.auto_approve {
+                        g.set_auto_approve_mode(b)
+                    }
+                    // `SetBashApprovalMode` updates
+                    // the live approver, so a mid-session `/bashapproval` takes
+                    // effect on the next tool call rather than the next session.
+                    if let Some(m) = p.bash_approval_mode.as_ref() {
+                        g.set_bash_approval_mode(
+                            if m.as_str() == "always" {
+                                pkg::config::settings::BashApproval::Always
+                            } else {
+                                pkg::config::settings::BashApproval::OutsideProject
+                            },
+                        )
+                    }
+                }
+                if let Some(b) = p.plan_mode {
+                    self.plan.set_plan_mode(b)
+                    self.say(Event::PlanModeChanged { enabled: b })
+                }
+                if let Some(b) = p.auto_approve {
+                    self.say(Event::AutoApproveModeChanged { enabled: b })
+                }
+                if let Some(b) = p.agent_mode {
+                    self.say(Event::AgentModeChanged { enabled: b })
+                }
+                // `SetSandboxMode`/`SetSandboxPermissions` confirm from the
+                // runtime, so a front end's mirror follows
+                // the agent rather than the command that asked.
+                if p.sandbox_mode.is_some() || p.sandbox_permissions.is_some() {
+                    let enabled = self.settings.sandbox_mode
+                    let permissions = self.settings.sandbox_permissions.clone()
+                    self.say(
+                        Event::SandboxModeChanged {
+                            enabled,
+                            effective: enabled && pkg::exec::sandbox::detect::available(),
+                            permissions,
+                        },
+                    )
+                }
+                // `SetDisabledTools` says what changed.
+                if let Some(names) = &p.disabled_tools {
+                    self.say(
+                        Event::System(
+                            format(
+                                "disabled tools: {}",
+                                if names.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    names.join(", ")
+                                },
+                            ),
+                        ),
+                    )
+                }
+                // `SetExtraInstructionFiles` rebuilds the registry. Every subagent's prompt is built
+                // from `settings.extra_instruction_files` at spawn, so the applied value is already
+                // what the next spawn reads.
+                if p.extra_instruction_files.is_some() {
+                    self.rebuild_mcp()
+                }
+            }
+            Command::NewSession { path, id } => {
+                let mut s = Session::new(self.settings.clone(), Some(path.clone()))
+                s.id = id
+                // Move the lock to the new file. Without
+                // this the session a caller opened to reach here keeps its own
+                // lock on its own path and this one has none, so a TUI and a GUI
+                // could both drive the same transcript.
+                if let Ok(dir) = pkg::base::paths::sessions_dir(None) {
+                    if let Ok(lk) = pkg::session::lock::acquire(&dir.to_string_lossy(), &path) {
+                        s.lock = Some(lk)
+                    }
+                }
+                self.session = s
+                self.reset_plan()
+                self.reset_background()
+                self.llm = pkg::llm::ctx::LlmContext::new()
+                self.last_request_ms = Arc::new(Mutex::new(None))
+                self.gates = Arc::new(Mutex::new(pkg::agent::round_accounting::CostGates::new()))
+                self.reset_compact()
+                self.install_route()
+                self.republish_turns()
+                self.ensure_root()
+                self.last_prompt = None
+                self.read_times.with_mut(fn(v) { v.clear() })
+                // Trust boundary: a new session inherits no session grants.
+                if let Some(g) = self.approver.gate() {
+                    g.clear_cache()
+                }
+                self.cross_cache.clear()
+                self.undo_state.reset_pending()
+                // `/new` must produce a discoverable file
+                // before the first message lands, or closing an untouched tab
+                // leaves nothing on disk.
+                self.session.save_async()
+            }
+            Command::ResumeSession { path, id } => {
+                match pkg::session::store::load(&path, self.settings.clone()) {
+                    Ok(s) => {
+                        self.session = s
+                        self.reset_plan()
+                        self.reset_compact()
+                        self.reset_background()
+                        if let Some(c) = self.session.cross_turn_cache.clone() {
+                            self.cross_cache.restore(&c)
+                            self.cross_cache.purge_untrusted(&self.settings.cwd)
+                        }
+                        self.republish_turns()
+                        self.ensure_root()
+                        self.last_prompt = None
+                        self.read_times.with_mut(fn(v) { v.clear() })
+                        if let Some(g) = self.approver.gate() {
+                            g.clear_cache()
+                        }
+                        self.undo_state.reset_pending()
+                        self.save()
+                    }
+                    Err(e) => self.say(Event::Error(format("cannot resume session {id}: {e}")))
+                }
+            }
+            Command::RetryLastTurn => self.retry_last()
+            Command::ChangeDir(path) => {
+                match pkg::agent::change_dir::apply(&self.settings, &mut self.session, &path) {
+                    pkg::agent::change_dir::Change::Moved(next, line) => {
+                        self.settings = Arc::new(next)
+                        // New project, new trust scope: the old dir's approvals must not carry over.
+                        self.approver = self.build_approver()
+                        // A cwd change rebuilds the registry.
+                        self.rebuild_mcp()
+                        self.say(Event::System(line))
+                    }
+                    pkg::agent::change_dir::Change::Unchanged(line) => self.say(Event::System(line))
+                    pkg::agent::change_dir::Change::Refused(e) => self.say(Event::Error(e))
+                }
+            }
+            Command::Undo => {
+                let r = pkg::agent::undo::handle_undo(&mut self.session)
+                self.reply(r, true)
+            }
+            Command::Redo => {
+                let r = pkg::agent::undo::handle_redo(&mut self.session)
+                self.reply(r, false)
+            }
+            Command::Rewind(n) => {
+                let r = pkg::agent::rewind::apply_rewind(&mut self.session, n, false)
+                self.reply(r, true)
+            }
+            Command::RewindRestore(n) => {
+                let r = pkg::agent::rewind::apply_rewind(&mut self.session, n, true)
+                self.reply(r, true)
+            }
+            Command::RewindToTurn(t) => {
+                let r = pkg::agent::rewind::rewind_to_turn(&mut self.session, t)
+                self.reply(r, true)
+            }
+            Command::SwitchBranch { node_id } => {
+                let r = pkg::agent::rewind::switch_branch(&mut self.session, &node_id)
+                self.reply(r, true)
+            }
+            // Between turns only background subagents can be asking.
+            Command::Approval { id, decision } => self.bg.route_approval(&id, &decision)
+            Command::RunBash(command) => self.run_bash_passthrough(command)
+            Command::Compact { focus } => self.run_compact(false, focus.as_deref())
+            Command::SetCwd(path) => self.apply_set_cwd(&path)
+            Command::BackgroundWake => {
+                // Cleared before the turn: one that ends with more work pending may offer again.
+                self.wake_announced = false
+                self.background_wake()
+            }
+            Command::StopBackgroundAgents => {
+                let n = self.bg.abort_running()
+                self.say(Event::System(pkg::agent::background::stopped_text(n)))
+            }
+            Command::Shutdown => return false
+            Command::McpEnable(name) => self.mcp_enable(&name)
+            Command::McpDisable(name) => self.mcp_disable(&name)
+            Command::QueryMcpStatus => {
+                let servers = pkg::agent::mcp_control::status(&self.mcp, &self.mcp_configs)
+                self.say(Event::McpStatus { servers })
+            }
+        }
+        true
+    }
+    /// A stack operation's result: the turn list changed, so save, then emit its events. An op that
+    /// rewrote the timeline (`clears`) drops the live cross-turn cache (the save snapshots it).
+    fn reply(&mut self, r: pkg::agent::undo::Reply, clears: bool) {
+        if r.save {
+            if clears {
+                self.cross_cache.clear()
+            }
+            self.republish_turns()
+            self.save()
+        }
+        for e in r.events {
+            self.say(e)
+        }
+    }
+    /// Re-run the last prompt when its turn failed or was interrupted.
+    fn retry_last(&mut self) {
+        let failed = match self.session.turns.last() {
+            Some(t) => {
+                t.end_reason == Some(TurnEndReason::Error) ||
+                    t.end_reason == Some(TurnEndReason::Interrupted)
+            }
+            None => false
+        }
+        match self.last_prompt.clone() {
+            Some(p) => {
+                if failed {
+                    // A retry is a submit: the failed attempt's prompt and record go, the cap and hooks apply.
+                    pkg::agent::undo::detach_failed_prompt(&mut self.session, &p)
+                    self.deferred.push(Command::Message(p))
+                } else {
+                    self.say(Event::System("nothing to retry — the last turn did not fail"))
+                }
+            }
+            None => self.say(Event::System("nothing to retry — no prompt in this session yet"))
+        }
+    }
+    /// Interactive sessions ask through the `ToolApprover` (rules, grants, modes); headless denies.
+    fn build_approver(&self) -> pkg::agent::turn_io::SharedApprover {
+        if self.headless {
+            return pkg::agent::turn_io::headless_approver()
+        }
+        pkg::agent::approval_glue::gate_approver(session_gate(&self.settings, &self.files_changed))
+    }
+    /// `data_policy::apply`: sticky flag, the stored allow-list, then the policy (which only narrows).
+    fn install_route(&self) {
+        let s = &self.settings
+        let cfg = pkg::agent::run::llm_cfg(s)
+        let up = pkg::llm::stream::upstreams_for(&self.llm, &cfg, &s.model)
+        up.set_sticky_provider_routing(s.get_bool("sticky_provider_routing").unwrap_or(true))
+        let allowed = match pkg::config::persist::global_path() {
+            Ok(g) => pkg::config::service::allowed_providers_for(&g, &s.server_url, &s.model)
+            Err(_) => None
+        }
+        up.set_allowed_providers(allowed.clone())
+        let policy = pkg::llm::data_policy::DataPolicy {
+            zero_data_retention: s.zero_data_retention,
+            data_sovereignty: s.data_sovereignty,
+            exempt_urls: s.data_policy_exempt_urls.clone(),
+        }
+        // The notice is the TUI's startup advisory; headless prints none.
+        let _ = pkg::llm::gateway::narrow(
+            &self.llm,
+            &up,
+            policy,
+            allowed,
+            &self.root,
+            &Clock::real(),
+        )
+    }
+    /// Connect the configured MCP servers and advertise their tools.
+    fn start_mcp(&mut self) {
+        // Headless without `--agent` empties the session's MCP config (nobody can approve a call),
+        // so neither startup nor a `mcp_resource` call (which reads this set) starts a server.
+        let skip = self.headless && !self.settings.agent_mode
+        let configs = if skip {
+            std::collections::Map::new()
+        } else {
+            pkg::agent::mcp_control::configs_from_settings(&self.settings)
+        }
+        let v = pkg::agent::mcp_control::vault()
+        let store = self.store()
+        self.mcp = pkg::agent::mcp_control::startup(&store, &v, &self.settings.cwd, &configs, skip)
+        self.mcp_configs = configs
+        self.publish_mcp_catalog()
+    }
+    /// The `store` for MCP config reads; an unreadable one falls back to a store rooted at the
+    /// process data dir, which simply has no grants for this project.
+    fn store(&self) -> pkg::config::project::Store {
+        match pkg::config::project::Store::from_env() {
+            Ok(s) => s
+            Err(_) => {
+                let dir = pkg::base::paths::data_dir().map(
+                    fn(p) { p.to_string_lossy() },
+                ).unwrap_or_else(fn() { "/tmp" })
+                pkg::config::project::Store::new(&dir)
+            }
+        }
+    }
+    /// Push the installed MCP tools into the disclosure catalog, so `load_tools` can name them and a
+    /// promotion can bring in a whole server's cohort.
+    fn publish_mcp_catalog(&self) {
+        let mut entries: Vec<pkg::tools::disclosure::McpCatalogEntry> = Vec::new()
+        for (name, server) in pkg::tools::mcp::dynamic::catalog().into_iter() {
+            entries.push(pkg::tools::disclosure::McpCatalogEntry { name, server })
+        }
+        self.disclosure.set_mcp_catalog(entries)
+    }
+    /// The MCP half of a registry rebuild: apply any `tools/list_changed`, republish.
+    fn rebuild_mcp(&mut self) {
+        if pkg::agent::mcp_control::refresh(&self.mcp) > 0 {
+            self.publish_mcp_catalog()
+        }
+    }
+    /// `/mcp enable <name>`: connect now, reinstall the tools, then report.
+    fn mcp_enable(&mut self, name: &str) {
+        let v = pkg::agent::mcp_control::vault()
+        let store = self.store()
+        let outcome = pkg::agent::mcp_control::enable(
+            &mut self.mcp,
+            &mut self.mcp_configs,
+            &store,
+            &v,
+            &self.settings.cwd,
+            name,
+        )
+        match outcome {
+            pkg::agent::mcp_control::Outcome::Ok => {
+                self.publish_mcp_catalog()
+                self.say(Event::System(format("MCP server {name} enabled")))
+                let servers = pkg::agent::mcp_control::status(&self.mcp, &self.mcp_configs)
+                self.say(Event::McpStatus { servers })
+            }
+            pkg::agent::mcp_control::Outcome::Err(e) => self.say(Event::Error(e))
+        }
+    }
+    /// `/mcp disable <name>`: disconnect, reinstall the tools, then report.
+    fn mcp_disable(&mut self, name: &str) {
+        match pkg::agent::mcp_control::disable(&mut self.mcp, &mut self.mcp_configs, name) {
+            pkg::agent::mcp_control::Outcome::Ok => {
+                self.publish_mcp_catalog()
+                self.say(Event::System(format("MCP server {name} disabled")))
+                let servers = pkg::agent::mcp_control::status(&self.mcp, &self.mcp_configs)
+                self.say(Event::McpStatus { servers })
+            }
+            pkg::agent::mcp_control::Outcome::Err(e) => self.say(Event::Error(e))
+        }
+    }
+    /// The project's remembered deferred tools (max 6).
+    fn warm_start(&mut self) {
+        if !self.settings.defer_tools {
+            return
+        }
+        let mut warm: Vec<String> = self.settings.get_list("warm_start_tools").unwrap_or_default()
+        warm.truncate(6)
+        // A checkout with a goal worktree or a parked run beside it will
+        // reach for `merge_goal` — the loop's own commit stage does it on its second round trip.
+        // Promoting the pair here costs its schema bytes; letting the model ask mid-turn costs the
+        // whole request.
+        if pkg::base::paths::has_goal_work_pending(&self.settings.cwd) {
+            for n in pkg::tools::registry::cohort("merge_goal") {
+                if !warm.contains(&n) {
+                    warm.push(n)
+                }
+            }
+        }
+        if !warm.is_empty() {
+            // `promote_warm_start`, not `promote`: this runs before the first request, so it breaks
+            // no cached prefix and must not spend the escalation budget that counts the breaks that
+            // do.
+            let _ = self.disclosure.promote_warm_start(&warm)
+        }
+    }
+    /// A prompt naming a media file promotes read_image's cohort.
+    fn advertise_media(&mut self, prompt: &str) {
+        if !self.settings.defer_tools || self.disclosure.is_advertised("read_image") {
+            return
+        }
+        if !pkg::tools::media_probe::prompt_names_media_file(prompt, &self.settings.cwd) {
+            return
+        }
+        let names = pkg::tools::registry::cohort("read_image")
+        if self.session.turns.is_empty() {
+            let _ = self.disclosure.promote_warm_start(&names)
+        } else {
+            let _ = self.disclosure.promote(&names)
+        }
+    }
+    /// A new or resumed session gets its own plan state; the live plan-mode flag carries over.
+    fn reset_plan(&mut self) {
+        let mut pc = pkg::agent::plan::session_plan_ctx(
+            self.plan.plan_mode(),
+            self.session.path.clone(),
+            self.settings.git_auto_commit,
+            &self.files_changed,
+        )
+        // `done` runs `check` on the session's one real gate (`PlanCtx.verifier`).
+        let approver = match self.approver.gate() {
+            Some(g) => Some(g.clone())
+            None => None
+        }
+        pkg::tools::check::verifier::install(
+            &mut pc,
+            pkg::tools::check::verifier::SessionCheckCtx {
+                cwd: self.settings.cwd.clone(),
+                settings: self.settings.clone(),
+                events: Some(self.events.clone()),
+                read_times: self.read_times.clone(),
+                files_changed: self.files_changed.clone(),
+                seen_output: self.seen_output.clone(),
+                signals: Some(self.signals.clone()),
+                check_gate: self.check_gate.clone(),
+                session_path: self.session.path.clone(),
+                approver,
+            },
+        )
+        self.plan = Arc::new(pc)
+    }
+    /// A new or resumed session starts with a fresh prune index (it indexes the active path).
+    fn reset_compact(&mut self) {
+        self.compact = Arc::new(
+            Mutex::new(pkg::agent::compact_run::CompactState::new(&self.settings.cwd)),
+        )
+    }
+    /// Session switch: the old session's jobs and background subagents stop.
+    fn reset_background(&mut self) {
+        let _ = self.bg.shutdown()
+        self.bg = pkg::agent::background::Background::shared(
+            Clock::real(),
+            self.settings.parallel_subagents,
+        )
+        let b = self.bg.clone()
+        self.bg_cell.with_mut(fn(c) { *c = b.clone() })
+        self.wake_rx = self.bg.jobs.changes()
+        // The wake counters describe the session being left.
+        self.wake_announced = false
+        self.chained_wakes = 0
+        self.resume_at = None
+        self.resume_n = 0
+    }
+    /// How long the idle loop may block: until the pending auto-resume is due, in slices so Esc is seen.
+    fn resume_wait(&self) -> Option<Duration> {
+        let at = self.resume_at?
+        Some(at.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)))
+    }
+    /// Esc during the backoff cancels the resume; at the deadline it runs as a `/retry`.
+    fn resume_tick(&mut self) {
+        let Some(at) = self.resume_at else {
+            return
+        }
+        let esc = self.slot.with_mut(
+            fn(s) {
+                let p = s.pending
+                s.pending = false
+                p
+            },
+        )
+        if esc || self.root.is_cancelled() {
+            self.resume_at = None
+            self.say(Event::System("auto-resume cancelled"))
+            return
+        }
+        if Instant::now() < at {
+            return
+        }
+        self.resume_at = None
+        self.retry_last()
+        self.resume_auto = !self.deferred.is_empty()
+    }
+    /// After a failed turn: queue an auto-resume when the error is transient and the cap allows.
+    fn schedule_resume(&mut self, failure: Option<String>) {
+        let Some(text) = failure else {
+            return
+        }
+        let Some(label) = pkg::agent::auto_resume::transient_label(&text) else {
+            return
+        }
+        // A `/goal` owns its turns, as for wake.
+        if !self.settings.auto_resume || self.headless || self.root.is_cancelled() ||
+            self.modes.hold_background.load() {
+            return
+        }
+        let max = self.settings.auto_resume_max
+        if self.resume_n >= max {
+            self.say(
+                Event::System(
+                    format(
+                        "provider error ({label}) — auto-resume stopped after {max} in a row; send a message or /retry to continue",
+                    ),
+                ),
+            )
+            return
+        }
+        self.resume_n += 1
+        let ms = pkg::agent::auto_resume::backoff_ms(
+            self.settings.auto_resume_base_ms,
+            self.resume_n,
+        )
+        self.resume_at = Some(Instant::now() + Duration::from_millis(ms))
+        let n = self.resume_n
+        self.say(
+            Event::System(
+                format(
+                    "provider error ({label}) — auto-resuming in {}s (attempt {n}/{max}); Esc or any message cancels",
+                    (ms + 999) / 1000,
+                ),
+            ),
+        )
+    }
+    /// Wake semantics apply: enabled, not headless (a scripted run must wait), no `/goal` holding them off.
+    fn wake_active(&self) -> bool {
+        self.settings.background_wake && !self.headless && !self.modes.hold_background.load()
+    }
+    /// Offer a wake turn once per idle period when finished work is unreported.
+    fn announce_background(&mut self) {
+        if !self.wake_active() || self.wake_announced {
+            return
+        }
+        let jobs = self.bg.jobs.pending_finish_count()
+        let subagents = self.bg.finished_count()
+        if jobs == 0 && subagents == 0 {
+            return
+        }
+        self.wake_announced = true
+        if self.chained_wakes >= MAX_CHAINED_WAKES {
+            self.say(
+                Event::System(
+                    format(
+                        "background work finished — auto-resume paused after {MAX_CHAINED_WAKES} in a row; send a message to continue",
+                    ),
+                ),
+            )
+            return
+        }
+        self.say(Event::BackgroundWorkReady { jobs, subagents })
+    }
+    /// Report the finished work in a real turn (no prompt hook, no /retry target).
+    fn background_wake(&mut self) {
+        let mut notices = self.bg.jobs.take_finish_notices()
+        let (subs, usage) = self.bg.take_finished()
+        // A round that ended meanwhile took them as post-round injections: close the turn the front-end opened.
+        if notices.is_empty() && subs.is_empty() {
+            self.say(Event::TurnDone)
+            let _ = self.turn_ends.send(())
+            return
+        }
+        notices.extend(subs)
+        let prompt = pkg::agent::steer::wake_prompt(notices)
+        self.user_turn_as(Message::user(&prompt), prompt, Some(usage))
+    }
+    fn run_ctx(&self, cancel: &CancelToken) -> RunCtx {
+        let placement = self.settings.get_str("working_context_placement").unwrap_or_else(
+            fn() { "tail" },
+        )
+        self.plan.turn.store(u64::saturating_from(self.session.turns.len()))
+        let mut c = RunCtx {
+            settings: self.settings.clone(),
+            events: self.events.clone(),
+            clock: Clock::real(),
+            headless: self.headless,
+            cwd: self.settings.cwd.clone(),
+            read_times: self.read_times.clone(),
+            files_changed: self.files_changed.clone(),
+            seen_output: self.seen_output.clone(),
+            cache_gen: self.cache_gen.clone(),
+            plan: self.plan.clone(),
+            cross_cache: self.cross_cache.clone(),
+            session_path: self.session.path.clone(),
+            disclosure: self.disclosure.clone(),
+            origin: String::from(
+                if self.headless {
+                    "headless"
+                } else {
+                    "tui"
+                },
+            ),
+            placement,
+            session_id: if self.session.path.is_some() {
+                self.session.id.clone()
+            } else {
+                String::new()
+            },
+            turn_index: u32::saturating_from(self.session.turns.len()),
+            cancel: cancel.clone(),
+            approver: self.approver.clone(),
+            llm: self.llm.clone(),
+            llm_cfg: pkg::agent::run::llm_cfg(&self.settings),
+            last_request_ms: self.last_request_ms.clone(),
+            gates: self.gates.clone(),
+            compact: self.compact.clone(),
+            undo: pkg::agent::undo::TurnUndo::begin(
+                self.session.tree.active_leaf.clone().unwrap_or_default(),
+                &self.undo_state,
+            ),
+            loops: Arc::new(Mutex::new(pkg::agent::loopdet::LoopDetector::main())),
+            bg: self.bg.clone(),
+            host: None,
+            in_subagent: false,
+            spawn_def: pkg::agent::prepare::spawn_def(&self.settings),
+            wake: self.wake_active(),
+            signals: Some(self.signals.clone()),
+            check_gate: Some(self.check_gate.clone()),
+            bg_writes: None,
+            vision: None,
+            vision_down: self.vision_down.clone(),
+            goals: pkg::exec::build::Permit::with_slots(self.settings.parallel_goals.max(1)),
+            // The session's own set, so a subagent's `mcp_resource` cannot start a server this
+            // session turned off.
+            mcp_servers_config: Some(Arc::new(self.mcp_configs.clone())),
+            browser: self.browser.clone(),
+        }
+        let mut parts = pkg::agent::subagent_spawn::parts(self.bg.clone())
+        // A subagent's rounds stop on the same spend caps as the session's turns.
+        let s = self.settings.clone()
+        let spend: Box<dyn Fn() -> pkg::config::budget::BudgetStatus + Send + Sync> = Box::new(
+            move fn() {
+                pkg::config::budget::check(
+                    &pkg::config::settings::budget_of(&s),
+                    fn() { pkg::agent::outer_loop::current_spend(&s) },
+                )
+            },
+        )
+        parts.spend = Some(Arc::new(spend))
+        c.host = Some(pkg::agent::subagent_spawn::host_for(&c, parts))
+        c
+    }
+    /// Drop read records whose file changed since (the read no longer licenses an edit).
+    fn revalidate_reads(&self) {
+        self.read_times.with_mut(
+            fn(v) { v.retain(fn(e) { pkg::base::fsutil::mtime_ms(&e.0) == e.1 }) },
+        )
+    }
+    /// A full compaction with the outgoing model, not billed to any turn.
+    fn compact_before_switch(&mut self, p: &pkg::model::command::SettingsPatch) {
+        let hist = self.session.history().messages
+        if !pkg::agent::outer_loop::switch_needs_compact(
+            &self.settings,
+            p.server_url.as_deref(),
+            p.model.as_deref(),
+            hist.as_slice(),
+        ) {
+            return
+        }
+        self.run_compact(true, None)
+    }
+    /// Replace the history with a summary now.
+    /// `switching` only changes the error label; `focus` is `/compact <instructions>`'s text.
+    fn run_compact(&mut self, switching: bool, focus: Option<&str>) {
+        let label = if switching {
+            "compact before model switch"
+        } else {
+            "compact"
+        }
+        let mut hist = self.session.history().messages
+        let tok = self.begin_turn()
+        let ctx = self.run_ctx(&tok)
+        self.say(Event::CompactStarted)
+        let r = {
+            let mut g = ctx.compact.lock()
+            pkg::agent::compact_run::compact(
+                &ctx,
+                &mut *g,
+                &mut self.session,
+                &mut hist,
+                false,
+                focus,
+                &tok,
+            )
+        }
+        self.end_turn_slot()
+        match r {
+            Ok(run) => {
+                // Compaction is significant: make it durable before announcing it.
+                self.save()
+                ctx.compact.with_mut(fn(st) { st.last_usage_total = None })
+                ctx.gates.with_mut(fn(g) { g.last_usage_total = None })
+                self.republish_turns()
+                self.say(
+                    Event::CompactDone {
+                        messages_compacted: run.messages_compacted,
+                        summary_tokens: run.summary_tokens,
+                    },
+                )
+            }
+            Err(pkg::agent::compact_run::CompactError::Cancelled(message)) => {
+                self.say(Event::TurnCancelled { message })
+            }
+            Err(pkg::agent::compact_run::CompactError::Other(e)) => {
+                self.say(Event::Error(format("{label}: {e}")))
+            }
+        }
+    }
+    /// `RunBash`: a shell command the *user* typed, run through the `bash`
+    /// tool with the ordinary gate and kept out of model history.
+    ///
+    /// The gate is the one a model-authored call meets — plan mode, deny rules, approval — so
+    /// `!cmd` is never a way around it, and with no interactive approver the call is refused
+    /// rather than run. `dispatch_round` emits the `ToolCall`/`ToolResult` pair itself; nothing is
+    /// pushed to history, which is the whole point of the `!` prefix.
+    fn run_bash_passthrough(&mut self, command: String) {
+        let id = format("local-bash-{}", NEXT_LOCAL_BASH.fetch_add(1))
+        let mut o = std::json::Object::new()
+        let _ = o.insert("command".to_string(), std::json::Value::text(&command))
+        let call = ToolCall {
+            id,
+            name: "bash".to_string(),
+            arguments: std::json::Value::object(o).to_string(),
+        }
+        let tok = self.begin_turn()
+        let ctx = self.run_ctx(&tok)
+        let mut st = pkg::agent::dispatch::TurnTools::new()
+        st.undo = Some(ctx.undo.sink.clone())
+        let mut carry = TurnCarry::new()
+        let mut io = TurnIo::detached()
+        let _ = pkg::agent::dispatch::dispatch_round(
+            &[call],
+            &ctx,
+            &mut st,
+            &mut carry,
+            &ctx.cwd,
+            &tok,
+            &mut io,
+        )
+        self.end_turn_slot()
+    }
+    /// `SetCwd`: point the agent at another directory. Deliberately
+    /// unlike `/cd` — no approver re-scoping, no `[cwd-changed]` note, and the system prompt is
+    /// left alone so the cached prefix keeps its bytes. Goal transitions use this.
+    fn apply_set_cwd(&mut self, path: &str) {
+        if !std::path::Path::new(path).is_dir() {
+            std::io::write(
+                2,
+                &format("shibacode: refusing SetCwd to non-existent/non-directory path: {path}\n"),
+            )
+            return
+        }
+        let mut next = (*self.settings).clone()
+        next.cwd = pkg::base::path_access::slashed(path)
+        self.settings = Arc::new(next)
+    }
+    fn warn_all(&self, ws: Vec<String>) {
+        for w in ws {
+            self.say(Event::Warning(w))
+        }
+    }
+    /// A hook's stdout (framed, fenced) joins history as a `HookContext` user message.
+    fn push_hook_context(&mut self, text: &str) {
+        let _ = self.session.append(Message::synthetic_user(SyntheticKind::HookContext, text), None)
+    }
+    /// Once, before the first input.
+    fn fire_session_start(&mut self) {
+        let f = hooks_seams::session_start(&self.settings, &self.root)
+        if let Some(n) = f.context {
+            self.push_hook_context(&n)
+        }
+        self.warn_all(f.warnings)
+    }
+    /// Once, when the loop exits.
+    fn fire_session_end(&self) {
+        self.warn_all(hooks_seams::session_end(&self.settings))
+    }
+    /// Fold the superseded record of a `block_on_failure` re-drive into the new last one.
+    fn fold_turn(&mut self, prev: Arc<pkg::model::turn::TurnRecord>) {
+        let turns = Arc::make_mut(&mut self.session.turns)
+        let Some(last) = turns.last_mut() else {
+            turns.push(prev)
+            return
+        }
+        let cur = Arc::make_mut(last)
+        cur.prompt = prev.prompt.clone()
+        cur.started_at = prev.started_at.clone()
+        cur.elapsed_ms = cur.elapsed_ms.saturating_add(prev.elapsed_ms)
+        let (c, p) = (&mut cur.stats, &prev.stats)
+        c.tool_call_count = c.tool_call_count.saturating_add(p.tool_call_count)
+        c.completion_tokens = c.completion_tokens.saturating_add(p.completion_tokens)
+        c.llm_wait_ms = c.llm_wait_ms.saturating_add(p.llm_wait_ms)
+        c.tool_exec_ms = c.tool_exec_ms.saturating_add(p.tool_exec_ms)
+        c.round_trip_count = c.round_trip_count.saturating_add(p.round_trip_count)
+        for k in ["billed_prompt_tokens", "billed_cache_hit_tokens", "cost_millicents"] {
+            let a = cur.extra.as_ref().and_then(fn(v) { v.get_u64(k) })
+            let b = prev.extra.as_ref().and_then(fn(v) { v.get_u64(k) })
+            let sum = match (a, b) {
+                (Some(x), Some(y)) => Some(x.saturating_add(y))
+                (x, y) => x.or(y)
+            }
+            if let Some(n) = sum {
+                cur.set_extra(k, n.to_json())
+            }
+        }
+    }
+    fn user_turn(&mut self, msg: Message, prompt: String) {
+        // A user turn cancels a pending auto-resume and restarts the count; an auto-resume keeps it.
+        if !self.resume_auto {
+            self.resume_n = 0
+        }
+        self.resume_auto = false
+        self.resume_at = None
+        self.chained_wakes = 0
+        self.wake_announced = false
+        self.user_turn_as(msg, prompt, None)
+    }
+    /// `wake`: a wake turn carrying its background subagents' usage.
+    fn user_turn_as(
+        &mut self,
+        msg: Message,
+        prompt: String,
+        wake: Option<pkg::agent::subagent::SubagentSummary>,
+    ) {
+        let is_wake = wake.is_some()
+        // Spend caps before anything else: mid-turn is not an option.
+        let (warn, stop) = pkg::agent::outer_loop::budget_check(&self.settings)
+        if let Some(w) = warn {
+            self.say(Event::Warning(w))
+        }
+        if let Some(m) = stop {
+            self.say(Event::Error(m))
+            self.say(Event::TurnDone)
+            let _ = self.turn_ends.send(())
+            return
+        }
+        // UserPromptSubmit: before the message joins history, so a refusal rolls back nothing. A wake
+        // prompt is not user-typed: a gating hook must not swallow the report.
+        let gate = if is_wake {
+            hooks_seams::PromptGate { refused: None, context: None }
+        } else {
+            hooks_seams::prompt_gate(&self.settings, &prompt, &self.root)
+        }
+        if let Some(m) = gate.refused {
+            self.say(Event::Error(m))
+            self.say(Event::TurnDone)
+            let _ = self.turn_ends.send(())
+            return
+        }
+        self.revalidate_reads()
+        self.seen_output.with_mut(fn(s) { s.clear() })
+        self.bg.ledger.reset()
+        self.signals.reset()
+        match wake {
+            Some(u) => {
+                self.chained_wakes = self.chained_wakes.saturating_add(1)
+                pkg::agent::subagent_spawn::add_usage(&self.bg.ledger, &u)
+            }
+            // A wake turn is not what /retry re-sends.
+            None => self.last_prompt = Some(prompt.clone())
+        }
+        if let Some(n) = gate.context {
+            self.push_hook_context(&n)
+        }
+        let _ = self.session.append(msg, None)
+        // A `block_on_failure` TurnEnd hook re-enters the loop once.
+        let hooked = hooks_seams::any(&self.settings)
+        let hook_prompt = if hooked {
+            prompt.clone()
+        } else {
+            String::new()
+        }
+        let mut stops_left = MAX_TURN_END_STOPS
+        let mut merge: Option<Arc<pkg::model::turn::TurnRecord>> = None
+        let mut failure: Option<String> = None
+        let done = loop {
+            let tok = self.begin_turn()
+            let ctx = self.run_ctx(&tok)
+            let started_ms = ctx.clock.now_unix_ms()
+            let out = match self.run_isolated(&ctx, prompt.clone()) {
+                Ok(o) => o
+                Err(text) => TurnOutcome {
+                    reason: TurnEndReason::Error,
+                    final_text: String::new(),
+                    error: Some(format("panic: {text}")),
+                    status: TurnStatus::Panicked(text),
+                    carry: TurnCarry::new(),
+                    started_at: format_unix_secs(started_ms / 1000),
+                    started_ms,
+                }
+            }
+            self.end_turn_slot()
+            // Nothing a turn spawned outlives it, except on a user cancel and under wake (the point).
+            let cancelled = match &out.status {
+                TurnStatus::Cancelled(_) => true
+                _ => false
+            }
+            if !cancelled && !ctx.wake {
+                let _ = self.bg.abort_running()
+            }
+            failure = match &out.status {
+                TurnStatus::Failed(t) => Some(t.clone())
+                _ => None
+            }
+            let done = self.end_turn(&ctx, &prompt, out)
+            if let Some(prev) = merge.take() {
+                self.fold_turn(prev)
+            }
+            self.publish_turns()
+            if done {
+                self.save()
+                // Hand this project's re-validatable reads to the next session.
+                let cwd = self.settings.cwd.clone()
+                let cache = self.cross_cache.clone()
+                pkg::agent::saver::enqueue(
+                    Box::new(
+                        move fn() {
+                            let _ = pkg::agent::cache_store::save(&cwd, &cache)
+                        },
+                    ),
+                )
+            }
+            if !hooked {
+                break done
+            }
+            // TurnEnd fires once per user turn, after the outcome events and the save. The root
+            // token (not the turn's) bounds the hooks: a cancelled turn still reports.
+            let (ok, outcome) = hooks_seams::turn_outcome(
+                match self.session.turns.last() {
+                    Some(r) => Some(&**r)
+                    None => None
+                },
+            )
+            let fired = hooks_seams::turn_end(
+                &self.settings,
+                &hook_prompt,
+                ok,
+                &outcome,
+                &self.root,
+            )
+            self.warn_all(fired.warnings)
+            let Some(m) = fired.stop else {
+                break done
+            }
+            if stops_left > 0 && done {
+                stops_left -= 1
+                merge = Arc::make_mut(&mut self.session.turns).pop()
+                self.push_hook_context(&m)
+                continue
+            }
+            break done
+        }
+        if done {
+            self.resume_n = 0
+        } else if !is_wake {
+            self.schedule_resume(failure)
+        }
+        // Notification: the agent is idle, awaiting input.
+        self.warn_all(hooks_seams::notification(&self.settings, "turn complete", &self.root))
+        if done {
+            self.say(Event::TurnDone)
+        }
+        let _ = self.turn_ends.send(())
+    }
+    /// The main-role `run_loop` under `run_isolated`.
+    fn run_isolated(&mut self, ctx: &RunCtx, prompt: String) -> Result<TurnOutcome, String> {
+        let inbox = std::mem::replace(&mut self.inbox, closed_inbox())
+        let ctx2 = ctx.clone()
+        let (r, rx, cmds, applied) = run_isolated(
+            &mut self.session,
+            inbox,
+            &ctx.cancel,
+            self.bg.clone(),
+            move fn(session, io) {
+                pkg::agent::outer_loop::run_turn_with_retries(
+                    session,
+                    &prompt,
+                    &ctx2,
+                    &ctx2.cancel,
+                    io,
+                )
+            },
+        )
+        self.inbox = rx
+        self.deferred.extend(cmds)
+        // Mode toggles the turn applied at a round boundary: the settings catch up, nothing is re-announced.
+        for p in applied {
+            self.settings = self.settings.with_patch(&p)
+        }
+        r
+    }
+    /// Handle the turn outcome; true when `TurnDone` follows.
+    fn end_turn(&mut self, ctx: &RunCtx, prompt: &str, out: TurnOutcome) -> bool {
+        let elapsed = ctx.clock.now_unix_ms().saturating_sub(out.started_ms)
+        match out.status.clone() {
+            TurnStatus::Done => true
+            TurnStatus::Cancelled(message) => {
+                self.abandon_save()
+                finalize::record_abnormal(
+                    &mut self.session,
+                    ctx,
+                    prompt,
+                    &out.carry,
+                    TurnEndReason::Interrupted,
+                    None,
+                    &out.started_at,
+                    elapsed,
+                )
+                self.say(Event::TurnCancelled { message })
+                false
+            }
+            TurnStatus::Failed(text) => {
+                self.abandon_save()
+                finalize::record_abnormal(
+                    &mut self.session,
+                    ctx,
+                    prompt,
+                    &out.carry,
+                    TurnEndReason::Error,
+                    Some(text.clone()),
+                    &out.started_at,
+                    elapsed,
+                )
+                self.say(Event::Error(text))
+                false
+            }
+            TurnStatus::LoopDetected(cause) => {
+                self.abandon_save()
+                let carry = finalize::with_loop_detail(&out.carry, &cause)
+                finalize::record_abnormal(
+                    &mut self.session,
+                    ctx,
+                    prompt,
+                    &carry,
+                    TurnEndReason::LoopBroken,
+                    None,
+                    &out.started_at,
+                    elapsed,
+                )
+                self.say(Event::Error(String::from(pkg::agent::outer_loop::ABANDONED)))
+                false
+            }
+            TurnStatus::Panicked(text) => {
+                self.abandon_save()
+                finalize::record_abnormal(
+                    &mut self.session,
+                    ctx,
+                    prompt,
+                    &out.carry,
+                    TurnEndReason::Error,
+                    Some(format("panic: {text}")),
+                    &out.started_at,
+                    elapsed,
+                )
+                self.say(Event::TurnPanicked { message: text })
+                false
+            }
+            TurnStatus::Auth => {
+                let url = pkg::base::url::normalize(&self.settings.server_url)
+                // The user's own message is rolled back so the front end can restore it.
+                let msgs = self.session.history().messages
+                let restorable = pkg::agent::outer_loop::trailing_user_is_restorable(
+                    msgs.as_slice(),
+                )
+                let last = msgs.last().cloned()
+                let mut restored = String::new()
+                // The failed attempt's edits wait in `pending` for the next turn.
+                pkg::agent::undo::stash(&ctx.undo)
+                if restorable {
+                    if let Some(m) = &last {
+                        restored = match m.content_text() {
+                            Some(t) => t.to_string()
+                            None => prompt.to_string()
+                        }
+                    }
+                    let _ = self.session.tree.pop_last_user()
+                    self.abandon_save()
+                } else {
+                    self.abandon_save()
+                    finalize::record_abnormal(
+                        &mut self.session,
+                        ctx,
+                        prompt,
+                        &out.carry,
+                        TurnEndReason::Error,
+                        Some(format("authentication rejected by {url}")),
+                        &out.started_at,
+                        elapsed,
+                    )
+                }
+                self.say(
+                    Event::ApiKeyRequired {
+                        server_url: url,
+                        last_message: restored,
+                    },
+                )
+                false
+            }
+        }
+    }
+}
+
+/// The session's interactive approver: settings rules and modes and the live session writes.
+pub fn session_gate(
+    s: &Settings,
+    files_changed: &Arc<Mutex<Vec<String>>>,
+) -> pkg::tools::approval::approver::ToolApprover {
+    let l = fn(v: &Option<Vec<String>>) -> Vec<String> {
+        match v {
+            Some(x) => x.clone()
+            None => Vec::new()
+        }
+    }
+    let rules = pkg::tools::approval::rules::RuleSet::compile(
+        &l(&s.bash_allow_patterns),
+        &l(&s.bash_deny_patterns),
+        &l(&s.file_allow_patterns),
+        &l(&s.file_deny_patterns),
+    )
+    pkg::tools::approval::approver::ToolApprover::new(
+        s.bash_approval_mode.clone(),
+        s.agent_mode,
+        s.auto_approve,
+        Some(s.cwd.clone()),
+        pkg::config::project::Store::from_env().ok(),
+        rules,
+        true,
+    ).with_session_writes(files_changed.clone())
+}

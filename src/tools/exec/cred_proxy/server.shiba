@@ -1,0 +1,550 @@
+//! cred_proxy server: the HTTP/1.1 subset the credential proxy serves.
+//! Origin- and absolute-form targets, `Content-Length` or `chunked` bodies, `Expect: 100-continue`, keep-alive;
+//! a malformed head gets hyper's bodiless `400 Bad Request`, an oversized one a plain close.
+use std::io
+use std::io::ErrorKind
+use std::io::Read
+use std::io::Write
+use std::net::TcpStream
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::base::limits::{CRED_PROXY_MAX_HEAD, CRED_PROXY_MAX_HEAD_FIELDS, CRED_PROXY_READ_CHUNK_BYTES}
+
+/// A parsed request head.
+pub struct ReqHead {
+    pub method: String
+    pub target: String
+    /// 1 for HTTP/1.1, 0 for HTTP/1.0.
+    pub minor: u8
+    /// In order, names as sent.
+    pub headers: Vec<(String, String)>
+}
+
+impl ReqHead {
+    /// Every value of `name`, comma-joined lists kept whole.
+    pub fn all(&self, name: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new()
+        for (n, v) in &self.headers {
+            if n.eq_ignore_ascii_case(name) {
+                out.push(v.as_str())
+            }
+        }
+        out
+    }
+    fn has_token(&self, name: &str, token: &str) -> bool {
+        for v in self.all(name) {
+            for t in v.split(",") {
+                if t.trim().eq_ignore_ascii_case(token) {
+                    return true
+                }
+            }
+        }
+        false
+    }
+    /// HTTP/1.1 keeps the connection unless `Connection: close`; HTTP/1.0 only with `keep-alive`.
+    pub fn keep_alive(&self) -> bool {
+        if self.has_token("connection", "close") {
+            return false
+        }
+        self.minor == 1 || self.has_token("connection", "keep-alive")
+    }
+    pub fn expects_continue(&self) -> bool {
+        self.minor == 1 && self.has_token("expect", "100-continue")
+    }
+    /// `(path, query)` as hyper's `uri().path()`/`query()`: absolute-form authority ignored, fragment dropped.
+    pub fn path_and_query(&self) -> (String, Option<String>) {
+        let t = match self.target.find('#') {
+            Some(at) => &self.target[..at]
+            None => &self.target
+        }
+        let rest = if t.starts_with('/') {
+            t
+        } else if let Some(at) = t.find("://") {
+            let after = &t[at + 3..]
+            match after.find(fn(c) { c == '/' || c == '?' }) {
+                Some(i) => &after[i..]
+                None => ""
+            }
+        } else {
+            // authority-form or `*`: no leading `/`, so no route.
+            return (t.to_string(), None)
+        }
+        let (path, query) = match rest.find('?') {
+            Some(i) => (&rest[..i], Some(rest[i + 1..].to_string()))
+            None => (rest, None)
+        }
+        if path.is_empty() {
+            return ("/".to_string(), query)
+        }
+        (path.to_string(), query)
+    }
+}
+
+pub enum HeadRead {
+    Head(ReqHead)
+    /// EOF or a read error before a full head (or between requests).
+    Closed
+    /// Over `CRED_PROXY_MAX_HEAD` bytes or `CRED_PROXY_MAX_HEAD_FIELDS` fields.
+    TooLarge
+    Bad
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Empty
+    Length(u64)
+    Chunked
+}
+
+/// RFC 9110 tchar.
+pub fn tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// The body framing of `head`, `None` when hyper refuses it (`TE` + `CL`, `TE` not ending in `chunked`, `TE` on
+/// HTTP/1.0, differing or non-numeric lengths).
+pub fn framing(head: &ReqHead) -> Option<Framing> {
+    let te = head.all("transfer-encoding")
+    let cl = head.all("content-length")
+    if !te.is_empty() {
+        if head.minor == 0 || !cl.is_empty() {
+            return None
+        }
+        let joined = te.join(",")
+        let last = joined.rsplit(",").next().unwrap_or("").trim()
+        if last.eq_ignore_ascii_case("chunked") {
+            return Some(Framing::Chunked)
+        }
+        return None
+    }
+    let mut length: Option<u64> = None
+    for v in cl {
+        for piece in v.split(",") {
+            let p = piece.trim()
+            if p.is_empty() || !p.bytes().all(fn(b) { b.is_ascii_digit() }) {
+                return None
+            }
+            let Ok(n) = p.parse::<u64>() else {
+                return None
+            }
+            if let Some(prev) = length {
+                if prev != n {
+                    return None
+                }
+            }
+            length = Some(n)
+        }
+    }
+    match length {
+        Some(0) => Some(Framing::Empty)
+        Some(n) => Some(Framing::Length(n))
+        None => Some(Framing::Empty)
+    }
+}
+
+fn parse_head(bytes: &[u8]) -> HeadRead {
+    let text = String::from_utf8_lossy(bytes)
+    let mut lines = text.split("\n").map(fn(l) { l.strip_suffix("\r").unwrap_or(l) })
+    let Some(first) = lines.next() else {
+        return HeadRead::Bad
+    }
+    let parts: Vec<&str> = first.split(" ").collect()
+    if parts.len() != 3 {
+        return HeadRead::Bad
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2])
+    if method.is_empty() || !method.bytes().all(tchar) {
+        return HeadRead::Bad
+    }
+    if target.is_empty() || target.bytes().any(fn(b) { b <= 0x20 || b == 0x7f }) {
+        return HeadRead::Bad
+    }
+    let minor: u8 = match version {
+        "HTTP/1.1" => 1
+        "HTTP/1.0" => 0
+        _ => return HeadRead::Bad
+    }
+    let mut headers: Vec<(String, String)> = Vec::new()
+    for line in lines {
+        if line.is_empty() {
+            break
+        }
+        if headers.len() >= CRED_PROXY_MAX_HEAD_FIELDS {
+            return HeadRead::TooLarge
+        }
+        let Some((name, value)) = line.split_once(":") else {
+            return HeadRead::Bad
+        }
+        if name.is_empty() || !name.bytes().all(tchar) {
+            return HeadRead::Bad
+        }
+        let value = value.trim_matches(fn(c: char) { c == ' ' || c == '\t' })
+        if value.bytes().any(fn(b) { (b < 0x20 && b != b'\t') || b == 0x7f }) {
+            return HeadRead::Bad
+        }
+        headers.push((name.to_string(), value.to_string()))
+    }
+    HeadRead::Head(
+        ReqHead {
+            method: method.to_string(),
+            target: target.to_string(),
+            minor,
+            headers,
+        },
+    )
+}
+
+/// End of the head in `buf` (index past the blank line); bare `\n` line ends accepted as httparse does.
+fn head_end(buf: &[u8]) -> Option<usize> {
+    for (i, &item) in buf.iter().enumerate() {
+        if item == b'\n' {
+            if i + 1 < buf.len() && buf[i + 1] == b'\n' {
+                return Some(i + 2)
+            }
+            if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
+                return Some(i + 3)
+            }
+        }
+    }
+    None
+}
+
+/// The read half of a connection: buffered bytes plus the current request body's progress.
+pub struct Inbound {
+    stream: TcpStream
+    buf: Vec<u8>
+    pos: usize
+    scratch: Vec<u8>
+    shutdown: Arc<AtomicBool>
+    framing: Framing
+    left: u64
+    /// A chunk's data has been read and its CRLF is still due.
+    chunk_crlf: bool
+    body_done: bool
+    /// Written once, before the first body read (hyper's `100 Continue`).
+    cont: Option<TcpStream>
+}
+
+fn bad_body(why: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, why)
+}
+
+impl Inbound {
+    /// `stream` should carry a read timeout: a timeout re-reads until `shutdown`.
+    pub fn new(stream: TcpStream, shutdown: Arc<AtomicBool>) -> Inbound {
+        Inbound {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+            scratch: vec![0u8; CRED_PROXY_READ_CHUNK_BYTES],
+            shutdown,
+            framing: Framing::Empty,
+            left: 0,
+            chunk_crlf: false,
+            body_done: true,
+            cont: None,
+        }
+    }
+    fn avail(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+    /// One socket read appended to the buffer; 0 at EOF.
+    fn fill(&mut self) -> Result<usize, io::Error> {
+        if self.pos > 0 {
+            self.buf = self.buf[self.pos..].to_vec()
+            self.pos = 0
+        }
+        loop {
+            match self.stream.read(&mut self.scratch) {
+                Ok(n) => {
+                    self.buf.extend_from_slice(&self.scratch[..n])
+                    return Ok(n)
+                }
+                Err(e) => {
+                    let k = e.kind()
+                    let retry = k == ErrorKind::WouldBlock || k == ErrorKind::TimedOut ||
+                        k == ErrorKind::Interrupted
+                    if retry && !self.shutdown.load() {
+                        continue
+                    }
+                    return Err(e)
+                }
+            }
+        }
+    }
+    /// The next request head (leading blank lines skipped).
+    pub fn read_head(&mut self) -> HeadRead {
+        loop {
+            while self.pos < self.buf.len() &&
+                (self.buf[self.pos] == b'\r' || self.buf[self.pos] == b'\n') {
+                self.pos += 1
+            }
+            if let Some(end) = head_end(&self.buf[self.pos..]) {
+                if end > CRED_PROXY_MAX_HEAD {
+                    return HeadRead::TooLarge
+                }
+                let head = parse_head(&self.buf[self.pos..self.pos + end])
+                self.pos += end
+                return head
+            }
+            if self.avail() >= CRED_PROXY_MAX_HEAD {
+                return HeadRead::TooLarge
+            }
+            match self.fill() {
+                Ok(0) => return HeadRead::Closed
+                Ok(_) => {}
+                Err(_) => return HeadRead::Closed
+            }
+        }
+    }
+    /// Arm the body reader for the request just read.
+    pub fn begin_body(&mut self, framing: Framing, cont: Option<TcpStream>) {
+        self.framing = framing
+        self.chunk_crlf = false
+        self.left = match framing {
+            Framing::Length(n) => n
+            _ => 0
+        }
+        self.body_done = framing == Framing::Empty
+        self.cont = if self.body_done {
+            None
+        } else {
+            cont
+        }
+    }
+    /// Whether the whole body was read (the connection can carry another request).
+    pub fn body_finished(&self) -> bool {
+        self.body_done
+    }
+    fn need(&mut self) -> Result<(), io::Error> {
+        if self.avail() == 0 && self.fill()? == 0 {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "the request body ended early"))
+        }
+        Ok(())
+    }
+    /// One line (CRLF or LF stripped), at most `CRED_PROXY_MAX_HEAD` bytes.
+    fn line(&mut self) -> Result<String, io::Error> {
+        loop {
+            if let Some(i) = self.buf[self.pos..].iter().position(fn(b) { *b == b'\n' }) {
+                let mut end = self.pos + i
+                if end > self.pos && self.buf[end - 1] == b'\r' {
+                    end -= 1
+                }
+                let raw = &self.buf[self.pos..end]
+                let s = String::from_utf8_lossy(raw)
+                self.pos += i + 1
+                return Ok(s)
+            }
+            if self.avail() >= CRED_PROXY_MAX_HEAD {
+                return Err(bad_body("a chunk line is too long"))
+            }
+            if self.fill()? == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "the request body ended early"))
+            }
+        }
+    }
+    /// The next chunk's size; at 0 the trailers are read too.
+    fn next_chunk(&mut self) -> Result<u64, io::Error> {
+        if self.chunk_crlf {
+            if !self.line()?.is_empty() {
+                return Err(bad_body("a chunk is longer than its size"))
+            }
+            self.chunk_crlf = false
+        }
+        let line = self.line()?
+        let size_text = match line.find(';') {
+            Some(i) => &line[..i]
+            None => &line
+        }
+        let size_text = size_text.trim_matches(fn(c: char) { c == ' ' || c == '\t' })
+        if size_text.is_empty() || size_text.len() > 16 {
+            return Err(bad_body("a chunk size is not hex"))
+        }
+        let Ok(size) = u64::from_str_radix(size_text, 16) else {
+            return Err(bad_body("a chunk size is not hex"))
+        }
+        if size == 0 {
+            // `saturating_add` on an unannotated literal is
+            // rustc's E0689, so the accumulator names its type.
+            let mut total: usize = 0
+            loop {
+                let t = self.line()?
+                total = total.saturating_add(t.len() + 2)
+                if total > CRED_PROXY_MAX_HEAD {
+                    return Err(bad_body("the trailers are too large"))
+                }
+                if t.is_empty() {
+                    break
+                }
+            }
+        }
+        Ok(size)
+    }
+    /// Body bytes into `out`; 0 at the end of the body.
+    pub fn read_body(&mut self, out: &mut [u8]) -> Result<usize, io::Error> {
+        if self.body_done || out.is_empty() {
+            return Ok(0)
+        }
+        if let Some(mut w) = self.cont.take() {
+            w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?
+        }
+        if self.framing == Framing::Chunked && self.left == 0 {
+            let size = self.next_chunk()?
+            if size == 0 {
+                self.body_done = true
+                return Ok(0)
+            }
+            self.left = size
+            self.chunk_crlf = true
+        }
+        self.need()?
+        let mut n = self.avail()
+        if n > out.len() {
+            n = out.len()
+        }
+        if n as u64 > self.left {
+            n = usize::saturating_from(self.left)
+        }
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n])
+        self.pos += n
+        self.left -= n as u64
+        if self.left == 0 && self.framing != Framing::Chunked {
+            self.body_done = true
+        }
+        Ok(n)
+    }
+}
+
+/// The request body as a `Read` for the upstream client; shares the connection's `Inbound`.
+pub struct BodyReader { pub inbound: Arc<Mutex<Inbound>> }
+
+impl Read for BodyReader {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, io::Error> {
+        let mut g = self.inbound.lock()
+        g.read_body(buffer)
+    }
+}
+
+/// hyper's canonical reason phrase (`http` `StatusCode::canonical_reason`); empty when unknown.
+pub fn reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        203 => "Non Authoritative Information"
+        204 => "No Content"
+        205 => "Reset Content"
+        206 => "Partial Content"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Entity"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => ""
+    }
+}
+
+/// How a response body is framed on the wire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RespBody {
+    None
+    Chunked
+    /// HTTP/1.0 peer: the body runs to the close.
+    UntilClose
+}
+
+fn push_hex(out: &mut Vec<u8>, n: usize) {
+    let digits = b"0123456789abcdef"
+    let mut tmp: Vec<u8> = Vec::new()
+    let mut v = n
+    loop {
+        tmp.push(digits[v & 15])
+        v >>= 4
+        if v == 0 {
+            break
+        }
+    }
+    tmp.reverse()
+    out.extend_from_slice(&tmp)
+}
+
+/// Status line and `headers` (names lowercased, as hyper's `HeaderMap` writes them), then the framing.
+pub fn write_head(
+    w: &mut TcpStream,
+    status: u16,
+    headers: &[(String, String)],
+    body: RespBody,
+    close: bool,
+) -> Result<(), io::Error> {
+    let mut out: Vec<u8> = Vec::with_capacity(256)
+    out.extend_from_slice(format("HTTP/1.1 {status} {}\r\n", reason(status)).as_bytes())
+    for (n, v) in headers {
+        out.extend_from_slice(n.to_ascii_lowercase().as_bytes())
+        out.extend_from_slice(b": ")
+        out.extend_from_slice(v.as_bytes())
+        out.extend_from_slice(b"\r\n")
+    }
+    if body == RespBody::Chunked {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n")
+    }
+    if close {
+        out.extend_from_slice(b"connection: close\r\n")
+    }
+    out.extend_from_slice(b"\r\n")
+    w.write_all(&out)
+}
+
+/// A response with a whole body (`content-length` set, as hyper does for `Full`).
+pub fn write_simple(w: &mut TcpStream, status: u16, body: &[u8], close: bool) -> Result<
+    (),
+    io::Error,
+> {
+    let len = vec![("content-length".to_string(), body.len().to_string())]
+    write_head(w, status, &len, RespBody::None, close)?
+    w.write_all(body)
+}
+
+/// One chunk frame (nothing for empty data: a zero chunk would end the body).
+pub fn write_chunk(w: &mut TcpStream, data: &[u8]) -> Result<(), io::Error> {
+    if data.is_empty() {
+        return Ok(())
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() + 12)
+    push_hex(&mut out, data.len())
+    out.extend_from_slice(b"\r\n")
+    out.extend_from_slice(data)
+    out.extend_from_slice(b"\r\n")
+    w.write_all(&out)
+}
+
+pub fn end_chunks(w: &mut TcpStream) -> Result<(), io::Error> {
+    w.write_all(b"0\r\n\r\n")
+}

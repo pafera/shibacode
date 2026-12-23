@@ -1,0 +1,1 @@
+Treat this as a hard finding that MUST be fixed this pass — fix the code until the script passes; do not rationalize the failure away, and do not weaken or delete the acceptance script.

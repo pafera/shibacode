@@ -1,0 +1,1 @@
+`git diff {base}..HEAD` — the commit this run branched from, so that range is every change it has made. Each task was committed as it completed, which means a bare `git diff` reports NOTHING at this stage: an empty working diff is the normal state here, never evidence that the work is missing. Run a plain `git diff` as well to pick up anything not yet committed

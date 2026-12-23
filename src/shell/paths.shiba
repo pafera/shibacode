@@ -1,0 +1,1243 @@
+//! Shell: the path gates and path queries over a bash command string: the outside-project gate, the goal-worktree gates, `cd` tracking, the S1/S2 risk hints, the rule view, and the read/rename credits.
+use std::path::Path
+
+use pkg::base::dir_grant::within_root
+use pkg::base::path_access as pa
+use pkg::base::sensitive_paths
+use pkg::shell::api::{ApprovalHint, GOAL_BRANCH_PREFIX, RESPELL_ABSOLUTE, RuleView, SUBST_MARKER, UNPARSED_SENTINEL}
+use pkg::shell::classify::{looks_like_regex_token, path_candidate_tokens, static_path_prefix}
+use pkg::shell::heredoc_writes::expand_tilde
+use pkg::shell::msg_flag
+use pkg::shell::readonly::{RUNNER_CONFIG_NAMES, argv_is_read_only, executed_file_token, program_aliases}
+use pkg::shell::redirects::{cd_base, scan_output_redirect_targets, scan_redirects}
+use pkg::shell::resolve::{Operand, Scope, expand_braces, expand_glob, operand_tokens, unbrace_plain_vars}
+use pkg::shell::tokenize::{REDIR_IN_STAGE, extract_commands, extract_stages, is_redirect_stage}
+use pkg::shell::unvettable::unvettable_command_reason
+use pkg::shell::var_expand::expand_simple_vars
+use pkg::shell::wrappers::{effective_argvs, is_assignment_prefix, strip_command_wrappers}
+use pkg::shell::writes::{command_write_targets, command_write_targets_from_cwd, stage_bases}
+
+// ---- shared helpers ----------------------------------------------------------------------------
+/// The two homes: `$HOME` (`env::var_os`, the `cd`/heredoc sites) and
+/// `path_utils::home_dir()` (operands). A parameter so tests never touch the environment.
+#[derive(Clone)]
+pub struct Homes {
+    pub env: Option<String>
+    pub dir: Option<String>
+}
+
+/// The process's homes. Slashed: `~/x` and a glob's static prefix must match the `/` spelling
+/// of watched/canonical paths on Windows (`pa::home_dir()` returns the native spelling).
+pub fn homes() -> Homes {
+    Homes {
+        env: std::env::var("HOME").ok().map(fn(h) { pa::slashed(&h) }),
+        dir: pa::home_dir().map(fn(d) { pa::slashed(&d) }),
+    }
+}
+
+fn last_slash(p: &str) -> &str {
+    match p.rfind("/") {
+        Some(i) => &p[i + 1..]
+        None => p
+    }
+}
+
+fn is_dir(p: &str) -> bool {
+    std::fs::metadata(p).map(fn(m) { m.is_dir() }).unwrap_or(false)
+}
+
+fn is_file(p: &str) -> bool {
+    std::fs::metadata(p).map(fn(m) { m.is_file() }).unwrap_or(false)
+}
+
+/// Path equality, component-wise (`a//b/` is `a/b`).
+fn same_path(a: &str, b: &str) -> bool {
+    Path::new(a) == Path::new(b)
+}
+
+fn has_path(v: &Vec<String>, p: &str) -> bool {
+    v.iter().any(fn(x) { same_path(x, p) })
+}
+
+/// `raw`'s first non-flag argument after argv[0].
+fn first_operand(argv: &Vec<String>) -> Option<String> {
+    for a in argv.iter().skip(1) {
+        if !a.starts_with("-") {
+            return Some(a.clone())
+        }
+    }
+    None
+}
+
+/// The raw command, plus the var-expanded one when it differs.
+fn raw_and_expanded(command: &str) -> Vec<String> {
+    let expanded = expand_simple_vars(command)
+    let mut inputs: Vec<String> = vec![command.to_string()]
+    if expanded != command {
+        inputs.push(expanded)
+    }
+    inputs
+}
+
+// ---- outside-project gate ----------------------------------------------------------------------
+/// The allowed-roots list of a denial.
+fn allowed_roots_note(root: &str, origin: Option<&String>) -> String {
+    const CACHES: &str = "the dependency source caches (cargo registry/git checkouts, rustup toolchains, Go module cache), which are readable directly"
+    match origin {
+        Some(o) => format("{root}, {CACHES}, {o} (origin checkout, read-only access)")
+        None => format("{root}, {CACHES}")
+    }
+}
+
+/// The bash gate's relative fallback: `p` is the WHOLE command text. `Err` is the display text.
+fn outside_path_fallback(cwd: &str, p: &str) -> Result<Option<String>, String> {
+    let root = match std::fs::canonicalize(cwd) {
+        Ok(c) => pa::slashed(&c.to_string_lossy())
+        Err(e) => return Err(e.message())
+    }
+    let candidate = pa::canonicalize_for_access(&pa::resolve(cwd, p))?
+    if within_root(&candidate, &root) {
+        return Ok(None)
+    }
+    if pa::in_extra_root(&candidate) || pa::read_roots_contains(&candidate) {
+        return Ok(None)
+    }
+    if pa::is_dependency_source(&candidate) {
+        return Ok(None)
+    }
+    // Another `git worktree` of this repo is the same project.
+    if pkg::base::same_repo::in_sibling_worktree(&root, &candidate) {
+        return Ok(None)
+    }
+    let origin = pa::worktree_origin_root(cwd)
+    if let Some(o) = &origin {
+        if within_root(&candidate, o) {
+            return Ok(None)
+        }
+    }
+    Ok(
+        Some(
+            format(
+                "path {candidate} is outside the project root ({root}); allowed roots: {}",
+                allowed_roots_note(&root, origin.as_ref()),
+            ),
+        ),
+    )
+}
+
+/// `(reason, paths)`; `paths` empty means a
+/// relative fallback or an unvettable reason — never auto-approvable.
+pub fn outside_bash_path_reason(cwd: &str, command: &str) -> Result<
+    Option<(String, Vec<String>)>,
+    String,
+> {
+    outside_bash_path_reason_in(cwd, command, &homes())
+}
+
+/// [`outside_bash_path_reason`] with the homes given.
+pub fn outside_bash_path_reason_in(cwd: &str, command: &str, h: &Homes) -> Result<
+    Option<(String, Vec<String>)>,
+    String,
+> {
+    let mut named: Vec<String> = Vec::new()
+    outside_walk(cwd, command, h, &mut named)
+}
+
+/// Every path `command`'s operands resolve to (as resolved, and canonical), in the project or
+/// not, whatever else the command holds: [`outside_bash_path_reason`] drops its path list when a
+/// reason has no path behind it (an opaque stage), this list never is (the agent-mode check of
+/// shibacode's own settings).
+pub fn named_paths(cwd: &str, command: &str) -> Vec<String> {
+    let mut named: Vec<String> = Vec::new()
+    let _ = outside_walk(cwd, command, &homes(), &mut named)
+    named
+}
+
+/// The outside-project walk; every resolved operand is also pushed onto `named`.
+fn outside_walk(cwd: &str, command: &str, h: &Homes, named: &mut Vec<String>) -> Result<
+    Option<(String, Vec<String>)>,
+    String,
+> {
+    let expanded = expand_simple_vars(command)
+    let Ok(p) = std::fs::canonicalize(cwd) else {
+        return match outside_path_fallback(cwd, command)? {
+            Some(r) => Ok(Some((r, Vec::new())))
+            None => Ok(None)
+        }
+    }
+    let project_root = pa::slashed(&p.to_string_lossy())
+    let unbraced = unbrace_plain_vars(&expanded)
+    let mut inputs: Vec<String> = vec![command.to_string()]
+    if expanded != command {
+        inputs.push(expanded.clone())
+    }
+    if unbraced != expanded {
+        inputs.push(unbraced.clone())
+    }
+    let origin_root = pa::worktree_origin_root(cwd)
+    let has_output_redirect = command.contains(">") || expanded.contains(">")
+    let mut escaped: Vec<String> = Vec::new()
+    let mut outside_paths: Vec<String> = Vec::new()
+    let n_inputs = inputs.len()
+    let mut idx = 0
+    for input in &inputs {
+        idx += 1
+        let mut scope = Scope::new(&project_root, input, idx == n_inputs, h.dir.clone())
+        let builtin_printers = printers_are_builtin(input)
+        // Redirect targets stay checked in a printer stage.
+        let redirect_words = scan_output_redirect_targets(input).1
+        // A substitution inside echo/printf text or a git/gh message flag names no file.
+        // Looser than `builtin_printers`: only a function definition could
+        // rebind echo/printf.
+        let marker_printers = !has_output_redirect && printers_are_builtin_loose(input)
+        for argv in extract_stages(input) {
+            // A redirect pseudo-stage: its words are paths the shell opens before the command runs.
+            let redirect = is_redirect_stage(&argv)
+            if let Some(reason) = unvettable_command_reason(&argv) {
+                if !escaped.contains(&reason) {
+                    escaped.push(reason)
+                }
+            }
+            let read_only = !has_output_redirect &&
+                if redirect {
+                    argv[0] == REDIR_IN_STAGE
+                } else {
+                    argv_is_read_only(&argv)
+                }
+            let mut prints_only = false
+            if builtin_printers && argv.len() > 0 {
+                if argv[0] == "echo" {
+                    prints_only = true
+                } else if argv[0] == "printf" {
+                    // No flags, no `$`: `printf -v PWD /etc` assigns.
+                    prints_only = argv[1..].iter().all(
+                        fn(a) {
+                            !a.starts_with("-") && !a.contains("$") && !a.contains(SUBST_MARKER)
+                        },
+                    )
+                }
+            }
+            let mut k = 0
+            let toks: Vec<String> = if redirect {
+                argv[1..].to_vec()
+            } else {
+                operand_tokens(&argv)
+            }
+            for raw in toks {
+                // argv[0] is always the first candidate.
+                let argv0 = k == 0 && !redirect
+                k += 1
+                if prints_only && !argv0 && !redirect_words.contains(&raw) {
+                    continue
+                }
+                if raw.contains(SUBST_MARKER) && subst_is_text(&argv, &raw, marker_printers) {
+                    continue
+                }
+                if is_assignment_prefix(&raw) {
+                    continue
+                }
+                for operand in scope.resolve(&raw, argv0) {
+                    let p = match operand {
+                        Operand::Path(p) => p
+                        Operand::Opaque(reason) => {
+                            if !escaped.contains(&reason) {
+                                escaped.push(reason)
+                            }
+                            continue
+                        }
+                    }
+                    if pa::is_benign_device(&p) {
+                        continue
+                    }
+                    // Skip a token only when BOTH regex-like AND absent on disk.
+                    // Never a token that climbs (`..` in its slashed form): a regex-looking name
+                    // cannot hide a path that leaves the root.
+                    let climbs = pa::slashed(&raw).split("/").any(fn(c) { c == ".." })
+                    if looks_like_regex_token(&raw) && !climbs && !std::fs::exists(p.as_str()) {
+                        continue
+                    }
+                    if !named.contains(&p) {
+                        named.push(p.clone())
+                    }
+                    let Ok(candidate) = pa::canonicalize_for_access(&p) else {
+                        continue
+                    }
+                    if !named.contains(&candidate) {
+                        named.push(candidate.clone())
+                    }
+                    if within_root(&candidate, &project_root) {
+                        continue
+                    }
+                    if pa::in_extra_root(&candidate) {
+                        continue
+                    }
+                    if read_only {
+                        if let Some(o) = &origin_root {
+                            if within_root(&candidate, o) {
+                                continue
+                            }
+                        }
+                    }
+                    if read_only && pa::is_dependency_source(&candidate) {
+                        continue
+                    }
+                    // Another worktree of this repo, read-only like the origin.
+                    if read_only &&
+                        pkg::base::same_repo::in_sibling_worktree(&project_root, &candidate) {
+                        continue
+                    }
+                    let mut reason = format(
+                        "path {candidate} is outside the project root ({project_root})",
+                    )
+                    if !pa::is_absolute(&pa::slashed(&raw)) && scope.uncertain() {
+                        reason.push_str(
+                            &format(
+                                " (`{raw}` is relative and an earlier `cd` may not carry over, so it was resolved from each directory; {RESPELL_ABSOLUTE})",
+                            ),
+                        )
+                    }
+                    if !escaped.contains(&reason) {
+                        escaped.push(reason)
+                        if !outside_paths.contains(&candidate) {
+                            outside_paths.push(candidate)
+                        }
+                    }
+                }
+            }
+            scope.after_stage(&argv)
+        }
+    }
+    if !escaped.is_empty() {
+        // A reason with no path behind it means no path grant can answer: empty = unvettable.
+        if escaped.len() > outside_paths.len() {
+            outside_paths.clear()
+        }
+        let mut joined = escaped.join("; ")
+        // The roots note once per refusal, not per path.
+        if !outside_paths.is_empty() {
+            joined.push_str(
+                &format(
+                    "; allowed roots: {}",
+                    allowed_roots_note(&project_root, origin_root.as_ref()),
+                ),
+            )
+        }
+        return Ok(Some((joined, outside_paths)))
+    }
+    match outside_path_fallback(cwd, command)? {
+        Some(r) => Ok(Some((r, Vec::new())))
+        None => Ok(None)
+    }
+}
+
+const PRINTER_KEYWORDS: [&str; 19] = [
+    "function", "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+    "esac", "select", "coproc", "time", "[[", "]]", "!",
+]
+
+/// `echo`/`printf` in `input` are the shell builtins, printing only. An allow-list, failing closed: no substitution, grouping or shell keyword, and
+/// every stage is `echo`/`printf` or read-only. A pipe needs every stage a printer, `cd`, or a
+/// [`SAFE_SINKS`] sink.
+fn printers_are_builtin(input: &str) -> bool {
+    if input.chars().any(fn(c) { c == '`' || c == '(' || c == ')' || c == '{' || c == '}' }) {
+        return false
+    }
+    let words = input.split(fn(c: char) -> bool { c.is_whitespace() || ";&<>".contains(c) })
+    for w in words {
+        if PRINTER_KEYWORDS.iter().any(fn(k) { *k == w }) {
+            return false
+        }
+    }
+    if input.contains("|") {
+        return extract_commands(input).iter().all(
+            fn(argv) {
+                let prog_owned = match argv.first() {
+                    Some(p) => pa::program_name(p)
+                    None => String::new()
+                }
+                let prog = prog_owned.as_str()
+                prog == "echo" || prog == "printf" || prog == "cd" ||
+                    (SAFE_SINKS.iter().any(fn(k) { *k == prog }) &&
+                        !argv.iter().any(fn(a) { a.contains("files0") }))
+            },
+        )
+    }
+    extract_commands(input).iter().all(
+        fn(argv) {
+            (argv.len() > 0 && (argv[0] == "echo" || argv[0] == "printf")) ||
+                argv_is_read_only(argv)
+        },
+    )
+}
+
+/// Pipeline sinks that never read paths from their stdin.
+const SAFE_SINKS: [&str; 17] = [
+    "cat", "head", "tail", "tr", "cut", "uniq", "wc", "sort", "nl", "fold", "rev", "tac", "tee",
+    "column", "grep", "egrep", "fgrep",
+]
+
+/// [`printers_are_builtin`] without its blanket ban on `(`/`|`/`{` and its read-only-stage rule:
+/// nothing may rebind echo/printf — no function definition (`echo() { … }`), keyword, or
+/// alias/eval/source/enable stage.
+fn printers_are_builtin_loose(input: &str) -> bool {
+    let squeezed: String = input.chars().filter(fn(c) { !c.is_whitespace() }).collect()
+    if squeezed.contains("()") {
+        return false
+    }
+    let words = input.split(fn(c: char) -> bool { c.is_whitespace() || ";&<>".contains(c) })
+    for w in words {
+        if PRINTER_KEYWORDS.iter().any(fn(k) { *k == w }) {
+            return false
+        }
+    }
+    extract_commands(input).iter().all(
+        fn(argv) {
+            match argv.first() {
+                Some(p) => !(p == "alias" || p == "eval" || p == "source" || p == "." ||
+                    p == "enable" ||
+                    p == "builtin" ||
+                    p == "command")
+                None => true
+            }
+        },
+    )
+}
+
+/// Whether `raw` (a token holding a substitution marker) is plain text rather than a path: an echo
+/// argument, a printf argument after a literal format, or the value of a git/gh message flag.
+/// Every occurrence of the token must qualify.
+fn subst_is_text(argv: &Vec<String>, raw: &str, printers_ok: bool) -> bool {
+    let mut seen = false
+    let mut idx = 0
+    while idx < argv.len() {
+        if argv[idx] == raw {
+            seen = true
+            let ok = idx > 0 &&
+                match argv[0].as_str() {
+                    "echo" => printers_ok
+                    "printf" => printers_ok && idx >= 2 && !argv[1].starts_with("-") &&
+                        !argv[1].contains(SUBST_MARKER)
+                    "git" | "gh" => msg_flag::is_message_value(argv, idx)
+                    _ => false
+                }
+            if !ok {
+                return false
+            }
+        }
+        idx += 1
+    }
+    seen
+}
+
+// ---- goal-worktree gates -----------------------------------------------------------------------
+/// Hard refusal for `git merge goal-*` by hand.
+pub fn goal_branch_merge_reason(command: &str) -> Option<String> {
+    for argv in extract_commands(command) {
+        if argv.is_empty() || pa::program_name(&argv[0]) != "git" {
+            continue
+        }
+        // The subcommand past git's global flags; `-C`/`-c` take a separate value.
+        let mut i = 1
+        let mut sub: Option<String> = None
+        while i < argv.len() {
+            let a = argv[i].as_str()
+            i += 1
+            if a == "-C" || a == "-c" {
+                i += 1
+                continue
+            }
+            if a.starts_with("-") {
+                continue
+            }
+            sub = Some(a.to_string())
+            break
+        }
+        if sub != Some(String::from("merge")) {
+            continue
+        }
+        while i < argv.len() {
+            let a = argv[i].as_str()
+            i += 1
+            if !a.starts_with("-") && a.starts_with(GOAL_BRANCH_PREFIX) && !a.contains("/") {
+                return Some(
+                    format(
+                        "refusing to run: this bash command merges the goal branch `{a}` by hand. Goal branches are integrated with the `merge_goal` tool, which reconciles plan files, verifies the tree is clean, and refuses to delete tracked content \u{2014} none of which a raw `git merge` does. Call `merge_goal` with mode \"merge\" instead. If it refuses, fix what it names; do not merge around it.",
+                    ),
+                )
+            }
+        }
+    }
+    None
+}
+
+/// Hard refusal for bash WRITES into the origin checkout from a goal worktree.
+pub fn outside_worktree_write_reason(cwd: &str, command: &str) -> Option<String> {
+    let origin = pa::worktree_origin_root(cwd)?
+    let project_root = pa::canonicalize_for_access(cwd).ok()?
+    let origin_root = pa::canonicalize_for_access(&origin).ok()?
+    // not a gate: widens a refusal only (a root origin refuses more, never less).
+    let into_origin = fn(canon: &str) -> bool {
+        Path::new(canon).starts_with(origin_root.as_str()) && !within_root(canon, &project_root)
+    }
+    let refuse = fn(target: &str) -> String {
+        format(
+            "refusing to run: this bash command writes to `{target}`, which is in the origin checkout, not your goal worktree ({cwd}). Writing into the origin checkout via bash bypasses the diff/approval gate and splits the origin and worktree trees. Use write_file/edit_file with a repo-relative path (they are rerouted into the worktree), or `merge_goal` to integrate \u{2014} do not `cd` out of the worktree to write.",
+        )
+    }
+    let mut cd_escaped = false
+    for argv in extract_commands(command) {
+        if argv.is_empty() || argv[0] != "cd" {
+            continue
+        }
+        let Some(dir) = first_operand(&argv) else {
+            continue
+        }
+        let resolved = pa::resolve(cwd, &dir)
+        if let Ok(canon) = pa::canonicalize_for_access(&resolved) {
+            if into_origin(canon.as_str()) {
+                cd_escaped = true
+            }
+        }
+    }
+    let (has_output_redirect, targets) = scan_output_redirect_targets(command)
+    for target in &targets {
+        if pa::is_absolute(&pa::slashed(target)) {
+            if let Ok(canon) = pa::canonicalize_for_access(target) {
+                if into_origin(canon.as_str()) {
+                    return Some(refuse(target.as_str()))
+                }
+            }
+        } else if cd_escaped {
+            return Some(refuse(target.as_str()))
+        }
+    }
+    if cd_escaped && has_output_redirect {
+        return Some(refuse("a redirected path outside the worktree"))
+    }
+    None
+}
+
+// ---- `cd` tracking -----------------------------------------------------------------------------
+/// $PWD at command end when it lies outside `cwd`.
+pub fn cd_escape_dir(cwd: &str, command: &str) -> Option<String> {
+    cd_escape_dir_in(cwd, command, &homes())
+}
+
+/// [`cd_escape_dir`] with the homes given.
+pub fn cd_escape_dir_in(cwd: &str, command: &str, h: &Homes) -> Option<String> {
+    let here = pa::canonicalize_for_access(cwd).ok()?
+    let mut cur = here.clone()
+    for argv in extract_commands(command) {
+        cur = cd_step(&cur, &argv, h)?
+    }
+    // not a gate: a label for the output, never an allowance.
+    if Path::new(cur.as_str()).starts_with(here.as_str()) {
+        None
+    } else {
+        Some(cur)
+    }
+}
+
+/// `argv` is a `cd` whose named target is `cwd` itself.
+pub fn cd_stays_in(cwd: &str, argv: &Vec<String>) -> bool {
+    cd_stays_in_in(cwd, argv, &homes())
+}
+
+/// [`cd_stays_in`] with the homes given.
+pub fn cd_stays_in_in(cwd: &str, argv: &Vec<String>, h: &Homes) -> bool {
+    let named = argv.iter().skip(1).any(fn(a) { !a.starts_with("-") })
+    let Ok(here) = pa::canonicalize_for_access(cwd) else {
+        return false
+    }
+    if argv.is_empty() || argv[0] != "cd" || !named {
+        return false
+    }
+    match cd_step(&here, argv, h) {
+        Some(p) => same_path(&p, &here)
+        None => false
+    }
+}
+
+/// $PWD after `argv` runs in `cur`; `None` when its target is unknowable.
+pub fn cd_step(cur: &str, argv: &Vec<String>, h: &Homes) -> Option<String> {
+    if argv.is_empty() || argv[0] != "cd" {
+        return Some(cur.to_string())
+    }
+    let Some(dir) = first_operand(argv) else {
+        return Some(cur.to_string())
+    }
+    if dir.contains("$") || dir.contains("`") ||
+        (dir.starts_with("~") && dir != "~" && !dir.starts_with("~/")) {
+        return None
+    }
+    let dir = match dir.strip_prefix("~") {
+        Some(rest) => match &h.env {
+            Some(home) => format("{home}{rest}")
+            None => return None
+        }
+        None => dir.clone()
+    }
+    // A target that is not a directory fails the `cd` at runtime: $PWD stays.
+    let target = pa::resolve(cur, &dir)
+    if is_dir(&target) {
+        if let Ok(canon) = pa::canonicalize_for_access(&target) {
+            return Some(canon)
+        }
+    }
+    Some(cur.to_string())
+}
+
+// ---- risk hints --------------------------------------------------------------------------------
+/// `m` relative to `base`, else `m`.
+fn strip_base(m: &str, base: &str) -> String {
+    match Path::new(m).strip_prefix(base) {
+        Some(rel) => rel.to_string()
+        None => m.to_string()
+    }
+}
+
+/// S2 egress, S2 sensitive read, S1 write-then-run.
+pub fn risky_bash_reason(
+    cwd: &str,
+    command: &str,
+    session_writes: &Vec<String>,
+) -> Option<ApprovalHint> {
+    let inputs = raw_and_expanded(command)
+    // Both readings: `cd`-followed and `cwd`-relative.
+    let mut own_writes = command_write_targets(cwd, command)
+    own_writes.extend(command_write_targets_from_cwd(cwd, command).iter().cloned())
+    let mut reasons: Vec<String> = Vec::new()
+    let mut non_cacheable = false
+    let mut egress_scope: Option<String> = None
+    for input in &inputs {
+        let stages = extract_commands(input)
+        let bases = stage_bases(cwd, &stages)
+        for (si, argv) in stages.iter().enumerate() {
+            let at = bases[si].clone()
+            if argv.is_empty() {
+                continue
+            }
+            let program = argv[0].clone()
+            // S2 · network egress, against every name this stage could run.
+            for name in program_aliases(argv) {
+                if let Some(bin) = sensitive_paths::network_binary(&name) {
+                    add_reason(
+                        &mut reasons,
+                        format(
+                            "`{bin}` can transmit local data to a remote host \u{2014} network egress requires approval",
+                        ),
+                    )
+                    if egress_scope.is_none() {
+                        egress_scope = Some(format("net:{bin}"))
+                    }
+                    break
+                }
+            }
+            // S2 · sensitive-file reference anywhere in argv (`@` stripped, globs expanded).
+            for raw0 in path_candidate_tokens(argv) {
+                let raw = match raw0.strip_prefix("@") {
+                    Some(r) => r.to_string()
+                    None => raw0.clone()
+                }
+                let mut names: Vec<String> = vec![static_path_prefix(&raw)]
+                for alt in expand_braces(&raw) {
+                    for m in expand_glob(&pa::resolve(cwd, &alt)) {
+                        names.push(strip_base(&m, cwd))
+                    }
+                }
+                for token in &names {
+                    if token.is_empty() {
+                        continue
+                    }
+                    if let Some(reason) = sensitive_paths::sensitive_reason(token) {
+                        add_reason(
+                            &mut reasons,
+                            format("{reason} \u{2014} access requires approval"),
+                        )
+                        non_cacheable = true
+                        continue
+                    }
+                    // An in-project symlink to a secret (`notes -> .env`).
+                    let abs = pa::resolve(cwd, token)
+                    if let Ok(canon) = pa::canonicalize_for_access(&abs) {
+                        if !same_path(&canon, &abs) {
+                            if let Some(reason) = sensitive_paths::sensitive_reason(&canon) {
+                                add_reason(
+                                    &mut reasons,
+                                    format("{reason} \u{2014} access requires approval"),
+                                )
+                                non_cacheable = true
+                            }
+                        }
+                    }
+                }
+            }
+            // S1 · executing a file written this session (the UNSTRIPPED program first).
+            let unwrapped = strip_command_wrappers(argv)
+            let mut targets: Vec<String> = Vec::new()
+            let rest: Vec<String> = argv[1..].to_vec()
+            if let Some(t) = executed_file_token(&program, &rest) {
+                targets.extend(t.iter().cloned())
+            }
+            if unwrapped.len() > 0 {
+                let urest: Vec<String> = unwrapped[1..].to_vec()
+                if let Some(t) = executed_file_token(&unwrapped[0], &urest) {
+                    targets.extend(t.iter().cloned())
+                }
+            }
+            if session_writes.is_empty() && own_writes.is_empty() {
+                continue
+            }
+            for candidate in &targets {
+                // `$PWD`/`${PWD}` is the cwd, or the stage's `cd` target.
+                let cand = candidate.replacen("${PWD}", ".", 1).replacen("$PWD", ".", 1)
+                let mut hit = written(cwd, &cand, session_writes, &own_writes)
+                if !hit {
+                    if let Some(b) = &at {
+                        hit = written(b, &cand, session_writes, &own_writes)
+                    }
+                }
+                if hit {
+                    add_reason(
+                        &mut reasons,
+                        format(
+                            "executes `{candidate}`, a file written this session \u{2014} write-then-run requires approval",
+                        ),
+                    )
+                    non_cacheable = true
+                }
+            }
+        }
+    }
+    if reasons.is_empty() {
+        return None
+    }
+    Some(
+        ApprovalHint {
+            reason: reasons.join("; "),
+            scope_key: if non_cacheable {
+                None
+            } else {
+                egress_scope
+            },
+        },
+    )
+}
+
+fn add_reason(reasons: &mut Vec<String>, reason: String) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason)
+    }
+}
+
+/// `candidate` from `base` canonicalises to a path this session or command wrote.
+fn written(base: &str, candidate: &str, session: &Vec<String>, own: &Vec<String>) -> bool {
+    match pa::canonicalize_for_access(&pa::resolve(base, candidate)) {
+        Ok(c) => has_path(session, &c) || has_path(own, &c)
+        Err(_) => false
+    }
+}
+
+/// A file name a build/task runner reads as code.
+pub fn runner_config_path(path: &str) -> bool {
+    let lc = path.to_ascii_lowercase()
+    if lc.ends_with("/.cargo/config.toml") || lc.ends_with("/.cargo/config") {
+        return true
+    }
+    match Path::new(path).file_name() {
+        Some(n) => RUNNER_CONFIG_NAMES.iter().any(fn(r) { r.eq_ignore_ascii_case(n) })
+        None => false
+    }
+}
+
+/// Rule-list view: every name a stage could run, and allow-rule eligibility.
+pub fn rule_view(command: &str) -> RuleView {
+    let stages = extract_commands(command)
+    let has_metachar = command.chars().any(
+        fn(c) {
+            c == ';' || c == '|' || c == '&' || c == '`' || c == '$' || c == '<' || c == '>' ||
+                c == '(' ||
+                c == ')' ||
+                c == '\n'
+        },
+    )
+    let is_simple = stages.len() == 1 && !has_metachar &&
+        unvettable_command_reason(&stages[0]).is_none()
+    let mut stage_binaries: Vec<String> = Vec::new()
+    for argv in &stages {
+        stage_binaries.extend(program_aliases(argv).iter().cloned())
+    }
+    RuleView { stage_binaries, is_simple }
+}
+
+// ---- path queries ------------------------------------------------------------------------------
+/// `~/rest` through `home_dir()`.
+fn home_expand(candidate: String, h: &Homes) -> String {
+    if let Some(rest) = candidate.strip_prefix("~/") {
+        if let Some(home) = &h.dir {
+            return pa::resolve(home, rest)
+        }
+    }
+    candidate
+}
+
+/// Every existing file a command names, canonical.
+/// NOT a permission check.
+pub fn referenced_paths(cwd: &str, command: &str) -> Vec<String> {
+    referenced_paths_in(cwd, command, &homes())
+}
+
+/// [`referenced_paths`] with the homes given.
+pub fn referenced_paths_in(cwd: &str, command: &str, h: &Homes) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for input in &raw_and_expanded(command) {
+        let mut here: Option<String> = Some(cwd.to_string())
+        for argv in extract_commands(input) {
+            here = match here {
+                Some(d) => cd_step(&d, &argv, h)
+                None => None
+            }
+            for raw in path_candidate_tokens(&argv) {
+                let candidate = home_expand(static_path_prefix(&raw), h)
+                if candidate.is_empty() {
+                    continue
+                }
+                let mut bases: Vec<String> = Vec::new()
+                if pa::is_absolute(&pa::slashed(&candidate)) {
+                    bases.push(String::new())
+                } else {
+                    if let Some(d) = &here {
+                        bases.push(d.clone())
+                    }
+                    bases.push(cwd.to_string())
+                }
+                let mut found: Option<String> = None
+                for b in &bases {
+                    if let Ok(c) = pa::canonicalize_for_access(&pa::resolve(b, &candidate)) {
+                        if is_file(&c) {
+                            found = Some(c)
+                            break
+                        }
+                    }
+                }
+                if let Some(c) = found {
+                    if !has_path(&out, &c) {
+                        out.push(c)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every path a command names, as written, for the deny sweep. argv[0] without a `/` is a PATH lookup and dropped.
+pub fn target_paths(command: &str) -> Vec<String> {
+    target_paths_in(command, &homes())
+}
+
+/// [`target_paths`] with the homes given.
+pub fn target_paths_in(command: &str, h: &Homes) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for input in &raw_and_expanded(command) {
+        for argv in extract_commands(input) {
+            for raw in path_candidate_tokens(&argv) {
+                if argv.len() > 0 && argv[0] == raw && !raw.contains("/") {
+                    continue
+                }
+                let candidate = home_expand(static_path_prefix(&raw), h)
+                if candidate.is_empty() {
+                    continue
+                }
+                if !has_path(&out, &candidate) {
+                    out.push(candidate)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Paths a command reads contiguously, for the read-before-edit gate.
+pub fn contiguous_read_paths(cwd: &str, command: &str) -> Vec<String> {
+    contiguous_read_paths_in(cwd, command, &homes())
+}
+
+/// [`contiguous_read_paths`] with the homes given.
+pub fn contiguous_read_paths_in(cwd: &str, command: &str, h: &Homes) -> Vec<String> {
+    let (has_redirect, redirects) = scan_redirects(command)
+    let command = if has_redirect {
+        let Some(c) = without_redirecting_stages(command) else {
+            return Vec::new()
+        }
+        c
+    } else {
+        command.to_string()
+    }
+    let mut written_to: Vec<String> = Vec::new()
+    for r in &redirects {
+        if r.word.chars().any(fn(c) { "$`*?[{~".contains(c) }) {
+            return Vec::new()
+        }
+        let Some(base) = cd_base(cwd, &home_cds(&r.cd, h)) else {
+            return Vec::new()
+        }
+        let Ok(t) = pa::canonicalize_for_access(&pa::resolve(&base, &r.word)) else {
+            return Vec::new()
+        }
+        written_to.push(t)
+    }
+    let mut stages: Vec<Vec<String>> = Vec::new()
+    for argv in extract_commands(&command) {
+        if argv.len() > 1 && argv[0] == "cd" {
+            let ops = home_cds(&argv[1..].to_vec(), h)
+            let mut a: Vec<String> = vec![argv[0].clone()]
+            a.extend(ops.iter().cloned())
+            stages.push(a)
+        } else {
+            stages.push(argv)
+        }
+    }
+    let mut bases = stage_bases(cwd, &stages)
+    let first_cd = first_stage(&stages, &["cd"])
+    let first_push = first_stage(&stages, &["pushd", "popd"])
+    let cut = match first_cd {
+        Some(cd) => {
+            if command.contains("(") {
+                match first_push {
+                    Some(p) => Some(
+                        if p < cd {
+                            p
+                        } else {
+                            cd
+                        },
+                    )
+                    None => Some(cd)
+                }
+            } else {
+                first_push
+            }
+        }
+        None => first_push
+    }
+    if let Some(i) = cut {
+        for j in i..bases.len() {
+            bases[j] = None
+        }
+    }
+    let mut out: Vec<String> = Vec::new()
+    let argvs = effective_argvs(&command)
+    let mut si = 0
+    while si < argvs.len() && si < bases.len() {
+        let argv = &argvs[si]
+        let base = bases[si].clone()
+        si += 1
+        let Some(at) = base else {
+            continue
+        }
+        if argv.is_empty() {
+            continue
+        }
+        let args: Vec<String> = argv[1..].to_vec()
+        let operands = match last_slash(&argv[0]) {
+            "cat" => plain_operands(&args)
+            // `-n`/`-c` take a value.
+            "head" | "tail" => match flagged_operands(&args, &["-n", "-c"]) {
+                Some(v) => v
+                None => continue
+            }
+            "sed" => match sed_print_operands(&args) {
+                Some(v) => v
+                None => continue
+            }
+            _ => continue
+        }
+        for raw in &operands {
+            let candidate = static_path_prefix(raw)
+            if candidate.is_empty() || candidate.starts_with("-") {
+                continue
+            }
+            let resolved = pa::resolve(&at, &candidate)
+            let Ok(canon) = pa::canonicalize_for_access(&resolved) else {
+                continue
+            }
+            if is_file(&canon) && !has_path(&out, &canon) && !has_path(&written_to, &canon) {
+                out.push(canon)
+            }
+        }
+    }
+    out
+}
+
+fn first_stage(stages: &Vec<Vec<String>>, names: &[&str]) -> Option<usize> {
+    for (i, stage) in stages.iter().enumerate() {
+        if stage.len() > 0 && names.iter().any(fn(n) { *n == stage[0].as_str() }) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// `cd` operands with `~`/`~/…` expanded.
+fn home_cds(ops: &Vec<String>, h: &Homes) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for w in ops {
+        out.push(expand_tilde(w, &h.env).unwrap_or_else(fn() { w.clone() }))
+    }
+    out
+}
+
+fn flush_stage(seg: &mut String, out: &mut String) -> bool {
+    if scan_output_redirect_targets(seg).0 {
+        let moves = seg.split_whitespace().any(fn(w) { w == "cd" || w == "pushd" || w == "popd" })
+        if moves {
+            return false
+        }
+        out.push_str(" : ")
+    } else {
+        out.push_str(seg)
+    }
+    seg.clear()
+    true
+}
+
+/// `command` with each top-level redirecting stage replaced by `:`.
+fn without_redirecting_stages(command: &str) -> Option<String> {
+    if command.contains("<<") || command.contains("(") || command.contains("`") ||
+        command.contains("{") {
+        return None
+    }
+    let mut out = String::new()
+    let mut seg = String::new()
+    let mut single = false
+    let mut double = false
+    let chars: Vec<char> = command.chars().collect()
+    let mut i = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        let peek: Option<char> = if i < chars.len() {
+            Some(chars[i])
+        } else {
+            None
+        }
+        if c == '\\' && !single {
+            seg.push(c)
+            if i < chars.len() {
+                seg.push(chars[i])
+                i += 1
+            }
+            continue
+        }
+        if c == '\'' && !double {
+            single = !single
+        } else if c == '"' && !single {
+            double = !double
+        } else if single || double {} else if c == ';' || c == '\n' || c == '|' || c == '&' {
+            // `>&2`/`&>`/`>|` belong to a redirect; a single `|` keeps the pipeline whole.
+            let redirect = (c == '&' && (seg.ends_with(">") || peek == Some('>'))) ||
+                (c == '|' && (seg.ends_with(">") || peek != Some('|')))
+            if !redirect {
+                if !flush_stage(&mut seg, &mut out) {
+                    return None
+                }
+                out.push(c)
+                if (c == '&' && peek == Some('&')) || c == '|' {
+                    let n = peek?
+                    out.push(n)
+                    i += 1
+                }
+                continue
+            }
+        }
+        seg.push(c)
+    }
+    if single || double {
+        return None
+    }
+    if !flush_stage(&mut seg, &mut out) {
+        return None
+    }
+    Some(out)
+}
+
+/// Non-flag operands.
+fn plain_operands(args: &Vec<String>) -> Vec<String> {
+    args.iter().filter(fn(a) { !a.starts_with("-") }).cloned().collect()
+}
+
+/// Non-flag operands skipping each `takes_value` flag's value; `None` on a dangling flag.
+fn flagged_operands(args: &Vec<String>, takes_value: &[&str]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new()
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i].as_str()
+        i += 1
+        if takes_value.iter().any(fn(t) { *t == a }) {
+            if i >= args.len() {
+                return None
+            }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") {
+            continue
+        }
+        out.push(a.to_string())
+    }
+    Some(out)
+}
+
+/// File operands of a print-only `sed`.
+fn sed_print_operands(args: &Vec<String>) -> Option<Vec<String>> {
+    if args.iter().any(fn(a) { a.starts_with("-i") }) {
+        return None
+    }
+    if !args.iter().any(fn(a) { a == "-n" }) {
+        return None
+    }
+    let mut script_seen = false
+    let mut out: Vec<String> = Vec::new()
+    for a in args {
+        if a == "-e" || a == "-f" {
+            return None
+        }
+        if a.starts_with("-") {
+            continue
+        }
+        if !script_seen {
+            if !is_line_print_script(a) {
+                return None
+            }
+            script_seen = true
+            continue
+        }
+        out.push(a.clone())
+    }
+    if script_seen {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn is_addr(s: &str) -> bool {
+    !s.is_empty() && (s == "$" || s.chars().all(fn(c) { c.is_ascii_digit() }))
+}
+
+/// `42p`, `1140,1200p`, `900,$p`, `$p`.
+fn is_line_print_script(script: &str) -> bool {
+    let Some(addr) = script.strip_suffix("p") else {
+        return false
+    }
+    if addr.is_empty() {
+        return false
+    }
+    match addr.split_once(",") {
+        Some((a, b)) => is_addr(a) && is_addr(b)
+        None => is_addr(addr)
+    }
+}
+
+/// Renames a command performed, `(old, new)` canonical. Called AFTER the command ran.
+pub fn renamed_read_paths(cwd: &str, command: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    if scan_output_redirect_targets(command).0 {
+        return out
+    }
+    for argv in effective_argvs(command) {
+        let Some(operands) = mv_operands(&argv) else {
+            continue
+        }
+        let dest = operands[operands.len() - 1].clone()
+        let sources: Vec<String> = operands[..operands.len() - 1].to_vec()
+        let Some(dest_abs) = resolve_operand(cwd, &dest) else {
+            continue
+        }
+        let into_dir = is_dir(&dest_abs)
+        // `mv a b c` with `c` not a directory is an error, not a rename.
+        if sources.len() > 1 && !into_dir {
+            continue
+        }
+        for src in &sources {
+            let Some(src_abs) = resolve_operand(cwd, src) else {
+                continue
+            }
+            let to_raw = if into_dir {
+                let Some(name) = Path::new(src_abs.as_str()).file_name() else {
+                    continue
+                }
+                pa::resolve(&dest_abs, name)
+            } else {
+                dest_abs.clone()
+            }
+            let Some(from) = canonicalize_departed(&src_abs) else {
+                continue
+            }
+            let Ok(to) = pa::canonicalize_for_access(&to_raw) else {
+                continue
+            }
+            if !same_path(&from, &to) && is_file(&to) &&
+                !out.iter().any(fn(p) { same_path(&p.1, &to) }) {
+                out.push((from, to))
+            }
+        }
+    }
+    out
+}
+
+const MV_VALUE_FLAGS: [&str; 4] = ["-t", "--target-directory", "-S", "--suffix"]
+
+/// A `mv`/`git mv` stage's non-flag operands.
+fn mv_operands(argv: &Vec<String>) -> Option<Vec<String>> {
+    if argv.is_empty() {
+        return None
+    }
+    let rest: Vec<String> = match last_slash(&argv[0]) {
+        "mv" => argv[1..].to_vec()
+        "git" => {
+            if argv.len() < 2 || argv[1] != "mv" {
+                return None
+            }
+            argv[2..].to_vec()
+        }
+        _ => return None
+    }
+    let mut out: Vec<String> = Vec::new()
+    for a in &rest {
+        if a == UNPARSED_SENTINEL {
+            return None
+        }
+        if MV_VALUE_FLAGS.iter().any(fn(f) { *f == a.as_str() }) ||
+            a.starts_with("--target-directory=") {
+            return None
+        }
+        if a == "--" || a.starts_with("-") {
+            continue
+        }
+        out.push(a.clone())
+    }
+    if out.len() >= 2 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// One operand as an absolute path, `None` when not static.
+fn resolve_operand(cwd: &str, raw: &str) -> Option<String> {
+    let candidate = static_path_prefix(raw)
+    if candidate.is_empty() || candidate.starts_with("-") {
+        return None
+    }
+    Some(pa::resolve(cwd, &candidate))
+}
+
+/// The canonical key a departed path HAD: parent canonicalised + basename.
+fn canonicalize_departed(path: &str) -> Option<String> {
+    let p = Path::new(path)
+    let parent = p.parent()?.to_string_lossy()
+    let name = p.file_name()?
+    let canon = pa::canonicalize_for_access(&parent).ok()?
+    Some(pa::resolve(&canon, name))
+}

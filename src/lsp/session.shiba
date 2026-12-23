@@ -1,0 +1,523 @@
+//! Lsp: one language-server child over stdio.
+//! A reader thread dispatches responses to per-request channels and ingests diagnostics; a stderr thread keeps a
+//! tail for `initialize` failures; a writer thread makes a blocked pipe write boundable (`write_framed_within`).
+use std::collections::Map
+use std::io::{BufReader, Read, Write}
+use std::json::Value
+use std::process::{Child, ChildStdout, Command, Stdio}
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64}
+use std::sync::{Arc, Mutex, mpsc}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{DEFAULT_LSP_INIT_TIMEOUT_SECS, DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LSP_STDERR_CHUNK_BYTES, LSP_STDERR_TAIL_BYTES, LSP_WRITE_TIMEOUT_SECS}
+use pkg::base::log
+use pkg::base::metrics
+use pkg::config::project::Store
+use pkg::exec::env::scrub_env
+use pkg::lang::{Diagnostic, Severity}
+use pkg::lsp::framing
+use pkg::lsp::probe::binary_on_path
+use pkg::lsp::trust::{Launch, launch_plan}
+use pkg::lsp::uri::{file_uri, uri_key, uri_to_path}
+
+/// Errors from [`LspSession::spawn`].
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The LSP binary was not found on PATH.
+    BinaryNotFound(String)
+    /// Any other startup failure.
+    Other(String)
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        match self {
+            SpawnError::BinaryNotFound(binary) => {
+                f.write_str(&format("LSP binary `{binary}` not found on PATH"))
+            }
+            SpawnError::Other(e) => f.write_str(e)
+        }
+    }
+}
+
+/// Hard cap on every request after the handshake; the first request on a session (`initialize`) gets double.
+static REQUEST_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(30)
+
+// No process-global `[timeouts]` store; startup sets this.
+static INIT_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_LSP_INIT_TIMEOUT_SECS)
+
+/// Override the LSP request timeout. Values below 1 are clamped to 1.
+pub fn set_request_timeout_secs(secs: u64) {
+    REQUEST_TIMEOUT_SECS.store(secs.max(1))
+}
+
+/// The current LSP request timeout in seconds.
+pub fn request_timeout_secs() -> u64 {
+    REQUEST_TIMEOUT_SECS.load()
+}
+
+/// Override the `initialize` handshake timeout (`[timeouts] lsp_init`). Values below 1 are clamped to 1.
+pub fn set_init_timeout_secs(secs: u64) {
+    INIT_TIMEOUT_SECS.store(secs.max(1))
+}
+
+/// The `initialize` handshake timeout in seconds.
+pub fn init_timeout_secs() -> u64 {
+    INIT_TIMEOUT_SECS.load()
+}
+
+/// Why a framed write did not complete.
+pub enum FrameWriteError {
+    /// The write (or the wait behind an earlier one) outlived its budget.
+    TimedOut
+    /// The stream itself failed (EPIPE and friends).
+    Io(String)
+}
+
+type WriteJob = (Vec<u8>, mpsc::Sender<Result<(), String>>)
+
+/// A pipe write cannot be interrupted, so a dedicated thread owns the writer and callers wait for its ack.
+pub struct FramedWriter { jobs: Mutex<mpsc::Sender<WriteJob>> }
+
+impl FramedWriter {
+    pub fn new(mut w: Box<dyn Write + Send>) -> FramedWriter {
+        let (tx, rx) = mpsc::channel::<WriteJob>()
+        let _ = std::thread::spawn(
+            move fn() {
+                while let Ok((body, ack)) = rx.recv() {
+                    let r = framing::write_message(&mut *w, &body)
+                    let _ = ack.send(r)
+                }
+            },
+        )
+        FramedWriter { jobs: Mutex::new(tx) }
+    }
+}
+
+/// Write one frame, bounded by `secs` from the call (queue wait included). Generic over the writer so the bound is
+/// testable with a writer that never accepts bytes.
+pub fn write_framed_within(w: &FramedWriter, body: &[u8], secs: u64) -> Result<
+    (),
+    FrameWriteError,
+> {
+    let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>()
+    if w.jobs.lock().send((body.to_vec(), ack_tx)).is_err() {
+        return Err(FrameWriteError::Io("LSP writer thread is gone".to_string()))
+    }
+    match ack_rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(Ok(())) => Ok(())
+        Ok(Err(e)) => Err(FrameWriteError::Io(e))
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(FrameWriteError::TimedOut)
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(FrameWriteError::Io("LSP writer thread is gone".to_string()))
+        }
+    }
+}
+
+pub struct Inner {
+    writer: FramedWriter
+    next_id: AtomicI64
+    pending: Mutex<Map<i64, mpsc::Sender<Value>>>
+    pub opened_uris: Mutex<Set<String>>
+    pub diagnostics: Mutex<Map<String, Vec<Diagnostic>>>
+    pub doc_versions: Mutex<Map<String, i64>>
+    /// Set by the first `request`, so that one waits double (`initialize` spends it).
+    first_request_done: AtomicBool
+}
+
+/// One running LSP server, shared by `Arc` across calls. The child is killed when the session drops.
+pub struct LspSession {
+    pub inner: Arc<Inner>
+    child: Arc<Mutex<Child>>
+}
+
+impl Drop for LspSession {
+    fn drop(&mut self) {
+        let mut c = self.child.lock()
+        let _ = c.kill()
+        let _ = c.wait()
+    }
+}
+
+/// How one `send_request` ended, short of a response.
+enum ReqErr {
+    /// The caller's cap (the init timeout) fired first; nothing is recorded.
+    Capped
+    Failed(String)
+}
+
+const KEY_MESSAGE: &str = "message"
+
+const KEY_CODE: &str = "code"
+
+/// A 0-based LSP position field as 1-based; absent is 1.
+fn pos(start: Option<&Value>, key: &str) -> u32 {
+    u32::saturating_from(start.and_then(fn(s) { s.get_u64(key) }).unwrap_or(0)).saturating_add(1)
+}
+
+fn text_of(d: &Value, key: &str) -> String {
+    d.get_str(key).unwrap_or("").to_string()
+}
+
+fn text_opt(d: &Value, key: &str) -> Option<String> {
+    d.get_str(key).map(fn(c) { c.to_string() })
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::saturating_from(start.elapsed().as_millis())
+}
+
+/// Recognize a `textDocument/publishDiagnostics` notification and **replace** the uri's list (LSP semantics).
+pub fn ingest_publish_diagnostics(map: &Mutex<Map<String, Vec<Diagnostic>>>, v: &Value) {
+    if v.get_str("method") != Some("textDocument/publishDiagnostics") {
+        return
+    }
+    let Some(params) = v.get("params") else {
+        return
+    }
+    let Some(uri) = params.get_str("uri") else {
+        return
+    }
+    let mut parsed: Vec<Diagnostic> = Vec::new()
+    if let Some(arr) = params.get_array("diagnostics") {
+        for d in arr {
+            let severity = match d.get_u64("severity") {
+                Some(1) => Severity::Error
+                Some(2) => Severity::Warning
+                _ => Severity::Note
+            }
+            let start = d.get("range").and_then(fn(r) { r.get("start") })
+            let line = pos(start, "line")
+            let character = pos(start, "character")
+            parsed.push(
+                Diagnostic {
+                    severity,
+                    message: text_of(d, KEY_MESSAGE),
+                    path: uri_to_path(uri),
+                    line,
+                    character,
+                    code: text_opt(d, KEY_CODE),
+                    rendered: None,
+                },
+            )
+        }
+    }
+    let _ = map.lock().insert(uri_key(uri), parsed)
+}
+
+impl LspSession {
+    /// Spawn `binary` rooted at `root`, run the `initialize` handshake and return a ready session. Refused before
+    /// spawn unless the checkout is trusted or the server is on `lsp::trust`'s inert list.
+    pub fn spawn(binary: &str, args: &[&str], root: &str) -> Result<LspSession, SpawnError> {
+        let store = Store::from_env().unwrap_or_else(
+            fn(_) { Store::new("/nonexistent-shibacode-data") },
+        )
+        let launch = match launch_plan(&store, binary, root) {
+            Ok(l) => l
+            Err(_) if !binary_on_path(binary) => {
+                return Err(SpawnError::BinaryNotFound(binary.to_string()))
+            }
+            Err(msg) => return Err(SpawnError::Other(msg))
+        }
+        LspSession::spawn_with(binary, args, root, launch)
+    }
+    /// [`spawn`](LspSession::spawn) with no trust gate: for a test's own mock server only.
+    pub fn spawn_unchecked(binary: &str, args: &[&str], root: &str) -> Result<
+        LspSession,
+        SpawnError,
+    > {
+        LspSession::spawn_with(binary, args, root, Launch { init_options: None, env: Vec::new() })
+    }
+    fn spawn_with(binary: &str, args: &[&str], root: &str, launch: Launch) -> Result<
+        LspSession,
+        SpawnError,
+    > {
+        let mut cmd = Command::new(binary)
+        // The binary is named by config; scrub so it does not inherit exported secrets before any approval.
+        scrub_env(&mut cmd)
+        for (k, v) in launch.env.iter() {
+            let _ = cmd.env(k, v)
+        }
+        cmd.current_dir(root)
+        cmd.args(args)
+        cmd.stdin(Stdio::piped())
+        cmd.stdout(Stdio::piped())
+        cmd.stderr(Stdio::piped())
+        let mut child = match cmd.spawn() {
+            Ok(c) => c
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Err(SpawnError::BinaryNotFound(binary.to_string()))
+                }
+                return Err(SpawnError::Other(e.message()))
+            }
+        }
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill()
+            return Err(SpawnError::Other("LSP child stdin missing".to_string()))
+        }
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill()
+            return Err(SpawnError::Other("LSP child stdout missing".to_string()))
+        }
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill()
+            return Err(SpawnError::Other("LSP child stderr missing".to_string()))
+        }
+        let inner = Arc::new(
+            Inner {
+                writer: FramedWriter::new(Box::new(stdin)),
+                next_id: AtomicI64::new(1),
+                pending: Mutex::new(Map::new()),
+                opened_uris: Mutex::new(Set::new()),
+                diagnostics: Mutex::new(Map::new()),
+                doc_versions: Mutex::new(Map::new()),
+                first_request_done: AtomicBool::new(false),
+            },
+        )
+        let reader_inner = inner.clone()
+        let _ = std::thread::spawn(move fn() { reader_loop(stdout, reader_inner) })
+        let ring = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)))
+        let drain_ring = ring.clone()
+        let _ = std::thread::spawn(move fn() { stderr_drain(stderr, drain_ring) })
+        // From here a failure drops `session`, which kills the child.
+        let session = LspSession { inner, child: Arc::new(Mutex::new(child)) }
+        let uri = file_uri(root)
+        let name = match std::path::Path::new(root).file_name() {
+            Some(n) => n.to_string()
+            None => "workspace".to_string()
+        }
+        let kinds = (1..27).collect::<Vec<i64>>()
+        let mut init_params = json!({
+            "processId": std::process::id(),
+            "rootUri": uri,
+            "workspaceFolders": [{"uri": uri, "name": name}],
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": {
+                        "didSave": true,
+                        "willSave": false,
+                        "willSaveWaitUntil": false,
+                    },
+                    "definition": {"dynamicRegistration": false, "linkSupport": false},
+                    "references": {"dynamicRegistration": false},
+                    "callHierarchy": {"dynamicRegistration": false},
+                    "hover": {
+                        "dynamicRegistration": false,
+                        "contentFormat": ["markdown", "plaintext"],
+                    },
+                    "documentSymbol": {
+                        "dynamicRegistration": false,
+                        "hierarchicalDocumentSymbolSupport": true,
+                        "symbolKind": {"valueSet": kinds},
+                    },
+                },
+                "workspace": {
+                    "workspaceFolders": true,
+                    "symbol": {"dynamicRegistration": false, "symbolKind": {"valueSet": kinds}},
+                },
+            },
+        })
+        if let Some(opts) = launch.init_options {
+            if let Some(o) = init_params.as_object_mut() {
+                let _ = o.insert("initializationOptions".to_string(), opts)
+            }
+        }
+        let init_secs = init_timeout_secs()
+        match session.send_request("initialize", init_params, Some(init_secs)) {
+            Ok(_) => {}
+            Err(ReqErr::Failed(e)) => {
+                let tail = stderr_tail(&ring)
+                return Err(
+                    SpawnError::Other(
+                        format(
+                            "LSP `{binary}` initialize failed: {e}\ncaptured stderr (last {} bytes):\n{tail}",
+                            tail.len(),
+                        ),
+                    ),
+                )
+            }
+            Err(ReqErr::Capped) => {
+                let tail = stderr_tail(&ring)
+                return Err(
+                    SpawnError::Other(
+                        format(
+                            "LSP `{binary}` did not respond to `initialize` within {init_secs}s.\ncaptured stderr (last {} bytes):\n{tail}",
+                            tail.len(),
+                        ),
+                    ),
+                )
+            }
+        }
+        session.notify("initialized", json!({})).map_err(fn(e) { SpawnError::Other(e) })?
+        Ok(session)
+    }
+    /// Whether the child is still running (`try_wait`, no LSP traffic). A dead session should be evicted.
+    pub fn is_alive(&self) -> bool {
+        match self.child.lock().try_wait() {
+            Ok(None) => true
+            _ => false
+        }
+    }
+    /// Send a request and await its response `result` (raw JSON), bounded by the request timeout.
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        match self.send_request(method, params, None) {
+            Ok(v) => Ok(v)
+            Err(ReqErr::Failed(e)) => Err(e)
+            Err(ReqErr::Capped) => Err(format("LSP `{method}` timed out"))
+        }
+    }
+    /// `request` with an optional shorter cap (the init timeout). A cap that fires first returns `Capped`.
+    fn send_request(&self, method: &str, params: Value, cap_secs: Option<u64>) -> Result<
+        Value,
+        ReqErr,
+    > {
+        let start = Instant::now()
+        let id = self.inner.next_id.fetch_add(1)
+        let (tx, rx) = mpsc::channel::<Value>()
+        let _ = self.inner.pending.lock().insert(id, tx)
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }).to_string()
+        if let Err(e) = self.write_framed(body.as_bytes()) {
+            let _ = self.inner.pending.lock().remove(&id)
+            return Err(ReqErr::Failed(e))
+        }
+        // Double the timeout for the first request (cold-start indexing).
+        let timeout_secs = if self.inner.first_request_done.swap(true) {
+            request_timeout_secs()
+        } else {
+            request_timeout_secs().max(1) * 2
+        }
+        let (wait, capped) = match cap_secs {
+            Some(c) if c < timeout_secs => (c, true)
+            _ => (timeout_secs, false)
+        }
+        match rx.recv_timeout(Duration::from_secs(wait)) {
+            Ok(response) => {
+                metrics::global().record_lsp_request(elapsed_ms(start))
+                match response.get("error") {
+                    Some(err) => {
+                        metrics::global().record_lsp_error()
+                        Err(ReqErr::Failed(format("LSP error response: {}", err.to_string())))
+                    }
+                    None => Ok(response.get("result").cloned().unwrap_or(Value::Null))
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.inner.pending.lock().remove(&id)
+                metrics::global().record_lsp_error()
+                Err(ReqErr::Failed("LSP response channel dropped (server crashed?)".to_string()))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.inner.pending.lock().remove(&id)
+                if capped {
+                    return Err(ReqErr::Capped)
+                }
+                metrics::global().record_lsp_request(elapsed_ms(start))
+                metrics::global().record_lsp_error()
+                Err(ReqErr::Failed(format("LSP `{method}` timed out after {timeout_secs}s")))
+            }
+        }
+    }
+    /// Send a notification (no response expected).
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let body = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
+        self.write_framed(body.as_bytes())
+    }
+    /// One framed write bounded by `LSP_WRITE_TIMEOUT_SECS`. On timeout the frame is half-written, so the child is
+    /// killed (that also unblocks the writer thread with EPIPE) and `is_alive` turns false.
+    fn write_framed(&self, body: &[u8]) -> Result<(), String> {
+        match write_framed_within(&self.inner.writer, body, LSP_WRITE_TIMEOUT_SECS) {
+            Ok(()) => Ok(())
+            Err(FrameWriteError::Io(e)) => Err(e)
+            Err(FrameWriteError::TimedOut) => {
+                let _ = self.child.lock().kill()
+                metrics::global().record_lsp_error()
+                Err(
+                    format(
+                        "LSP server stopped reading its stdin — killed it after {LSP_WRITE_TIMEOUT_SECS}s",
+                    ),
+                )
+            }
+        }
+    }
+    /// `textDocument/didClose` for `path`; a no-op when the document is not open.
+    pub fn close_document(&self, path: &str) -> Result<(), String> {
+        let uri = file_uri(path)
+        if !self.inner.opened_uris.lock().remove(&uri_key(&uri)) {
+            return Ok(())
+        }
+        self.clear_diagnostics_for(&uri)
+        let _ = self.inner.doc_versions.lock().remove(&uri_key(&uri))
+        self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}))
+    }
+}
+
+/// Reader thread: frames in, responses to their waiters, diagnostics ingested, everything else dropped. Server
+/// requests get no reply.
+fn reader_loop(stdout: ChildStdout, inner: Arc<Inner>) {
+    let mut reader = BufReader::new(stdout)
+    loop {
+        let body = match framing::read_message(&mut reader) {
+            Ok(Some(b)) => b
+            Ok(None) => break
+            Err(e) => {
+                log::warn("lsp", &format("LSP reader bailed: {e}"))
+                break
+            }
+        }
+        let Ok(v) = std::json::parse_slice(&body) else {
+            log::warn("lsp", "LSP frame was not valid JSON")
+            continue
+        }
+        if v.get("id").is_none() {
+            if v.get("method").is_some() {
+                ingest_publish_diagnostics(&inner.diagnostics, &v)
+            }
+            continue
+        }
+        let Some(id) = v.get_i64("id") else {
+            continue
+        }
+        let waiter = inner.pending.lock().remove(&id)
+        if let Some(tx) = waiter {
+            let _ = tx.send(v)
+        }
+    }
+    // Wake every waiter now, rather than at its timeout.
+    inner.pending.lock().clear()
+}
+
+/// Keep the last `LSP_STDERR_TAIL_BYTES` of the child's stderr, trimming once it passes twice that.
+fn stderr_drain(mut pipe: std::process::ChildStderr, buf: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = vec![0u8; LSP_STDERR_CHUNK_BYTES]
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                let mut g = buf.lock()
+                g.extend_from_slice(&chunk[..n])
+                if g.len() > LSP_STDERR_TAIL_BYTES * 2 {
+                    let drop_count = g.len() - LSP_STDERR_TAIL_BYTES
+                    g.drain(..drop_count)
+                }
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+}
+
+fn stderr_tail(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    let g = buf.lock()
+    let start = g.len().saturating_sub(LSP_STDERR_TAIL_BYTES)
+    String::from_utf8_lossy(&g[start..])
+}

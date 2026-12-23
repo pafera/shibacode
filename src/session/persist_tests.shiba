@@ -1,0 +1,1020 @@
+//! Tests: saver thread, per-node redaction, credential paths,
+//! undo bounds, journal chain, crash states, `.latest`, listing/search/delete, previews, ledger.
+use std::fs::TempDir
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::model::message::Message
+use pkg::session::Session
+use pkg::session::cache::{CacheEntry, CacheSnapshot}
+use pkg::session::goal_template::strip_goal_template
+use pkg::session::listing
+use pkg::session::meta
+use pkg::session::store
+use pkg::session::tests::{journal_of, lin, load_at, mode_of, read, sample, test_settings}
+use pkg::session::undo::{SENSITIVE_UNDO_MARKER, StoredDiff, UndoRecord, bounded_for_persist, coalesce_diffs}
+
+const KEY: &str = "ghp_abcdefghijklmnop0123456789"
+
+fn tmp() -> (TempDir, String) {
+    let td = TempDir::new().unwrap()
+    let d = td.path().to_string_lossy()
+    (td, d)
+}
+
+fn rec(pre: &str, diffs: Vec<(&str, usize)>) -> Arc<UndoRecord> {
+    let mut ds: Vec<StoredDiff> = Vec::new()
+    for (p, n) in diffs {
+        ds.push(
+            StoredDiff {
+                path: p.to_string(),
+                before: "b".repeat(n / 2),
+                after: "a".repeat(n - n / 2),
+                created: false,
+                mode: None,
+            },
+        )
+    }
+    Arc::new(
+        UndoRecord {
+            pre_turn_node: pre.to_string(),
+            post_turn_node: format("{pre}+"),
+            diffs: ds,
+            turn_meta: Arc::new(
+                pkg::model::turn::TurnRecord::from_json(&std::json::parse("{}").unwrap()).unwrap(),
+            ),
+            omitted_paths: Vec::new(),
+        },
+    )
+}
+
+// ---- saver thread ----
+/// A save that cannot reach disk is reportable, names the path, and `take` clears.
+#[test]
+fn a_failed_save_is_recorded_for_the_user_and_take_clears_it() {
+    let (_td, dir) = tmp()
+    let blocker = format("{dir}/not-a-dir")
+    std::fs::write(blocker.as_str(), "x").unwrap()
+    let path = format("{blocker}/session.json")
+    let mut s = Session::new(test_settings("/w", Some(dir.as_str()), false), Some(path.clone()))
+    s.append(Message::user("hi"), None)
+    assert(s.take_save_error().is_none(), "nothing attempted yet")
+    let e = s.persist().unwrap_err()
+    assert(e.contains(path.as_str()), e.as_str())
+    assert(
+        e.starts_with("Session save failed — this conversation is NOT being written to "),
+        e.as_str(),
+    )
+    s.save_async()
+    assert(s.flush_saves(Duration::from_secs(10)), "flushed")
+    assert(s.take_save_error().is_some(), "reported")
+    assert(s.take_save_error().is_none(), "take clears")
+}
+
+/// A failed flush keeps the state it took, so the next flush retries it.
+#[test]
+fn a_failed_flush_restores_pending_state_for_a_retry() {
+    let (_td, dir) = tmp()
+    let sub = format("{dir}/later")
+    let path = format("{sub}/session.json")
+    std::fs::write(sub.as_str(), "x").unwrap()
+    let mut s = Session::new(test_settings("/w", Some(dir.as_str()), false), Some(path.clone()))
+    s.append(Message::user("kept"), None)
+    s.request_save()
+    assert(s.flush_saves(Duration::from_secs(10)), "flushed")
+    assert(s.take_save_error().is_some(), "first flush failed")
+    std::fs::remove_file(sub.as_str()).unwrap()
+    std::fs::create_dir_all(sub.as_str()).unwrap()
+    // No new request: the retained plan is what this flush writes.
+    assert(s.flush_saves(Duration::from_secs(10)), "flushed")
+    assert(s.take_save_error().is_none(), "retry succeeded")
+    assert(read(&path).contains("kept"), "retained state written")
+}
+
+/// A burst of requests writes once, the last one, after the debounce.
+#[test]
+fn the_ticker_writes_the_last_request_of_a_burst() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 0)
+    s.save_debounce = Duration::from_millis(1000)
+    let path = s.path.clone().unwrap()
+    for i in 0..5 {
+        s.append(Message::user(&format("burst{i}")), None)
+        s.request_save()
+    }
+    assert(!std::fs::exists(path.as_str()), "nothing before the deadline")
+    // Wait past the deadline without flushing (a flush would write regardless).
+    let t = std::time::Instant::now()
+    while !std::fs::exists(path.as_str()) && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    let text = read(&path)
+    assert(text.contains("burst4"), "last request written")
+    assert(!std::fs::exists(journal_of(&path).as_str()), "one write: a snapshot, no append")
+}
+
+/// A busy turn requests a save more often than the debounce; it is still written.
+#[test]
+fn a_steady_stream_of_requests_cannot_starve_the_save() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 0)
+    s.save_debounce = Duration::from_millis(500)
+    let path = s.path.clone().unwrap()
+    let t = std::time::Instant::now()
+    let mut i = 0
+    while !std::fs::exists(path.as_str()) && t.elapsed() < Duration::from_secs(10) {
+        s.append(Message::user(&format("r{i}")), None)
+        s.request_save()
+        i += 1
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    assert(std::fs::exists(path.as_str()), "written while requests kept arriving")
+}
+
+#[test]
+fn a_forced_save_supersedes_a_pending_request_in_order() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    s.append(Message::user("requested"), None)
+    s.request_save()
+    s.append(Message::user("forced"), None)
+    s.save_async()
+    assert(s.flush_saves(Duration::from_secs(10)), "flushed")
+    let j = read(&journal_of(&path))
+    assert_eq(j.lines().count(), 1)
+    assert(j.contains("forced") && j.contains("requested"), "one record carries both")
+    let back = load_at(&path, &dir).unwrap()
+    assert_eq(lin(&back), lin(&s))
+}
+
+#[test]
+fn dropping_a_session_writes_its_pending_save_before_the_lock_goes() {
+    let (_td, dir) = tmp()
+    let path = format("{dir}/d.json")
+    {
+        let mut s = Session::new(test_settings("/w", Some(dir.as_str()), false), Some(path.clone()))
+        s.lock = Some(pkg::session::lock::acquire(&dir, &path).unwrap())
+        s.append(Message::user("at exit"), None)
+        s.request_save()
+    }
+    assert(read(&path).contains("at exit"), "flushed on drop")
+    assert(!std::fs::exists(format("{dir}/d.json.lock")), "lock released after")
+}
+
+// ---- redaction ----
+#[test]
+fn secrets_are_redacted_per_node_in_snapshot_and_journal_and_match_whole_document_redaction() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.append(Message::user(&format("token {KEY}")), None)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    let snap = std::fs::read(path.as_str()).unwrap()
+    assert(!read(&path).contains(KEY), "snapshot redacted")
+    // Fragment redaction equals redacting the whole document (idempotent).
+    assert(
+        pkg::session::redact::redact_json(snap.clone()) == snap,
+        "whole-document pass is a no-op",
+    )
+    s.append(Message::assistant_text(&format("echo {KEY}")), None)
+    s.persist().unwrap()
+    let j = read(&journal_of(&path))
+    assert(!j.contains(KEY) && j.contains("[REDACTED]"), j.as_str())
+    // A forced snapshot reuses the redacted node bytes.
+    s.force_snapshot()
+    s.persist().unwrap()
+    assert(!read(&path).contains(KEY), "re-snapshot redacted")
+    assert(!read(&meta::meta_path(&path)).contains(KEY), "sidecar preview redacted")
+}
+
+/// A diff on a credential path is blanked on disk; other diffs stay verbatim.
+#[test]
+fn sensitive_undo_diffs_are_blanked_in_snapshot_and_journal() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.undo_stack.push(rec("u1", vec![("/p/.env", 10), ("/p/a.rs", 4)]))
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    let snap = read(&path)
+    assert(snap.contains(SENSITIVE_UNDO_MARKER), "blanked")
+    assert(snap.contains("\"before\":\"bb\""), "ordinary diff verbatim")
+    assert(!snap.contains("bbbbb"), "sensitive content absent")
+    s.undo_stack.push(rec("u2", vec![("/q/.env", 12)]))
+    s.append(Message::user("more"), None)
+    s.persist().unwrap()
+    let j = read(&journal_of(&path))
+    assert(j.contains(SENSITIVE_UNDO_MARKER) && !j.contains("bbbbbb"), j.as_str())
+    assert(j.contains("\"undo_from\":1"), "tail after the common prefix")
+    let back = load_at(&path, &dir).unwrap()
+    assert_eq(back.undo_stack.len(), 2)
+    assert_eq(back.undo_stack[0].diffs[0].before.as_str(), SENSITIVE_UNDO_MARKER)
+}
+
+// ---- undo bounds ----
+#[test]
+fn undo_persistence_keeps_the_newest_ten_records() {
+    let mut st: Vec<Arc<UndoRecord>> = Vec::new()
+    for i in 0..15 {
+        st.push(rec(&format("r{i}"), vec![("/f", 10)]))
+    }
+    let b = bounded_for_persist(st.as_slice())
+    assert_eq(b.len(), 10)
+    assert_eq(b[0].pre_turn_node.as_str(), "r5")
+    assert_eq(b[9].pre_turn_node.as_str(), "r14")
+    assert(Arc::ptr_eq(&b[9], &st[14]), "untrimmed records are shared")
+}
+
+#[test]
+fn undo_persistence_sheds_oversized_diffs_and_stops_at_the_byte_budget() {
+    let big = pkg::base::limits::MAX_PERSISTED_DIFF_BYTES + 1
+    let r = bounded_for_persist(vec![rec("x", vec![("/huge", big), ("/small", 8)])].as_slice())
+    assert_eq(r.len(), 1)
+    assert_eq(r[0].diffs.len(), 1)
+    assert(r[0].omitted_paths == vec![String::from("/huge")], "omitted named")
+    // 20 x 250 KiB > 4 MiB: older records stop at the budget, the newest stays.
+    let mut st: Vec<Arc<UndoRecord>> = Vec::new()
+    for i in 0..20 {
+        st.push(rec(&format("r{i}"), vec![("/f", 250 * 1024)]))
+    }
+    let b = bounded_for_persist(st.as_slice())
+    assert(b.len() < 20 && b.len() <= 10, "bounded")
+    let total: usize = b.iter().map(
+        fn(r) { r.diffs.iter().map(fn(d) { d.before.len() + d.after.len() }).sum::<usize>() },
+    ).sum()
+    assert(total <= pkg::base::limits::MAX_PERSISTED_UNDO_BYTES, "within budget")
+    assert_eq(b[b.len() - 1].pre_turn_node.as_str(), "r19")
+}
+
+#[test]
+fn the_newest_undo_record_is_kept_with_its_largest_diffs_shed() {
+    let per = 200 * 1024
+    let mut d: Vec<(&str, usize)> = Vec::new()
+    let names = [
+        "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j", "/k", "/l", "/m", "/n", "/o",
+        "/p", "/q", "/r", "/s", "/t", "/u", "/v", "/w",
+    ]
+    for n in &names {
+        d.push((*n, per))
+    }
+    let b = bounded_for_persist(vec![rec("big", d)].as_slice())
+    assert_eq(b.len(), 1)
+    assert(!b[0].omitted_paths.is_empty(), "some shed")
+    assert(b[0].diffs.len() * per <= pkg::base::limits::MAX_PERSISTED_UNDO_BYTES, "fits")
+}
+
+// ---- journal chain / cache ----
+#[test]
+fn the_cache_journals_as_a_typed_delta_and_round_trips() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    let entry = fn(n: &str, r: &str) -> CacheEntry {
+        CacheEntry {
+            name: n.to_string(),
+            canonical_args: "{}",
+            result: r.to_string(),
+            turn_created: 1,
+            file_mtime: None,
+            file_path: Some("/f"),
+            path_epoch: Some(2),
+            created_at_generation: 0,
+            read_range: Some((1, 9)),
+        }
+    }
+    let mut c = CacheSnapshot::empty()
+    c.entries.push(entry("read", "v1"))
+    s.cross_turn_cache = Some(Arc::new(c.clone()))
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    c.entries[0] = entry("read", format("v2 {KEY}").as_str())
+    c.entries.push(entry("grep", "g"))
+    c.edit_epochs.push(("/f", 3))
+    c.generation = 4
+    s.cross_turn_cache = Some(Arc::new(c.clone()))
+    s.append(Message::user("x"), None)
+    s.persist().unwrap()
+    let j = read(&journal_of(&path))
+    assert(
+        j.contains("\"cache_delta\":{\"upserted\":[") && j.contains("\"counters\":[0,4]"),
+        j.as_str(),
+    )
+    assert(!j.contains(KEY), "cache result redacted")
+    assert(!j.contains("\"cross_turn_cache\""), "no whole cache in a record")
+    let back = load_at(&path, &dir).unwrap()
+    let bc = back.cross_turn_cache.clone().unwrap()
+    assert_eq(bc.entries.len(), 2)
+    assert_eq(bc.generation, 4)
+    assert(bc.entries[1].read_range == Some((1, 9)), "range kept")
+    // Removal journals as `removed: [[name, args]]`.
+    c.entries.remove(0)
+    s.cross_turn_cache = Some(Arc::new(c))
+    s.append(Message::user("y"), None)
+    s.persist().unwrap()
+    let last = read(&journal_of(&path)).lines().last().unwrap().to_string()
+    assert(last.contains("\"removed\":[[\"read\",\"{}\"]]"), last.as_str())
+    assert_eq(load_at(&path, &dir).unwrap().cross_turn_cache.clone().unwrap().entries.len(), 1)
+}
+
+#[test]
+fn an_unchanged_save_appends_an_empty_record_like_rust() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.persist().unwrap()
+    s.persist().unwrap()
+    let j = read(&journal_of(&s.path.clone().unwrap()))
+    assert_eq(j.lines().count(), 1)
+    assert(
+        !j.contains("upserted") && j.contains("\"turns_from\":0") && j.contains("\"undo_from\":0"),
+        j.as_str(),
+    )
+}
+
+// ---- crash states (what a kill -9 at each step of a write leaves) ----
+#[test]
+fn a_stale_journal_and_a_torn_tail_leave_a_loadable_previous_or_new_state() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 2)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    // (Every cut point of a snapshot or append: `every_cut_point_of_a_write_...` below.)
+    // 2. Killed after the rename, before the journal was dropped: the stale journal is fenced off.
+    pkg::session::tests::grow(&mut s, 1, "j")
+    let stale = read(&journal_of(&path))
+    s.force_snapshot()
+    s.append(Message::user("after-rename"), None)
+    s.persist().unwrap()
+    std::fs::write(journal_of(&path).as_str(), stale.as_str()).unwrap()
+    let back = load_at(&path, &dir).unwrap()
+    assert_eq(lin(&back), lin(&s))
+    // 3. Killed mid-append: a torn tail costs that record only, and the next save snapshots.
+    let mut b = back
+    b.append(Message::user("torn-next"), None)
+    let ok = read(&journal_of(&path))
+    std::fs::write(
+        journal_of(&path).as_str(),
+        format("{ok}{{\"snapshot_id\":\"x\",\"upse").as_str(),
+    ).unwrap()
+    let c = load_at(&path, &dir).unwrap()
+    assert_eq(lin(&c), lin(&s))
+    assert(c.saved_status().snapshot_id.is_none(), "no append after a torn tail")
+    let mut c = c
+    c.append(Message::user("healed"), None)
+    c.persist().unwrap()
+    assert(!std::fs::exists(journal_of(&path).as_str()), "snapshot dropped the fragment")
+    assert_eq(lin(&load_at(&path, &dir).unwrap()), lin(&c))
+    drop(b)
+}
+
+/// Disk errors never lose the previous good state.
+#[test]
+fn a_write_error_keeps_the_previous_snapshot_and_journal() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 30)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    pkg::session::tests::grow(&mut s, 1, "k")
+    let before = lin(&load_at(&path, &dir).unwrap())
+    // Journal and dir unwritable: the append fails, and so does the snapshot it falls back to.
+    let j = journal_of(&path)
+    std::fs::set_permissions(j.as_str(), std::fs::Permissions::from_mode(0o400)).unwrap()
+    std::fs::set_permissions(dir.as_str(), std::fs::Permissions::from_mode(0o500)).unwrap()
+    s.append(Message::user("blocked"), None)
+    let r = s.persist()
+    let during = load_at(&path, &dir).map(fn(b) { lin(&b) })
+    std::fs::set_permissions(dir.as_str(), std::fs::Permissions::from_mode(0o700)).unwrap()
+    std::fs::set_permissions(j.as_str(), std::fs::Permissions::from_mode(0o600)).unwrap()
+    if r.is_ok() {
+        return  // running as root
+    }
+    assert(during.unwrap() == before, "previous state intact")
+    assert(s.saved_status().snapshot_id.is_none(), "baseline dropped after a failed append")
+    s.persist().unwrap()
+    assert(!std::fs::exists(j.as_str()), "recovery is a snapshot")
+    assert_eq(lin(&load_at(&path, &dir).unwrap()), lin(&s))
+}
+
+// ---- .latest pointer ----
+#[test]
+fn the_latest_pointer_names_the_newest_session_until_the_dir_changes() {
+    let (_td, dir) = tmp()
+    let st = test_settings("/work/a", Some(dir.as_str()), false)
+    let p1 = format("{dir}/one.json")
+    let mut s = Session::new(st.clone(), Some(p1.clone()))
+    s.append(Message::user("1"), None)
+    s.persist().unwrap()
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/a"), Some(p1.clone()))
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/b"), None)
+    // Another writer's file invalidates the hint.
+    std::fs::write(format("{dir}/foreign.json").as_str(), "{}").unwrap()
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/a"), None)
+    s.append(Message::user("2"), None)
+    s.persist().unwrap()
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/a"), Some(p1))
+    assert(mode_of(&format("{dir}/.latest")) == 0o600, "0600")
+}
+
+#[test]
+fn releasing_the_lock_restamps_a_valid_pointer() {
+    let (_td, dir) = tmp()
+    let p = format("{dir}/l.json")
+    {
+        let mut s = Session::new(
+            test_settings("/work/a", Some(dir.as_str()), false),
+            Some(p.clone()),
+        )
+        s.lock = Some(pkg::session::lock::acquire(&dir, &p).unwrap())
+        s.append(Message::user("1"), None)
+        s.persist().unwrap()
+    }
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/a"), Some(p))
+}
+
+/// A foreign dir change while our snapshot is being written (after our validity check at write
+/// start, before our rename) must not let our `record` re-stamp the other cwds' entries.
+#[test]
+fn a_foreign_write_during_a_snapshot_drops_the_other_entries() {
+    let (_td, dir) = tmp()
+    let po = format("{dir}/o.json")
+    let mut o = Session::new(test_settings("/work/b", Some(dir.as_str()), false), Some(po.clone()))
+    o.append(Message::user("b"), None)
+    o.persist().unwrap()
+    let pa = format("{dir}/a.json")
+    let mut a = Session::new(test_settings("/work/a", Some(dir.as_str()), false), Some(pa.clone()))
+    a.append(Message::user("a"), None)
+    a.persist().unwrap()
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/b"), Some(po))
+    a.append(Message::user("a2"), None)
+    a.force_snapshot()
+    a.set_io(pkg::session::io::Io::slow(500))
+    let before = std::fs::read_dir(dir.as_str()).unwrap().count()
+    a.save_async()
+    // Staging file appears after ~500 ms, the rename ~1500 ms later: write once the staging file exists.
+    while std::fs::read_dir(dir.as_str()).unwrap().count() <= before {
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    std::fs::write(format("{dir}/foreign.json").as_str(), "{}").unwrap()
+    assert(a.flush_saves(Duration::from_secs(60)), "saved")
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/a"), Some(pa))
+    assert_eq(pkg::session::latest::lookup(&dir, "/work/b"), None)
+}
+
+/// The pointer is untrusted: only bare file names in the sessions dir are followed.
+#[test]
+fn a_hostile_latest_pointer_never_leaves_the_sessions_dir() {
+    let (_td, outer) = tmp()
+    let mut s = sample(&outer, 1)
+    s.persist().unwrap()
+    let target = s.path.clone().unwrap()
+    drop(s)
+    let dir = format("{outer}/sess")
+    std::fs::create_dir_all(dir.as_str()).unwrap()
+    let ptr = format("{dir}/.latest")
+    for name in vec!["../s.json", target.as_str(), "./../s.json", "..", ""] {
+        std::fs::write(ptr.as_str(), "").unwrap()
+        let m = std::fs::metadata(
+            dir.as_str(),
+        ).unwrap().modified().duration_since_epoch().as_nanos_u64()
+        let mut w = std::json::Writer::with_capacity(256)
+        w.begin_object()
+        w.key("dir_mtime_ns")
+        w.value(&m)
+        w.key("cwds")
+        w.begin_array()
+        w.begin_array()
+        w.string("/work/proj")
+        w.string(name)
+        w.end_array()
+        w.end_array()
+        w.end_object()
+        let f = std::fs::OpenOptions::new().write(true).open(ptr.as_str()).unwrap()
+        let _ = f.write_at(w.into_bytes().as_slice(), 0)
+        assert(pkg::session::latest::is_valid(&dir), "pointer stamped valid")
+        assert_eq(pkg::session::latest::lookup(&dir, "/work/proj"), None)
+    }
+}
+
+/// A save that changes nothing in the pointer does not rewrite it.
+#[test]
+fn an_unchanged_latest_value_is_not_rewritten() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    let ptr = format("{dir}/.latest")
+    let m0 = std::fs::metadata(ptr.as_str()).unwrap().modified()
+    let _ = std::sync::CancelToken::new().sleep(Duration::from_millis(20))
+    pkg::session::latest::record(&path, "/work/proj", true)
+    assert(std::fs::metadata(ptr.as_str()).unwrap().modified() == m0, "not rewritten")
+}
+
+// ---- previews, listing, search, delete ----
+#[test]
+fn strip_goal_template_matches_the_rust_prompts() {
+    assert_eq(
+        strip_goal_template(
+            "Before planning, make sure the goal below is fully clear.\n\nGoal: do x\nwith y",
+        ),
+        Some(String::from("do x\nwith y")),
+    )
+    assert_eq(
+        strip_goal_template(
+            "First decide whether the goal below is clear enough to plan without guessing.\n\nGoal: do x",
+        ),
+        Some(String::from("do x")),
+    )
+    assert_eq(strip_goal_template("Verify the plan in docs/plan-fix.md"), Some(String::new()))
+    assert_eq(strip_goal_template("Implement the plan in PLAN.md"), Some(String::new()))
+    assert_eq(
+        strip_goal_template("Review the current code changes in git diff a..b"),
+        Some(String::new()),
+    )
+    assert_eq(
+        strip_goal_template("Commit any changes that are not yet committed."),
+        Some(String::new()),
+    )
+    assert_eq(strip_goal_template("hello world"), None)
+    assert_eq(strip_goal_template(""), None)
+}
+
+#[test]
+fn previews_skip_hidden_goal_prompts_and_show_the_goal_text() {
+    let m = vec![
+        Arc::new(Message::user("Implement the plan in PLAN.md")),
+        Arc::new(
+            Message::user(
+                "Before planning, make sure the goal below is fully clear\n\nGoal: ship it",
+            ),
+        ),
+    ]
+    assert_eq(meta::first_user_preview(m.as_slice()), Some(String::from("ship it")))
+}
+
+fn write_session(dir: &str, name: &str, cwd: &str, first: &str, extra: &str) -> String {
+    let p = format("{dir}/{name}.json")
+    let mut s = Session::new(test_settings(cwd, Some(dir), false), Some(p.clone()))
+    s.append(Message::system("sys"), None)
+    s.append(Message::user(first), None)
+    s.append(Message::assistant_text(extra), None)
+    s.persist().unwrap()
+    p
+}
+
+#[test]
+fn listing_reads_sidecars_newest_first_and_parses_sidecarless_files() {
+    let (_td, dir) = tmp()
+    let a = write_session(&dir, "a", "/w/x", "first a", "reply")
+    let b = write_session(&dir, "b", "/w/y", "first b", "reply")
+    let c = write_session(&dir, "c", "/w/x", "first c", "reply")
+    std::fs::remove_file(meta::meta_path(&c).as_str()).unwrap()
+    // Distinct updated_unix for ordering.
+    let mut m = meta::read(&a).unwrap()
+    m.updated_unix = 10
+    meta::write(&a, &m).unwrap()
+    let all = listing::list_all_in(&dir).unwrap()
+    assert_eq(all.len(), 3)
+    assert(all[all.len() - 1].path == a, "oldest last")
+    let xs = listing::list_for_cwd_in(&dir, "/w/x").unwrap()
+    assert_eq(xs.len(), 2)
+    assert(xs.iter().any(fn(l) { l.path == c }), "sidecar-less file listed")
+    assert_eq(listing::list_recent_sessions_in(&dir, 1).unwrap().len(), 1)
+    let info = listing::get_session_info(&b).unwrap()
+    assert_eq(info.first_user_preview, Some(String::from("first b")))
+}
+
+#[test]
+fn search_requires_every_term_and_excerpts_label_the_speaker() {
+    let (_td, dir) = tmp()
+    let a = write_session(
+        &dir,
+        "a",
+        "/w",
+        "how does login work",
+        "Auth is handled by the session middleware.",
+    )
+    let _b = write_session(&dir, "b", "/w", "unrelated", "auth only")
+    let hits = listing::search_recent_sessions_in(&dir, "AUTH middleware", 10).unwrap()
+    assert_eq(hits.len(), 1)
+    assert(hits[0].path == a, "matching session")
+    let terms = vec![String::from("auth")]
+    let ex = listing::search_for_cwd_with_excerpts_in(
+        &dir,
+        "/w",
+        terms.as_slice(),
+        Some(a.as_str()),
+        5,
+    ).unwrap()
+    assert_eq(ex.len(), 1)
+    assert_eq(ex[0].1[0].speaker, "agent")
+    let long = format("{} needle {}", "x ".repeat(200), "y ".repeat(200))
+    let m = vec![Arc::new(Message::user(&long))]
+    let h = listing::search_messages(m.as_slice(), vec![String::from("needle")].as_slice())
+    assert(h[0].excerpt.starts_with("…") && h[0].excerpt.ends_with("…"), h[0].excerpt.as_str())
+    assert_eq(listing::search_for_cwd_in(&dir, "/w", "").unwrap().len(), 2)
+}
+
+#[test]
+fn a_stale_truncated_preview_self_heals_unless_the_sidecar_moved_on() {
+    let (_td, dir) = tmp()
+    let p = write_session(&dir, "h", "/w", &"x".repeat(300), "r")
+    let mut m = meta::read(&p).unwrap()
+    m.first_user_preview = Some(format("{}…", "x".repeat(100)))
+    meta::write(&p, &m).unwrap()
+    let healed = listing::refresh_stale_preview(&p, m.clone())
+    assert_eq(healed.first_user_preview, Some("x".repeat(300)))
+    assert_eq(meta::read(&p).unwrap().first_user_preview, Some("x".repeat(300)))
+    // A sidecar that changed since our read is not overwritten.
+    let mut newer = m.clone()
+    newer.updated_unix = m.updated_unix + 100
+    meta::write(&p, &newer).unwrap()
+    let kept = listing::refresh_stale_preview(&p, m)
+    assert_eq(kept.updated_unix, newer.updated_unix)
+}
+
+#[test]
+fn delete_refuses_open_outside_and_non_json_files_and_prunes_side_files() {
+    let (_td, dir) = tmp()
+    let (_td2, other) = tmp()
+    let p = write_session(&dir, "del", "/w", "q", "a")
+    let outside = write_session(&other, "o", "/w", "q", "a")
+    assert(
+        listing::delete_session_file(&dir, &outside).unwrap_err().contains(
+            "outside the sessions directory",
+        ),
+        "outside",
+    )
+    assert(
+        listing::delete_session_file(&dir, &meta::meta_path(&p)).unwrap_err().contains(
+            "not a .json",
+        ),
+        "ext",
+    )
+    let lk = pkg::session::lock::acquire(&dir, &p).unwrap()
+    assert(listing::delete_session_file(&dir, &p).unwrap_err().contains("currently open"), "locked")
+    drop(lk)
+    std::fs::write(format("{dir}/del.json.compacted.ndjson").as_str(), "{}\n").unwrap()
+    std::fs::create_dir_all(format("{dir}/spill/del").as_str()).unwrap()
+    listing::delete_session_file(&dir, &p).unwrap()
+    assert(!std::fs::exists(p.as_str()) && !std::fs::exists(meta::meta_path(&p).as_str()), "gone")
+    assert(!std::fs::exists(format("{dir}/del.json.compacted.ndjson")), "side file pruned")
+    assert(!std::fs::exists(format("{dir}/spill/del")), "orphan spill pruned")
+}
+
+/// Deleting a session deletes its damaged journals (transcript text) and a stray sidecar; a live one's stay.
+#[test]
+fn delete_and_sweep_take_damaged_journals_and_stray_metas() {
+    let (_td, dir) = tmp()
+    let del = write_session(&dir, "del", "/w", "first", "")
+    let _ = write_session(&dir, "live", "/w", "first", "")
+    for f in [
+        "del.journal.damaged-1",
+        "live.journal.damaged-1",
+        "gone.journal.damaged-1",
+        "gone.json.meta",
+    ] {
+        std::fs::write(format("{dir}/{f}"), "x").unwrap()
+    }
+    pkg::session::listing::delete_session_file(&dir, &del).unwrap()
+    for f in ["del.journal.damaged-1", "gone.journal.damaged-1", "gone.json.meta"] {
+        assert(!std::fs::exists(format("{dir}/{f}")), f)
+    }
+    assert(
+        std::fs::exists(format("{dir}/live.journal.damaged-1")),
+        "live session keeps its forensics copy",
+    )
+}
+
+#[test]
+fn a_spill_dir_of_a_live_unsaved_session_is_kept() {
+    let (_td, dir) = tmp()
+    let p = format("{dir}/fresh.json")
+    let _lk = pkg::session::lock::acquire(&dir, &p).unwrap()
+    std::fs::create_dir_all(format("{dir}/spill/fresh").as_str()).unwrap()
+    pkg::session::prune::prune_orphan_spill(&dir)
+    assert(std::fs::exists(format("{dir}/spill/fresh")), "locked owner keeps it")
+}
+
+// ---- compacted ledger ----
+#[test]
+fn the_compacted_ledger_redacts_keeps_ids_and_survives_a_torn_tail() {
+    let (_td, dir) = tmp()
+    let s = format("{dir}/c.json")
+    let side = pkg::session::compacted::sidecar_path(&s)
+    assert(side.ends_with("c.json.compacted.ndjson"), side.as_str())
+    std::fs::write(side.as_str(), "{\"compacted_at\":1,\"partial\":false,\"messages\":[]}").unwrap()
+    let id = "call_00_33Fnh5w5BlA5EFW2eooT0527"
+    let msg = std::json::parse(
+        &format("{{\"role\":\"tool\",\"tool_call_id\":\"{id}\",\"content\":\"token {KEY}\"}}"),
+    ).unwrap()
+    pkg::session::compacted::append(
+        &s,
+        &pkg::session::compacted::CompactedRecord {
+            compacted_at: 2,
+            partial: true,
+            messages: vec![msg],
+        },
+    ).unwrap()
+    let body = read(&side)
+    assert_eq(body.lines().count(), 2)
+    assert(body.contains(id) && !body.contains(KEY), body.as_str())
+    assert(body.ends_with("\n"), "terminated")
+}
+
+// ---- a written journal resumes and appends ----
+#[test]
+fn store_save_is_stateless_and_round_trips() {
+    let (_td, dir) = tmp()
+    let s = sample(&dir, 2)
+    store::save(&s).unwrap()
+    let back = load_at(&s.path.clone().unwrap(), &dir).unwrap()
+    assert_eq(lin(&back), lin(&s))
+    assert(!s.has_saved(), "baseline untouched")
+}
+
+// ---- secrets registered after a write ----
+/// Every file under `dir` (recursively) whose bytes contain `needle`.
+fn files_containing(dir: &str, needle: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let mut todo: Vec<String> = vec![dir.to_string()]
+    while let Some(d) = todo.pop() {
+        if let Ok(rd) = std::fs::read_dir(d.as_str()) {
+            for e in rd {
+                if let Ok(e) = e {
+                    let p = e.path().to_string_lossy()
+                    if std::fs::metadata(p.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+                        todo.push(p)
+                    } else if let Ok(b) = std::fs::read(p.as_str()) {
+                        if std::mem::find_bytes(&b, needle.as_bytes(), 0) < b.len() {
+                            out.push(p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_secret_registered_after_its_snapshot_is_gone_from_disk_after_the_next_save() {
+    let (_td, dir) = tmp()
+    let secret = "zq9Plain7Secret44Value-h2a"
+    let mut s = sample(&dir, 1)
+    s.append(Message::user(&format("my token is {secret}")), None)
+    s.persist().unwrap()
+    assert(!files_containing(&dir, secret).is_empty(), "plain before registration")
+    pkg::base::redact::register_secret(secret)
+    s.append(Message::user("next"), None)
+    s.persist().unwrap()
+    let left = files_containing(&dir, secret)
+    assert(left.is_empty(), format("still on disk: {left:?}").as_str())
+    let back = load_at(&s.path.clone().unwrap(), &dir).unwrap()
+    assert_eq(back.tree.nodes.len(), s.tree.nodes.len())
+}
+
+#[test]
+fn a_secret_registered_after_its_journal_record_supersedes_the_journal() {
+    let (_td, dir) = tmp()
+    let secret = "zq9Plain7Secret44Value-h2b"
+    let mut s = sample(&dir, 3)
+    s.persist().unwrap()
+    s.append(Message::user(&format("token {secret}")), None)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    assert(read(&journal_of(&path)).contains(secret), "journalled in plain")
+    pkg::base::redact::register_secret(secret)
+    s.persist().unwrap()
+    let left = files_containing(&dir, secret)
+    assert(left.is_empty(), format("still on disk: {left:?}").as_str())
+    assert(!std::fs::exists(format("{path}.tmp").as_str()), "no staging file left")
+}
+
+/// A registration whose secret is not on disk keeps the next write an O(delta) append.
+#[test]
+fn an_unrelated_registration_keeps_appending() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 3)
+    s.persist().unwrap()
+    let sid = s.saved_status().snapshot_id
+    pkg::base::redact::register_secret("unrelated-secret-never-written-h2c")
+    s.append(Message::user("more"), None)
+    s.persist().unwrap()
+    assert(s.saved_status().snapshot_id == sid, "appended, not re-snapshotted")
+    assert(s.saved_status().journal_bytes > 0, "journal record")
+}
+
+/// A resumed file that already holds a now-known secret is rewritten on the first save.
+#[test]
+fn a_loaded_file_holding_a_known_secret_is_rewritten_on_the_first_save() {
+    let (_td, dir) = tmp()
+    let secret = "zq9Plain7Secret44Value-h2d"
+    let mut s = sample(&dir, 1)
+    s.append(Message::user(&format("t {secret}")), None)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    drop(s)
+    pkg::base::redact::register_secret(secret)
+    let mut b = load_at(&path, &dir).unwrap()
+    b.append(Message::user("resumed"), None)
+    b.persist().unwrap()
+    let left = files_containing(&dir, secret)
+    assert(left.is_empty(), format("still on disk: {left:?}").as_str())
+}
+
+/// `journal.damaged-*` is kept forever; a secret registered later must leave it too (redacted in place).
+#[test]
+fn a_secret_registered_later_is_redacted_in_the_sessions_damaged_journals() {
+    let (_td, dir) = tmp()
+    let secret = "zq9Plain7Secret44Value-h2e"
+    let mut s = sample(&dir, 1)
+    s.persist().unwrap()
+    let path = s.path.clone().unwrap()
+    let dj = format("{}.damaged-123", journal_of(&path))
+    let other = format("{}.damaged-456", journal_of(&path))
+    std::fs::write(dj.as_str(), format("{{\"t\":\"token {secret}\"}}\n").as_bytes()).unwrap()
+    std::fs::write(other.as_str(), "{\"t\":\"nothing\"}\n".as_bytes()).unwrap()
+    pkg::base::redact::register_secret(secret)
+    s.append(Message::user("next"), None)
+    s.persist().unwrap()
+    let left = files_containing(&dir, secret)
+    assert(left.is_empty(), format("still on disk: {left:?}").as_str())
+    let kept = std::fs::read_to_string(dj.as_str()).unwrap()
+    assert(kept.starts_with("{\"t\":\"token "), format("kept, redacted: {kept}").as_str())
+    assert_eq(std::fs::read_to_string(other.as_str()).unwrap(), "{\"t\":\"nothing\"}\n".to_string())
+    assert(!std::fs::exists(format("{dj}.tmp").as_str()), "no staging file left")
+}
+
+// ---- per-round work independent of history ----
+/// Work counters of three rounds (turn record + two nodes, debounced save then flush) on a
+/// session holding `history` turns and pairs.
+fn per_round_ops(history: usize) -> (u64, u64, u64) {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, history)
+    for i in 0..history {
+        let _ = s.push_turn(pkg::session::tests::turn(&format("p{i}"), 1))
+    }
+    s.persist().unwrap()
+    let sid = s.saved_status().snapshot_id
+    let a = s.saved_status().ops
+    for r in 0..3 {
+        s.append(Message::user(&format("r{r}")), None)
+        s.append(Message::assistant_text("ok"), None)
+        let _ = s.push_turn(pkg::session::tests::turn(&format("r{r}"), 1))
+        s.request_save()
+        assert(s.flush_saves(Duration::from_secs(60)), "flushed")
+    }
+    assert(s.saved_status().snapshot_id == sid, "rounds appended")
+    let b = s.saved_status().ops
+    (
+        b.turns_serialised - a.turns_serialised,
+        b.nodes_serialised - a.nodes_serialised,
+        b.node_states_copied - a.node_states_copied,
+    )
+}
+
+#[test]
+fn per_round_save_work_does_not_grow_with_history() {
+    if !pkg::session::tests::turn_codec_ready() {
+        return
+    }
+    let small = per_round_ops(5)
+    let big = per_round_ops(300)
+    assert_eq(small, big)
+    assert_eq(small, (3, 6, 6))
+}
+
+/// A push while a debounced plan holds the turn list copies pointers, never records.
+#[test]
+fn a_pending_plan_does_not_make_a_push_copy_turn_records() {
+    if !pkg::session::tests::turn_codec_ready() {
+        return
+    }
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    let first = s.push_turn(pkg::session::tests::turn("t0", 1))
+    s.request_save()
+    let _ = s.push_turn(pkg::session::tests::turn("t1", 1))
+    assert(Arc::ptr_eq(&first, &s.turns[0]), "record shared, not deep-copied")
+    assert_eq(s.turns.len(), 2)
+}
+
+// ---- cut writes: crash matrix, saver panic, lock lifetime ----
+/// One write of `s` (`snapshot`: forced full snapshot, else a journal append) cut at disk step
+/// `n`; the session is then dropped as a kill would leave it. (before, after, loaded) states.
+fn cut_write(dir: &str, n: u64, snapshot: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut s = sample(dir, 2)
+    s.persist().unwrap()
+    pkg::session::tests::grow(&mut s, 1, "g")
+    let path = s.path.clone().unwrap()
+    let before = lin(&s)
+    s.append(Message::user("cut"), None)
+    s.append(Message::assistant_text("cut-a"), None)
+    let after = lin(&s)
+    if snapshot {
+        s.force_snapshot()
+    }
+    s.set_io(pkg::session::io::Io::crash_at(n))
+    let _ = s.persist()
+    drop(s)
+    let back = load_at(&path, dir).unwrap()
+    let got = lin(&back)
+    // The session keeps working from what is on disk.
+    let mut back = back
+    back.append(Message::user("healed"), None)
+    back.persist().unwrap()
+    assert_eq(lin(&load_at(&path, dir).unwrap()), lin(&back))
+    (before, after, got)
+}
+
+/// A write cut at any disk step (staging create, each write — half of it lands — fsync, rename,
+/// journal unlink, sidecar, `.latest`, journal append) leaves the previous or the new state,
+/// never a damaged one, and the next save heals. This is also what a signal exit that cuts the
+/// final save short leaves (`front/headless/signals`).
+#[test]
+fn every_cut_point_of_a_write_leaves_the_previous_or_the_new_state() {
+    for snapshot in vec![true, false] {
+        let mut saw_before = false
+        let mut saw_after = false
+        let mut n = 1
+        while n <= 12 {
+            let (_td, dir) = tmp()
+            let (before, after, got) = cut_write(&dir, n, snapshot)
+            if got == before {
+                saw_before = true
+            } else if got == after {
+                saw_after = true
+            } else {
+                assert(false, format("snapshot={snapshot} cut at {n}: neither state").as_str())
+            }
+            n += 1
+        }
+        assert(saw_before && saw_after, format("snapshot={snapshot}: both outcomes seen").as_str())
+    }
+}
+
+/// A failed save surfaces through `take_error`; a dead saver thread must too, for every
+/// later save, instead of reporting success.
+#[test]
+fn a_saver_thread_panic_makes_every_later_save_report_failure() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    s.persist().unwrap()
+    s.set_io(pkg::session::io::Io::panic_at(1))
+    s.append(Message::user("boom"), None)
+    s.save_async()
+    assert(!s.flush_saves(Duration::from_secs(30)), "flush reports the dead saver")
+    let e = s.take_save_error().unwrap()
+    assert(e.contains(pkg::session::saver::STOPPED) && e.contains("s.json"), e.as_str())
+    s.append(Message::user("again"), None)
+    let e = s.persist().unwrap_err()
+    assert(e.contains(pkg::session::saver::STOPPED), e.as_str())
+    s.request_save()
+    assert(!s.flush_saves(Duration::from_secs(30)), "still failing")
+}
+
+/// The session lock outlives a write still running when the session is dropped.
+#[test]
+fn the_lock_is_held_until_the_saver_s_last_write_ends() {
+    let (_td, dir) = tmp()
+    let mut s = sample(&dir, 1)
+    let path = s.path.clone().unwrap()
+    s.lock = Some(pkg::session::lock::acquire(&dir, &path).unwrap())
+    s.persist().unwrap()
+    s.close_wait = Duration::from_millis(20)
+    s.set_io(pkg::session::io::Io::slow(600))
+    s.append(Message::user("slow"), None)
+    s.save_async()
+    drop(s)
+    assert(pkg::session::lock::is_held_for_path(&dir, &path), "held during the write")
+    let t = std::time::Instant::now()
+    while pkg::session::lock::is_held_for_path(&dir, &path) {
+        assert(t.elapsed() < Duration::from_secs(60), "released after the write")
+        let _ = std::sync::CancelToken::new().sleep(Duration::from_millis(20))
+    }
+    let back = load_at(&path, &dir).unwrap()
+    assert(lin(&back).last().unwrap().contains("slow"), "the write completed")
+}
+
+/// Per path the first `before` and last `after`; net no-ops dropped.
+#[test]
+fn coalesce_keeps_first_before_last_after_and_drops_no_ops() {
+    let diff = fn(p: &str, b: &str, a: &str) -> StoredDiff {
+        StoredDiff {
+            path: p.to_string(),
+            before: b.to_string(),
+            after: a.to_string(),
+            created: false,
+            mode: None,
+        }
+    }
+    let out = coalesce_diffs(
+        vec![
+            diff("/a", "0", "1"),
+            diff("/b", "x", "y"),
+            diff("/a", "1", "2"),
+            diff("/a", "0", "2"),
+            diff("/b", "y", "x"),
+        ],
+    )
+    assert(out == vec![diff("/a", "0", "2")], "coalesced")
+}

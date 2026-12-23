@@ -1,0 +1,1042 @@
+//! Front: headless run loop (`--json-events`, `-p`, line REPL), `--timeout`, `--json-schema`, verdict.
+//! One process = one run; all of stdin is one prompt
+//! under `--json-events`, piped stdin is fenced context under `-p`, and lines are turns otherwise.
+use std::json::{Value, Writer}
+use std::sync::{Mutex, Select, TryRecvError}
+use std::time::{Duration, Instant}
+
+use pkg::agent::actor::{AgentConfig, AgentHandle}
+use pkg::base::limits::{HEADLESS_FLUSH_LIMIT_MS, HEADLESS_SHUTDOWN_LIMIT_MS, HEADLESS_SLEEP_SLICE_MS, MAX_PIPED_STDIN_BYTES}
+use pkg::base::redact::redact_secrets
+use pkg::config::settings::Settings
+use pkg::front::cli::CliArgs
+use pkg::front::headless::exit
+use pkg::front::headless::exit::ExitLatch
+use pkg::front::headless::json_events
+use pkg::front::headless::notify
+use pkg::front::headless::preflight
+use pkg::front::headless::render
+use pkg::front::headless::schedule
+use pkg::front::headless::schema
+use pkg::front::headless::signals
+use pkg::front::headless::slash
+use pkg::front::headless::verdict
+use pkg::front::headless::verdict::VerdictAcc
+use pkg::model::command::{ApprovalDecision, Command}
+use pkg::model::event::Event
+use pkg::model::turn::TurnRecord
+use pkg::session::select::Resume
+
+fn out(s: &str) {
+    let _ = signals::write_out(s)
+}
+
+fn err(s: &str) {
+    std::io::write(2, &format("{s}\n"))
+}
+
+// ---- stdin ------------------------------------------------------------------------------------
+/// Up to `cap` bytes of stdin (lossy UTF-8) and whether more followed.
+pub fn read_stdin_capped(cap: usize) -> (String, bool) {
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = vec![0u8; 65536]
+    while buf.len() <= cap {
+        let n = std::io::read(0, &mut chunk)
+        if n == 0 {
+            break
+        }
+        buf.extend_from_slice(&chunk[..n])
+    }
+    let truncated = buf.len() > cap
+    if truncated {
+        buf.truncate(cap)
+    }
+    (String::from_utf8_lossy(&buf), truncated)
+}
+
+fn read_stdin_all() -> String {
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = vec![0u8; 65536]
+    loop {
+        let n = std::io::read(0, &mut chunk)
+        if n == 0 {
+            break
+        }
+        buf.extend_from_slice(&chunk[..n])
+    }
+    String::from_utf8_lossy(&buf)
+}
+
+/// The prompt shape piped stdin takes: untrusted-data fence, `<stdin>` block, then the instruction.
+pub fn compose_stdin_prompt(stdin: &str, prompt: &str) -> String {
+    format(
+        "{}\n<stdin>\n{}\n</stdin>\n\n{prompt}",
+        pkg::base::text::untrusted_header("piped stdin"),
+        stdin.trim_end_matches('\n'),
+    )
+}
+
+/// Piped stdin, read once: every `--every` run gets the same data.
+static PIPED: Mutex<Option<(String, bool)>> = Mutex::new(None)
+
+/// Fold piped stdin into a `-p` prompt; unchanged when stdin is a terminal or blank.
+fn compose_print_prompt(prompt: String) -> String {
+    if std::io::stdin_is_terminal() {
+        return prompt
+    }
+    let (data, truncated) = PIPED.with_mut(
+        fn(p) {
+            if p.is_none() {
+                *p = Some(read_stdin_capped(MAX_PIPED_STDIN_BYTES))
+            }
+            p.clone().unwrap_or_default()
+        },
+    )
+    if truncated {
+        err(&format("warning: piped stdin truncated at {MAX_PIPED_STDIN_BYTES} bytes"))
+    }
+    if data.trim().is_empty() {
+        return prompt
+    }
+    compose_stdin_prompt(&redact_secrets(&data), &prompt)
+}
+
+// ---- slash lines -------------------------------------------------------------------------------
+/// The command line of a `/`-prefixed input; a file path (`/tmp/x.log why?`) is prompt text.
+fn slash_command(line: &str) -> Option<String> {
+    let t = line.trim()
+    if t.starts_with('/') && !pkg::slash::starts_with_path(t) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+/// `-p`/`--prompt-file` never run a slash command: nobody is there to approve what one changes.
+pub fn one_shot_slash_error(print: Option<&str>, no_slash: bool) -> Option<String> {
+    if no_slash {
+        return None
+    }
+    let line = slash_command(print?)?
+    let cmd = line.split_whitespace().next().unwrap_or("/")
+    Some(
+        format(
+            "{cmd}: slash commands do not run with -p or --prompt-file; add --no-slash to send the text to the model",
+        ),
+    )
+}
+
+/// Run one `/`-line of `--headless` stdin. Errors, and the notice of a command that starts a turn, go to stderr.
+fn run_slash(
+    line: &str,
+    h: &AgentHandle,
+    settings: &Settings,
+    info: &Option<(String, String)>,
+) -> slash::SlashRun {
+    if line.starts_with("/cost") || line.starts_with("/usage") {
+        pkg::llm::ledger::ensure_open()
+    }
+    let r = slash::run(line, h, settings, info)
+    if r.text.is_empty() {
+        return r
+    }
+    if r.code != 0 || r.prompt.is_some() {
+        err(&r.text)
+    } else {
+        out(&format("{}\n", r.text.trim_end()))
+    }
+    r
+}
+
+// ---- observation ------------------------------------------------------------------------------
+/// Folds a run's events: worst-code latch and verdict; turns without a `TurnComplete` come from the session at exit.
+struct Obs {
+    latch: ExitLatch
+    acc: VerdictAcc
+    /// The session's turns at exit (all of them), for the OTLP export.
+    turns: Vec<Arc<TurnRecord>>
+}
+
+impl Obs {
+    fn new(base: u8, settings: &Settings) -> Obs {
+        Obs {
+            latch: ExitLatch::with_base(base),
+            acc: VerdictAcc::with_kinds(preflight::provider_overrides(settings)).with_run(
+                &settings.server_url,
+                &settings.model,
+            ),
+            turns: Vec::new(),
+        }
+    }
+    fn observe(&mut self, ev: &Event) {
+        self.latch.observe(ev)
+        self.acc.observe(ev)
+    }
+}
+
+/// `--timeout`: cancels the in-flight turn through the normal cancel path (the turn ends `TurnCancelled`, exit 3).
+pub struct Timer {
+    start: Instant
+    limit_ms: Option<u64>
+    fired: bool
+}
+
+impl Timer {
+    pub fn new(secs: Option<u64>) -> Timer {
+        Timer {
+            start: Instant::now(),
+            limit_ms: secs.map(fn(s) { s.saturating_mul(1000) }),
+            fired: false,
+        }
+    }
+    fn left_ms(&self) -> Option<u64> {
+        if self.fired {
+            return None
+        }
+        match self.limit_ms {
+            Some(l) => {
+                let used = self.start.elapsed().as_millis_u64()
+                Some(l.saturating_sub(used))
+            }
+            None => None
+        }
+    }
+}
+
+pub enum Next {
+    Ev(Event)
+    /// The turn in flight ended; every one of its events came before.
+    TurnEnded
+    /// The actor is gone (all its events were delivered).
+    Closed
+}
+
+/// Agent events in order, the turn ends between them; `--timeout` cancels the turn on the way.
+/// Never waits for the event channel to close: the actor's end is `finished`.
+pub struct Feed {
+    ended: usize
+    finished: bool
+}
+
+impl Feed {
+    pub fn new() -> Feed {
+        Feed {
+            ended: 0,
+            finished: false,
+        }
+    }
+    pub fn next(&mut self, h: &AgentHandle, t: &mut Timer) -> Next {
+        loop {
+            match h.events.try_recv() {
+                Ok(e) => return Next::Ev(e)
+                Err(TryRecvError::Disconnected) => return Next::Closed
+                Err(TryRecvError::Empty) => {}
+            }
+            // A turn end or the actor's end is acted on only once the events sent before it are out.
+            if self.ended > 0 {
+                self.ended -= 1
+                return Next::TurnEnded
+            }
+            if self.finished {
+                return Next::Closed
+            }
+            if h.turn_ends.try_recv().is_ok() {
+                self.ended += 1
+                continue
+            }
+            if h.finished.is_cancelled() {
+                self.finished = true
+                continue
+            }
+            if signals::stdout_gone() {
+                h.cancel()
+            }
+            let left = t.left_ms()
+            if left == Some(0) {
+                t.fired = true
+                h.cancel()
+                continue
+            }
+            let mut sel = Select::new()
+            let _ = sel.recv(&h.events)
+            let _ = sel.recv(&h.turn_ends)
+            let _ = sel.recv(&h.finished)
+            match left {
+                Some(l) => {
+                    let _ = sel.wait_timeout(Duration::from_millis(l))
+                }
+                None => {
+                    let _ = sel.wait()
+                }
+            }
+        }
+    }
+}
+
+/// The redacted target of a denied call and the `--allow` pattern that would have permitted it
+/// (bash: the binary; file tools: the path).
+fn denied_target(tool: &str, args: &str) -> (String, Option<String>) {
+    let v = std::json::parse(args).unwrap_or(Value::Null)
+    let (what, pat) = if tool == "bash" {
+        let cmd = v.get_str("command").unwrap_or("")
+        let bin = cmd.split_whitespace().next().unwrap_or("")
+        let base = match bin.rfind('/') {
+            Some(i) => &bin[i + 1..]
+            None => bin
+        }
+        (cmd, base)
+    } else {
+        let p = match v.get_str("path") {
+            Some(p) => p
+            None => v.get_str("file_path").unwrap_or("")
+        }
+        (p, p)
+    }
+    let what = redact_secrets(&what.chars().take(120).collect::<String>())
+    let pat = if pat.is_empty() {
+        None
+    } else {
+        Some(redact_secrets(&pat.replace("'", "")))
+    }
+    (what, pat)
+}
+
+/// The stderr line for a denied call, with the `--allow` hint.
+pub fn denied_notice(tool: &str, args: &str) -> String {
+    let (what, pat) = denied_target(tool, args)
+    let hint = match pat {
+        Some(p) => format("; rerun with --allow '{p}'")
+        None => String::new()
+    }
+    format("denied: {tool} `{what}` - not pre-authorized{hint}")
+}
+
+/// Headless has nobody to approve: answer any request with `Deny` so a run cannot hang. The denial is
+/// an `approval_denied` event under `--json-events` (`json`), else a stderr line.
+pub fn deny_pending_approval(h: &AgentHandle, ev: &Event, json: bool) {
+    if let Event::ToolApprovalRequested(r) = ev {
+        if json {
+            let (target, pat) = denied_target(&r.tool_name, &r.arguments)
+            json_events::emit_line(
+                &json_events::approval_denied_line(
+                    &r.tool_name,
+                    &target,
+                    pat.as_ref().map(fn(p) { p.as_str() }),
+                ),
+            )
+        } else {
+            err(&denied_notice(&r.tool_name, &r.arguments))
+        }
+        let _ = h.send(
+            Command::Approval {
+                id: r.id.clone(),
+                decision: ApprovalDecision::Deny,
+            },
+        )
+    }
+}
+
+/// Stop the agent (its turn cancelled first, queued prompts dropped) and let it save; a panicked
+/// actor is an error. Then nothing may outlive the run: process groups, queued writes.
+fn finish_agent(h: &AgentHandle, obs: &mut Obs) {
+    match h.shutdown_turns(Duration::from_millis(HEADLESS_SHUTDOWN_LIMIT_MS)) {
+        Ok((baseline, turns)) => {
+            obs.acc.fold_unobserved(&turns, baseline)
+            obs.turns = turns
+        }
+        Err(m) => {
+            err(&format("shibacode: agent stopped abnormally: {m}"))
+            obs.latch.raise(1)
+            // The shared turn list is read either way: export (and fold) what the actor recorded.
+            obs.turns = h.turns.with(fn(t) { t.clone() })
+            obs.acc.fold_unobserved(&obs.turns, h.turns_baseline)
+        }
+    }
+    let _ = pkg::exec::pgroups::kill_all()
+    let _ = pkg::agent::saver::flush(Duration::from_millis(HEADLESS_FLUSH_LIMIT_MS))
+    let _ = pkg::llm::ledger::flush(Duration::from_millis(HEADLESS_FLUSH_LIMIT_MS))
+}
+
+fn print_verdict(
+    a: &CliArgs,
+    obs: Obs,
+    code: u8,
+    info: &Option<(String, String)>,
+    settings: &Settings,
+) {
+    let turns = obs.turns
+    let v = verdict::build_verdict(obs.acc, code, info, &settings.cwd, &settings.model)
+    if a.result_json {
+        out(&format("{}\n", std::json::to_string(&v)))
+    }
+    send_notify(settings, &v)
+    // OTLP last (after the verdict), only when `otlp_endpoint` is set; bounded wait on its own thread.
+    let endpoint = settings.get_str("otlp_endpoint")
+    let sid = info.as_ref().map(fn(i) { i.1.as_str() })
+    let _ = pkg::llm::otlp::export_at_exit(
+        endpoint.as_deref(),
+        &turns,
+        sid,
+        &settings.model,
+        code,
+        &pkg::base::clock::Clock::real(),
+        Some(&signals::stop_token()),
+    )
+}
+
+/// `[notify]` / `--notify-webhook`: POST the run's summary; a failure only warns.
+fn send_notify(settings: &Settings, v: &verdict::RunVerdict) {
+    let url = settings.get_str("notify.webhook_url")
+    if url.is_none() {
+        return
+    }
+    let mut events: Vec<String> = Vec::new()
+    if let Some(Value::Array(items)) = settings.get("notify.events") {
+        for e in items.iter() {
+            if let Some(s) = e.as_str() {
+                events.push(s.to_string())
+            }
+        }
+    }
+    notify::notify(
+        url.as_deref(),
+        &settings.get_str("notify.format").unwrap_or_else(fn() { "generic".to_string() }),
+        events.as_slice(),
+        &notify::RunSummary {
+            event: notify::NotifyEvent::classify(v.ok, v.error.as_deref()),
+            cost_millicents: v.cost_millicents,
+            elapsed_ms: v.elapsed_ms,
+            cwd: v.cwd.clone(),
+            branch: pkg::git::query::current_branch(&v.cwd),
+            final_message: v.final_message.clone(),
+            error: v.error.clone(),
+        },
+    )
+}
+
+/// `--image` as a data URL; decoded here so a bad file fails before the run starts.
+pub fn image_data_url(path: &str) -> Result<String, String> {
+    let bad = fn(m: String) -> String { format("--image {path}: {m}") }
+    let meta = std::fs::metadata(path).map_err(fn(e) { bad(e.message()) })?
+    if !meta.is_file() {
+        return Err(bad("not a regular file".to_string()))
+    }
+    if meta.len() > pkg::base::limits::IMAGE_MAX_INPUT_BYTES {
+        return Err(bad(format("max is {} bytes", pkg::base::limits::IMAGE_MAX_INPUT_BYTES)))
+    }
+    let bytes = std::fs::read(path).map_err(fn(e) { bad(e.message()) })?
+    let _ = pkg::tools::media::image_prep::prepare_from_bytes(
+        &bytes,
+        pkg::base::limits::IMAGE_MAX_LONG_EDGE,
+    ).map_err(fn(e) { bad(e.message()) })?
+    // The actor sniffs the format and shrinks the image; the MIME type here is not read.
+    Ok(
+        format(
+            "data:application/octet-stream;base64,{}",
+            std::encoding::base64::Engine::Standard.encode(&bytes),
+        ),
+    )
+}
+
+fn prompt_command(text: String, image: &Option<String>) -> Command {
+    match image {
+        Some(u) => Command::MessageWithImage { text, data_url: u.clone() }
+        None => Command::Message(text)
+    }
+}
+
+fn session_hint(info: &Option<(String, String)>) {
+    if let Some((path, _)) = info {
+        err(&format("session: {path}"))
+        err(&format("continue it with: shibacode -p '<follow-up>' --resume {path}"))
+    }
+}
+
+// ---- json-events ------------------------------------------------------------------------------
+fn error_event(message: &str, kind: &str) -> String {
+    let mut w = Writer::new()
+    w.begin_object()
+    w.key("kind")
+    w.string("error")
+    w.key("message")
+    w.string(message)
+    w.key("error_kind")
+    w.string(kind)
+    w.end_object()
+    w.into_string()
+}
+
+/// Where a `--json-events` run gets its prompt.
+enum PromptSource {
+    Text(String)
+    Stdin
+}
+
+/// `--json-events`: header, one prompt (`-p` wins over stdin), events until the turn's terminal event, verdict.
+fn run_json(
+    h: AgentHandle,
+    a: &CliArgs,
+    settings: &Settings,
+    info: &Option<(String, String)>,
+    source: PromptSource,
+    image: &Option<String>,
+    mut timer: Timer,
+) -> u8 {
+    let (id, path) = match info {
+        Some((p, i)) => (Some(i.as_str()), Some(p.as_str()))
+        None => (None, None)
+    }
+    json_events::emit_line(&json_events::session_line(id, path, &settings.cwd, &settings.model))
+    if let Some(e) = &settings.config_error {
+        json_events::emit_line(
+            &error_event(&format("{e} \u{2014} running on built-in defaults"), "config"),
+        )
+    }
+    let mut obs = Obs::new(0, settings)
+    let prompt = match source {
+        PromptSource::Text(p) => p
+        PromptSource::Stdin => read_stdin_all().trim_end_matches(
+            fn(c: char) -> bool { c == '\r' || c == '\n' },
+        ).to_string()
+    }
+    if !prompt.is_empty() {
+        let _ = h.send(prompt_command(prompt, image))
+    }
+    let _ = h.send(Command::Shutdown)
+    let mut feed = Feed::new()
+    loop {
+        let ev = match feed.next(&h, &mut timer) {
+            Next::Ev(e) => e
+            // A failed turn ends with an advisory `Error`, not a terminal event.
+            Next::TurnEnded => break
+            Next::Closed => break
+        }
+        deny_pending_approval(&h, &ev, true)
+        obs.observe(&ev)
+        if !json_events::emit_event(&ev) {
+            h.cancel()
+        }
+        if pkg::model::event::is_terminal(&ev) {
+            break
+        }
+    }
+    let code = obs.latch.code
+    finish_agent(&h, &mut obs)
+    let code = code.max(obs.latch.code)
+    let code = verdict::strict_exit(a.strict_approvals, &obs.acc, code)
+    // The last text or thinking delta may still be in the batch buffer, and
+    // the verdict writes straight to stdout — flush first, or the verdict would
+    // overtake the stream it summarises.
+    let _ = json_events::flush_out()
+    print_verdict(a, obs, code, info, settings)
+    code
+}
+
+// ---- -p / --print -----------------------------------------------------------------------------
+/// How one drained turn ended.
+struct Drained {
+    /// The actor is gone.
+    closed: bool
+    /// `TurnDone` arrived (not a failure, cancel, timeout or panic).
+    done: bool
+}
+
+/// Events of one turn into `final_text` until the turn (or the actor) ends.
+fn drain_turn(
+    h: &AgentHandle,
+    timer: &mut Timer,
+    obs: &mut Obs,
+    final_text: &mut String,
+) -> Drained {
+    let mut feed = Feed::new()
+    let mut done = false
+    loop {
+        let ev = match feed.next(h, timer) {
+            Next::Ev(e) => e
+            Next::TurnEnded => {
+                return Drained {
+                    closed: false,
+                    done,
+                }
+            }
+            Next::Closed => {
+                return Drained {
+                    closed: true,
+                    done,
+                }
+            }
+        }
+        deny_pending_approval(h, &ev, false)
+        obs.observe(&ev)
+        if let Some(m) = exit::failure_message(&ev) {
+            err(&m)
+        }
+        match &ev {
+            Event::Token(t) => final_text.push_str(t)
+            Event::ToolCall { .. } => final_text.clear()
+            Event::RoundReissued { .. } => final_text.clear()
+            Event::ContextExhausted { .. } => final_text.clear()
+            Event::TurnDone => done = true
+            _ => {}
+        }
+    }
+}
+
+fn run_print(
+    h: AgentHandle,
+    a: &CliArgs,
+    settings: &Settings,
+    info: &Option<(String, String)>,
+    print: String,
+    image: &Option<String>,
+    schema_root: Option<Value>,
+    mut timer: Timer,
+) -> u8 {
+    let mut obs = Obs::new(0, settings)
+    let prompt = compose_print_prompt(print)
+    let _ = h.send(prompt_command(prompt, image))
+    if schema_root.is_none() {
+        let _ = h.send(Command::Shutdown)
+    }
+    let mut final_text = String::new()
+    let mut repaired = false
+    loop {
+        let d = drain_turn(&h, &mut timer, &mut obs, &mut final_text)
+        let Some(root) = &schema_root else {
+            break
+        }
+        // A failed, cancelled or timed-out turn has no final message to validate or repair.
+        if !d.done {
+            break
+        }
+        let closed = d.closed
+        let Err(e) = schema::validate(root, &final_text) else {
+            obs.acc.set_schema_outcome(
+                if repaired {
+                    "repaired"
+                } else {
+                    "valid"
+                },
+            )
+            break
+        }
+        if !repaired && !closed {
+            repaired = true
+            err(
+                &format(
+                    "warning: final message failed JSON Schema validation \u{2014} retrying once: {e}",
+                ),
+            )
+            final_text.clear()
+            if h.send(Command::Message(schema::repair_prompt(&e))).is_ok() {
+                continue
+            }
+        }
+        obs.acc.set_schema_outcome("invalid")
+        obs.acc.note_schema_failure(&e)
+        obs.latch.raise(1)
+        break
+    }
+    if schema_root.is_some() {
+        let _ = h.send(Command::Shutdown)
+    }
+    finish_agent(&h, &mut obs)
+    let code = obs.latch.finish()
+    let code = verdict::strict_exit(a.strict_approvals, &obs.acc, code)
+    out(&format("{}\n", final_text.trim_end()))
+    session_hint(info)
+    print_verdict(a, obs, code, info, settings)
+    code
+}
+
+// ---- line REPL --------------------------------------------------------------------------------
+fn run_repl(
+    h: AgentHandle,
+    a: &CliArgs,
+    settings: &Settings,
+    info: &Option<(String, String)>,
+    mut timer: Timer,
+) -> u8 {
+    let interactive = std::io::stdin_is_terminal()
+    if interactive {
+        out("> ")
+    }
+    let (tx, rx) = std::sync::sync_channel::<Option<String>>(8)
+    let _reader = std::thread::spawn(
+        move fn() {
+            for line in std::io::stdin().lines() {
+                let Ok(l) = line else {
+                    break
+                }
+                if tx.send(Some(l)).is_err() {
+                    return
+                }
+            }
+            let _ = tx.send(None)
+        },
+    )
+    let mut obs = Obs::new(0, settings)
+    let mut stdin_open = true
+    let mut finished = false
+    loop {
+        match h.events.try_recv() {
+            Ok(ev) => {
+                deny_pending_approval(&h, &ev, false)
+                obs.observe(&ev)
+                if let Some(t) = render::render(&ev, interactive) {
+                    out(&t)
+                }
+                continue
+            }
+            Err(TryRecvError::Disconnected) => break
+            Err(TryRecvError::Empty) => {}
+        }
+        // The actor's end: its last events were drained above.
+        if finished || signals::stdout_gone() {
+            break
+        }
+        if h.finished.is_cancelled() {
+            finished = true
+            continue
+        }
+        if timer.left_ms() == Some(0) {
+            err(&format("run timed out after {}s", settings.timeout_secs.unwrap_or(0)))
+            obs.latch.raise(3)
+            break
+        }
+        if stdin_open {
+            match rx.try_recv() {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        if interactive {
+                            out("> ")
+                        }
+                        continue
+                    }
+                    if line.trim() == "/quit" {
+                        break
+                    }
+                    if !settings.no_slash {
+                        if let Some(cmd) = slash_command(&line) {
+                            let r = run_slash(&cmd, &h, settings, info)
+                            obs.latch.raise(r.code)
+                            if let Some(p) = r.prompt {
+                                let _ = h.send(Command::Message(p))
+                            } else if interactive {
+                                out("> ")
+                            }
+                            continue
+                        }
+                    }
+                    let _ = h.send(Command::Message(line))
+                }
+                Ok(None) => {
+                    stdin_open = false
+                    let _ = h.send(Command::Shutdown)
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    stdin_open = false
+                    let _ = h.send(Command::Shutdown)
+                }
+            }
+        }
+        let mut sel = Select::new()
+        if stdin_open {
+            let _ = sel.recv(&rx)
+        }
+        let _ = sel.recv(&h.events)
+        let _ = sel.recv(&h.finished)
+        let wait_ms = timer.left_ms().unwrap_or(HEADLESS_SLEEP_SLICE_MS)
+        let _ = sel.wait_timeout(Duration::from_millis(wait_ms))
+    }
+    let code = obs.latch.code
+    finish_agent(&h, &mut obs)
+    let code = code.max(obs.latch.code)
+    let code = verdict::strict_exit(a.strict_approvals, &obs.acc, code)
+    print_verdict(a, obs, code, info, settings)
+    code
+}
+
+// ---- entry ------------------------------------------------------------------------------------
+/// Non-interactive runs (`--headless`, `-p`) start fresh unless `--resume` asks.
+pub fn resume_choice(a: &CliArgs, print: bool) -> Resume {
+    if a.new_session {
+        return Resume::New
+    }
+    match &a.resume {
+        Some(p) => {
+            if p.is_empty() {
+                Resume::Latest
+            } else {
+                Resume::Target(p.clone())
+            }
+        }
+        None => if a.headless || print {
+            Resume::New
+        } else {
+            Resume::Latest
+        }
+    }
+}
+
+/// Failure before the loop starts. Under `--json-events` and/or `--result-format json` it is reported
+/// on stdout in that format (stderr keeps the bare message); else stderr text.
+fn startup_failure(a: &CliArgs, settings: &Settings, msg: &str) -> i32 {
+    send_notify(settings, &verdict::preflight_failure(msg, 1, &settings.cwd, &settings.model))
+    startup_failure_at(a, &settings.cwd, &settings.model, msg)
+}
+
+/// The same before settings exist: what the command line says stands in for them.
+pub fn startup_failure_early(a: &CliArgs, msg: &str) -> i32 {
+    startup_failure_at(
+        a,
+        a.overrides.cwd.as_deref().unwrap_or(""),
+        a.overrides.model.as_deref().unwrap_or(""),
+        msg,
+    )
+}
+
+fn startup_failure_at(a: &CliArgs, cwd: &str, model: &str, msg: &str) -> i32 {
+    if a.result_json || a.json_events {
+        err(msg)
+        if a.json_events {
+            json_events::emit_line(&error_event(msg, "preflight"))
+        }
+        if a.result_json {
+            out(&format("{}\n", verdict::preflight_failure_line(msg, 1, cwd, model)))
+        }
+    } else {
+        err(&format("Error: {msg}"))
+    }
+    1
+}
+
+fn home_canon() -> Option<String> {
+    let h = std::env::var("HOME").ok()?
+    std::fs::canonicalize(h.as_str()).ok().map(fn(p) { p.to_string_lossy() })
+}
+
+fn canon_dir(p: &str) -> Option<String> {
+    let c = std::fs::canonicalize(p).ok()?.to_string_lossy()
+    if std::fs::metadata(c.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+/// `--add-dir` (read+write; `/` and $HOME refused) and config `read_roots` (bad ones dropped),
+/// canonical.
+pub fn roots(a: &CliArgs, s: &Settings) -> Result<(Vec<String>, Vec<String>), String> {
+    let home = home_canon()
+    let mut extra: Vec<String> = Vec::new()
+    for p in a.add_dirs.iter() {
+        let c = canon_dir(p).ok_or_else(fn() { format("--add-dir {p}: no such directory") })?
+        if c == "/" {
+            return Err(
+                format(
+                    "--add-dir {c}: refusing the filesystem root \u{2014} name a directory inside it",
+                ),
+            )
+        }
+        if Some(c.clone()) == home {
+            return Err(
+                format(
+                    "--add-dir {c}: refusing the home directory \u{2014} name a directory inside it",
+                ),
+            )
+        }
+        extra.push(c)
+    }
+    let mut read: Vec<String> = Vec::new()
+    if let Some(v) = s.get("read_roots") {
+        if let Some(arr) = v.as_array() {
+            for r in arr.iter() {
+                if let Some(x) = r.as_str() {
+                    let p = match (x.strip_prefix("~"), std::env::var("HOME").ok()) {
+                        (Some(rest), Some(h)) => format("{h}{rest}")
+                        _ => x.to_string()
+                    }
+                    if let Some(c) = canon_dir(&p) {
+                        if c != "/" && Some(c.clone()) != home {
+                            read.push(c)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((extra, read))
+}
+
+/// `roots`, put in force for this process: the file tools' guard and the sandbox's writable set.
+pub fn apply_roots(a: &CliArgs, s: &Settings) -> Result<(), String> {
+    let (extra, read) = roots(a, s)?
+    pkg::exec::sandbox::policy::set_extra_writable_roots(
+        extra.iter().map(fn(p) { std::path::PathBuf::from(p) }).collect(),
+    )
+    pkg::tools::fs::guard::set_roots(extra, read)
+    Ok(())
+}
+
+/// A whole headless run; returns the process exit code.
+pub fn run(a: &CliArgs) -> i32 {
+    signals::install()
+    let Some(secs) = a.every_secs else {
+        return run_one(a)
+    }
+    // Line mode has no prompt to repeat: stdin is spent after the first run.
+    if a.print_prompt.is_none() && a.prompt_file.as_deref().unwrap_or("-") == "-" {
+        err("Error: --every needs -p or --prompt-file <file>")
+        return 1
+    }
+    let stop = signals::stop_token()
+    let code = schedule::run_every(
+        Duration::from_secs(secs),
+        a.max_runs,
+        &stop,
+        fn(_n) {
+            let code = run_one(a)
+            // Nobody reads the output any more: do not run unseen forever.
+            if signals::stdout_gone() {
+                stop.cancel()
+            }
+            Ok(u8::saturating_from(code))
+        },
+    )
+    signals::hold_if_signalled()
+    i32::from(code)
+}
+
+/// One run of the prompt.
+fn run_one(a: &CliArgs) -> i32 {
+    pkg::config::prompt::set_home_omitted(true)
+    let print = match pkg::front::cli::prompt_text(a) {
+        Ok(p) => p
+        Err(m) => return startup_failure_early(a, &m)
+    }
+    let mut extra = a.extra.clone()
+    extra.print = print.clone()
+    let settings = match Settings::resolve_with(&a.overrides, &extra) {
+        Ok(s) => s
+        Err(m) => return startup_failure_early(a, &m)
+    }
+    if let Err(m) = apply_roots(a, &settings) {
+        return startup_failure(a, &settings, &m)
+    }
+    if let Some(m) = one_shot_slash_error(print.as_deref(), settings.no_slash) {
+        return startup_failure(a, &settings, &m)
+    }
+    let image = match &a.image {
+        Some(_) if print.is_none() => return startup_failure(
+            a,
+            &settings,
+            "--image needs -p or --prompt-file",
+        )
+        Some(p) => match image_data_url(p) {
+            Ok(u) => Some(u)
+            Err(m) => return startup_failure(a, &settings, &m)
+        }
+        None => None
+    }
+    for w in settings.warnings.iter() {
+        err(&format("warning: {w}"))
+    }
+    if !a.json_events {
+        if let Some(e) = &settings.config_error {
+            err(&format("warning: {e} \u{2014} running on built-in defaults"))
+        }
+    }
+    // Blocking failures (unparseable config, unreachable provider) stop here, before any session exists.
+    let blocked = preflight::blocking(&settings, !a.no_probe)
+    if !blocked.is_empty() {
+        err(&preflight::banner(&blocked))
+        let code: u8 = if preflight::needs_key(&blocked) {
+            exit::EXIT_API_KEY
+        } else {
+            exit::EXIT_ERROR
+        }
+        let msg = preflight::summary(&blocked)
+        if a.result_json {
+            out(
+                &format(
+                    "{}\n",
+                    verdict::preflight_failure_line(&msg, code, &settings.cwd, &settings.model),
+                ),
+            )
+        }
+        if a.json_events {
+            json_events::emit_line(&error_event(&msg, "preflight"))
+        }
+        send_notify(
+            &settings,
+            &verdict::preflight_failure(&msg, code, &settings.cwd, &settings.model),
+        )
+        return code as i32
+    }
+    // The goal janitor runs before the session lock, like the session sweeps inside `open`: a
+    // crashed goal leaves an orphaned worktree that only this pass reclaims, and `--no-session`
+    // drives nothing persistent, so it is skipped there.
+    if !settings.no_session {
+        pkg::goal::janitor::startup_sweeps(&settings.cwd)
+    }
+    let opened = match pkg::session::select::open(
+        settings.clone(),
+        &resume_choice(a, print.is_some()),
+    ) {
+        Ok(o) => o
+        Err(m) => return startup_failure(a, &settings, &m)
+    }
+    for w in opened.warnings.iter() {
+        err(w)
+    }
+    let session = opened.session
+    let settings = preflight::prewarm(&settings)
+    let schema_root = match (&print, &settings.json_schema) {
+        (Some(_), Some(p)) => {
+            if a.json_events {
+                None
+            } else {
+                match schema::load(p) {
+                    Ok(r) => Some(r)
+                    Err(m) => return startup_failure(a, &settings, &m)
+                }
+            }
+        }
+        _ => None
+    }
+    let info: Option<(String, String)> = match &session.path {
+        Some(p) => Some((p.clone(), session.id.clone()))
+        None => None
+    }
+    let h = pkg::agent::actor::spawn(
+        AgentConfig {
+            settings: settings.clone(),
+            session,
+            headless: true,
+            frontend: pkg::agent::actor::Frontend::Headless,
+            browser: None,
+        },
+    )
+    signals::attach(h.cancel.clone(), h.finished.clone(), h.inbox.clone())
+    let timer = Timer::new(settings.timeout_secs)
+    let code = if a.json_events {
+        let source = match print {
+            Some(p) => PromptSource::Text(compose_print_prompt(p))
+            None => PromptSource::Stdin
+        }
+        run_json(h, a, &settings, &info, source, &image, timer)
+    } else {
+        match print {
+            Some(p) => run_print(h, a, &settings, &info, p, &image, schema_root, timer)
+            None => run_repl(h, a, &settings, &info, timer)
+        }
+    }
+    signals::detach()
+    signals::hold_if_signalled()
+    if signals::stdout_gone() {
+        return signals::EXIT_STDOUT_GONE as i32
+    }
+    code as i32
+}

@@ -1,0 +1,1199 @@
+//! Agent: `spawn_subagent`'s run. A subagent is an actor on its own
+//! thread with its own `RunCtx` view and message tree; the caller waits on channels and tokens only:
+//! the result, the hard-timeout deadline, its cancel. A forwarder thread maps the subagent's events
+//! to `SubagentProgress` for the parent and feeds the salvage buffer.
+use std::sync::atomic::{AtomicBool, AtomicU64}
+use std::sync::{Arc, CancelToken, Mutex, Receiver, Select, Sender, TryRecvError}
+use std::time::Duration
+
+use pkg::agent::background::{Background, Slot}
+use pkg::agent::run::{emit, RunCtx}
+use pkg::agent::subagent
+use pkg::agent::subagent::{SalvageBuffer, SpendFn, StartFn, SubagentError, SubagentSpec, SubagentSummary}
+use pkg::agent::turn_io::TurnIo
+use pkg::agent::turn_record::SubagentLedger
+use pkg::base::limits::{DEFAULT_SUBAGENT_BUDGET_SECS, SUBAGENT_BUDGET_MAX_SECS, SUBAGENT_BUDGET_MIN_SECS, SUBAGENT_HARD_GRACE_SECS}
+use pkg::config::settings::Settings
+use pkg::config::settings::canonical_subagent_reasoning
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::ToolError
+use pkg::tools::subagent::delegate_edit as de
+use pkg::tools::subagent::spawn_subagent as ss
+use pkg::tools::subagent::spawn_subagent::{AgentHost, SharedHost, SubagentArgs, SubagentType}
+
+/// Process-wide (an id allocator, no session state).
+static NEXT_SUBAGENT_ID: AtomicU64 = AtomicU64::new(0)
+
+/// Makes the hard-timeout token for a run (tests cancel theirs by hand).
+pub type DeadlineFn = Arc<Box<dyn Fn(Duration) -> CancelToken + Send + Sync>>
+
+pub fn real_deadline() -> DeadlineFn {
+    let b: Box<dyn Fn(Duration) -> CancelToken + Send + Sync> = Box::new(
+        fn(d: Duration) -> CancelToken {
+            let t = CancelToken::new()
+            t.cancel_after(d)
+            t
+        },
+    )
+    Arc::new(b)
+}
+
+/// The defaults a session runs with: real LLM, no spend gate (the actor sets the session caps), real deadlines.
+pub fn parts(bg: Arc<Background>) -> HostParts {
+    HostParts {
+        bg,
+        start: subagent::default_start(),
+        spend: None,
+        deadline: real_deadline(),
+        recent_pairs: None,
+    }
+}
+
+/// The session pieces a subagent run needs besides the parent's `RunCtx`.
+#[derive(Clone)]
+pub struct HostParts {
+    pub bg: Arc<Background>
+    pub start: StartFn
+    pub spend: Option<SpendFn>
+    pub deadline: DeadlineFn
+    /// `(url, model)` recent pairs, most recent first; `None` = read the user's global config when asked.
+    pub recent_pairs: Option<Arc<Vec<(String, String)>>>
+}
+
+pub struct SubagentHost {
+    /// The turn's context (a `Mutex` only for `Sync`: read by clone).
+    pub(package) parent: Mutex<RunCtx>
+    pub(package) parts: HostParts
+}
+
+/// The host a turn's tools see; built once per turn from its `RunCtx`.
+pub fn host_for(parent: &RunCtx, parts: HostParts) -> SharedHost {
+    Arc::new(SubagentHost { parent: Mutex::new(parent.clone()), parts })
+}
+
+fn other(m: String) -> ToolError {
+    ToolError::Other(m)
+}
+
+/// Configured default budget (`timeouts.subagent_budget`, clamped).
+pub fn configured_budget(s: &Settings) -> Duration {
+    let v = match s.get("timeouts") {
+        Some(t) => t.get_u64("subagent_budget").unwrap_or(DEFAULT_SUBAGENT_BUDGET_SECS)
+        None => DEFAULT_SUBAGENT_BUDGET_SECS
+    }
+    Duration::from_secs(v.max(SUBAGENT_BUDGET_MIN_SECS).min(SUBAGENT_BUDGET_MAX_SECS))
+}
+
+fn setting_str(s: &Settings, k: &str) -> Option<String> {
+    s.get(k).and_then(fn(v) { v.as_str().map(fn(x) { x.to_string() }) }).filter(
+        fn(x) { !x.is_empty() },
+    )
+}
+
+/// The session's subagent override (`subagent_server_url` + `subagent_model`).
+fn session_override(s: &Settings) -> Option<(String, String)> {
+    let url = setting_str(s, "subagent_server_url")?
+    let model = setting_str(s, "subagent_model")?
+    Some((url, model))
+}
+
+/// The configured subagent model, when the override is in effect (url and model both set).
+pub fn configured_model(s: &Settings) -> Option<String> {
+    session_override(s).map(fn(o) { o.1 })
+}
+
+/// Effort a plain subagent runs at. `current` is what it would otherwise have (`None` = the route
+/// takes no effort, which stays so); the per-call `reasoning` wins over `subagent_reasoning`; with
+/// neither (or an unusable one) the effort is capped at `medium`, never raised; `inherit` keeps it.
+pub fn child_effort(
+    current: Option<&str>,
+    setting: Option<&str>,
+    per_call: Option<&str>,
+) -> Option<String> {
+    let cur = current?
+    let pick = per_call.and_then(canonical_subagent_reasoning).or_else(
+        fn() { setting.and_then(canonical_subagent_reasoning) },
+    )
+    match pick {
+        Some(p) => if p == "inherit" {
+            Some(cur.to_string())
+        } else {
+            Some(p)
+        }
+        None => match (pkg::llm::spec::effort_depth(cur), pkg::llm::spec::effort_depth("medium")) {
+            (Some(d), Some(m)) if d > m => Some("medium".to_string())
+            _ => Some(cur.to_string())
+        }
+    }
+}
+
+/// Endpoint for the run: requested model, else the type's, else the session override, else the parent's.
+pub fn route(
+    parent: &Settings,
+    requested: Option<(String, String)>,
+    ty: Option<&SubagentType>,
+) -> Option<(String, String)> {
+    if requested.is_some() {
+        return requested
+    }
+    let ov = session_override(parent)
+    if let Some(t) = ty {
+        let url = match &t.server_url {
+            Some(u) => Some(u.clone())
+            None => match &ov {
+                Some(o) => Some(o.0.clone())
+                None => Some(parent.server_url.clone())
+            }
+        }
+        let model = match &t.model {
+            Some(m) => Some(m.clone())
+            None => ov.as_ref().map(fn(o) { o.1.clone() })
+        }
+        if let (Some(u), Some(m)) = (url, model) {
+            return Some((u, m))
+        }
+    }
+    ov
+}
+
+/// Everything decided before the run starts.
+pub struct Prepared {
+    pub id: u64
+    pub spec: SubagentSpec
+    pub cwd: String
+    /// The spawning tool's cwd: an external salvage never touches this checkout.
+    pub parent_cwd: String
+    pub hard: Duration
+    pub background: bool
+    pub cancel: CancelToken
+    /// The subagent's own event stream (its `RunCtx.events`).
+    pub events_rx: Receiver<Event>
+    pub inbox_tx: Sender<pkg::agent::actor::Msg>
+    pub inbox_rx: Receiver<pkg::agent::actor::Msg>
+    /// `isolation:"worktree"`: the private checkout this run works in.
+    pub worktree: Option<pkg::agent::subagent_worktree::SubagentWorktree>
+    /// `delegate_edit`'s net-change source: the editor run's own undo sink, which every file
+    /// tool records before/after into. No `Event::FileChange` is emitted yet (`dispatch.shiba`
+    /// lists that as a phase-2 gap), so this is where a nested run's real diff comes from.
+    pub undo: Option<pkg::session::undo::UndoSink>
+    /// `Some` = run the external agent (`claude -p`) instead of the native LLM loop.
+    pub external: Option<ss::ExternalSpec>
+    /// The review round this run counts in; reported done to the cap.
+    pub review_ticket: Option<pkg::agent::review_brief::ReviewTicket>
+    /// One line for the result when a per-call `model` was ignored.
+    pub model_note: Option<String>
+}
+
+impl SubagentHost {
+    fn parent_ctx(&self) -> RunCtx {
+        self.parent.with(fn(c) { c.clone() })
+    }
+    /// Arguments, sandboxed cwd, type / model, prompt, the subagent's `RunCtx`.
+    pub fn prepare(&self, a: &SubagentArgs, tctx: &ToolCtx) -> Result<Prepared, ToolError> {
+        self.prepare_inner(a, tctx, None, None, true)
+    }
+    /// A worker whose cwd is given outright rather than derived from the caller's: a goal
+    /// stage-turn runs in the goal worktree, which is deliberately OUTSIDE the caller's tree, so
+    /// `resolve_within` would refuse it.
+    ///
+    /// Advertises the WHOLE base registry, not the disclosure-filtered core: the goal worker is
+    /// built from `Registry::from_shared` and never gets a `set_disclosure` call, and a registry
+    /// without one advertises everything. `spawn_subagent` differs — it attaches a fresh
+    /// per-subagent disclosure — so this flag is what keeps the two apart.
+    pub fn prepare_worker(
+        &self,
+        cwd: &str,
+        task: String,
+        budget: Duration,
+        tctx: &ToolCtx,
+    ) -> Result<Prepared, ToolError> {
+        let a = SubagentArgs {
+            prompt: task,
+            working_directory: None,
+            subagent_type: None,
+            model: None,
+            budget_seconds: Some(budget.as_secs()),
+            max_tool_calls: None,
+            sandbox: false,
+            no_bypass: false,
+            worktree: false,
+            background: false,
+            reasoning: None,
+        }
+        self.prepare_inner(&a, tctx, None, Some(cwd.to_string()), false)
+    }
+    /// [`prepare`] with the editor pair forced: the editor endpoint, the restricted tool set, the
+    /// editor's own system prompt and the net-change ledger (`delegate_edit`).
+    pub(package) fn prepare_with(
+        &self,
+        a: &SubagentArgs,
+        tctx: &ToolCtx,
+        editor: Option<(String, String)>,
+    ) -> Result<Prepared, ToolError> {
+        self.prepare_inner(a, tctx, editor, None, true)
+    }
+    fn prepare_inner(
+        &self,
+        a: &SubagentArgs,
+        tctx: &ToolCtx,
+        editor: Option<(String, String)>,
+        cwd_override: Option<String>,
+        defer: bool,
+    ) -> Result<Prepared, ToolError> {
+        let pc = self.parent_ctx()
+        let p = &pc
+        let budget = ss::effective_budget_for(
+            a.budget_seconds,
+            a.max_tool_calls,
+            configured_budget(&p.settings),
+        )
+        let hard = budget + Duration::from_secs(SUBAGENT_HARD_GRACE_SECS)
+        let cwd = match cwd_override {
+            Some(c) => c
+            None => {
+                match ss::resolve_within(&tctx.cwd, a.working_directory.as_deref()) {
+                    Ok(c) => c
+                    // Another git worktree of the same repo.
+                    Err(e) => match a.working_directory.as_deref().and_then(
+                        fn(rel) { pkg::agent::review_brief::accept_worktree(&tctx.cwd, rel) },
+                    ) {
+                        Some(p) => p
+                        None => return Err(other(e))
+                    }
+                }
+            }
+        }
+        // `spawn_subagent` only: review spawns per tree per turn.
+        let mut review_ticket: Option<pkg::agent::review_brief::ReviewTicket> = None
+        if defer && editor.is_none() {
+            match self.parts.bg.reviews.admit_spawn_in(
+                a.subagent_type.as_deref(),
+                &a.prompt,
+                &cwd,
+                a.working_directory.is_some(),
+                tctx.turn_number,
+            ) {
+                Ok(k) => review_ticket = k
+                Err(message) => {
+                    if let Some(s) = &tctx.signals {
+                        s.add_gate_event("spawn.review_cap_refused")
+                    }
+                    return Err(ToolError::Gated(message))
+                }
+            }
+        }
+        let t = review_ticket.clone()
+        let r = self.prepare_after(a, tctx, editor, cwd, defer, review_ticket)
+        // A refusal after admission frees its seat.
+        if r.is_err() {
+            if let Some(t) = &t {
+                self.parts.bg.reviews.finished(t, true)
+            }
+        }
+        r
+    }
+    fn prepare_after(
+        &self,
+        a: &SubagentArgs,
+        tctx: &ToolCtx,
+        editor: Option<(String, String)>,
+        cwd: String,
+        defer: bool,
+        review_ticket: Option<pkg::agent::review_brief::ReviewTicket>,
+    ) -> Result<Prepared, ToolError> {
+        let pc = self.parent_ctx()
+        let p = &pc
+        let budget = ss::effective_budget_for(
+            a.budget_seconds,
+            a.max_tool_calls,
+            configured_budget(&p.settings),
+        )
+        let hard = budget + Duration::from_secs(SUBAGENT_HARD_GRACE_SECS)
+        if a.worktree && editor.is_none() && ss::makes_own_worktree(&a.prompt) {
+            if let Some(s) = &tctx.signals {
+                s.add_gate_event("spawn.nested_worktree_refused")
+            }
+            return Err(
+                ToolError::Gated(
+                    "not spawned: `isolation: \"worktree\"` already runs the subagent in its own worktree, and this prompt tells it to create another — its work would land in two trees. Drop `isolation` (the prompt's own worktree is then the only one) or drop the prompt's worktree step.".to_string(),
+                ),
+            )
+        }
+        let types = ss::types_from(&p.settings)
+        let ty: Option<SubagentType> = match &a.subagent_type {
+            None => None
+            Some(n) => match ss::find(types.as_slice(), n) {
+                Some(t) => Some(t.clone())
+                None => return Err(other(ss::unknown_type_error(n, types.as_slice())))
+            }
+        }
+        // External types run a child agent process: a caller-named model overrides the
+        // type's, and the native model-pair resolution (which would reject a Claude id)
+        // is skipped. `sandbox` is refused rather than pretended: the child is not confined.
+        let mut external_spec: Option<ss::ExternalSpec> = ty.as_ref().and_then(
+            fn(t) { t.external.clone() },
+        )
+        if let Some(ext) = &mut external_spec {
+            if a.sandbox {
+                return Err(
+                    other(
+                        format(
+                            "external subagent type '{}' cannot run sandboxed: '{}' is a separate agent process outside shibacode's sandbox. Run it unsandboxed or pick a native type.",
+                            a.subagent_type.as_deref().unwrap_or("?"),
+                            ext.program,
+                        ),
+                    ),
+                )
+            }
+            if ext.model.is_none() {
+                ext.model = ty.as_ref().and_then(fn(t) { t.model.clone() })
+            }
+            if let Some(m) = &a.model {
+                ext.model = Some(m.to_string())
+            }
+        }
+        // A configured `subagent_model` wins over a different per-call model.
+        let (asked, dropped): (Option<String>, Option<String>) = match (
+            &a.model,
+            configured_model(&p.settings),
+        ) {
+            (Some(n), Some(_)) if external_spec.is_none() => (None, Some(n.clone()))
+            (m, _) => (m.clone(), None)
+        }
+        let requested = if external_spec.is_some() {
+            None
+        } else {
+            match &asked {
+                None => None
+                Some(n) => {
+                    // Recent MRU first, then configured models.
+                    let pairs: Vec<(String, String)> = match &self.parts.recent_pairs {
+                        Some(p) => (**p).clone()
+                        None => ss::recent_pairs()
+                    }
+                    let mut all = pairs.clone()
+                    for p in ss::configured_pairs() {
+                        all.push(p)
+                    }
+                    let mut found: Option<(String, String)> = None
+                    for pr in all.iter() {
+                        if pr.1 == *n {
+                            found = Some(pr.clone())
+                            break
+                        }
+                    }
+                    let Some(pr) = found else {
+                        let choices = ss::merge_choices(pairs.clone(), ss::configured_pairs())
+                        return Err(other(ss::unknown_model_error(n, choices.as_slice())))
+                    }
+                    Some(pr)
+                }
+            }
+        }
+        let id = NEXT_SUBAGENT_ID.fetch_add(1)
+        // ---- isolation ----
+        // Created before the prompt is built, because the worker's cwd and brief both move into the
+        // worktree: the parent wrote its brief against its own checkout.
+        let worktree = if a.worktree {
+            match pkg::agent::subagent_worktree::SubagentWorktree::create(&cwd, id, &p.session_id) {
+                Ok(w) => Some(w)
+                Err(e) => return Err(other(e))
+            }
+        } else {
+            None
+        }
+        let review_dir = cwd.clone()
+        let cwd = match &worktree {
+            Some(w) => w.map(&cwd)
+            None => cwd
+        }
+        let mut task = match &worktree {
+            Some(w) => format("{}{}", w.brief(), a.prompt)
+            None => a.prompt.clone()
+        }
+        // Critics fetch their own scoped diff; other reviews get it attached.
+        if defer && editor.is_none() &&
+            pkg::agent::review_brief::looks_like_review(a.subagent_type.as_deref(), &a.prompt) &&
+            !task.contains(pkg::goal::prompts::REVIEW_CRITIC_TAG) {
+            if let Some(b) = pkg::agent::review_brief::review_brief(&tctx.cwd, &review_dir) {
+                task.push_str(&b)
+            }
+        }
+        let mut prompt = pkg::agent::subagent_prompt::build_for(
+            &p.cwd,
+            &cwd,
+            p.settings.extra_instruction_files.as_slice(),
+        )
+        if let Some(extra) = ty.as_ref().and_then(fn(t) { t.prompt.clone() }) {
+            prompt.push_str("\n\n")
+            prompt.push_str(&extra)
+        }
+        if editor.is_some() {
+            prompt = String::from(de::editor_prompt())
+        }
+        let mut s: Settings = (*p.settings).clone()
+        let mut cfg = p.llm_cfg.clone()
+        if let Some((url, model)) = route(&p.settings, requested, ty.as_ref()) {
+            cfg.server_url = url.clone()
+            cfg.api_key = pkg::config::settings::api_key_for(&p.settings, &url)
+            s.server_url = url
+            s.model = model
+        }
+        // The editor's endpoint wins over any route: `delegate_edit` exists to send this work to that
+        // model, and its restricted tool set is not a type's list.
+        if let Some((url, model)) = &editor {
+            s = pkg::agent::delegate_edit::editor_settings(&s, url, model)
+            cfg.server_url = url.clone()
+            cfg.api_key = s.api_key.clone()
+        }
+        // An external run's envelope/`SubagentStarted` model is the child's model (or program).
+        if let Some(ext) = &external_spec {
+            s.model = ext.model.clone().unwrap_or_else(
+                fn() { format("{} (external)", ext.program) },
+            )
+        }
+        // Plain subagents only: goal workers (`defer` false), editors and external runs keep the parent's effort.
+        if defer && editor.is_none() && external_spec.is_none() {
+            s.reasoning_effort = child_effort(
+                s.reasoning_effort.as_deref(),
+                p.settings.get_str("subagent_reasoning").as_deref(),
+                a.reasoning.as_deref(),
+            )
+        }
+        // The note names the model the run is actually on, after every override.
+        let model_note = dropped.and_then(fn(n) { ss::ignored_model_note(&n, &s.model) })
+        let disclosure = Arc::new(pkg::tools::disclosure::ToolDisclosure::new())
+        if let Some(t) = &ty {
+            let available: Vec<String> = pkg::tools::registry::all().iter().map(
+                fn(t) { t.name.to_string() },
+            ).collect()
+            for d in t.disabled_from(available.as_slice()) {
+                if !s.disabled_tools.contains(&d) {
+                    s.disabled_tools.push(d)
+                }
+            }
+            let _ = disclosure.promote(t.tools.as_slice())
+        }
+        let cancel = CancelToken::new()
+        let (ev_tx, ev_rx) = std::sync::channel::<Event>()
+        let mut c = p.clone()
+        // A goal worker advertises the whole base registry (`defer` false); everything else keeps the
+        // parent's progressive-disclosure setting.
+        s.defer_tools = defer
+        c.settings = Arc::new(s)
+        c.llm_cfg = cfg
+        c.events = ev_tx
+        c.cwd = cwd.clone()
+        c.read_times = Arc::new(Mutex::new(Vec::new()))
+        c.seen_output = Arc::new(Mutex::new(pkg::tools::seen_output::SeenOutput::new()))
+        c.disclosure = disclosure
+        c.session_path = None
+        c.cancel = cancel.clone()
+        c.last_request_ms = Arc::new(Mutex::new(None))
+        // Fresh signals per subagent, not inherited.
+        c.signals = Some(
+            Arc::new(
+                match &p.signals {
+                    Some(ps) => pkg::tools::signals::ToolSignals::with_parent(ps.clone())
+                    None => pkg::tools::signals::ToolSignals::new()
+                },
+            ),
+        )
+        // A background run's own writes: `git_commit` holds others' commits off them.
+        c.bg_writes = if a.background {
+            Some(pkg::tools::git::bg_claims::new_writes())
+        } else {
+            None
+        }
+        pkg::agent::subagent_scope::enter(&mut c, id, a.no_bypass || policy_no_bypass(&p.settings))
+        // `delegate_edit` reads the run's edits from a PRIVATE undo sink. `subagent_scope::enter` gives
+        // every nested run its own sink, but a nested run never commits its undo — so nothing drains it
+        // and `take()` after `run_prepared` returns still holds this run's edits. A sink swapped in
+        // here is the one the file tools record into (`st.undo = ctx.undo.sink`), which keeps the
+        // editor's edits out of any other run's stack.
+        let undo = if editor.is_some() {
+            let private = pkg::session::undo::UndoSink::new()
+            c.undo.sink = private.clone()
+            Some(private)
+        } else {
+            None
+        }
+        let (in_tx, in_rx) = std::sync::channel::<pkg::agent::actor::Msg>()
+        // Only a background run can be steered: a foreground caller is already blocked on it.
+        // An external run is one-shot (`claude -p`): nothing can be steered into it.
+        let steer = if a.background && external_spec.is_none() {
+            Some(pkg::agent::inbox::Inbox::new())
+        } else {
+            None
+        }
+        let spec = SubagentSpec {
+            id,
+            ctx: c,
+            system_prompt: prompt,
+            task: task.clone(),
+            budget: Some(budget),
+            max_tool_calls: ss::effective_max_tool_calls(a.max_tool_calls),
+            parent_session_path: p.session_path.clone(),
+            parent_session_id: p.session_id.clone(),
+            project_cwd: p.cwd.clone(),
+            lookup: subagent::subagent_lookup,
+            start: self.parts.start.clone(),
+            spend: self.parts.spend.clone(),
+            steer,
+        }
+        Ok(
+            Prepared {
+                id,
+                spec,
+                cwd,
+                parent_cwd: tctx.cwd.clone(),
+                hard,
+                background: a.background,
+                cancel,
+                events_rx: ev_rx,
+                inbox_tx: in_tx,
+                inbox_rx: in_rx,
+                worktree,
+                undo,
+                external: external_spec,
+                review_ticket,
+                model_note,
+            },
+        )
+    }
+}
+
+/// `subagent_confinement`: "strict" also withholds the approval bypass.
+fn policy_no_bypass(s: &Settings) -> bool {
+    match setting_str(s, "subagent_confinement") {
+        Some(v) => v == "strict"
+        None => false
+    }
+}
+
+/// The parent-facing outcome of one run: text or error, and the usage.
+pub struct Outcome {
+    pub result: Result<String, ToolError>
+    pub summary: SubagentSummary
+}
+
+/// Map a subagent event for the parent; `None` drops it (bookkeeping the parent has its own of).
+fn progress_of(ev: Event) -> Option<SubagentEvent> {
+    match ev {
+        Event::Token(t) => Some(SubagentEvent::Token(t))
+        Event::Thinking(t) => Some(SubagentEvent::Thinking(t))
+        Event::ToolCall { id, name, arguments } => Some(
+            SubagentEvent::ToolCall { id, name, arguments },
+        )
+        Event::ToolResult { id, name, ok, output, error_kind } => Some(
+            SubagentEvent::ToolResult { id, name, ok, output, error_kind },
+        )
+        Event::FileChange(f) => Some(SubagentEvent::FileChange(f))
+        Event::Error(m) => Some(SubagentEvent::Error(m))
+        Event::SubagentProgress { subagent_id: _, event } => Some(event)
+        _ => None
+    }
+}
+
+/// Forward the subagent's events until its end marker (`TurnDone`); stops sending once `closed`.
+fn forward(
+    rx: Receiver<Event>,
+    parent: Sender<Event>,
+    id: u64,
+    buf: Arc<Mutex<SalvageBuffer>>,
+    closed: Arc<AtomicBool>,
+    drained: Sender<()>,
+    bg: Arc<Background>,
+) {
+    loop {
+        let Ok(ev) = rx.recv() else {
+            break
+        }
+        if let Event::TurnDone = ev {
+            break
+        }
+        if closed.load() {
+            continue
+        }
+        // An approval prompt goes to the front end as it is (it carries the subagent id).
+        if let Event::ToolApprovalRequested(r) = ev {
+            let _ = parent.send(Event::ToolApprovalRequested(r))
+            continue
+        }
+        if let Some(se) = progress_of(ev) {
+            buf.with_mut(fn(b) { b.observe(&se) })
+            // `subagent_status` reads the tool count and tokens off the same events.
+            bg.observe(id, &se)
+            let _ = parent.send(Event::SubagentProgress { subagent_id: id, event: se })
+        }
+    }
+    let _ = drained.send(())
+}
+
+/// Wait for the subagent's result. `None`: the deadline or the cancel fired first. A subagent thread
+/// that died (its sender dropped) is an error result at once, not a wait for the deadline.
+pub fn await_result(
+    res_rx: &Receiver<Result<(String, SubagentSummary), SubagentError>>,
+    deadline: &CancelToken,
+    cancel: &CancelToken,
+) -> Option<Result<(String, SubagentSummary), SubagentError>> {
+    let mut sel = Select::new()
+    let _ = sel.recv(res_rx)
+    let _ = sel.recv(deadline)
+    let _ = sel.recv(cancel)
+    loop {
+        match res_rx.try_recv() {
+            Ok(r) => return Some(r)
+            Err(TryRecvError::Disconnected) => {
+                return Some(Err(SubagentError::Other("subagent thread panicked")))
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if cancel.is_cancelled() || deadline.is_cancelled() {
+            return None
+        }
+        let _ = sel.wait()
+    }
+}
+
+/// Run a prepared subagent to its outcome. Waits on {result, deadline, cancel}; the hard timeout
+/// salvages what the parent saw; a cancel stops the run and reports `Cancelled`.
+pub fn run_prepared(
+    pr: Prepared,
+    parent_events: Sender<Event>,
+    bg: &Arc<Background>,
+    deadline: CancelToken,
+    cancel: &CancelToken,
+) -> Outcome {
+    let Prepared { id, spec, cwd, parent_cwd, hard, background: _, cancel: sub_cancel, events_rx, inbox_tx, inbox_rx, worktree, undo, external, review_ticket, model_note } = pr
+    let clock = spec.ctx.clock.clone()
+    let (max_calls, task) = (spec.max_tool_calls, spec.task.clone())
+    let started = clock.mono_ms()
+    // The spawner's own signals: where this run's review verdict is recorded.
+    let spawner = spec.ctx.signals.as_ref().and_then(fn(s) { s.parent.clone() })
+    let wt_before = if worktree.is_none() {
+        pkg::agent::subagent_worktree::snapshot_worktrees(&cwd, &parent_cwd)
+    } else {
+        Vec::new()
+    }
+    let hard_secs = hard.as_secs()
+    // The model the subagent runs on, for the result envelope.
+    let ran_on = spec.ctx.settings.model.clone()
+    let buf = Arc::new(Mutex::new(SalvageBuffer::new()))
+    let closed = Arc::new(AtomicBool::new(false))
+    let (drained_tx, drained_rx) = std::sync::channel::<()>()
+    let (res_tx, res_rx) = std::sync::channel::<Result<(String, SubagentSummary), SubagentError>>()
+    {
+        let (b, cl, pe, rx) = (buf.clone(), closed.clone(), parent_events.clone(), events_rx)
+        let bg_f = bg.clone()
+        let _ = std::thread::spawn(move fn() { forward(rx, pe, id, b, cl, drained_tx, bg_f) })
+    }
+    bg.add_tap(id, inbox_tx)
+    {
+        let inbox = inbox_rx
+        let c = sub_cancel.clone()
+        let _ = std::thread::spawn(
+            move fn() {
+                let r = match &external {
+                    Some(ext) => pkg::agent::subagent_external::run_subagent_external(
+                        &spec,
+                        ext,
+                        &c,
+                    )
+                    None => {
+                        let mut io = TurnIo::new(inbox)
+                        subagent::run_subagent(&spec, &c, &mut io)
+                    }
+                }
+                // End marker for the forwarder, then the result.
+                let _ = spec.ctx.events.send(Event::TurnDone)
+                let _ = res_tx.send(r)
+            },
+        )
+    }
+    let got = await_result(&res_rx, &deadline, cancel)
+    bg.remove_tap(id)
+    let elapsed_ms = clock.mono_ms().saturating_sub(started)
+    let timed_out = got.is_none()
+    let out = match got {
+        Some(r) => {
+            // Everything the subagent emitted reaches the parent before its `SubagentDone`.
+            let mut s2 = Select::new()
+            let _ = s2.recv(&drained_rx)
+            let _ = s2.recv(cancel)
+            let _ = s2.wait()
+            let snap = buf.with(fn(b) { b.clone() })
+            match r {
+                Ok((m, s)) => Outcome {
+                    result: Ok(ss::with_note(&cwd, &ran_on, model_note.as_deref(), &m)),
+                    summary: s,
+                }
+                Err(SubagentError::Auth) => Outcome {
+                    result: Err(other("subagent authentication failed: check API key")),
+                    summary: SubagentSummary::zero(),
+                }
+                Err(SubagentError::Other(e)) => {
+                    let msg = if snap.is_empty() {
+                        e
+                    } else {
+                        format("{e}\n\n{}", snap.format_crash())
+                    }
+                    Outcome { result: Err(other(msg)), summary: snap.summary() }
+                }
+                Err(SubagentError::Cancelled) => Outcome {
+                    result: Err(ToolError::Cancelled),
+                    summary: snap.summary(),
+                }
+            }
+        }
+        None => {
+            closed.store(true)
+            sub_cancel.cancel()
+            if cancel.is_cancelled() {
+                // Stopped by the parent: no `SubagentDone` (the run is dropped).
+                let snap = buf.with(fn(b) { b.clone() })
+                return finish_isolated(
+                    &worktree,
+                    None,
+                    Outcome { result: Err(ToolError::Cancelled), summary: snap.summary() },
+                )
+            }
+            let snap = buf.with(fn(b) { b.clone() })
+            Outcome {
+                result: Ok(
+                    ss::with_note(
+                        &cwd,
+                        &ran_on,
+                        model_note.as_deref(),
+                        &snap.format_hard_timeout(hard_secs),
+                    ),
+                ),
+                summary: snap.summary(),
+            }
+        }
+    }
+    let cut = match &out.result {
+        Ok(t) => salvage_due(t, out.summary.tool_call_count, max_calls) || timed_out
+        Err(_) => false
+    }
+    let out = finish_isolated(
+        &worktree,
+        if cut {
+            Some(task.as_str())
+        } else {
+            None
+        },
+        out,
+    )
+    let out = if cut && worktree.is_none() {
+        match pkg::agent::subagent_worktree::salvage_external(&cwd, &parent_cwd, &task) {
+            Some(note) => with_note(out, &note)
+            None => out
+        }
+    } else {
+        out
+    }
+    let out = if pkg::agent::subagent_worktree::wants_worktree_note(
+        worktree.is_some(),
+        out.result.is_ok(),
+    ) {
+        match pkg::agent::subagent_worktree::uncommitted_worktree_note(
+            &cwd,
+            &parent_cwd,
+            &wt_before,
+        ) {
+            Some(note) => with_note(out, &note)
+            None => out
+        }
+    } else {
+        out
+    }
+    let mut verdict_note: Option<String> = None
+    if review_ticket.is_some() {
+        let whole = match &out.result {
+            Ok(t) if !timed_out &&
+                !subagent::is_partial_result(&strip_cwd_envelope(&cwd, t)) => Some(t.as_str())
+            _ => None
+        }
+        if let Some(v) = pkg::tools::gate::review_verdict::of_run(&task, whole) {
+            if let Some(sig) = &spawner {
+                sig.push_review(id, v)
+            }
+            verdict_note = pkg::tools::gate::review_verdict::missing_note(id, v, whole.is_none())
+        }
+    }
+    let out = match verdict_note {
+        Some(n) => with_note(out, &n)
+        None => out
+    }
+    let s = &out.summary
+    if let Some(k) = &review_ticket {
+        let found = match &out.result {
+            Ok(t) => pkg::agent::review_brief::reported_findings(s.findings_count, t)
+            Err(_) => true
+        }
+        bg.reviews.finished(k, found)
+    }
+    let _ = parent_events.send(
+        Event::SubagentDone {
+            subagent_id: id,
+            prompt_tokens: s.prompt_tokens,
+            completion_tokens: s.completion_tokens,
+            tool_call_count: s.tool_call_count,
+            elapsed_ms,
+            findings_count: s.findings_count,
+            cost_millicents: s.cost_millicents,
+        },
+    )
+    out
+}
+
+pub fn add_usage(ledger: &SubagentLedger, s: &SubagentSummary) {
+    ledger.add_tokens(s.prompt_tokens, s.cached_prompt_tokens, s.completion_tokens)
+    ledger.add_reported_cost(
+        s.reported_cost_usd,
+        s.reported_cost_requests,
+        s.reported_cost_byok_requests,
+    )
+}
+
+impl AgentHost for SubagentHost {
+    fn spawn(&self, a: &SubagentArgs, tctx: &ToolCtx) -> Result<String, ToolError> {
+        // A background spawn must return at once: it takes a free slot if nobody is queued
+        // ahead of it and otherwise queues (FIFO) in its own thread. A foreground spawn waits its turn.
+        let slot_now: Option<Slot> = if a.background {
+            pkg::agent::background::try_acquire(&self.parts.bg)
+        } else {
+            Some(
+                pkg::agent::background::acquire(&self.parts.bg, &tctx.cancel).ok_or(
+                    ToolError::Cancelled,
+                )?,
+            )
+        }
+        let pr = self.prepare(a, tctx)?
+        pkg::base::metrics::global().record_subagent_spawned()
+        let id = pr.id
+        let model = pr.spec.ctx.settings.model.clone()
+        let parent = self.parent_ctx()
+        let parent_events = parent.events.clone()
+        if pr.background {
+            let queued = slot_now.is_none()
+            // The place in line is taken now, so queued runs start in spawn order.
+            let ticket = if queued {
+                Some(pkg::agent::background::enqueue(&self.parts.bg))
+            } else {
+                None
+            }
+            let bg = self.parts.bg.clone()
+            let own = CancelToken::new()
+            let label = pkg::agent::subagent_control::label_of(&a.prompt)
+            bg.register_as(id, label, pr.spec.steer.clone(), own.clone(), queued)
+            // Claims keyed by the session (`session_key`), released on finish. A queued run takes
+            // them when it takes its slot (below), not now: nobody is editing its files yet, and
+            // another writer must not be refused for them meanwhile.
+            let claims_owner = match &tctx.session_path {
+                Some(p) => pkg::tools::exec::terminal::session_key(p)
+                None => None
+            }
+            if !queued {
+                if let Some(w) = &pr.spec.ctx.bg_writes {
+                    pkg::tools::git::bg_claims::register(id, claims_owner.clone(), w)
+                }
+            }
+            // The verbs the start message names; already promoted with `spawn_subagent` (no-op).
+            if let Some(d) = &tctx.disclosure {
+                d.promote(&pkg::tools::registry::cohort("subagent_status"))
+            }
+            if !queued {
+                emit(
+                    &parent,
+                    Event::SubagentStarted {
+                        subagent_id: id,
+                        model: model.clone(),
+                        background: true,
+                    },
+                )
+            }
+            let is_external = pr.external.is_some()
+            let hard = pr.hard
+            let deadline_fns = self.parts.deadline.clone()
+            let _ = std::thread::spawn(
+                move fn() {
+                    // Queued behind the cap: wait here. An abort ends the wait; the run then never starts.
+                    let slot = match slot_now {
+                        Some(sl) => Some(sl)
+                        None => match ticket {
+                            Some(t) => pkg::agent::background::wait_turn(t, &own)
+                            None => None
+                        }
+                    }
+                    let Some(_slot) = slot else {
+                        drop_queued(pr, &bg)
+                        return
+                    }
+                    if own.is_cancelled() {
+                        drop_queued(pr, &bg)
+                        return
+                    }
+                    // The run's clocks start now, not when it was queued.
+                    if queued {
+                        if let Some(w) = &pr.spec.ctx.bg_writes {
+                            pkg::tools::git::bg_claims::register(id, claims_owner.clone(), w)
+                        }
+                        bg.mark_started(id)
+                        let _ = parent_events.send(
+                            Event::SubagentStarted { subagent_id: id, model, background: true },
+                        )
+                    }
+                    let deadline_fn: &dyn Fn(Duration) -> CancelToken = &**deadline_fns
+                    let deadline = deadline_fn(hard)
+                    let o = run_prepared(pr, parent_events, &bg, deadline, &own)
+                    pkg::tools::git::bg_claims::finish(id)
+                    if own.is_cancelled() {
+                        // Aborted (`abort_running`): forgotten, nothing to announce.
+                        return
+                    }
+                    let msg = match o.result {
+                        Ok(m) => m
+                        Err(e) => format("subagent failed: {}", tool_error_text(&e))
+                    }
+                    bg.finish(id, msg, o.summary)
+                },
+            )
+            let head = if queued {
+                format(
+                    "Queued background subagent #{id}; it starts when a slot frees (parallel_subagents = {}). It takes its file-write claims when it starts",
+                    self.parts.bg.cap(),
+                )
+            } else {
+                format("Started background subagent #{id}")
+            }
+            return Ok(
+                if is_external {
+                    format(
+                        "{head} (external agent; it cannot be steered). Its result arrives as a system message after the round in which it finishes; keep working meanwhile. Check on it with `subagent_status`.",
+                    )
+                } else {
+                    format(
+                        "{head}. Its result arrives as a system message after the round in which it finishes; keep working meanwhile. Check on it with `subagent_status`; steer or interrupt it with `message_subagent`.",
+                    )
+                },
+            )
+        }
+        emit(&parent, Event::SubagentStarted { subagent_id: id, model, background: false })
+        let deadline_fn: &dyn Fn(Duration) -> CancelToken = &**self.parts.deadline
+        let deadline = deadline_fn(pr.hard)
+        let o = run_prepared(pr, parent_events, &self.parts.bg, deadline, &tctx.cancel)
+        drop(slot_now)
+        add_usage(&self.parts.bg.ledger, &o.summary)
+        o.result
+    }
+    // ---- run_goal ----
+    /// The autonomous goal loop. The driver lives in `agent::run_goal`
+    /// because it runs nested `run_loop(RunRole::Subagent)` turns; it needs this host for
+    /// `prepare_worker` and the deadline parts.
+    fn run_goal(&self, args: &Args, tctx: &ToolCtx) -> Result<String, ToolError> {
+        pkg::agent::run_goal::run(self, args, tctx)
+    }
+    // ---- delegate_edit ----
+    /// Run one edit on the cheaper editor model.
+    ///
+    /// The editor's tool surface is [`de::EDITOR_TOOLS`] — reads and the three edit tools, no shell,
+    /// no network, no subagents — enforced through `disabled_tools`, which both withholds a tool from
+    /// the advertised array and refuses it at dispatch.
+    fn delegate_edit(&self, args: &Args, tctx: &ToolCtx) -> Result<String, ToolError> {
+        let a = de::parse_args(args)?
+        if a.instructions.trim().is_empty() {
+            return Err(pkg::agent::delegate_edit::empty_instructions())
+        }
+        let pc = self.parent_ctx()
+        let pair = pkg::agent::delegate_edit::editor_pair_from(&pc.settings).ok_or_else(
+            fn() { other("delegate_edit: architect mode is off or no editor model is set") },
+        )?
+        // Refuse before spawning: a policy-blocked editor would fail every round anyway, and the
+        // reason is the useful part.
+        let kind = pkg::llm::spec::detect(&pair.0, &pc.llm_cfg.provider_kinds)
+        let resolved = pkg::llm::catalog::resolve_model_for(
+            kind.kind,
+            &pair.1,
+            pkg::llm::catalog::standard_tables(),
+        )
+        let up = pkg::llm::gateway::secondary(
+            &pc.llm,
+            &pair.0,
+            &resolved,
+            kind.kind,
+            pc.llm.gateway.session_policy(),
+            None,
+            &pc.cancel,
+            &pc.clock,
+        )
+        if let Some(reason) = up.data_policy_block() {
+            return Err(pkg::agent::delegate_edit::policy_refusal(&reason))
+        }
+        let editor_args = SubagentArgs {
+            prompt: de::brief(&a),
+            working_directory: None,
+            subagent_type: None,
+            model: None,
+            budget_seconds: None,
+            max_tool_calls: None,
+            sandbox: false,
+            no_bypass: policy_no_bypass(&pc.settings),
+            worktree: false,
+            background: false,
+            reasoning: None,
+        }
+        let pr = self.prepare_with(&editor_args, tctx, Some(pair))?
+        let id = pr.id
+        let undo = pr.undo.clone()
+        let model = pr.spec.ctx.settings.model.clone()
+        let parent = self.parent_ctx()
+        emit(
+            &parent,
+            Event::SubagentStarted { subagent_id: id, model: model.clone(), background: false },
+        )
+        let deadline_fn: &dyn Fn(Duration) -> CancelToken = &**self.parts.deadline
+        let deadline = deadline_fn(pr.hard)
+        let parent_events = parent.events.clone()
+        let o = run_prepared(pr, parent_events, &self.parts.bg, deadline, &tctx.cancel)
+        add_usage(&self.parts.bg.ledger, &o.summary)
+        // The editor's own undo sink IS the net change: the file tools recorded each file's
+        // before/after into it as they wrote, and nobody else shares it.
+        let mut ledger = de::EditLedger::new()
+        if let Some(u) = &undo {
+            for d in u.take() {
+                ledger.observe_change(&d.path, &d.before, &d.after)
+            }
+        }
+        let changes = ledger.render(&tctx.cwd, de::DIFF_CAP_BYTES)
+        let empty = ledger.is_empty()
+        let run = match o.result {
+            Ok(t) => Ok(strip_cwd_envelope(&tctx.cwd, &t))
+            Err(ToolError::Cancelled) => Err(String::from("cancelled"))
+            Err(e) => Err(tool_error_text(&e))
+        }
+        pkg::agent::delegate_edit::outcome(&model, run, &changes, empty)
+    }
+    // ---- subagent supervision ----
+    /// `subagent_status`.
+    fn subagent_status(&self, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let r = pkg::agent::subagent_control::status(args, &self.parts.bg, &ctx.cancel)?
+        Ok(r.text)
+    }
+    /// `message_subagent`.
+    fn message_subagent(&self, args: &Args, _ctx: &ToolCtx) -> Result<String, ToolError> {
+        let r = pkg::agent::subagent_control::message(args, &self.parts.bg)?
+        Ok(r.text)
+    }
+}
+
+/// A queued run cancelled before it got a slot: no thread, no LLM call. Release what `prepare` set up
+/// (worktree, review ticket) and the write claims; the entry is already gone (`abort_running`).
+fn drop_queued(pr: Prepared, bg: &Arc<Background>) {
+    let id = pr.id
+    let worktree = pr.worktree
+    let ticket = pr.review_ticket
+    let _ = finish_isolated(
+        &worktree,
+        None,
+        Outcome { result: Err(ToolError::Cancelled), summary: SubagentSummary::zero() },
+    )
+    if let Some(k) = &ticket {
+        bg.reviews.finished(k, true)
+    }
+    pkg::tools::git::bg_claims::finish(id)
+}
+
+/// `finish` on EVERY arm — success, error, timeout salvage — before `SubagentDone`. A worker whose run failed may still have left work worth
+/// keeping, so the isolation note rides along with the error rather than replacing it.
+fn finish_isolated(
+    w: &Option<pkg::agent::subagent_worktree::SubagentWorktree>,
+    wip_task: Option<&str>,
+    o: Outcome,
+) -> Outcome {
+    let Some(wt) = w else {
+        return o
+    }
+    // Cut off by a cap: the harness saves what the worker left uncommitted before the diff is taken.
+    let wip = wip_task.and_then(fn(t) { wt.salvage_commit(t) })
+    let note = match wip {
+        Some(w) => format("{w}\n{}", wt.finish())
+        None => wt.finish()
+    }
+    with_note(o, &note)
+}
+
+fn with_note(o: Outcome, note: &str) -> Outcome {
+    let result = match o.result {
+        Ok(t) => Ok(format("{t}\n\n{note}"))
+        Err(e) => Err(err_with_note(e, note))
+    }
+    Outcome { result, summary: o.summary }
+}
+
+/// A run that ended on its tool-call cap or its time budget.
+pub fn salvage_due(text: &str, tool_calls: u64, max_calls: u64) -> bool {
+    subagent::cap_reached(tool_calls, max_calls) || subagent::is_partial_result(text)
+}
+
+/// `m` without the `cwd: {cwd}\nmodel: {id}\n` envelope `run_prepared` puts on a subagent's result.
+///
+/// The envelope exists so a worker knows which tree its answer came from; `delegate_edit`'s architect
+/// already knows (it named the files), and the editor note is the bare text.
+pub fn strip_cwd_envelope(cwd: &str, m: &str) -> String {
+    // The envelope carries the worker's cwd as `resolve_within` canonicalized it (`\` on Windows),
+    // while the caller may hold the slashed spelling: compare the first line's path slashed.
+    let Some((first, tail)) = m.split_once("\n") else {
+        return m.to_string()
+    }
+    let Some(shown) = first.strip_prefix("cwd: ") else {
+        return m.to_string()
+    }
+    let mut matches = pkg::base::path_access::slashed(shown) == pkg::base::path_access::slashed(cwd)
+    if !matches {
+        if let Ok(c) = std::fs::canonicalize(cwd) {
+            matches = pkg::base::path_access::slashed(shown) == pkg::base::path_access::slashed(
+                &c.to_string_lossy(),
+            )
+        }
+    }
+    if !matches {
+        return m.to_string()
+    }
+    match tail.strip_prefix("model: ").and_then(fn(b) { b.split_once("\n") }) {
+        Some((_, body)) => body.to_string()
+        None => tail.to_string()
+    }
+}
+
+/// `e` with `note` appended to its model-facing text, kind preserved.
+pub fn err_with_note(e: ToolError, note: &str) -> ToolError {
+    match e {
+        ToolError::Timeout(m) => ToolError::Timeout(format("{m}\n\n{note}"))
+        ToolError::Rejected(m) => ToolError::Rejected(format("{m}\n\n{note}"))
+        ToolError::Gated(m) => ToolError::Gated(format("{m}\n\n{note}"))
+        ToolError::NotFound(m) => ToolError::NotFound(format("{m}\n\n{note}"))
+        ToolError::PermissionDenied(m) => ToolError::PermissionDenied(format("{m}\n\n{note}"))
+        ToolError::BadArguments(m) => ToolError::BadArguments(format("{m}\n\n{note}"))
+        ToolError::Cancelled => ToolError::Cancelled
+        ToolError::Panicked(m) => ToolError::Panicked(format("{m}\n\n{note}"))
+        ToolError::Other(m) => ToolError::Other(format("{m}\n\n{note}"))
+    }
+}
+
+pub fn tool_error_text(e: &ToolError) -> String {
+    match e {
+        ToolError::Timeout(m) => m.clone()
+        ToolError::Rejected(m) => m.clone()
+        ToolError::Gated(m) => m.clone()
+        ToolError::NotFound(m) => m.clone()
+        ToolError::PermissionDenied(m) => m.clone()
+        ToolError::BadArguments(m) => m.clone()
+        ToolError::Cancelled => "cancelled"
+        ToolError::Panicked(m) => m.clone()
+        ToolError::Other(m) => m.clone()
+    }
+}

@@ -1,0 +1,1870 @@
+//! Agent: the ONE round loop (`run_loop`) shared by main, subagent and editor roles.
+// Hook points sit where they are called: salvage and hold-back; loop detector, tool-call recovery,
+// nudges and content loop; steering drain and mode changes at the round boundary; loop retry;
+// background settle; open-plan continues; prefix probe and routing.
+use std::sync::{Arc, CancelToken, Mutex, Receiver, Sender}
+use std::time::Duration
+
+use pkg::agent::dispatch::{dispatch_round, truncate_for_storage, RoundDispatch, RoundTally, TurnTools}
+use pkg::agent::estimate
+use pkg::agent::finalize
+use pkg::agent::gate_glue
+use pkg::agent::loopdet::{resolve_tool_call_cap, BudgetAction, ContentSignal, LoopAction, LoopDetector, ToolBudget, TOOL_CAP_SALVAGE_HINT}
+use pkg::agent::nudges::{RESTATE_NUDGE_HINT, STALE_READ_NUDGE_HINT, TurnNudges}
+use pkg::agent::outcome::{is_empty_final, near_cap_notice, reasoning_shows_tool_intent, reissue_cause, TurnCarry, TurnOutcome, TurnStatus, format_unix_secs}
+use pkg::agent::prepare
+use pkg::agent::recovery
+use pkg::agent::round_accounting::{record_round, CostGates, RoundArgs, RoundTripCache}
+use pkg::agent::turn_checkpoint::{checkpoint_due, checkpoint_text, edit_budget_notice, edit_now_notice, no_progress_stop, stale_notices, NO_PROGRESS_FALLBACK_TEXT, NO_PROGRESS_REPORT_HINT}
+use pkg::agent::turn_io::{SharedApprover, TurnIo, Woke}
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::base::limits::{MAX_MID_STREAM_RETRIES}
+use pkg::config::prompt::working_context_note
+use pkg::config::settings::Settings
+use pkg::llm::ctx::{LlmCfg, LlmContext}
+use pkg::llm::gateway::Upstreams
+use pkg::llm::net::{is_context_overflow, LlmError, LlmErrorKind}
+use pkg::llm::outbound::{tool_names, Outbound, ToolForce}
+use pkg::llm::stream::{start_round_with, upstreams_for, Assembler, Completion, StreamItem}
+use pkg::model::event::Event
+use pkg::model::message::{FinishReason, Message, Role, SyntheticKind}
+use pkg::model::turn::TurnEndReason
+use pkg::model::usage::Usage
+use pkg::session::Session
+use pkg::tools::registry
+
+pub enum RunRole {
+    Main
+    Subagent
+    Editor
+}
+
+/// Shared read-only inputs of one turn.
+#[derive(Clone)]
+pub struct RunCtx {
+    pub settings: Arc<Settings>
+    pub events: Sender<Event>
+    pub clock: Clock
+    pub headless: bool
+    pub cwd: String
+    /// path -> mtime ms at read; lives across turns (revalidated by the actor at turn start).
+    pub read_times: Arc<Mutex<Vec<(String, u64)>>>
+    pub files_changed: Arc<Mutex<Vec<String>>>
+    /// Cross-turn cache generation, bumped by every state-changing call.
+    pub cache_gen: Arc<Mutex<u64>>
+    pub seen_output: Arc<Mutex<pkg::tools::seen_output::SeenOutput>>
+    /// The session's cross-turn result cache, shared with dispatch and subagents.
+    pub cross_cache: Arc<pkg::agent::cache::CrossTurnCache>
+    pub session_path: Option<String>
+    /// Progressive-disclosure promotions (`load_tools`), advertised after the core set.
+    pub disclosure: Arc<pkg::tools::disclosure::ToolDisclosure>
+    /// Stamped into every turn record ("headless", "tui").
+    pub origin: String
+    /// "tail" | "splice".
+    pub placement: String
+    /// Ledger origin: session id ("" without a file), turn index.
+    pub session_id: String
+    pub turn_index: u32
+    /// The turn's token: a failed event send (front end gone) cancels it.
+    pub cancel: CancelToken
+    /// Decides calls that need approval (headless: deny).
+    pub approver: SharedApprover
+    /// The session's transport state (clients, breakers, retry counters).
+    pub llm: LlmContext
+    pub llm_cfg: LlmCfg
+    /// Mono ms the last round trip returned (session-wide; the prefix-cache stall gap).
+    pub last_request_ms: Arc<Mutex<Option<u64>>>
+    /// Session-wide cost-gate state (probe, cache baselines, retention); replaced on `/new`.
+    pub gates: Arc<Mutex<CostGates>>
+    /// Session-scoped prune index and compaction state.
+    pub compact: Arc<Mutex<pkg::agent::compact_run::CompactState>>
+    /// This turn's undo capture: the tools' sink and the anchor (`agent::undo`).
+    pub undo: pkg::agent::undo::TurnUndo
+    /// Per-session plan state and live plan-mode flag.
+    pub plan: Arc<pkg::tools::plan::state::PlanCtx>
+    /// The user turn's loop detector (spans retries; shared with the dispatch seam).
+    pub loops: Arc<Mutex<LoopDetector>>
+    /// The session's background jobs and subagents.
+    pub bg: Arc<pkg::agent::background::Background>
+    /// Runs `spawn_subagent` for this turn's tools; None inside a subagent.
+    pub host: Option<pkg::tools::subagent::spawn_subagent::SharedHost>
+    /// This context is a subagent's.
+    pub in_subagent: bool
+    /// This turn's `spawn_subagent` def when types/recent models change it (`prepare::spawn_def`).
+    pub spawn_def: Option<Arc<String>>
+    /// Background wake is on: a turn ends with subagents still running and a wake turn reports them.
+    pub wake: bool
+    /// Per-turn recovery latches: tool notices the loop folds into the turn record.
+    pub signals: Option<Arc<pkg::tools::signals::ToolSignals>>
+    /// The session's done-gate state, shared with every subagent (wiring creates it).
+    pub check_gate: Option<Arc<pkg::tools::gate::check_gate::CheckGate>>
+    /// This run's own written paths when it is a background subagent (`git_commit` exempts them).
+    pub bg_writes: Option<pkg::tools::git::bg_claims::Writes>
+    /// This turn's vision channel: built per attempt in `run_attempt`; None until then.
+    pub vision: Option<Arc<pkg::tools::media::vision::VisionCtx>>
+    /// Session vision-proxy breaker, shared by every turn's `VisionCtx`.
+    pub vision_down: Arc<Mutex<Option<(String, String)>>>
+    /// The session's goal permit: one per session, `settings.parallel_goals.max(1)` slots. Subagent contexts carry the parent's, unchanged.
+    pub goals: Arc<pkg::exec::build::Permit>
+    /// The session's effective MCP servers, threaded into every `ToolCtx` so `mcp_resource`
+    /// reads the *session's* set rather than the global config. `None` means MCP is
+    /// off for this session.
+    pub mcp_servers_config: Option<Arc<std::collections::Map<
+        String,
+        pkg::mcp::config::McpServerConfig,
+    >>>
+    /// The pane the browser tool drives (GUI only; None in the TUI, headless, ACP, subagents and tests).
+    pub browser: Option<pkg::tools::browser::host::BrowserHandle>
+}
+
+/// What a round needs from `s` (headless `-p`/`--json-events` retry like a non-interactive chat).
+pub fn llm_cfg(s: &Settings) -> LlmCfg {
+    let mut c = LlmCfg::new(&s.server_url, s.api_key.clone())
+    if s.json_events || s.print.is_some() {
+        c.retry = pkg::llm::net::RetryCfg::for_chat_non_interactive()
+    }
+    c.first_byte_timeout = s.first_byte_timeout
+    c.idle_timeout = s.stream_idle_timeout
+    if let Some(v) = s.get("provider_kinds") {
+        if let Some(o) = v.as_object() {
+            for (k, val) in o.iter() {
+                if let Some(x) = val.as_str() {
+                    c.provider_kinds.push((k.to_string(), x.to_string()))
+                }
+            }
+        }
+    }
+    c
+}
+
+const EMPTY_FINAL_BODY: &str = "no answer (reasoning only). Provide your actual answer now — do not respond with reasoning only."
+
+const EMPTY_FINAL_INTENT_BODY: &str = "reasoning but no visible answer and no tool call. Emit the tool call you were about to make now."
+
+const CANCEL_MSG: &str = "cancelled in-flight turn"
+
+fn opt_str(o: &Option<String>) -> Option<&str> {
+    match o {
+        Some(s) => Some(s.as_str())
+        None => None
+    }
+}
+
+/// Send `ev` to the front end; one that is gone cancels the turn.
+pub fn emit(ctx: &RunCtx, ev: Event) {
+    if ctx.events.send(ev).is_err() {
+        ctx.cancel.cancel()
+    }
+}
+
+/// Append to the tree and the working view together (the view shares the node's `Arc`).
+fn push(session: &mut Session, hist: &mut Vec<Arc<Message>>, m: Message, f: Option<FinishReason>) {
+    let _ = session.append(m, f)
+    let n = session.tree.nodes.len()
+    hist.push(session.tree.nodes[n - 1].message.clone())
+}
+
+/// The tool array for this round (memoised by the registry).
+pub fn tools_for(ctx: &RunCtx) -> Arc<String> {
+    let s = &ctx.settings
+    // The supervision pair rides with `spawn_subagent`: a first background spawn must not move the array.
+    if s.defer_tools && !ctx.disclosure.is_advertised("subagent_status") &&
+        registry::lookup("spawn_subagent").map_or(
+            false,
+            fn(t) {
+                registry::is_advertised_spec(
+                    t,
+                    ctx.plan.plan_mode(),
+                    s.disabled_tools.as_slice(),
+                    None,
+                )
+            },
+        ) {
+        let _ = ctx.disclosure.promote_warm_start(&registry::cohort("subagent_status"))
+    }
+    // The session registry: `mcp_resource` in the base set, the connected MCP servers' tools.
+    let promoted = ctx.disclosure.promoted_in_order()
+    let base = registry::advertise_for(
+        ctx.plan.plan_mode(),
+        s.disabled_tools.as_slice(),
+        if s.defer_tools {
+            Some(promoted.as_slice())
+        } else {
+            None
+        },
+        registry::Flavor::Session { mcp: true },
+    )
+    prepare::with_agent_tools_full(
+        &base,
+        s.disabled_tools.as_slice(),
+        ctx.plan.plan_mode(),
+        ctx.spawn_def.as_ref(),
+        pkg::agent::plan::executing(s),
+        pkg::agent::delegate_edit::advertised(s),
+        // `run_goal` is `RUNTIME_DEFERRED`: withheld until promoted. With deferral off there is no
+        // disclosure state to consult, so every registered tool is advertised.
+        !s.defer_tools || ctx.disclosure.is_advertised("run_goal"),
+        // The supervision pair is deferred the same way, so `load_tools`' "already available"
+        // and this array agree. A background spawn promotes both.
+        !s.defer_tools || ctx.disclosure.is_advertised("subagent_status"),
+    )
+}
+
+enum Consumed {
+    Done(Completion)
+    Cancelled
+    /// The failure and the usage the failed attempt reported (billed all the same).
+    Failed(LlmError, Option<Usage>)
+}
+
+/// Drain one stream into `asm`, forwarding text/thinking/progress events.
+fn consume(
+    rx: &Receiver<StreamItem>,
+    asm: &mut Assembler,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Consumed {
+    loop {
+        match pkg::agent::turn_io::wait(rx, io, cancel, None) {
+            Woke::Item(StreamItem::Event(ev)) => {
+                for e in asm.push(ev) {
+                    emit(ctx, e)
+                }
+            }
+            Woke::Item(StreamItem::End(Ok(()))) => {
+                let mut c = std::mem::replace(asm, Assembler::new()).finish()
+                for e in c.tail.drain(..) {
+                    emit(ctx, e)
+                }
+                // Content filter, error finish, calls promised but none sent: not successes.
+                return match c.failure.take() {
+                    Some(f) => Consumed::Failed(f, c.usage.clone())
+                    None => Consumed::Done(c)
+                }
+            }
+            Woke::Item(StreamItem::End(Err(e))) => {
+                return match e.kind {
+                    LlmErrorKind::Cancelled => Consumed::Cancelled
+                    _ => Consumed::Failed(e, None)
+                }
+            }
+            Woke::Cancelled => return Consumed::Cancelled
+            Woke::TimedOut => {}
+            Woke::Closed => {
+                if cancel.is_cancelled() {
+                    return Consumed::Cancelled
+                }
+                return Consumed::Failed(
+                    LlmError {
+                        kind: LlmErrorKind::Interrupted,
+                        retryable: false,
+                        trail: Vec::new(),
+                        message: "stream ended without a terminator",
+                    },
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn outcome(
+    reason: TurnEndReason,
+    final_text: &str,
+    error: Option<String>,
+    status: TurnStatus,
+    carry: TurnCarry,
+    started_at: String,
+    started_ms: u64,
+) -> TurnOutcome {
+    TurnOutcome {
+        reason,
+        final_text: final_text.to_string(),
+        error,
+        status,
+        carry,
+        started_at,
+        started_ms,
+    }
+}
+
+/// A compaction that stopped: a rejected key ends the turn asking for it, history intact.
+fn compact_stop(m: String) -> TurnStatus {
+    if pkg::agent::compact_run::is_auth_stop(&m) {
+        TurnStatus::Auth
+    } else {
+        TurnStatus::Cancelled(m)
+    }
+}
+
+fn reread_scope(ctx: &RunCtx) -> u64 {
+    pkg::tools::fs::reread::scope_of(ctx.session_path.as_ref(), ctx.in_subagent, &ctx.signals)
+}
+
+/// Mid-turn compaction (`shrink`: overflow rejection; else autocompact), charged to the turn. `Err` = cancelled.
+fn recover_compact(
+    ctx: &RunCtx,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    carry: &mut TurnCarry,
+    tool_units: u64,
+    shrink: bool,
+    cancel: &CancelToken,
+) -> Result<pkg::agent::compact_run::CompactionOutcome, String> {
+    let mut g = ctx.compact.lock()
+    let st: &mut pkg::agent::compact_run::CompactState = &mut *g
+    let r = if shrink {
+        pkg::agent::compact_run::shrink_to_fit(ctx, st, session, hist, tool_units, cancel)
+    } else {
+        pkg::agent::compact_run::autocompact_in_turn(ctx, st, session, hist, cancel)
+    }
+    if let Ok(co) = &r {
+        st.turn.charge(co)
+    }
+    let occ = st.last_usage_total
+    drop(g)
+    sync_occupancy(ctx, occ)
+    let co = r?
+    // Compaction drops earlier reads from context.
+    pkg::tools::fs::reread::forget_scope(u64::from(ctx.turn_index), reread_scope(ctx))
+    charge(carry, &co)
+    Ok(co)
+}
+
+/// One occupancy figure: the gates compute it per round (reported total minus
+/// reasoning not sent back); compaction discounts or clears it. Both sides read the same value.
+fn note_occupancy(ctx: &RunCtx) {
+    let t = ctx.gates.with(fn(g) { g.last_usage_total })
+    ctx.compact.with_mut(fn(st) { st.last_usage_total = t })
+}
+
+fn sync_occupancy(ctx: &RunCtx, t: Option<u64>) {
+    ctx.gates.with_mut(fn(g) { g.last_usage_total = t })
+}
+
+/// The turn's own counters carry a compaction's time and tokens.
+pub fn charge(carry: &mut TurnCarry, co: &pkg::agent::compact_run::CompactionOutcome) {
+    if co.ran {
+        carry.compactions += 1
+        pkg::base::metrics::global().record_compaction(co.tokens_reclaimed)
+    }
+    carry.llm_wait_ms = carry.llm_wait_ms.saturating_add(co.llm_wait_ms)
+    carry.billed_prompt_tokens = carry.billed_prompt_tokens.saturating_add(co.billed_prompt_tokens)
+    carry.completion_tokens = carry.completion_tokens.saturating_add(co.completion_tokens)
+    carry.billed_cache_hit_tokens = carry.billed_cache_hit_tokens.saturating_add(
+        co.billed_cache_hit_tokens,
+    )
+    // A reported bill keeps the turn on the provider's price; the request counts toward coverage.
+    if let Some(c) = co.reported_cost_usd {
+        carry.reported_cost_usd += c
+        carry.reported_cost_requests += 1
+        if co.reported_cost_byok {
+            carry.reported_cost_byok_requests += 1
+        }
+    }
+}
+
+/// Whether the last round's occupancy is past the autocompact threshold.
+fn autocompact_now(ctx: &RunCtx) -> bool {
+    let t = ctx.compact.with(fn(st) { st.last_usage_total })
+    pkg::llm::tokens::should_autocompact(
+        t,
+        ctx.settings.context_length,
+        Some(ctx.settings.autocompact_threshold),
+    )
+}
+
+/// The summary message a compaction left in history.
+fn summary_in(hist: &[Arc<Message>]) -> Option<String> {
+    for m in hist {
+        if m.role == Role::User {
+            if let Some(t) = m.content_text() {
+                if t.starts_with(pkg::model::message::SUMMARY_MARKER) {
+                    return Some(t.to_string())
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Round 0 of a turn whose prior turn reasoned and whose reasoning leaves the wire.
+fn boundary_break(ctx: &RunCtx, session: &Session) -> bool {
+    let prior_reasoned = match session.turns.last() {
+        Some(t) => t.stats.reasoning_tokens.unwrap_or(0) > 0
+        None => false
+    }
+    if !prior_reasoned {
+        return false
+    }
+    let deepseek = pkg::llm::spec::detect(
+        &ctx.settings.server_url,
+        ctx.llm_cfg.provider_kinds.as_slice(),
+    ).caps.reasoning_dialect == pkg::llm::spec::ReasoningDialect::DeepSeekThinking
+    let (shrink_seen, retain) = ctx.gates.with(
+        fn(g) { (g.boundary_shrink_seen, g.retain_completed_reasoning) },
+    )
+    pkg::agent::prune::boundary_drops_reasoning(shrink_seen, deepseek, retain)
+}
+
+/// Copilot bearer for this round (per round trip: mint, refresh from the stored GitHub
+/// token); `None` for every other backend (the resolved key stands).
+/// `fresh`: after a 401, drop the cached bearer and mint again.
+fn copilot_cfg(ctx: &RunCtx, cancel: &CancelToken, fresh: bool) -> Result<
+    Option<LlmCfg>,
+    LlmError,
+> {
+    if !pkg::llm::copilot::is_copilot(&ctx.llm_cfg.server_url) {
+        return Ok(None)
+    }
+    let keys = pkg::config::service::copilot_keys()
+    let url = ctx.llm_cfg.server_url.as_str()
+    let minted = if fresh {
+        pkg::llm::copilot::refresh_token(&ctx.llm, url, &keys, cancel, &ctx.clock)
+    } else {
+        pkg::llm::copilot::resolve_token(&ctx.llm, url, &keys, cancel, &ctx.clock)
+    }
+    match minted {
+        Ok(t) => {
+            let mut c = ctx.llm_cfg.clone()
+            c.api_key = t
+            Ok(Some(c))
+        }
+        Err(e) => Err(
+            LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &e.message()),
+        )
+    }
+}
+
+/// Provider counts are saturating: a hostile `u64::MAX` must not abort the turn.
+pub fn fold_usage(carry: &mut TurnCarry, usage: &Usage) {
+    carry.last_prompt_tokens = usage.prompt_tokens
+    carry.billed_prompt_tokens = carry.billed_prompt_tokens.saturating_add(usage.prompt_tokens)
+    if usage.prompt_tokens > carry.context_peak_tokens {
+        carry.context_peak_tokens = usage.prompt_tokens
+    }
+    carry.completion_tokens = carry.completion_tokens.saturating_add(usage.completion_tokens)
+    carry.last_cache_hit_tokens = usage.prompt_cache_hit_tokens
+    carry.billed_cache_hit_tokens = carry.billed_cache_hit_tokens.saturating_add(
+        usage.prompt_cache_hit_tokens.unwrap_or(0),
+    )
+    if let Some(c) = usage.cost_usd {
+        carry.reported_cost_usd += c
+        carry.reported_cost_requests += 1
+        if usage.is_byok {
+            carry.reported_cost_byok_requests += 1
+        }
+    }
+    if let Some(r) = usage.reasoning_tokens {
+        carry.reasoning_tokens = Some(carry.reasoning_tokens.unwrap_or(0).saturating_add(r))
+    }
+}
+
+/// An abandoned attempt's usage is billed all the same.
+pub fn fold_abandoned(carry: &mut TurnCarry, u: &Usage) {
+    carry.billed_prompt_tokens = carry.billed_prompt_tokens.saturating_add(u.prompt_tokens)
+    carry.billed_cache_hit_tokens = carry.billed_cache_hit_tokens.saturating_add(
+        u.prompt_cache_hit_tokens.unwrap_or(0),
+    )
+    carry.completion_tokens = carry.completion_tokens.saturating_add(u.completion_tokens)
+    carry.abandoned_requests += 1
+    if let Some(c) = u.cost_usd {
+        carry.reported_cost_usd += c
+        carry.reported_cost_requests += 1
+        if u.is_byok {
+            carry.reported_cost_byok_requests += 1
+        }
+    }
+}
+
+/// Fold one round's usage into the counters and emit `Usage`.
+fn record_usage(
+    ctx: &RunCtx,
+    carry: &mut TurnCarry,
+    reported: Option<Usage>,
+    hist: &[Arc<Message>],
+    tools: &Arc<String>,
+    units: &mut Option<(Arc<String>, u64)>,
+    round_ms: u64,
+    up: &Upstreams,
+    epoch_before: u64,
+    gap_ms: u64,
+) {
+    let usage = match reported {
+        Some(u) => {
+            if u.total_tokens > 0 {
+                u
+            } else {
+                estimated(hist, tools, units)
+            }
+        }
+        None => estimated(hist, tools, units)
+    }
+    fold_usage(carry, &usage)
+    pkg::base::metrics::global().record_llm_round_trip(round_ms, false)
+    // Read after the stream drained: the pin names the machine that served this round.
+    let upstream = up.serving_upstream().unwrap_or_default()
+    let echo_fallback = pkg::llm::spec::detect(
+        &ctx.settings.server_url,
+        ctx.llm_cfg.provider_kinds.as_slice(),
+    ).caps.reasoning_echo
+    let report = {
+        let mut g = ctx.gates.lock()
+        record_round(
+            &mut g,
+            &mut carry.gates,
+            Some(usage.clone()),
+            fn() { usage.clone() },
+            &RoundArgs { echo_fallback, upstream, round_ms, gap_ms, epoch_before },
+            up,
+        )
+    }
+    if let Some(n) = report.notice {
+        emit(ctx, Event::System(n))
+    }
+    pkg::agent::usage_sink::persist(ctx, &usage, carry.round_trips.saturating_sub(1))
+    emit(ctx, Event::Usage(usage))
+}
+
+// Estimated prompt tokens count this app's own prompt text.
+fn estimated(
+    hist: &[Arc<Message>],
+    tools: &Arc<String>,
+    units: &mut Option<(Arc<String>, u64)>,
+) -> Usage {
+    let cached = match units {
+        Some(u) => {
+            if Arc::ptr_eq(&u.0, tools) {
+                Some(u.1)
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+    let n = match cached {
+        Some(n) => n
+        None => {
+            let n = estimate::tools_units(tools.as_str())
+            *units = Some((tools.clone(), n))
+            n
+        }
+    }
+    estimate::usage_after_assistant(hist, n)
+}
+
+/// One user turn: prepare -> LLM round -> dispatch tools -> repeat until final/cap/cancel.
+/// The caller has already appended the user message.
+pub fn run_loop(
+    role: RunRole,
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> TurnOutcome {
+    let a = Anchor::begin(ctx, session)
+    run_attempt(role, session, prompt, ctx, cancel, io, a)
+}
+
+/// What spans every attempt of one user turn: counters and timestamps.
+pub struct Anchor {
+    pub carry: TurnCarry
+    pub started_at: String
+    pub started_ms: u64
+}
+
+impl Anchor {
+    /// A new user turn: its counters, timestamps and the cost gates' turn state.
+    pub fn begin(ctx: &RunCtx, session: &Session) -> Anchor {
+        gate_glue::begin_turn(ctx, session.history().reasoning_bytes())
+        ctx.compact.with_mut(fn(st) { st.begin_turn() })
+        Anchor::now(ctx)
+    }
+    pub fn now(ctx: &RunCtx) -> Anchor {
+        let started_ms = ctx.clock.now_unix_ms()
+        let mut carry = TurnCarry::new()
+        carry.retry_base = ctx.llm.retry_stats()
+        Anchor { carry, started_at: format_unix_secs(started_ms / 1000), started_ms }
+    }
+}
+
+/// Why an attempt ends.
+enum Stop {
+    Failed(TurnStatus)
+    Loop(String)
+    Finish(TurnEndReason, String)
+    Interrupted
+}
+
+fn end_attempt(
+    stop: Stop,
+    session: &mut Session,
+    ctx: &RunCtx,
+    prompt: &str,
+    carry: TurnCarry,
+    started_at: String,
+    started_ms: u64,
+) -> TurnOutcome {
+    match stop {
+        Stop::Failed(status) => end_failed(status, carry, started_at, started_ms)
+        Stop::Loop(nudge) => loop_detected(nudge, carry, started_at, started_ms)
+        Stop::Finish(reason, text) => finish(
+            session,
+            ctx,
+            prompt,
+            carry,
+            reason,
+            &text,
+            started_at,
+            started_ms,
+        )
+        Stop::Interrupted => outcome(
+            TurnEndReason::Interrupted,
+            "",
+            None,
+            TurnStatus::Cancelled(CANCEL_MSG.to_string()),
+            carry,
+            started_at,
+            started_ms,
+        )
+    }
+}
+
+/// Attempt state that outlives a round.
+struct AttemptState {
+    env_stall: pkg::agent::env_stall::EnvStall
+    units: Option<(Arc<String>, u64)>
+    plan_turn: pkg::agent::plan::PlanTurn
+    nudges: TurnNudges
+    notices: u32
+    work_at_notice: usize
+    stale: u32
+    budget: ToolBudget
+    refusal_rounds: u32
+    wc: String
+    wc_gen: Option<u64>
+    empty_final_used: bool
+    length_used: bool
+    cut_nudged: bool
+    force: ToolForce
+    /// Set once a nudge did not stop the same failure: the hint text. From then on every round runs
+    /// without tools and the turn ends with a blocked report; it lives until the turn finishes.
+    blocked_report: Option<String>
+    report_reason: TurnEndReason
+    overflow_shrink: bool
+    tu_memo: Option<(Arc<String>, u64)>
+    /// Append-only within the turn: a changed array would break the provider's prompt cache.
+    snap: pkg::tools::disclosure::ToolSnapshot
+}
+
+impl AttemptState {
+    fn new(max_tool_calls: Option<u64>) -> AttemptState {
+        AttemptState {
+            env_stall: pkg::agent::env_stall::EnvStall::new(),
+            units: None,
+            plan_turn: pkg::agent::plan::PlanTurn::new(),
+            nudges: TurnNudges::new(),
+            notices: 0,
+            work_at_notice: 0,
+            stale: 0,
+            budget: ToolBudget::new(resolve_tool_call_cap(max_tool_calls)),
+            refusal_rounds: 0,
+            wc: String::new(),
+            wc_gen: None,
+            empty_final_used: false,
+            length_used: false,
+            cut_nudged: false,
+            force: ToolForce::Unforced,
+            blocked_report: None,
+            report_reason: TurnEndReason::Completed,
+            overflow_shrink: false,
+            tu_memo: None,
+            snap: pkg::tools::disclosure::ToolSnapshot::new(),
+        }
+    }
+}
+
+/// One attempt of a user turn, continuing `a`'s counters (a loop retry re-enters with the last outcome's).
+pub fn run_attempt(
+    role: RunRole,
+    session: &mut Session,
+    prompt: &str,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+    a: Anchor,
+) -> TurnOutcome {
+    // Per-attempt vision channel: every tool ctx of the turn shares it.
+    let mut vctx = ctx.clone()
+    let vision = pkg::agent::vision_port::build_vision(ctx)
+    vctx.vision = Some(vision.clone())
+    let ctx = &vctx
+    let started_ms = a.started_ms
+    let started_at = a.started_at
+    let mut carry = a.carry
+    let settings = ctx.settings.clone()
+    let mut hist: Vec<Arc<Message>> = session.history().messages
+    // Send-time repair of a damaged tail (resumed sessions); the stored tree is not touched.
+    if let Some(fixed) = pkg::model::history::reconcile_tool_pairs(hist.as_slice()) {
+        hist = fixed
+    }
+    // Delegation hint: first attempt only, so a retry or compaction never re-adds it.
+    let is_main = match role {
+        RunRole::Main => true
+        _ => false
+    }
+    if is_main && !Message::user(prompt).is_synthetic_turn() {
+        if let Some(s) = &ctx.signals {
+            s.set_live_request(prompt)
+        }
+    }
+    if is_main && carry.round_trips == 0 {
+        let tools = tools_for(ctx)
+        if let Some(body) = pkg::agent::delegation_hint::hint(
+            prompt,
+            tools.as_str(),
+            hist.as_slice(),
+            settings.parallel_subagents,
+        ) {
+            push(
+                session,
+                &mut hist,
+                Message::synthetic_user(SyntheticKind::Delegation, &body),
+                None,
+            )
+        }
+    }
+    let splice = if ctx.placement == "splice" && !hist.is_empty() {
+        Some(hist.len() - 1)
+    } else {
+        None
+    }
+    let mut st = TurnTools::with_seams(pkg::agent::turn_seams::for_turn(ctx))
+    st.undo = Some(ctx.undo.sink.clone())
+    // Spans from an earlier attempt of this turn index (undo, resend, retry) are not in context.
+    pkg::tools::fs::reread::forget_scope(u64::from(ctx.turn_index), reread_scope(ctx))
+    let mut state = AttemptState::new(settings.max_tool_calls_per_turn)
+    // A retry reopens the round state mid-turn; its errors are old news.
+    state.nudges.resume_no_progress(carry.no_progress.saturating_sub(carry.stale_reads))
+    let up = upstreams_for(&ctx.llm, &ctx.llm_cfg, &settings.model)
+    loop {
+        if cancel.is_cancelled() {
+            return end_attempt(
+                Stop::Interrupted,
+                session,
+                ctx,
+                prompt,
+                carry,
+                started_at,
+                started_ms,
+            )
+        }
+        let tools = match before_round(
+            &role,
+            session,
+            &mut hist,
+            ctx,
+            &settings,
+            &mut carry,
+            &mut state,
+            cancel,
+        ) {
+            Ok(Some(tools)) => tools
+            Ok(None) => continue
+            Err(stop) => return end_attempt(
+                stop,
+                session,
+                ctx,
+                prompt,
+                carry,
+                started_at,
+                started_ms,
+            )
+        }
+        let mut out = prepare::build_outbound(
+            hist.as_slice(),
+            &state.wc,
+            splice,
+            &tools,
+            &settings,
+            ctx.plan.plan_mode(),
+            state.force.clone(),
+        )
+        state.force = ToolForce::Unforced
+        if state.blocked_report.is_some() {
+            out.tools = None
+        }
+        let route = gate_glue::plan_round(ctx, hist.as_slice(), &mut out, &mut carry, &tools)
+        // Snapshots for the router: this round's own stream, and the gap the prefix cache expired on.
+        let epoch_before = up.stream_epoch()
+        let gap_ms = match ctx.last_request_ms.with(fn(t) { *t }) {
+            Some(t) => ctx.clock.mono_ms().saturating_sub(t)
+            None => 0
+        }
+        let llm_start = ctx.clock.mono_ms()
+        let mut retry_ms = 0u64
+        let got = match stream_round(
+            ctx,
+            &route,
+            &mut out,
+            &mut carry,
+            &mut state,
+            llm_start,
+            &mut retry_ms,
+            cancel,
+            io,
+        ) {
+            Ok(got) => got
+            Err(stop) => return end_attempt(
+                stop,
+                session,
+                ctx,
+                prompt,
+                carry,
+                started_at,
+                started_ms,
+            )
+        }
+        let Some(comp) = got else {
+            continue
+        }
+        let elapsed = ctx.clock.mono_ms().saturating_sub(llm_start)
+        let now = ctx.clock.mono_ms()
+        ctx.last_request_ms.with_mut(fn(t) { *t = Some(now) })
+        carry.retry_wait_ms += retry_ms
+        let round_ms = elapsed.saturating_sub(retry_ms)
+        carry.llm_wait_ms += round_ms
+        carry.round_trips += 1
+        let finish_reason = comp.finish.clone()
+        if finish_reason == FinishReason::Length {
+            record_usage(
+                ctx,
+                &mut carry,
+                comp.usage.clone(),
+                hist.as_slice(),
+                &tools,
+                &mut state.units,
+                round_ms,
+                &up,
+                epoch_before,
+                gap_ms,
+            )
+            note_occupancy(ctx)
+            // Far from the window (or no known window) this is the output cap: compacting would lose
+            // history for nothing. Say so once, then fall through to compaction.
+            let used = match &comp.usage {
+                Some(u) => u.total_tokens
+                None => pkg::llm::tokens::estimate_total_tokens(
+                    hist.as_slice(),
+                    estimate::tools_units(tools.as_str()),
+                )
+            }
+            let full = match settings.context_length {
+                Some(c) => c > 0 &&
+                    used.saturating_mul(100) >= c.saturating_mul(limits::LENGTH_STOP_FULL_PCT)
+                None => false
+            }
+            if !full && !state.cut_nudged && !state.length_used {
+                state.cut_nudged = true
+                // The front ends drop the partial reply on this event.
+                emit(
+                    ctx,
+                    Event::RoundReissued {
+                        cause: "reply cut off at the output token limit",
+                        attempt: 1,
+                        max: 1,
+                    },
+                )
+                push(
+                    session,
+                    &mut hist,
+                    Message::synthetic_user(SyntheticKind::LoopRetry, OUTPUT_CUT_NUDGE),
+                    None,
+                )
+                continue
+            }
+            if state.length_used {
+                emit(ctx, Event::ContextExhausted { compacted: false })
+                return end_attempt(
+                    Stop::Failed(
+                        TurnStatus::Failed(
+                            "model stopped because it hit the output or context limit",
+                        ),
+                    ),
+                    session,
+                    ctx,
+                    prompt,
+                    carry,
+                    started_at,
+                    started_ms,
+                )
+            }
+            state.length_used = true
+            emit(ctx, Event::ContextExhausted { compacted: true })
+            let tu = estimate::tools_units(tools.as_str())
+            if let Err(m) = recover_compact(
+                ctx,
+                session,
+                &mut hist,
+                &mut carry,
+                tu,
+                false,
+                cancel,
+            ) {
+                return end_attempt(
+                    Stop::Failed(compact_stop(m)),
+                    session,
+                    ctx,
+                    prompt,
+                    carry,
+                    started_at,
+                    started_ms,
+                )
+            }
+            continue
+        }
+        // Text-shaped calls become real ones; shell-shaped names are refused when bash is off.
+        let mut msg = comp.message.clone()
+        let known = if state.blocked_report.is_some() {
+            Vec::new()
+        } else {
+            tool_names(tools.as_str())
+        }
+        let bash_off = settings.disabled_tools.iter().any(fn(d) { d == "bash" })
+        let rec = recovery::recover_round_tool_calls(
+            &mut msg,
+            &finish_reason,
+            known.as_slice(),
+            bash_off,
+            pkg::base::ids::uuid_simple,
+        )
+        for ev in rec.events.iter() {
+            emit(ctx, ev.clone())
+        }
+        for p in rec.repairs.iter() {
+            carry.repair(p.as_str())
+        }
+        if rec.soft_force {
+            state.force = ToolForce::IfEnforced
+        }
+        let calls = rec.calls.clone()
+        let text: Option<String> = match msg.content_text() {
+            Some(t) => Some(t.to_string())
+            None => None
+        }
+        let reasoning = msg.reasoning.clone()
+        push(session, &mut hist, msg, Some(finish_reason))
+        // Every call still owes a tool message, even the ones refused before dispatch.
+        for r in rec.refused.iter() {
+            push(session, &mut hist, Message::tool_result(&r.0, &truncate_for_storage(&r.1)), None)
+        }
+        // Autosave request after each assistant round (debounced, saver thread).
+        session.cross_turn_cache = Some(ctx.cross_cache.snapshot_arc())
+        session.request_save()
+        record_usage(
+            ctx,
+            &mut carry,
+            comp.usage.clone(),
+            hist.as_slice(),
+            &tools,
+            &mut state.units,
+            round_ms,
+            &up,
+            epoch_before,
+            gap_ms,
+        )
+        note_occupancy(ctx)
+        let sig: ContentSignal = ctx.loops.with_mut(fn(d) { d.content_signal(opt_str(&text)) })
+        // Every call refused: the model gets a bounded number of rounds to read the refusals.
+        if calls.is_empty() && !rec.refused.is_empty() {
+            state.refusal_rounds += 1
+            if state.refusal_rounds <= limits::MAX_REFUSAL_ONLY_ROUNDS {
+                continue
+            }
+        }
+        // The tools-off round answered (or ignored the cut): end the turn, never continue it.
+        if let Some(h) = &state.blocked_report {
+            // A call made anyway is not run, but it still owes a tool message or the history is invalid.
+            for c in calls.iter() {
+                push(
+                    session,
+                    &mut hist,
+                    Message::tool_result(
+                        &c.id,
+                        "not run: tools are off until you report what is blocked",
+                    ),
+                    None,
+                )
+            }
+            let (mut txt, fallback) = pkg::agent::loopdet::blocked_final_text(opt_str(&text), h)
+            if fallback && h.as_str() == NO_PROGRESS_REPORT_HINT {
+                txt = NO_PROGRESS_FALLBACK_TEXT.to_string()
+            }
+            if fallback {
+                emit(ctx, Event::System(txt.clone()))
+            }
+            return end_attempt(
+                Stop::Finish(state.report_reason, txt),
+                session,
+                ctx,
+                prompt,
+                carry,
+                started_at,
+                started_ms,
+            )
+        }
+        if calls.is_empty() {
+            if let Some(stop) = on_no_calls(
+                session,
+                &mut hist,
+                ctx,
+                prompt,
+                &carry,
+                &mut state,
+                &tools,
+                &text,
+                &reasoning,
+                &sig,
+                cancel,
+            ) {
+                return end_attempt(stop, session, ctx, prompt, carry, started_at, started_ms)
+            }
+            continue
+        }
+        state.nudges.observe_round_shape(calls.as_slice())
+        let _ = state.nudges.restating_round(opt_str(&text), calls.as_slice(), carry.compactions)
+        // Salvage keeps the tool array byte-stable and refuses non-write calls at dispatch.
+        st.salvage_only = state.budget.salvage_active()
+        let round = dispatch_round(calls.as_slice(), ctx, &mut st, &mut carry, &ctx.cwd, cancel, io)
+        fold_tally(&mut carry, &round.tally)
+        let light = rec.refused.is_empty() && round.tally.cancelled.is_none() &&
+            !round.tally.loop_hint_pending &&
+            gate_glue::light_round(round.results.as_slice())
+        carry.gates.light_round_at = if light {
+            Some(carry.round_trips)
+        } else {
+            None
+        }
+        for r in round.results.iter() {
+            push(
+                session,
+                &mut hist,
+                Message::tool_result(&r.call.id, &truncate_for_storage(&r.output)),
+                None,
+            )
+        }
+        // Queued `read_image` results join history after the round's tool results, on every exit below.
+        for m in pkg::agent::vision_port::pending_messages(&vision) {
+            push(session, &mut hist, m, None)
+        }
+        session.cross_turn_cache = Some(ctx.cross_cache.snapshot_arc())
+        session.request_save()
+        if cancel.is_cancelled() {
+            return end_attempt(
+                Stop::Failed(TurnStatus::Cancelled(CANCEL_MSG.to_string())),
+                session,
+                ctx,
+                prompt,
+                carry,
+                started_at,
+                started_ms,
+            )
+        }
+        if let Some(stop) = after_tools(
+            session,
+            &mut hist,
+            ctx,
+            &mut carry,
+            &mut state,
+            &round,
+            &sig,
+            cancel,
+            io,
+        ) {
+            return end_attempt(stop, session, ctx, prompt, carry, started_at, started_ms)
+        }
+    }
+}
+
+/// Caps, compaction and the tool array for the next request; `Ok(None)` = start the round again.
+fn before_round(
+    role: &RunRole,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+    settings: &Settings,
+    carry: &mut TurnCarry,
+    state: &mut AttemptState,
+    cancel: &CancelToken,
+) -> Result<Option<Arc<String>>, Stop> {
+    // An explicit --max-turns is the cap; the built-in one doubles once mid-plan.
+    let cap = if settings.max_turns.is_some() {
+        settings.max_round_trips
+    } else {
+        settings.max_round_trips.saturating_mul(state.plan_turn.cap_multiplier())
+    }
+    if state.nudges.take_near_cap_notice(carry.round_trips, cap) {
+        emit(ctx, Event::System(near_cap_notice(carry.round_trips, cap)))
+    }
+    if carry.round_trips >= cap {
+        let touched = touched_plan(carry)
+        if let Some(n) = state.plan_turn.extend_cap(
+            &ctx.plan,
+            touched,
+            settings.max_turns.is_some(),
+        ) {
+            emit(ctx, Event::System(n))
+            state.nudges.rearm_near_cap()
+            return Ok(None)
+        }
+        let message = format(
+            "turn stopped after {cap} LLM round-trips without reaching an answer — ending the turn so it cannot run unbounded. Re-send your request to continue.",
+        )
+        if settings.max_turns.is_some() {
+            emit(ctx, Event::Error(message))
+        } else {
+            emit(ctx, Event::System(message))
+        }
+        return Err(Stop::Finish(TurnEndReason::RoundTripCap, String::new()))
+    }
+    // An edit-free interactive turn at the compaction threshold yields to the user (`turn_checkpoint`).
+    // Scratch (new files, paths outside cwd) is not an edit; only tracked work disables the yield.
+    let edits = ctx.undo.sink.len()
+    let tracked = ctx.undo.sink.tracked_len(&ctx.cwd)
+    let origin = match role {
+        RunRole::Main => Some(ctx.origin.as_str())
+        _ => None
+    }
+    if checkpoint_due(origin, carry.round_trips, tracked) && autocompact_now(ctx) {
+        let tu = estimate::tools_units(tools_for(ctx).as_str())
+        let co = recover_compact(ctx, session, hist, carry, tu, false, cancel).map_err(
+            fn(m) { Stop::Failed(compact_stop(m)) },
+        )?
+        // A floor truncation leaves no summary to show; keep working.
+        if let Some(s) = summary_in(hist.as_slice()).filter(fn(_) { co.ran }) {
+            let text = checkpoint_text(&s)
+            push(session, hist, Message::assistant_text(&text), None)
+            emit(ctx, Event::System(text.clone()))
+            return Err(Stop::Finish(TurnEndReason::InvestigationCheckpoint, text))
+        }
+    }
+    // An editing turn has no stop of its own: say once that the budget is spent, compact in place.
+    if edits > 0 && carry.round_trips >= limits::CHECKPOINT_MIN_ROUND_TRIPS {
+        let commits_refused = match &ctx.check_gate {
+            Some(g) => !pkg::tools::fs::suite_inert::drop_suite_inert(
+                &ctx.cwd,
+                g.unsuited_writes(),
+            ).is_empty()
+            None => false
+        }
+        let mut notice = edit_budget_notice(carry.round_trips, edits, commits_refused)
+        if notice.is_some() {
+            state.notices += 1
+            let work = ctx.undo.sink.work_len()
+            let task = ctx.plan.open_tasks().and_then(fn(o) { o.1.first().cloned() })
+            state.stale = stale_notices(state.stale, work, state.work_at_notice, task.is_some())
+            if let Some(t) = &task {
+                if state.notices > 1 && state.stale > 0 {
+                    notice = Some(edit_now_notice(carry.round_trips, t))
+                }
+            }
+            if no_progress_stop(origin, state.notices, state.stale) {
+                // The stop hint alone: a notice after it would say to carry on.
+                notice = None
+                // One tools-off round writes the final report (the blocked-report path ends the turn).
+                push(session, hist, Message::system(NO_PROGRESS_REPORT_HINT), None)
+                state.blocked_report = Some(String::from(NO_PROGRESS_REPORT_HINT))
+                state.report_reason = TurnEndReason::InvestigationCheckpoint
+            }
+            if let Some(n) = &notice {
+                emit(ctx, Event::System(n.clone()))
+            }
+            state.work_at_notice = work
+        }
+        if autocompact_now(ctx) {
+            let tu = estimate::tools_units(tools_for(ctx).as_str())
+            if let Err(m) = recover_compact(ctx, session, hist, carry, tu, false, cancel) {
+                return Err(Stop::Failed(compact_stop(m)))
+            }
+        }
+        // After the compaction, which would otherwise summarise it away.
+        if let Some(n) = notice {
+            push(session, hist, Message::system(&n), None)
+        }
+    }
+    let rt = carry.round_trips
+    ctx.loops.with_mut(fn(d) { d.begin_round_trip(rt) })
+    // Rebuilt when a state-changing call bumped the generation (one `git status`, not per round).
+    let gen = ctx.cross_cache.generation()
+    if state.wc_gen != Some(gen) {
+        state.wc = working_context_note(&ctx.cwd, settings.disabled_tools.as_slice())
+        state.wc_gen = Some(gen)
+    }
+    let tools = state.snap.get(tools_for(ctx))
+    ctx.gates.with_mut(fn(g) { g.last_sent_tools = Some(tools.clone()) })
+    // `tools_for` is memoised by identity: re-estimate only when the array changed.
+    let tool_units = match &state.tu_memo {
+        Some((a, n)) if Arc::ptr_eq(a, &tools) => *n
+        _ => {
+            let n = estimate::tools_units(tools.as_str())
+            state.tu_memo = Some((tools.clone(), n))
+            n
+        }
+    }
+    if state.overflow_shrink {
+        // An overflow rejection: shrink once, then the round is retried.
+        state.overflow_shrink = false
+        if let Err(m) = recover_compact(ctx, session, hist, carry, tool_units, true, cancel) {
+            return Err(Stop::Failed(compact_stop(m)))
+        }
+    }
+    // Prune (boundary, pressure) and pre-flight shrink/autocompact.
+    let inp = pkg::agent::compact_run::RoundInputs {
+        round_trips: carry.round_trips,
+        prompts: carry.gates.rows.iter().map(fn(x) { x.p }).collect(),
+        tool_units,
+        prefix_lost: ctx.gates.with_mut(fn(g) { g.probe.tools_would_break(&tools) }),
+        // A read this turn served a window that COVERED an earlier one (the whole-file
+        // substitution, or a widening that swallowed one), so `compact::prune`'s
+        // read-containment pass has work to do. Taken, not read: one prune pass answers one.
+        superset_read: pkg::tools::fs::read_window::take_superset_read(u64::from(ctx.turn_index)),
+        boundary_break: carry.round_trips == 0 && boundary_break(ctx, session),
+        live_ratio: None,
+    }
+    let pre = {
+        let mut g = ctx.compact.lock()
+        let r = pkg::agent::compact_run::prepare_round(ctx, &mut *g, session, hist, &inp, cancel)
+        let occ = g.last_usage_total
+        // Labels ride on the next round's `rw`.
+        let rw = std::mem::take(&mut g.pending_rewrites)
+        drop(g)
+        sync_occupancy(ctx, occ)
+        ctx.gates.lock().pending_rewrites.extend(rw)
+        r
+    }
+    match pre {
+        Ok(Some(co)) => {
+            ctx.compact.with_mut(fn(st) { st.turn.charge(&co) })
+            charge(carry, &co)
+        }
+        Ok(None) => {}
+        Err(m) => return Err(Stop::Failed(compact_stop(m)))
+    }
+    Ok(Some(tools))
+}
+
+/// Send one request and drain its stream, re-issuing as needed; `Ok(None)` = shrink and go again.
+fn stream_round(
+    ctx: &RunCtx,
+    route: &gate_glue::RoundRoute,
+    out: &mut Outbound,
+    carry: &mut TurnCarry,
+    state: &mut AttemptState,
+    llm_start: u64,
+    retry_ms: &mut u64,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Result<Option<Completion>, Stop> {
+    let mut attempt = 0u32
+    let mut remint = false
+    let got: Option<Completion> = loop {
+        let cfg_res: Result<LlmCfg, pkg::llm::error::LlmError> = match &route.cfg {
+            Some(c) => Ok(c.clone())
+            None => match copilot_cfg(ctx, cancel, remint) {
+                Ok(Some(c)) => Ok(c)
+                Ok(None) => Ok(ctx.llm_cfg.clone())
+                Err(e) => Err(e)
+            }
+        }
+        let started = match cfg_res {
+            Err(e) => Err(e)
+            Ok(c) => {
+                let scope = pkg::agent::auth_retry::scope_of(
+                    &c.server_url,
+                    &c.api_key.clone().unwrap_or_default(),
+                )
+                let mut again = Outbound {
+                    system: out.system.clone(),
+                    messages: out.messages.clone(),
+                    notes: out.notes.clone(),
+                    tools: out.tools.clone(),
+                    opts: out.opts.clone(),
+                }
+                let first = start_round_with(&ctx.llm, out, &c, cancel, &ctx.clock)
+                let skip = match &first {
+                    Err(e) => pkg::llm::copilot::is_refreshable_auth(&c.server_url, e)
+                    Ok(_) => false
+                }
+                let again_ok = match &first {
+                    Err(e) => !skip && pkg::agent::auth_retry::should_retry(&scope, e)
+                    Ok(_) => false
+                }
+                let res = if again_ok {
+                    emit(
+                        ctx,
+                        Event::RoundReissued {
+                            cause: "authentication rejected after earlier successes (transient?)",
+                            attempt: 1,
+                            max: 1,
+                        },
+                    )
+                    pkg::agent::auth_retry::pause(limits::AUTH_RETRY_DELAY_MS, cancel)
+                    start_round_with(&ctx.llm, &mut again, &c, cancel, &ctx.clock)
+                } else {
+                    first
+                }
+                if res.is_ok() {
+                    pkg::agent::auth_retry::mark(&scope)
+                }
+                res
+            }
+        }
+        let rx = match started {
+            Ok(rx) => rx
+            Err(e) => {
+                // A rejected Copilot bearer: mint again and send once more.
+                if route.cfg.is_none() && !remint && !cancel.is_cancelled() &&
+                    pkg::llm::copilot::is_refreshable_auth(&ctx.llm_cfg.server_url, &e) {
+                    remint = true
+                    continue
+                }
+                let elapsed = ctx.clock.mono_ms().saturating_sub(llm_start)
+                carry.llm_wait_ms += elapsed
+                carry.gates.rows.push(RoundTripCache::partial(elapsed))
+                let Some(status) = round_failure(ctx, e, &mut state.length_used) else {
+                    state.overflow_shrink = true
+                    break None
+                }
+                return Err(Stop::Failed(status))
+            }
+        }
+        let mut asm = Assembler::new()
+        let got = consume(&rx, &mut asm, ctx, cancel, io)
+        // Dropping the receiver unblocks the stream pump on every path.
+        drop(rx)
+        match got {
+            Consumed::Done(c) => break Some(c)
+            Consumed::Cancelled => {
+                let elapsed = ctx.clock.mono_ms().saturating_sub(llm_start)
+                carry.llm_wait_ms += elapsed.saturating_sub(*retry_ms)
+                carry.gates.rows.push(RoundTripCache::partial(elapsed.saturating_sub(*retry_ms)))
+                return Err(Stop::Failed(TurnStatus::Cancelled(CANCEL_MSG.to_string())))
+            }
+            Consumed::Failed(e, abandoned) => {
+                if let Some(u) = abandoned {
+                    pkg::agent::usage_sink::persist(ctx, &u, carry.round_trips)
+                    fold_abandoned(carry, &u)
+                }
+                let elapsed = ctx.clock.mono_ms().saturating_sub(llm_start)
+                if attempt < MAX_MID_STREAM_RETRIES {
+                    if let Some(cause) = reissue_cause(&e) {
+                        attempt += 1
+                        *retry_ms = elapsed
+                        carry.retry_attempts += 1
+                        emit(
+                            ctx,
+                            Event::RoundReissued {
+                                cause: cause.to_string(),
+                                attempt,
+                                max: MAX_MID_STREAM_RETRIES,
+                            },
+                        )
+                        // The client already replayed at once; a stall waits before the
+                        // re-issue.
+                        if e.kind == LlmErrorKind::Stalled {
+                            let secs = limits::STALL_REISSUE_DELAY_SECS * u64::from(attempt)
+                            let d = Duration::from_secs(secs)
+                            if cancel.sleep(d) {
+                                return Err(
+                                    Stop::Failed(TurnStatus::Cancelled(CANCEL_MSG.to_string())),
+                                )
+                            }
+                        }
+                        continue
+                    }
+                }
+                carry.retry_wait_ms += *retry_ms
+                carry.llm_wait_ms += elapsed.saturating_sub(*retry_ms)
+                carry.gates.rows.push(RoundTripCache::partial(elapsed.saturating_sub(*retry_ms)))
+                let Some(status) = round_failure(ctx, e, &mut state.length_used) else {
+                    // Context overflow: shrink-to-fit at the top of the next round, then retry.
+                    state.overflow_shrink = true
+                    break None
+                }
+                return Err(Stop::Failed(status))
+            }
+        }
+    }
+    Ok(got)
+}
+
+/// A round without tool calls; `None` = another round.
+fn on_no_calls(
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+    prompt: &str,
+    carry: &TurnCarry,
+    state: &mut AttemptState,
+    tools: &Arc<String>,
+    text: &Option<String>,
+    reasoning: &Option<String>,
+    sig: &ContentSignal,
+    cancel: &CancelToken,
+) -> Option<Stop> {
+    let acts = ctx.loops.with_mut(fn(d) { d.no_tool_round(sig) })
+    if let Some(n) = run_actions(session, hist, ctx, acts) {
+        return Some(Stop::Loop(n))
+    }
+    let final_empty = is_empty_final(opt_str(text))
+    if final_empty && !state.empty_final_used {
+        state.empty_final_used = true
+        let known = tool_names(tools.as_str())
+        if !known.is_empty() && reasoning_shows_tool_intent(opt_str(reasoning), known.as_slice()) {
+            state.force = ToolForce::Required
+            push(
+                session,
+                hist,
+                Message::synthetic_user(SyntheticKind::EmptyFinal, EMPTY_FINAL_INTENT_BODY),
+                None,
+            )
+            emit(
+                ctx,
+                Event::System(
+                    "model returned reasoning without acting — retrying with a forced tool call",
+                ),
+            )
+        } else {
+            push(
+                session,
+                hist,
+                Message::synthetic_user(SyntheticKind::EmptyFinal, EMPTY_FINAL_BODY),
+                None,
+            )
+        }
+        return None
+    }
+    // A background subagent still running: wait for it, then take its result.
+    if let Some(status) = settle_background(ctx, cancel) {
+        return Some(Stop::Failed(status))
+    }
+    if push_background_results(session, hist, ctx) {
+        return None
+    }
+    // An explicit "then stop" from the user outranks the open-plan nudge.
+    let user_stop = pkg::agent::plan_stop::turn_stop_requested(prompt, hist.as_slice())
+    if !final_empty && !user_stop {
+        if let Some(rp) = state.plan_turn.continue_turn(
+            &ctx.plan,
+            touched_plan(carry) && !pkg::agent::plan::off_plan_turn(&ctx.plan, prompt),
+        ) {
+            push(session, hist, Message::synthetic_user(SyntheticKind::OpenPlan, &rp.prompt), None)
+            emit(ctx, Event::System(rp.notice))
+            return None
+        }
+    }
+    // Once per input: a final message that hides a skipped gate or a failed review is sent back.
+    if !final_empty && !user_stop && ctx.settings.json_schema.is_none() {
+        if let Some(facts) = ctx.signals.as_ref().and_then(
+            fn(s) { s.unreported_facts(opt_str(text).unwrap_or("")) },
+        ) {
+            push(
+                session,
+                hist,
+                Message::synthetic_user(
+                    SyntheticKind::UnreportedFacts,
+                    &format(
+                        "your final message leaves out facts the user needs:\n{facts}\nSend the complete final message again with them stated plainly. Call a review accepted only if its reviewer accepted; make no other change and call no tools.",
+                    ),
+                ),
+                None,
+            )
+            // Typed, so a headless reader drops the message that is about to be replaced.
+            emit(
+                ctx,
+                Event::RoundReissued {
+                    cause: "the final message left out skipped checks or a failed review".to_string(),
+                    attempt: 1,
+                    max: 1,
+                },
+            )
+            return None
+        }
+    }
+    let reason = if final_empty {
+        emit(
+            ctx,
+            Event::System(
+                "model returned an empty (reasoning-only) response twice — ending the turn without an answer",
+            ),
+        )
+        TurnEndReason::EmptyFinal
+    } else {
+        TurnEndReason::Completed
+    }
+    let final_text = match text {
+        Some(t) => t.clone()
+        None => String::new()
+    }
+    Some(Stop::Finish(reason, final_text))
+}
+
+/// The round's tail after its tool results joined history; `None` = another round.
+fn after_tools(
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+    carry: &mut TurnCarry,
+    state: &mut AttemptState,
+    round: &RoundDispatch,
+    sig: &ContentSignal,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> Option<Stop> {
+    // Whole rounds at the outer deadline: back off, then end as an error, not `loop_broken`.
+    match state.env_stall.observe(round.tally.tool_calls, round.tally.timeouts) {
+        pkg::agent::env_stall::StallVerdict::Continue => {}
+        pkg::agent::env_stall::StallVerdict::Backoff(d) => {
+            emit(
+                ctx,
+                Event::System(
+                    format(
+                        "every tool call in the last rounds hit the dispatcher's deadline \u{2014} host overloaded or offline; waiting {}s before continuing (backoff {})",
+                        d.as_secs(),
+                        state.env_stall.backoffs(),
+                    ),
+                ),
+            )
+            if cancel.wait_timeout(d) {
+                return Some(
+                    Stop::Failed(TurnStatus::Cancelled("cancelled during overload backoff")),
+                )
+            }
+        }
+        pkg::agent::env_stall::StallVerdict::GiveUp => {
+            return Some(
+                Stop::Failed(
+                    TurnStatus::Failed(
+                        format(
+                            "turn stopped: tool calls kept hitting the dispatcher's outer deadline through {} backoffs \u{2014} the host is overloaded or offline, not looping. Re-send your request to continue.",
+                            state.env_stall.backoffs(),
+                        ),
+                    ),
+                ),
+            )
+        }
+    }
+    // Order: results, loop hints (a break ends the attempt), the tool-call budget, nudges,
+    // finished-job notices, background-subagent notices, steering.
+    let (hint, broke) = (round.tally.loop_hint_pending, round.tally.loop_detected)
+    let acts = ctx.loops.with_mut(
+        fn(d) {
+            d.note_dispatch(hint, broke)
+            d.end_round(sig)
+        },
+    )
+    if acts.iter().any(fn(a) { *a == LoopAction::DisableToolsNextRound }) {
+        let mut h = String::new()
+        for a in acts.iter() {
+            if let LoopAction::Inject(t) = a {
+                if t.starts_with(pkg::agent::loopdet::LOOP_BLOCKED_HINT) {
+                    h = t.clone()
+                }
+            }
+        }
+        state.blocked_report = Some(h)
+    }
+    if let Some(n) = run_actions(session, hist, ctx, acts) {
+        return Some(Stop::Loop(n))
+    }
+    let undo = ctx.undo.sink.clone()
+    let verdict = state.budget.verdict(carry.tool_calls, fn() { undo.len() > 0 })
+    if let Some(raised) = verdict.headroom_granted {
+        emit(
+            ctx,
+            Event::System(
+                format(
+                    "turn reached {} tool calls without writing anything — still researching, so the budget is extended to {raised}.",
+                    state.budget.base_tool_call_cap(),
+                ),
+            ),
+        )
+    }
+    match verdict.action {
+        BudgetAction::Continue => {}
+        BudgetAction::Salvage => {
+            push(session, hist, Message::system(TOOL_CAP_SALVAGE_HINT), None)
+            emit(
+                ctx,
+                Event::System(
+                    format(
+                        "turn reached its {}-tool-call budget — only file-writing tools remain, for one final round, so the work in progress is saved rather than lost.",
+                        state.budget.tool_call_cap(),
+                    ),
+                ),
+            )
+            session.request_save()
+            return None
+        }
+        BudgetAction::Stop => {
+            emit(
+                ctx,
+                Event::System(
+                    format(
+                        "turn stopped after {} tool calls (budget {}) — re-send your request to continue from here.",
+                        carry.tool_calls,
+                        state.budget.tool_call_cap(),
+                    ),
+                ),
+            )
+            return Some(Stop::Finish(TurnEndReason::MaxToolCalls, String::new()))
+        }
+    }
+    let before = hist.len()
+    for n in state.nudges.after_results(
+        carry.no_progress.saturating_sub(carry.stale_reads),
+    ).iter() {
+        push(session, hist, Message::system(n), None)
+    }
+    let stale_fired = state.nudges.take_stale_read_nudge(carry.stale_read_run)
+    if stale_fired {
+        push(session, hist, Message::system(STALE_READ_NUDGE_HINT), None)
+    }
+    if state.nudges.take_restate_nudge(stale_fired) {
+        push(session, hist, Message::system(RESTATE_NUDGE_HINT), None)
+    }
+    // Script drift.
+    if let Some(body) = pkg::agent::language_drift::correction(hist.as_slice()) {
+        carry.gate_event("language.drift_corrected")
+        push(session, hist, Message::synthetic_user(SyntheticKind::Language, &body), None)
+    }
+    for n in ctx.bg.jobs.take_finish_notices() {
+        push(session, hist, Message::system(&n), None)
+    }
+    let _ = push_background_results(session, hist, ctx)
+    if hist.len() != before {
+        session.cross_turn_cache = Some(ctx.cross_cache.snapshot_arc())
+        session.request_save()
+    }
+    // Steering last, so it is the final thing the model reads; a cancelled turn (interrupt-and-send)
+    // leaves the message to open the next turn.
+    if !cancel.is_cancelled() {
+        if let Some(p) = &io.pending {
+            let (msgs, modes) = pkg::agent::steer::take(p)
+            let ms = pkg::agent::steer::messages_with(msgs, Some(ctx))
+            if !ms.is_empty() {
+                let n = ms.len()
+                for m in ms {
+                    push(session, hist, m, None)
+                }
+                emit(ctx, Event::System(pkg::agent::steer::notice(n)))
+                session.cross_turn_cache = Some(ctx.cross_cache.snapshot_arc())
+                session.request_save()
+            }
+            pkg::agent::steer::apply_modes(ctx, modes.as_slice())
+        }
+    }
+    None
+}
+
+/// Whether this turn called create_plan / update_plan_task.
+fn touched_plan(carry: &TurnCarry) -> bool {
+    let names: Vec<&str> = carry.tools.iter().map(fn(t) { t.name.as_str() }).collect()
+    pkg::agent::plan::touched_plan(names.as_slice())
+}
+
+/// Apply detector actions in order; a `Retry` ends the attempt with its nudge (the outer loop re-runs it).
+fn run_actions(
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+    acts: Vec<LoopAction>,
+) -> Option<String> {
+    for a in acts {
+        match a {
+            LoopAction::Inject(t) => push(session, hist, Message::system(&t), None)
+            LoopAction::Broken(reason) => emit(ctx, Event::LoopBroken { reason })
+            LoopAction::Retry(n) => return Some(n)
+            _ => {}
+        }
+    }
+    None
+}
+
+fn loop_detected(
+    nudge: String,
+    carry: TurnCarry,
+    started_at: String,
+    started_ms: u64,
+) -> TurnOutcome {
+    outcome(
+        TurnEndReason::LoopBroken,
+        "",
+        None,
+        TurnStatus::LoopDetected(nudge),
+        carry,
+        started_at,
+        started_ms,
+    )
+}
+
+/// Finished background subagents' results as system messages (their usage lands on this turn).
+fn push_background_results(
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    ctx: &RunCtx,
+) -> bool {
+    let (notices, usage) = ctx.bg.take_finished()
+    if notices.is_empty() {
+        return false
+    }
+    pkg::agent::subagent_spawn::add_usage(&ctx.bg.ledger, &usage)
+    for n in notices {
+        push(session, hist, Message::system(&n), None)
+    }
+    true
+}
+
+/// With wake on the turn ends and a wake turn reports; else it waits.
+fn settle_background(ctx: &RunCtx, cancel: &CancelToken) -> Option<TurnStatus> {
+    let n = ctx.bg.running()
+    if n == 0 {
+        return None
+    }
+    if ctx.wake {
+        emit(ctx, Event::System(pkg::agent::background::settle_text_wake(n)))
+        return None
+    }
+    emit(ctx, Event::System(pkg::agent::background::settle_text_waiting(n)))
+    if !ctx.bg.wait_all(cancel) {
+        return Some(TurnStatus::Cancelled(pkg::agent::background::CANCELLED_WAITING.to_string()))
+    }
+    None
+}
+
+/// Round counters the dispatcher tallies apart from the carry.
+fn fold_tally(carry: &mut TurnCarry, t: &RoundTally) {
+    carry.approval_wait_ms = carry.approval_wait_ms.saturating_add(t.approval_wait_ms)
+    carry.subagent_wait_ms = carry.subagent_wait_ms.saturating_add(t.subagent_wait_ms)
+    carry.cross_turn_hits = carry.cross_turn_hits.saturating_add(t.cross_turn_hits)
+    carry.cross_turn_bytes = carry.cross_turn_bytes.saturating_add(t.cross_turn_bytes)
+}
+
+fn end_failed(
+    status: TurnStatus,
+    carry: TurnCarry,
+    started_at: String,
+    started_ms: u64,
+) -> TurnOutcome {
+    let (reason, error) = match &status {
+        TurnStatus::Cancelled(_) => (TurnEndReason::Interrupted, None)
+        TurnStatus::Failed(m) => (TurnEndReason::Error, Some(m.clone()))
+        TurnStatus::Auth => (TurnEndReason::Error, None)
+        TurnStatus::Panicked(m) => (TurnEndReason::Error, Some(format("panic: {m}")))
+        TurnStatus::Done => (TurnEndReason::Completed, None)
+        TurnStatus::LoopDetected(_) => (TurnEndReason::LoopBroken, None)
+    }
+    outcome(reason, "", error, status, carry, started_at, started_ms)
+}
+
+const OUTPUT_CUT_NUDGE: &str = "Your last reply was cut off at the output token limit and discarded; no tool in it ran. Send it again in smaller pieces: write a large file with one write_file and then edit_file calls that append to it, or give a shorter answer."
+
+/// Classify a failed round. `None` = recovered (context overflow handled), the loop continues.
+fn round_failure(ctx: &RunCtx, e: LlmError, length_used: &mut bool) -> Option<TurnStatus> {
+    if let LlmErrorKind::Cancelled = &e.kind {
+        return Some(TurnStatus::Cancelled(CANCEL_MSG.to_string()))
+    }
+    // A 401 may mean the stored key changed under this process: the next resolve reads the keychain afresh.
+    if let LlmErrorKind::Auth { status, key_sent: _ } = &e.kind {
+        if *status == 401 {
+            pkg::config::secrets::SecretStore::process().invalidate()
+        }
+    }
+    if e.needs_api_key() {
+        return Some(TurnStatus::Auth)
+    }
+    if is_context_overflow(&e.message) && !*length_used {
+        *length_used = true
+        emit(ctx, Event::ContextExhausted { compacted: true })
+        return None
+    }
+    Some(TurnStatus::Failed(e.message.clone()))
+}
+
+fn finish(
+    session: &mut Session,
+    ctx: &RunCtx,
+    prompt: &str,
+    carry: TurnCarry,
+    reason: TurnEndReason,
+    final_text: &str,
+    started_at: String,
+    started_ms: u64,
+) -> TurnOutcome {
+    let elapsed = ctx.clock.now_unix_ms().saturating_sub(started_ms)
+    let _ = finalize::finalize_turn(
+        session,
+        ctx,
+        prompt,
+        &carry,
+        reason.clone(),
+        &started_at,
+        elapsed,
+    )
+    outcome(reason, final_text, None, TurnStatus::Done, carry, started_at, started_ms)
+}
+
+/// A headless context over `s` (cwd = `s.cwd`) for tests; override fields as needed.
+pub fn test_ctx(s: Settings, events: Sender<Event>) -> RunCtx {
+    let cwd = s.cwd.clone()
+    let s_plan = s.plan_mode
+    let s_cwd = s.cwd.clone()
+    // A test's provider is a closed port (`http://127.0.0.1:9`): fail on the first attempt instead of
+    // walking the 8-attempt / 10 s schedule, and log sleeps rather than taking them.
+    let mut llm_cfg = LlmCfg::new("http://127.0.0.1:9", None)
+    llm_cfg.retry.max_attempts = 1
+    RunCtx {
+        settings: Arc::new(s),
+        events,
+        clock: Clock::real(),
+        headless: true,
+        cwd,
+        read_times: Arc::new(Mutex::new(Vec::new())),
+        files_changed: Arc::new(Mutex::new(Vec::new())),
+        cache_gen: Arc::new(Mutex::new(0)),
+        cross_cache: pkg::agent::cache::CrossTurnCache::new_shared(),
+        seen_output: Arc::new(Mutex::new(pkg::tools::seen_output::SeenOutput::new())),
+        session_path: None,
+        disclosure: Arc::new(pkg::tools::disclosure::ToolDisclosure::new()),
+        origin: "headless",
+        placement: "tail",
+        session_id: String::new(),
+        turn_index: 0,
+        cancel: CancelToken::new(),
+        approver: pkg::agent::turn_io::headless_approver(),
+        llm: pkg::llm::ctx::LlmContext::for_tests(),
+        llm_cfg,
+        last_request_ms: Arc::new(Mutex::new(None)),
+        gates: Arc::new(Mutex::new(CostGates::new())),
+        compact: Arc::new(Mutex::new(pkg::agent::compact_run::CompactState::new(&s_cwd))),
+        undo: pkg::agent::undo::TurnUndo::begin(String::new(), &pkg::agent::undo::UndoState::new()),
+        loops: Arc::new(Mutex::new(LoopDetector::main())),
+        plan: Arc::new(pkg::tools::plan::state::PlanCtx::new(s_plan)),
+        bg: pkg::agent::background::Background::shared(Clock::real(), 1),
+        host: None,
+        in_subagent: false,
+        spawn_def: None,
+        wake: false,
+        signals: None,
+        check_gate: None,
+        bg_writes: None,
+        vision: None,
+        vision_down: Arc::new(Mutex::new(None)),
+        goals: pkg::exec::build::Permit::with_slots(1),
+        mcp_servers_config: None,
+        browser: None,
+    }
+}

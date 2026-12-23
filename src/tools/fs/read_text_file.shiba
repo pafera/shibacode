@@ -1,0 +1,1051 @@
+//! Tools: read_text_file (windowing, footers, paths form). Agreed `call` signature.
+//!
+//! Also the per-turn served-window registry (sweep widening, circling ->
+//! whole file, the self-edit check), the injected unstaged-diff block and the origin-access note.
+use pkg::base::limits::FS_WHOLE_FILE_READ_MAX_BYTES
+use pkg::base::limits::{DEFAULT_LIMIT, LARGE_UNSIZED_FILE_BYTES, READ_MIN_LIMIT, READ_TEXT_FILE_MAX_BYTES, READ_TEXT_FILE_MAX_PATHS, MAX_TOOL_RESULT_BYTES, SMALL_FILE_MAX_BYTES, SMALL_FILE_WHOLE_ALWAYS_BYTES, SMALL_FILE_WHOLE_BYTES, WHOLE_FILE_OVERHEAD_BYTES, UNSIZED_READ_MAX_BYTES, UNSIZED_TAIL_SLACK_BYTES, WIDENED_READ_MAX_BYTES}
+use pkg::tools::args::Args
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::fs::guard
+use pkg::tools::fs::read_diff
+use pkg::tools::fs::read_multi
+use pkg::tools::fs::read_partial
+use pkg::tools::fs::read_render as render
+use pkg::tools::fs::read_window
+use pkg::tools::fs::reread
+use pkg::tools::registry::{ToolError, ToolResult}
+
+// ---- read windows --------------------------------
+/// Lines a detected paging sweep is widened to cover.
+const SWEEP_SPAN: usize = pkg::base::limits::SWEEP_SPAN
+
+/// How far past the window it was actually asked for a sweep-widening may reach, as a multiple of
+/// that window's line count — a window is evidence of how much the caller wanted.
+const WIDEN_MAX_RATIO: usize = pkg::base::limits::WIDEN_MAX_RATIO
+
+/// Floor under [`WIDEN_MAX_RATIO`], so a genuinely small ask on a genuine sweep still gets a page
+/// worth having rather than its own 8 lines back.
+const WIDEN_MIN_SPAN: usize = pkg::base::limits::WIDEN_MIN_SPAN
+
+/// Ceiling on the amplification the floor alone may produce: below `WIDEN_MIN_SPAN / ratio` the span
+/// tracks the request instead of ignoring it.
+const WIDEN_FLOOR_MAX_RATIO: usize = pkg::base::limits::WIDEN_FLOOR_MAX_RATIO
+
+/// Windows of one file served in a single turn before the next read of it returns the file WHOLE.
+const WINDOWS_BEFORE_WHOLE_FILE: usize = pkg::base::limits::WINDOWS_BEFORE_WHOLE_FILE
+
+/// Disjoint regions of one file served in a single turn before the next read returns it WHOLE —
+/// counted in a unit that distinguishes paging (one region) from hunting (several).
+const REGIONS_BEFORE_WHOLE_FILE: usize = pkg::base::limits::REGIONS_BEFORE_WHOLE_FILE
+
+/// Byte ceiling on the whole-file response [`WINDOWS_BEFORE_WHOLE_FILE`] triggers. Its claim is
+/// CHECKED by `pays_for_the_copy`, so its downside is bounded by construction.
+///
+/// 32 KiB, response included; the number lives in `base/limits.shiba` as `WHOLE_FILE_MAX_BYTES`, the local name
+/// keeps the `_MAX` spelling the code uses.
+const WHOLE_FILE_MAX: usize = pkg::base::limits::WHOLE_FILE_MAX_BYTES
+
+/// Byte ceiling on the whole-file response [`REGIONS_BEFORE_WHOLE_FILE`] triggers — tighter, because
+/// the region rule is a PREDICTION about the next read with no check on it.
+///
+/// 32 KiB (`REGION_WHOLE_FILE_MAX_BYTES`); see [`WHOLE_FILE_MAX`] for the name.
+const REGION_WHOLE_FILE_MAX: usize = pkg::base::limits::REGION_WHOLE_FILE_MAX_BYTES
+
+/// How much of a file must already have been served (overlaps counted once) before
+/// [`REGIONS_BEFORE_WHOLE_FILE`] may answer the next read with the whole thing: three tenths.
+const REGIONS_MIN_SERVED_NUM: usize = pkg::base::limits::REGIONS_MIN_SERVED_NUM
+
+const REGIONS_MIN_SERVED_DENOM: usize = pkg::base::limits::REGIONS_MIN_SERVED_DENOM
+
+/// Upper bound: past six tenths served the copy is mostly duplicate.
+const REGIONS_MAX_SERVED_NUM: usize = pkg::base::limits::REGIONS_MAX_SERVED_NUM
+
+/// Smallest share of a file a targeted window may ask for and still be overridden by the whole-file
+/// shortcut, as a fraction of its bytes.
+const SMALL_FILE_WHOLE_MIN_NUM: usize = pkg::base::limits::SMALL_FILE_WHOLE_MIN_NUM
+
+const SMALL_FILE_WHOLE_MIN_DENOM: usize = pkg::base::limits::SMALL_FILE_WHOLE_MIN_DENOM
+
+/// Directory entries a directory-read error lists.
+const DIR_LIST_MAX: usize = 40
+
+/// One read: a path and an optional window.
+#[derive(Clone)]
+pub struct Spec {
+    pub path: String
+    pub offset: Option<usize>
+    pub limit: Option<usize>
+}
+
+pub fn widen_span_for(limit: usize) -> usize {
+    let lo = WIDEN_MIN_SPAN.min(limit.saturating_mul(WIDEN_FLOOR_MAX_RATIO))
+    SWEEP_SPAN.min(limit.saturating_mul(WIDEN_MAX_RATIO).max(lo))
+}
+
+const ENTRY_KEYS: [&str; 3] = ["path", "offset", "limit"]
+
+const TOP_KEYS: [&str; 4] = ["path", "paths", "offset", "limit"]
+
+/// Rejects keys outside `allowed`, naming them and the allowed ones.
+fn check_keys(v: &std::json::Value, allowed: &[&str], what: &str) -> Result<(), ToolError> {
+    let Some(o) = v.as_object() else {
+        return Ok(())
+    }
+    let mut bad: Vec<String> = o.keys().filter(fn(k) { !allowed.contains(&k.as_str()) }).map(
+        fn(k) { k.clone() },
+    ).collect()
+    if bad.is_empty() {
+        return Ok(())
+    }
+    bad.sort()
+    let names: Vec<String> = bad.iter().map(fn(k) { format("`{k}`") }).collect()
+    let ok: Vec<String> = allowed.iter().map(fn(k) { format("`{k}`") }).collect()
+    Err(
+        ToolError::BadArguments(
+            format(
+                "unknown key(s) in {what}: {}; allowed keys: {}. Nothing was read.",
+                names.join(", "),
+                ok.join(", "),
+            ),
+        ),
+    )
+}
+
+/// Maps unknown keys starting `offset`/`limit` (case-folded) with a non-negative integer value onto
+/// the canonical key; drops such keys with other values. Conflicts are errors. Returns the
+/// normalized object and one note per mapped/dropped key.
+fn normalize_keys(v: &std::json::Value, allowed: &[&str]) -> Result<
+    (std::json::Value, Vec<String>),
+    ToolError,
+> {
+    let Some(o) = v.as_object() else {
+        return Ok((v.clone(), Vec::new()))
+    }
+    let mut ks: Vec<String> = o.keys().map(fn(k) { k.clone() }).collect()
+    ks.sort()
+    let mut out = std::json::Object::new()
+    let mut notes: Vec<String> = Vec::new()
+    let mut mapped: Vec<(&str, u64, String)> = Vec::new()
+    for k in &ks {
+        let val = o.get(k).unwrap()
+        if allowed.contains(&k.as_str()) {
+            out.insert(k.clone(), val.clone())
+            continue
+        }
+        let lower = k.to_lowercase()
+        let canon = if lower.starts_with("offset") && allowed.contains(&"offset") {
+            "offset"
+        } else if lower.starts_with("limit") && allowed.contains(&"limit") {
+            "limit"
+        } else {
+            out.insert(k.clone(), val.clone())
+            continue
+        }
+        let Some(n) = val.as_u64() else {
+            notes.push(format("`{k}` dropped (value is not a non-negative integer)"))
+            continue
+        }
+        for (c, m, other) in &mapped {
+            if *c == canon && *m != n {
+                return Err(
+                    ToolError::BadArguments(
+                        format(
+                            "conflicting keys `{other}` and `{k}` both mean `{canon}` ({m} vs {n}); use `{canon}` once. Nothing was read.",
+                        ),
+                    ),
+                )
+            }
+        }
+        mapped.push((canon, n, k.clone()))
+        notes.push(format("`{k}` read as `{canon}`"))
+    }
+    for (c, n, k) in &mapped {
+        match o.get(*c) {
+            Some(cv) if !cv.is_null() => {
+                if cv.as_u64() != Some(*n) {
+                    return Err(
+                        ToolError::BadArguments(
+                            format(
+                                "`{k}` conflicts with `{c}` ({} vs {n}); use `{c}` once. Nothing was read.",
+                                cv.to_string(),
+                            ),
+                        ),
+                    )
+                }
+            }
+            _ => {
+                out.insert(c.to_string(), (*n).to_json())
+            }
+        }
+    }
+    Ok((std::json::Value::Object(out), notes))
+}
+
+/// Notes on keys `normalize_keys` mapped or dropped in this call's arguments.
+pub fn key_notes(args: &Args) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Ok((_, n)) = normalize_keys(&args.value, &TOP_KEYS) {
+        out.extend(n)
+    }
+    if let Some(items) = args.value.get_array("paths") {
+        for it in items {
+            if it.get_str("path").is_some() {
+                if let Ok((_, n)) = normalize_keys(it, &ENTRY_KEYS) {
+                    out.extend(n)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Entry `offset`/`limit`: absent or null is None; a non-integer or negative value is an error.
+/// An entry's `(offset, limit)`, strictly typed.
+fn entry_window(it: &std::json::Value) -> Result<(Option<usize>, Option<usize>), ToolError> {
+    Ok((entry_num(it, "offset")?, entry_num(it, "limit")?))
+}
+
+fn entry_num(it: &std::json::Value, key: &str) -> Result<Option<usize>, ToolError> {
+    match it.get(key) {
+        None => Ok(None)
+        Some(v) => if v.is_null() {
+            Ok(None)
+        } else {
+            match v.as_u64() {
+                Some(n) => Ok(Some(usize::saturating_from(n)))
+                None => Err(
+                    ToolError::BadArguments(
+                        format("`{key}` must be a non-negative integer, got {}", v.to_string()),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Entries of the `paths` argument.
+fn parse_paths(args: &Args) -> Result<Vec<Spec>, ToolError> {
+    let mut out: Vec<Spec> = Vec::new()
+    if let Some(items) = args.get("paths") {
+        let arr = items.as_array().ok_or_else(
+            fn() { ToolError::BadArguments("`paths` must be an array".to_string()) },
+        )?
+        for it in arr {
+            if let Some(s) = it.as_str() {
+                out.push(
+                    Spec {
+                        path: s.to_string(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+            } else if let Some(p) = it.get_str("path") {
+                let (nv, _) = normalize_keys(it, &ENTRY_KEYS)?
+                check_keys(&nv, &ENTRY_KEYS, "`paths` entry")?
+                let (offset, limit) = entry_window(&nv)?
+                out.push(Spec { path: p.to_string(), offset, limit })
+            } else {
+                return Err(
+                    ToolError::BadArguments(
+                        "each `paths` entry must be a path string or an object with `path`".to_string(),
+                    ),
+                )
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn bare(s: &Spec) -> bool {
+    s.offset.is_none() && s.limit.is_none()
+}
+
+/// `<file>", "offset": n, "limit": m` packed into one path
+/// string: `(path, offset, limit)`, or None if not packed or a key repeats. The path is the
+/// shortest prefix the rest parses after.
+pub fn split_packed(raw: &str) -> Option<(String, Option<usize>, Option<usize>)> {
+    for (q, c) in raw.char_indices() {
+        if c != '"' {
+            continue
+        }
+        if let Some((o, l)) = packed_tail(&raw[q + 1..]) {
+            return Some((raw[..q].to_string(), o, l))
+        }
+    }
+    None
+}
+
+/// `,\s*"(offset|limit)":\s*(\d+)` once or twice, then `\s*$`; None on no match or a repeated key.
+fn packed_tail(t: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let mut rest = t
+    let (mut offset, mut limit): (Option<usize>, Option<usize>) = (None, None)
+    let mut n = 0
+    loop {
+        let r = rest.strip_prefix(',')?.trim_start()
+        let (key, r) = if let Some(r) = r.strip_prefix("\"offset\":") {
+            ("offset", r)
+        } else if let Some(r) = r.strip_prefix("\"limit\":") {
+            ("limit", r)
+        } else {
+            return None
+        }
+        let r = r.trim_start()
+        let digits = r.len() - r.trim_start_matches(fn(c: char) { c.is_ascii_digit() }).len()
+        if digits == 0 {
+            return None
+        }
+        let v: usize = r[..digits].parse().ok()?
+        let slot = if key == "offset" {
+            &mut offset
+        } else {
+            &mut limit
+        }
+        if slot.is_some() {
+            return None
+        }
+        *slot = Some(v)
+        rest = &r[digits..]
+        n += 1
+        if rest.trim().is_empty() {
+            return Some((offset, limit))
+        }
+        if n == 2 {
+            return None
+        }
+    }
+}
+
+/// Rewrites packed `paths` entries (see `split_packed`) unless the raw string names an existing file;
+/// an entry's own window fields win.
+fn unpack_packed(ps: &mut Vec<Spec>, cwd: &str) {
+    for e in ps.iter_mut() {
+        if std::fs::exists(resolve_path(cwd, &e.path).as_str()) {
+            continue
+        }
+        if let Some((path, o, l)) = split_packed(&e.path) {
+            e.path = path
+            e.offset = e.offset.or(o)
+            e.limit = e.limit.or(l)
+        }
+    }
+}
+
+/// The deny-rule targets: every path, plus each packed entry's split path, so a packed path cannot
+/// dodge a deny rule.
+pub fn targets(args: &Args) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(p) = args.str("path") {
+        out.push(p.to_string())
+    }
+    if let Some(items) = args.value.get_array("paths") {
+        for it in items {
+            let raw = match it.as_str() {
+                Some(s) => Some(s)
+                None => it.get_str("path")
+            }
+            if let Some(r) = raw {
+                out.push(r.to_string())
+                if let Some((p, _, _)) = split_packed(r) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the approval gate reads: the targets after unpacking.
+pub fn approval_targets(args: &Args, cwd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    match parse_paths(args) {
+        Ok(mut ps) if !ps.is_empty() => {
+            unpack_packed(&mut ps, cwd)
+            for e in ps {
+                out.push(e.path)
+            }
+        }
+        _ => {
+            if let Some(p) = args.str("path") {
+                out.push(p.to_string())
+            }
+        }
+    }
+    out
+}
+
+/// Validated reads, in argument order.
+pub fn specs(args: &Args, cwd: &str) -> Result<Vec<Spec>, ToolError> {
+    // Identical entries collapse: the file is returned once.
+    let mut out: Vec<Spec> = Vec::new()
+    for s in specs_raw(args, cwd)? {
+        if !out.iter().any(
+            fn(o) { o.path == s.path && o.offset == s.offset && o.limit == s.limit },
+        ) {
+            out.push(s)
+        }
+    }
+    Ok(out)
+}
+
+fn specs_raw(args: &Args, cwd: &str) -> Result<Vec<Spec>, ToolError> {
+    args.validate("read_text_file")?
+    let (tv, _) = normalize_keys(&args.value, &TOP_KEYS)?
+    check_keys(&tv, &TOP_KEYS, "arguments")?
+    let mut ps = parse_paths(args)?
+    unpack_packed(&mut ps, cwd)
+    let (top_off, top_lim) = entry_window(&tv)?
+    if !ps.is_empty() {
+        if ps.len() > READ_TEXT_FILE_MAX_PATHS {
+            return Err(
+                ToolError::BadArguments(
+                    format(
+                        "too many paths: max {READ_TEXT_FILE_MAX_PATHS} per call; split into batches of at most {READ_TEXT_FILE_MAX_PATHS}",
+                    ),
+                ),
+            )
+        }
+        if top_off.is_some() || top_lim.is_some() {
+            let mut out: Vec<Spec> = Vec::new()
+            for e in &ps {
+                if bare(e) {
+                    out.push(Spec { path: e.path.clone(), offset: top_off, limit: top_lim })
+                } else {
+                    out.push(e.clone())
+                }
+            }
+            return Ok(out)
+        }
+        return Ok(ps)
+    }
+    if let Some(p) = args.str("path") {
+        return Ok(
+            vec![
+                Spec {
+                    path: p.to_string(),
+                    offset: top_off,
+                    limit: top_lim,
+                },
+            ],
+        )
+    }
+    if args.get("paths").is_some() {
+        return Err(
+            ToolError::BadArguments(
+                "`paths` must name at least one file; for a single file use `{\"path\": \"<file>\"}`".to_string(),
+            ),
+        )
+    }
+    Err(
+        ToolError::BadArguments(
+            "give either `path` (one file) or `paths` (several): `{\"path\": \"<file>\"}` or `{\"paths\": [\"<file>\", ...]}`".to_string(),
+        ),
+    )
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    run_scoped(args, &ctx.cwd, ctx.turn_number, reread::scope_of_ctx(ctx), ctx.git_integration)
+}
+
+/// One typed read (no JSON round trip): what `edit_file` serves for a read-shaped call.
+pub fn read_spec(spec: &Spec, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let scope = reread::scope_of_ctx(ctx)
+    match read_one_ctx(
+        &spec.path,
+        spec.offset,
+        spec.limit,
+        MAX_TOOL_RESULT_BYTES,
+        false,
+        &ctx.cwd,
+        ctx.turn_number,
+        scope,
+        ctx.git_integration,
+    ) {
+        Ok(t) => Ok(t)
+        Err(e) => Err(ToolError::Other(e))
+    }
+}
+
+/// `call` over a bare cwd: no registry, no git integration (the golden/plain form).
+pub fn run(args: &Args, cwd: &str) -> Result<ToolResult, ToolError> {
+    run_in(args, cwd, 0, None, false, false)
+}
+
+/// `call`'s body with the per-call context explicit — the seam the window tests drive.
+pub fn run_in(
+    args: &Args,
+    cwd: &str,
+    turn: u64,
+    session: Option<&String>,
+    in_subagent: bool,
+    git: bool,
+) -> Result<ToolResult, ToolError> {
+    run_scoped(args, cwd, turn, read_window::sweep_scope(session, in_subagent), git)
+}
+
+/// [`run_in`] with the agent's scope already resolved.
+pub fn run_scoped(args: &Args, cwd: &str, turn: u64, scope: u64, git: bool) -> Result<
+    ToolResult,
+    ToolError,
+> {
+    let sp = specs(args, cwd)?
+    // One call carrying several windows of one file is ONE round trip, so its entries must not be
+    // evidence against each other.
+    let _batch = if sp.len() > 1 {
+        Some(read_window::open_batch())
+    } else {
+        None
+    }
+    let text = if sp.len() == 1 {
+        read_one_ctx(
+            &sp[0].path,
+            sp[0].offset,
+            sp[0].limit,
+            MAX_TOOL_RESULT_BYTES,
+            false,
+            cwd,
+            turn,
+            scope,
+            git,
+        ).map_err(fn(e) { ToolError::Other(e) })?
+    } else {
+        read_multi::read_many(&sp, cwd, &read_window::Call { turn, scope, git })
+    }
+    let notes = key_notes(args)
+    let text = if notes.is_empty() {
+        text
+    } else {
+        let note = format(
+            "\n[note: unrecognized argument keys were corrected: {}. Use exactly `path`, `offset`, `limit`.]",
+            notes.join("; "),
+        )
+        let mut cut = text.len().min(MAX_TOOL_RESULT_BYTES.saturating_sub(note.len()))
+        while !text.is_char_boundary(cut) {
+            cut -= 1
+        }
+        format("{}{note}", &text[..cut])
+    }
+    Ok(
+        ToolResult {
+            text,
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+fn count_lines(s: &str) -> Vec<&str> {
+    s.split_inclusive("\n").collect()
+}
+
+/// First line not covered by windows served contiguously from line 1 (1 = head unserved).
+fn head_served_through(served: &Vec<(usize, usize)>) -> usize {
+    let mut next = 1usize
+    loop {
+        let mut hit: Option<usize> = None
+        for (a, b) in served {
+            if *a <= next && *b > next {
+                hit = Some(*b)
+                break
+            }
+        }
+        let Some(b) = hit else {
+            return next
+        }
+        next = b
+    }
+}
+
+fn paged_on_note(next: usize, lines: usize) -> String {
+    format(
+        "[continued at line {next} of {lines}: lines 1-{} were already served this turn. Pass `offset` to choose a window]",
+        next - 1,
+    )
+}
+
+/// Whether `result` is a head-only page of a large file: it must not be cached, or an identical
+/// repeat replays the head instead of paging on.
+pub fn is_head_only_page(result: &str) -> bool {
+    result.contains("an unwindowed read serves only its head") ||
+        result.contains("Pass `offset` to choose a window]")
+}
+
+/// Window the read serves: `(offset, limit, byte_budget, note)`.
+///
+/// Called only when the file is not served whole; every branch here answers a read of a file the
+/// small-file shortcut did not claim.
+fn plan_window(
+    total: usize,
+    lines: &Vec<&str>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    s_len: usize,
+    budget: usize,
+    turn: u64,
+    scope: u64,
+    path: &str,
+) -> (usize, usize, usize, Option<String>) {
+    let served = read_window::served_windows(turn, scope, path)
+    let regions = read_window::disjoint_regions(&served)
+    // Circling, not paging — by either measure. `WINDOWS_BEFORE_WHOLE_FILE` (how many) fires on heavy
+    // overlap in one region; `REGIONS_BEFORE_WHOLE_FILE` (how scattered) fires earlier on a model
+    // jumping around. The window asked for NOW decides which of the two the model is doing: one that
+    // abuts a region it already holds is paging it, and the region count — which looks only
+    // backwards — cannot see that on its own.
+    let asked_start = offset.unwrap_or(1).max(1)
+    let asked_end = match limit {
+        Some(l) => asked_start.saturating_add(l)
+        None => total.saturating_add(1)
+    }
+    let served_scaled = read_window::served_bytes(lines, &served).saturating_mul(
+        REGIONS_MIN_SERVED_DENOM,
+    )
+    let hunting = regions >= REGIONS_BEFORE_WHOLE_FILE &&
+        read_window::window_is_a_jump(&served, asked_start, asked_end) &&
+        s_len.saturating_add(WHOLE_FILE_OVERHEAD_BYTES) <= REGION_WHOLE_FILE_MAX &&
+        served_scaled >= s_len.saturating_mul(REGIONS_MIN_SERVED_NUM) &&
+        served_scaled < s_len.saturating_mul(REGIONS_MAX_SERVED_NUM)
+    // Already served whole this turn: that copy is paid, so a later window is a spot-check, not
+    // circling. Windows into a file this agent edited this turn are checks on its own edit sites; it
+    // holds the pre-edit text plus its edits.
+    let mut held_whole = false
+    for (a, e) in &served {
+        if *a <= 1 && *e > total {
+            held_whole = true
+        }
+    }
+    let checking_own_edit = read_window::edited_this_turn(turn, path)
+    let circling = !held_whole && !checking_own_edit &&
+        ((served.len() >= WINDOWS_BEFORE_WHOLE_FILE &&
+            read_window::pays_for_the_copy(lines, &served, offset, limit, s_len)) ||
+            hunting)
+    if circling && s_len.saturating_add(WHOLE_FILE_OVERHEAD_BYTES) <= WHOLE_FILE_MAX {
+        // Name the measure that fired: "3 windows" and "2 separate regions" are different diagnoses
+        // of the same read, and the note is the model's only account of why it got the whole file.
+        let why = if hunting {
+            format("{regions} separate regions of it were")
+        } else {
+            format("{} windows of it were", served.len())
+        }
+        return (
+            1,
+            DEFAULT_LIMIT,
+            budget,
+            Some(
+                format(
+                    "[whole file returned: {why} already served this turn, so another window costs more than one copy — this one covers them]",
+                ),
+            ),
+        )
+    }
+    // The budget tracks who chose the window: a caller-specified one is honored to the full 256 KB,
+    // one we widened is held to the tighter `WIDENED_READ_MAX_BYTES` and pages via the header.
+    if let Some(l) = limit {
+        if let Some(o) = offset {
+            // Targeted read: honor exactly — unless continuing a paging sweep, in which case widen
+            // along the direction of travel. Widening only ever ADDS lines around the requested
+            // window, so a false positive costs context, never the lines asked for.
+            let start = o.max(1)
+            let end = start.saturating_add(l)
+            let span = widen_span_for(l)
+            // `spare` enforces the superset: the widened budget is spent from the START of the
+            // window, so only bytes left over once the requested window is paid for may go to
+            // widening. No spare, no widening.
+            let req_bytes = render::window_bytes(lines, start, end)
+            let cap = read_window::widen_budget(req_bytes)
+            let spare = cap.saturating_sub(req_bytes)
+            let mut picked: Option<(usize, usize, usize, Option<String>)> = None
+            if l < span && spare > 0 {
+                match read_window::detect_sweep_in(&served, start, end) {
+                    // Walking down: hold the requested END and reach further back, which is where
+                    // the next window would have been.
+                    Some(read_window::SweepDir::Backward) => {
+                        let floor = end.saturating_sub(span).max(1)
+                        let new_start = read_window::backward_widen_start(
+                            lines,
+                            start,
+                            floor,
+                            spare,
+                        )
+                        if new_start < start &&
+                            read_window::widening_pays(lines, &served, new_start, start) {
+                            picked = Some(
+                                (
+                                    new_start,
+                                    end.saturating_sub(new_start),
+                                    cap,
+                                    Some(read_window::widened_note(o, l)),
+                                ),
+                            )
+                        }
+                    }
+                    // Walking up: keep the start, reach further forward. The span actually served,
+                    // not the nominal `SWEEP_SPAN`: the widened budget usually runs out first, and
+                    // asking whether the lines past it are new answers a question about lines nobody
+                    // will be shown.
+                    Some(read_window::SweepDir::Forward) => {
+                        let served_end = render::window_end_under_budget(
+                            lines,
+                            start,
+                            span,
+                            cap,
+                        ).saturating_add(1)
+                        if read_window::widening_pays(lines, &served, end, served_end) {
+                            picked = Some((start, span, cap, Some(read_window::widened_note(o, l))))
+                        }
+                    }
+                    None => {}
+                }
+            }
+            picked.unwrap_or_else(fn() { (start, l, MAX_TOOL_RESULT_BYTES, None) })
+        } else if l < READ_MIN_LIMIT {
+            // Top read below the floor: widened by us, but in proportion to the ask.
+            (1, widen_span_for(l).min(READ_MIN_LIMIT), WIDENED_READ_MAX_BYTES, None)
+        } else {
+            // Top read already at or above the floor: the caller's number.
+            (1, l, MAX_TOOL_RESULT_BYTES, None)
+        }
+    } else if (offset.is_none() || offset.unwrap() <= 1) && s_len > LARGE_UNSIZED_FILE_BYTES {
+        // Head already served: page on, not the same head again.
+        let next = head_served_through(&served)
+        if next > 1 && next <= total {
+            return (next, DEFAULT_LIMIT, WIDENED_READ_MAX_BYTES, Some(paged_on_note(next, total)))
+        }
+        // No limit, from the top, on a file the budget covers little of: a head, and a pointer at the
+        // tools that find the right window.
+        (
+            1,
+            DEFAULT_LIMIT,
+            WIDENED_READ_MAX_BYTES,
+            Some(
+                format(
+                    "[large file: {total} lines / {} KB — an unwindowed read serves only its head. grep or symbols for what you need, then read that window]",
+                    s_len / 1024,
+                ),
+            ),
+        )
+    } else {
+        // No limit given: the 8000-line default is ours, not theirs.
+        let b = if s_len <= UNSIZED_READ_MAX_BYTES + UNSIZED_TAIL_SLACK_BYTES {
+            s_len.max(UNSIZED_READ_MAX_BYTES)
+        } else {
+            UNSIZED_READ_MAX_BYTES
+        }
+        (offset.unwrap_or(1), DEFAULT_LIMIT, b, None)
+    }
+}
+
+/// Single-file read pipeline (path form and each batch entry). Err = model-visible message.
+pub fn read_one_ctx(
+    rel: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    budget: usize,
+    in_batch: bool,
+    cwd: &str,
+    turn: u64,
+    scope: u64,
+    git: bool,
+) -> Result<String, String> {
+    let path = resolve_path(cwd, rel)
+    if let Err(e) = guard::check_toctou(&path, cwd, "read") {
+        return Err(e.message())
+    }
+    let meta = match std::fs::metadata(path.as_str()) {
+        Ok(m) => m
+        Err(e) => return Err(read_io_error(&path, cwd, &e))
+    }
+    if meta.is_dir() {
+        return Err(directory_error(&path))
+    }
+    // windowed reads get a larger cap; output stays bounded by `budget`
+    let cap = if offset.is_some() {
+        FS_WHOLE_FILE_READ_MAX_BYTES
+    } else {
+        READ_TEXT_FILE_MAX_BYTES
+    }
+    if meta.len() > cap {
+        return Err(
+            format(
+                "file too large: {} bytes (max {cap} bytes); use grep, or `offset` + `limit` for a window of a file up to {FS_WHOLE_FILE_READ_MAX_BYTES} bytes",
+                meta.len(),
+            ),
+        )
+    }
+    let bytes = match guard::read_regular_beneath(&path, cwd, cap) {
+        Ok(b) => b
+        Err(guard::ReadFail::Io(e)) => return Err(read_io_error(&path, cwd, &e))
+        Err(guard::ReadFail::NotRegular) => return Err(
+            format("cannot read {path}: not a regular file (device, pipe or socket)"),
+        )
+        Err(guard::ReadFail::TooLarge(n)) => return Err(
+            format(
+                "file too large: {n} bytes (max {cap} bytes); use grep, or `offset` + `limit` for a window of a file up to {FS_WHOLE_FILE_READ_MAX_BYTES} bytes",
+            ),
+        )
+    }
+    let s0 = String::from_utf8(bytes).map_err(fn(_) { "file is not valid UTF-8 text".to_string() })?
+    // BOM is an encoding marker, not content.
+    let s: &str = match s0.strip_prefix("\u{feff}") {
+        Some(r) => r
+        None => s0.as_str()
+    }
+    let lines = count_lines(s)
+    let total = lines.len()
+    // Under the line floor and cheap in bytes: hand it back whole whatever was asked for. Under the
+    // line floor but NOT cheap in bytes: a window into the MIDDLE of it is one the caller chose over a
+    // file it can see is large, and there are real bytes to spare by honoring it.
+    let small_by_lines = total <= READ_MIN_LIMIT && s.len() <= SMALL_FILE_MAX_BYTES &&
+        (offset.is_none() || offset.unwrap().max(1) <= total)
+    // An explicit `offset`+`limit` is a chosen window; in a `paths` batch an explicit `limit` alone is
+    // one too (one session asked 20-line heads of 28 files and got them whole).
+    let targeted_window = (offset.is_some() && limit.is_some() && offset.unwrap() > 1) ||
+        (in_batch && limit.is_some())
+    // …and a targeted window is only overridden when it asks for enough of the file that the rest is
+    // nearly free to add: a window asking for a fourteenth of a file is a located region, not a first
+    // page.
+    let covers_enough = s.len() <= SMALL_FILE_WHOLE_ALWAYS_BYTES ||
+        match limit {
+            Some(l) => {
+                let o = offset.unwrap_or(1).max(1)
+                render::window_bytes(&lines, o, o.saturating_add(l)).saturating_mul(
+                    SMALL_FILE_WHOLE_MIN_DENOM,
+                ) >= s.len().saturating_mul(SMALL_FILE_WHOLE_MIN_NUM)
+            }
+            None => true
+        }
+    // A top read whose proportional widen still covers under half the file is a head, not a walk.
+    let head_ask = (offset.is_none() || offset.unwrap() <= 1) && limit.is_some() &&
+        widen_span_for(limit.unwrap()).saturating_mul(2) < total
+    let small_file = small_by_lines && (!head_ask || s.len() <= SMALL_FILE_WHOLE_BYTES) &&
+        (!targeted_window || (s.len() <= SMALL_FILE_WHOLE_BYTES && covers_enough))
+    // Set whenever the served window isn't the one asked for, and stated in the result: an
+    // unexplained window reads as a plain answer, so the model's only move is to ask again.
+    let mut widen_note: Option<String> = None
+    let mut o = 1usize
+    let mut l = DEFAULT_LIMIT
+    let mut b = budget
+    if !small_file {
+        let plan = plan_window(total, &lines, offset, limit, s.len(), budget, turn, scope, &path)
+        o = plan.0
+        l = plan.1
+        b = plan.2
+        widen_note = plan.3
+    }
+    // Record what was SERVED, not what was asked for — a truncated window that goes into the registry
+    // as its full requested span is phantom coverage the next read then sweep-matches against. Small
+    // files are never recorded: nothing was windowed.
+    if !small_file && o <= total {
+        let end = render::window_end_under_budget(&lines, o, l, b).saturating_add(1)
+        read_window::note_served_window(turn, scope, &path, o, end)
+    }
+    let whole = small_file || (o == 1 && render::window_end_under_budget(&lines, o, l, b) >= total)
+    let partial_note = if whole {
+        read_partial::reset(turn, &path)
+        String::new()
+    } else {
+        read_partial::note_partial(turn, &path, rel, total)
+    }
+    let last = if small_file {
+        total
+    } else {
+        render::window_end_under_budget(&lines, o, l, b).min(total)
+    }
+    let rr = reread::read_note(turn, scope, &path, rel, o, last)
+    let partial_note = if rr.is_empty() || partial_note.is_empty() {
+        partial_note + &rr
+    } else {
+        format("{partial_note}\n{rr}")
+    }
+    let mut body = render::slice_lines_with_header(&lines, o, l, b)
+    if render::is_markdown(&path) {
+        let shown = render::window_end_under_budget(&lines, o, l, b)
+        if let Some(outline) = render::markdown_outline_after(&lines, shown) {
+            body.push_str(&outline)
+        }
+    }
+    let mut out = render::frame_read_content(body)
+    // The diff is held aside and spliced in after the window is cut, so every line-based decision
+    // above measures the FILE, not diff+content.
+    if git {
+        if let Some(block) = read_diff::for_read(cwd, &path, turn, o, l, total) {
+            out = render::insert_below_read_header(&out, &block)
+        }
+    }
+    // Cross-tree provenance marker: when the read reached into the ORIGIN checkout from a
+    // goal-worktree cwd, label it — the model otherwise has no signal it is reading a DIFFERENT tree
+    // than its cwd.
+    if let Some(note) = guard::origin_access_note(cwd, &path) {
+        out = render::insert_below_read_header(&out, &note)
+    }
+    // Last, so it lands directly under the header: this is the note that explains why the window
+    // differs from the request, and it is useless if the model has to read past three others to find
+    // it.
+    if !partial_note.is_empty() {
+        out.push('\n')
+        out.push_str(&partial_note)
+    }
+    match widen_note {
+        Some(note) => Ok(render::insert_below_read_header(&out, &note))
+        None => Ok(out)
+    }
+}
+
+fn sorted_dir_names(path: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd {
+            if let Ok(e) = e {
+                let mut name = e.file_name().to_string_lossy()
+                let is_dir = match e.file_type() {
+                    Ok(t) => t.is_dir()
+                    Err(_) => false
+                }
+                if is_dir {
+                    name.push_str("/")
+                }
+                names.push(name)
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+/// A directory read is an error carrying the listing (never framed as content).
+fn directory_error(p: &str) -> String {
+    let names = sorted_dir_names(p)
+    if names.is_empty() {
+        return format(
+            "cannot read {p}: it is a directory, not a file, and it is empty. Use `glob` with a pattern (e.g. `{p}/**/*.rs`) to find files elsewhere.",
+        )
+    }
+    let total = names.len()
+    let mut listing: Vec<String> = Vec::new()
+    for n in names.iter().take(DIR_LIST_MAX) {
+        listing.push(format("  {n}"))
+    }
+    if total > DIR_LIST_MAX {
+        listing.push(format("  +{} more", total - DIR_LIST_MAX))
+    }
+    let ent = if total == 1 {
+        "y"
+    } else {
+        "ies"
+    }
+    format(
+        "cannot read {p}: it is a directory, not a file. It contains {total} entr{ent} (trailing `/` marks a subdirectory):\n{}\n\nRead one of the files above by its full path, or use `glob` with a pattern (e.g. `{p}/**/*.rs`) to match files recursively.",
+        listing.join("\n"),
+    )
+}
+
+fn read_io_error(path: &str, cwd: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            let mut hint = nearest_path_hint(path)
+            if hint.is_empty() {
+                hint = same_name_hint(path, cwd)
+            }
+            format("cannot read {path}: file not found{hint}")
+        }
+        std::io::ErrorKind::PermissionDenied => format("cannot read {path}: permission denied")
+        _ => format("cannot read {path}: {}", e.message())
+    }
+}
+
+fn split_parent(path: &str) -> (String, String) {
+    match path.rfind("/") {
+        Some(i) => (
+            if i == 0 {
+                "/".to_string()
+            } else {
+                path[..i].to_string()
+            },
+            path[i + 1..].to_string(),
+        )
+        None => (".".to_string(), path.to_string())
+    }
+}
+
+fn join(parent: &str, name: &str) -> String {
+    if parent.ends_with("/") {
+        format("{parent}{name}")
+    } else {
+        format("{parent}/{name}")
+    }
+}
+
+/// Closest existing sibling of a missing path (prefix/suffix near miss), else empty.
+pub fn nearest_path_hint(missing: &str) -> String {
+    let (parent, name) = split_parent(missing)
+    if name.is_empty() {
+        return String::new()
+    }
+    let Ok(rd) = std::fs::read_dir(parent.as_str()) else {
+        return String::new()
+    }
+    let mut best: Option<String> = None
+    for e in rd {
+        if let Ok(e) = e {
+            let cand = e.file_name().to_string_lossy()
+            if cand == name {
+                continue
+            }
+            let near = cand.ends_with(name.as_str()) || cand.starts_with(name.as_str()) ||
+                name.starts_with(cand.as_str())
+            let diff = if cand.len() > name.len() {
+                cand.len() - name.len()
+            } else {
+                name.len() - cand.len()
+            }
+            if near && diff <= 2 {
+                let better = match &best {
+                    Some(b) => cand.len() < b.len()
+                    None => true
+                }
+                if better {
+                    best = Some(cand)
+                }
+            }
+        }
+    }
+    match best {
+        Some(c) => format(" — did you mean `{}`?", join(&parent, &c))
+        None => String::new()
+    }
+}
+
+/// Same-named files a few levels below the missing path's parent (gitignore-aware, capped, inside cwd).
+fn same_name_hint(missing: &str, cwd: &str) -> String {
+    let (parent, name) = split_parent(missing)
+    if name.is_empty() {
+        return String::new()
+    }
+    let root = guard::root_of(cwd)
+    let par = guard::canon_for_access(&parent)
+    if !guard::under(&root, &par) {
+        return String::new()
+    }
+    let mut wb = std::walk::WalkBuilder::new(&par)
+    wb.max_depth(4)
+    let mut found: Vec<String> = Vec::new()
+    let mut seen = 0usize
+    for ent in wb.build() {
+        seen += 1
+        if seen > 5000 || found.len() >= 3 {
+            break
+        }
+        if let Ok(ent) = ent {
+            if ent.is_file() && ent.file_name() == Some(name.as_str()) {
+                found.push(ent.path_str().to_string())
+            }
+        }
+    }
+    if found.is_empty() {
+        return String::new()
+    }
+    let mut parts: Vec<String> = Vec::new()
+    for f in &found {
+        parts.push(format("`{f}`"))
+    }
+    format(" — a file of that name exists at {}", parts.join(", "))
+}

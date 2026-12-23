@@ -1,0 +1,347 @@
+//! Goal: the one `/goal` event driver.
+//!
+//! The loop's *logic* is [`GoalSession`]; this module is the layer above it: given one observed
+//! `Event` and the front-end's `Option<GoalSession>` slot, decide what the front-end should do. One
+//! shared driver keeps the TUI and GUI from drifting apart.
+//!
+//! What stays in the front-ends: everything that is an *effect* — rendering, channel sends, the
+//! registry `unregister` tied to each front-end's own cleanup. The driver returns a [`GoalStep`]
+//! describing the decision and never touches a channel or a terminal.
+use std::sync::CancelToken
+
+use pkg::goal::plan::{is_plan_write, plan_hash, plan_path_report}
+use pkg::goal::registry
+use pkg::goal::state::{GoalAction, GoalSession, GoalStage, TurnOutcome}
+use pkg::model::event::{Event, SubagentEvent}
+
+/// Wait text for the TUI, where Esc is the cancel key.
+pub const WAIT_MSG_TUI: &str = "goal: waiting for your answer — reply to continue, or press Esc to cancel"
+
+/// Wait text for the GUI, which cancels from the composer, not a key.
+pub const WAIT_MSG_GUI: &str = "goal: waiting for your answer — reply to continue, or cancel to stop the goal"
+
+/// The two things the front-ends legitimately differ on.
+///
+/// Everything else the drivers used to differ on was drift; these two are real.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoalDriverConfig {
+    /// Text for `GoalAction::Wait` — the cancel gesture differs per front-end.
+    pub wait_message: &'static str
+    /// Persist the session on a turn-terminal failure so it can be resumed. True only for the GUI.
+    pub persist_on_halt: bool
+}
+
+impl GoalDriverConfig {
+    /// Config for the TUI's `agent_handler` drive.
+    pub fn tui() -> GoalDriverConfig {
+        GoalDriverConfig { wait_message: WAIT_MSG_TUI, persist_on_halt: false }
+    }
+    /// Config for the GUI's `AgentHost` forwarder drive.
+    pub fn gui() -> GoalDriverConfig {
+        GoalDriverConfig { wait_message: WAIT_MSG_GUI, persist_on_halt: true }
+    }
+}
+
+/// What the front-end should do in response to an event while a goal is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalStep {
+    /// Show each line as a system message (stage waits, summaries, halts).
+    System(Vec<String>)
+    /// Announce `label`, then inject `prompt` as the next agent turn.
+    Inject {
+        label: String
+        prompt: String
+    }
+}
+
+/// The four turn-terminal events that stop a running goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaltReason {
+    ApiKeyRequired
+    Cancelled
+    Error
+    Panicked
+}
+
+impl HaltReason {
+    /// Classify a turn-terminal event, or `None` if the event does not end a turn.
+    ///
+    /// Kept as one function so a new terminal event cannot be honoured by one front-end and ignored by
+    /// the other.
+    pub fn from_event(ev: &Event) -> Option<HaltReason> {
+        match ev {
+            Event::ApiKeyRequired { .. } => Some(HaltReason::ApiKeyRequired)
+            Event::TurnCancelled { .. } => Some(HaltReason::Cancelled)
+            Event::Error(_) => Some(HaltReason::Error)
+            Event::TurnPanicked { .. } => Some(HaltReason::Panicked)
+            _ => None
+        }
+    }
+    /// The line to show when the loop halts at `label`.
+    ///
+    /// `resumable` must be [`GoalDriverConfig::persist_on_halt`]: a front-end that wrote no state
+    /// cannot offer `/resumegoal`, and telling the user to run it is a dead end.
+    pub fn message(&self, label: &str, resumable: bool) -> String {
+        match (self, resumable) {
+            (HaltReason::ApiKeyRequired, true) => {
+                "goal halted — API key required; use /resumegoal after entering the key"
+            }
+            (HaltReason::ApiKeyRequired, false) => {
+                "goal halted — API key required; re-run /goal after entering the key"
+            }
+            (HaltReason::Cancelled, true) => {
+                "goal cancelled — use /resumegoal to resume"
+            }
+            (HaltReason::Cancelled, false) => "goal cancelled"
+            (HaltReason::Error, true) => {
+                format("goal halted at {label} — use /resumegoal to resume")
+            }
+            (HaltReason::Panicked, true) => {
+                format("goal halted at {label} — use /resumegoal to resume")
+            }
+            (HaltReason::Error, false) => {
+                format("goal halted at {label} due to the error above")
+            }
+            (HaltReason::Panicked, false) => {
+                format("goal halted at {label} due to the internal error above")
+            }
+        }
+    }
+}
+
+/// Every tool whose `mutates_files` is true, by name — the driver sees names, not tools.
+///
+/// Pinned to the registry by `pkg::tools::goal_roster_tests`, so a sixth writing tool
+/// cannot be added to the registry and forgotten here.
+pub const MUTATING_TOOLS: [&str; 8] = [
+    "write_file",
+    "edit_file",
+    "edit_files",
+    "edit_notebook",
+    "rename",
+    "batch_rename",
+    "code_action",
+    "render_diagram",
+]
+
+/// Whether a tool call mutates a file, and so counts toward the loop's termination signals.
+pub fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOLS.iter().any(fn(m) { *m == name })
+}
+
+/// Record one file-mutating tool call, top-level or nested in a subagent.
+///
+/// A no-op for read-only tools, so callers pass every call. A plan write latches
+/// `plan_written_this_turn` instead of counting as a code mutation: the two signals mean different
+/// things, and a plan edit must not trip the front-run collapse.
+pub fn record_mutation(g: &mut GoalSession, name: &str, arguments: &str) {
+    if !is_mutating_tool(name) {
+        return
+    }
+    g.mutating_calls = g.mutating_calls.saturating_add(1)
+    if is_plan_write(name, arguments, &g.plan_path) {
+        g.plan_written_this_turn = true
+    } else {
+        g.code_mutations = g.code_mutations.saturating_add(1)
+    }
+}
+
+/// Record a review or verify subagent's findings block.
+///
+/// Both loops gate continuation on their own counter, so an implement-stage subagent's findings are
+/// deliberately dropped rather than credited to either.
+pub fn record_findings(g: &mut GoalSession, findings_count: usize) {
+    if findings_count == 0 {
+        return
+    }
+    let n = u32::saturating_from(findings_count)
+    match &g.stage {
+        GoalStage::Reviewing { .. } => {
+            g.review_findings = g.review_findings.saturating_add(n)
+        }
+        // The verify loop gates on this exactly as review gates on its own: a pass that reports
+        // nothing ends the loop even if the applier still edited the plan.
+        GoalStage::Verifying { .. } => {
+            g.verify_findings = g.verify_findings.saturating_add(n)
+        }
+        _ => {}
+    }
+}
+
+/// Advance the loop on `TurnDone`. Clears the slot when the run finishes.
+pub fn advance_turn(
+    slot: &mut Option<GoalSession>,
+    cwd: &str,
+    cfg: GoalDriverConfig,
+    cancel: &CancelToken,
+) -> Option<GoalStep> {
+    let cwd_or_worktree = {
+        let g = slot.as_ref()?
+        match &g.worktree_path {
+            Some(wt) => wt.clone()
+            None => cwd.to_string()
+        }
+    }
+    // Capture the *post-advance* stage/label (the stage about to run) and the branch while the borrow
+    // is live, so the borrow can end before the slot is cleared on `Finish`.
+    let action: GoalAction
+    let label: String
+    let branch: String
+    let stage: GoalStage
+    {
+        let g = slot.as_mut()?
+        let plan_rel = g.plan_path.clone()
+        let outcome = TurnOutcome {
+            plan_hash_now: plan_hash(&cwd_or_worktree, &plan_rel),
+            plan_path_report: plan_path_report(&cwd_or_worktree, &plan_rel),
+        }
+        action = g.advance(outcome, cancel)
+        label = g.progress_label()
+        branch = g.goal_branch.clone()
+        stage = g.stage.clone()
+    }
+    match action {
+        GoalAction::Inject(prompt) => {
+            // Still live — refresh its last-known stage in the process-wide registry. The GUI never
+            // did this, so its rows in `merge_goal --list` reported the stage the goal was registered
+            // at, forever.
+            registry::update_stage(&branch, stage)
+            Some(GoalStep::Inject { label, prompt })
+        }
+        GoalAction::Wait => {
+            registry::update_stage(&branch, stage)
+            Some(GoalStep::System(vec![cfg.wait_message.to_string()]))
+        }
+        GoalAction::Finish(summary) => {
+            *slot = None
+            // `Committing` always yields a non-empty summary; the `Done` fallback yields an empty one
+            // — say nothing then rather than flush a blank system line, which is what the TUI used to
+            // do.
+            if summary.is_empty() {
+                None
+            } else {
+                Some(GoalStep::System(vec![summary]))
+            }
+        }
+    }
+}
+
+/// Halt the loop on a turn-terminal failure.
+///
+/// Persists the session when the front-end can resume it, and tears the worktree down only when
+/// nothing would be lost with it.
+///
+/// This used to call `remove_worktree` unconditionally and *before* the `persist_on_halt`
+/// decision, so a GUI halt deleted the goal branch and its worktree and then told the user to
+/// `/resumegoal` — the resume found no isolation left and fell back to editing the user's real
+/// checkout. The preservation rule now follows `run_goal`'s teardown: a run being persisted for
+/// resume, or one whose branch carries commits, keeps its worktree and branches; only a run that is
+/// neither is discarded.
+pub fn halt(
+    slot: &mut Option<GoalSession>,
+    reason: HaltReason,
+    session_id: &str,
+    cfg: GoalDriverConfig,
+) -> Option<GoalStep> {
+    let persist_first = cfg.persist_on_halt
+    // Persist first: nothing here may come before the save, because a halt can itself be racing an
+    // outer deadline.
+    if persist_first {
+        if let Some(g) = slot.as_ref() {
+            pkg::goal::persist::save_state(g, session_id)
+        }
+    }
+    // Read off the refs rather than the loop's own bookkeeping — `mutating_calls` counts edits, not
+    // commits. Every task branch and the worktree HEAD count, not just the goal
+    // branch. Only the discard path needs the answer, so a persisting halt never pays for the probe.
+    let loss = if persist_first {
+        pkg::goal::teardown::TeardownLoss::default()
+    } else {
+        let Some(g) = slot.as_ref() else {
+            return None
+        }
+        g.teardown_loss()
+    }
+    if !persist_first && loss.is_lossless() {
+        if let Some(g) = slot.as_mut() {
+            g.remove_worktree()
+        }
+    }
+    let (label, goal_branch, worktree) = {
+        let g = slot.as_ref()?
+        (g.progress_label(), g.goal_branch.clone(), g.worktree_path.clone())
+    }
+    let mut lines: Vec<String> = vec![reason.message(&label, persist_first)]
+    // A front-end that cannot resume still gets told where the surviving work is; without this it is
+    // preserved and unfindable.
+    if !loss.committed.is_empty() {
+        let mut joined = String::new()
+        for c in &loss.committed {
+            if !joined.is_empty() {
+                joined.push_str(", ")
+            }
+            joined.push_str(c)
+        }
+        lines.push(
+            format(
+                "its committed work is preserved on {joined} — preview it with `merge_goal` mode \"diff\" on `{goal_branch}`, or discard it with `git branch -D {goal_branch}`",
+            ),
+        )
+    }
+    if loss.dirty {
+        if let Some(wt) = &worktree {
+            lines.push(
+                format(
+                    "its uncommitted work is preserved in worktree `{wt}` (branch `{goal_branch}`) — commit or copy what you need, then discard it with `git worktree remove --force {wt}` and `git branch -D {goal_branch}`",
+                ),
+            )
+        }
+    }
+    *slot = None
+    Some(GoalStep::System(lines))
+}
+
+/// Drive the loop from one observed `Event`.
+///
+/// `None` when the event is irrelevant or only updated bookkeeping.
+pub fn step_for_event(
+    ev: &Event,
+    slot: &mut Option<GoalSession>,
+    cwd: &str,
+    session_id: &str,
+    cfg: GoalDriverConfig,
+    cancel: &CancelToken,
+) -> Option<GoalStep> {
+    match ev {
+        Event::ToolCall { name, arguments, .. } => {
+            if let Some(g) = slot.as_mut() {
+                record_mutation(g, name, arguments)
+            }
+            None
+        }
+        // A `/goal` stage delegates its work to a subagent, so the review stage's edits arrive
+        // nested here, not as a top-level `ToolCall`. Uncounted, a delegated review pass reads zero
+        // edits and the loop terminates after one round.
+        Event::SubagentProgress { event, .. } => {
+            if let SubagentEvent::ToolCall { name, arguments, .. } = event {
+                if let Some(g) = slot.as_mut() {
+                    record_mutation(g, name, arguments)
+                }
+            }
+            None
+        }
+        Event::SubagentDone { findings_count, .. } => {
+            if let Some(g) = slot.as_mut() {
+                record_findings(g, *findings_count)
+            }
+            None
+        }
+        Event::TurnDone => advance_turn(slot, cwd, cfg, cancel)
+        _ => {
+            match HaltReason::from_event(ev) {
+                Some(reason) => halt(slot, reason, session_id, cfg)
+                None => None
+            }
+        }
+    }
+}

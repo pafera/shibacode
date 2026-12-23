@@ -1,0 +1,561 @@
+//! Llm stream: pump thread, StreamEvent, delta assembly (assemble.shiba), start_round.
+use std::io::{ErrorKind, Read}
+use std::sync::{CancelToken, Receiver, Registration, Sender, TrySendError, sync_channel}
+use std::time::Duration
+
+use http::ErrorKind as HttpKind
+use http::HttpError
+use http::TimeoutKind
+use http::sse::{EventReader, Kind}
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+pub use pkg::llm::assemble::{Assembler, Completion}
+use pkg::llm::chunk::Fed
+use pkg::llm::ctx::{LlmCfg, LlmContext}
+use pkg::llm::errtext
+use pkg::llm::gateway::{cards_for_model, Upstreams}
+use pkg::llm::net::{LlmError, LlmErrorKind, RawStream}
+use pkg::llm::spec::{Dialect, ProviderKind}
+use pkg::llm::wire::Decoder
+use pkg::model::message::FinishReason
+use pkg::model::usage::Usage
+
+#[derive(Clone)]
+pub enum StreamEvent {
+    Text(String)
+    Reasoning(String)
+    Signature(String)
+    ToolDelta {
+        pub index: u32
+        pub id: Option<String>
+        pub name: Option<String>
+        pub args: String
+    }
+    Usage(Usage)
+    Finish(FinishReason)
+    /// Rendered mid-stream provider error (`message; code N; provider X; raw: ...`); empty when it
+    /// carried nothing renderable.
+    Provider(String)
+    KeepAlive
+}
+
+/// What the pump thread sends (bounded channel, PUMP_CHANNEL_BOUND).
+pub enum StreamItem {
+    Event(StreamEvent)
+    End(Result<(), LlmError>)
+}
+
+/// Pump tuning; `pump` uses the defaults.
+#[derive(Clone)]
+pub struct PumpCfg {
+    /// No decoded chunk for this long (keep-alives and comments do not count) is a stall.
+    pub progress_ms: u64
+    pub max_reconnects: u32
+    pub dialect: Dialect
+    /// Tests: the pump thread panics at once (proves the `EndGuard` is wired into the spawn).
+    pub panic_for_test: bool
+}
+
+impl PumpCfg {
+    pub fn standard(idle_ms: u64) -> PumpCfg {
+        let mut p = limits::LLM_PROGRESS_DEADLINE_SECS * 1000
+        if idle_ms > p {
+            p = idle_ms
+        }
+        PumpCfg {
+            progress_ms: p,
+            max_reconnects: limits::MAX_STREAM_RECONNECTS,
+            dialect: Dialect::OpenAiChat,
+            panic_for_test: false,
+        }
+    }
+}
+
+/// Merge `ev` into the last pending event when both are plain text (or both reasoning).
+fn coalesce(pending: &mut Vec<StreamEvent>, ev: StreamEvent) {
+    match ev {
+        StreamEvent::Text(t) => {
+            if let Some(StreamEvent::Text(last)) = pending.last_mut() {
+                last.push_str(&t)
+                return
+            }
+            pending.push(StreamEvent::Text(t))
+        }
+        StreamEvent::Reasoning(t) => {
+            if let Some(StreamEvent::Reasoning(last)) = pending.last_mut() {
+                last.push_str(&t)
+                return
+            }
+            pending.push(StreamEvent::Reasoning(t))
+        }
+        other => pending.push(other)
+    }
+}
+
+/// The body as an `io::Read` that, before every real read, hands the events decoded since the last
+/// read to the consumer (one send per coalesced event) and enforces the progress deadline.
+struct Feeder {
+    body: http::v2::Body
+    tx: Sender<StreamItem>
+    tok: CancelToken
+    clock: Clock
+    progress_ms: u64
+    last_progress: u64
+    pending: Vec<StreamEvent>
+    /// The typed failure of the last read.
+    err: Option<HttpError>
+    progress_hit: bool
+    /// The consumer went away (or cancelled): stop.
+    closed: bool
+    /// Cancel shuts the socket (kept so the callback unregisters with the feeder).
+    reg: Option<Registration>
+}
+
+impl Feeder {
+    fn mark_progress(&mut self) {
+        self.last_progress = self.clock.mono_ms()
+    }
+    /// Send pending events; false when the consumer is gone or the round was cancelled.
+    fn flush(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return true
+        }
+        let batch = std::mem::take(&mut self.pending)
+        for ev in batch {
+            if !send_item(&self.tx, StreamItem::Event(ev)) {
+                self.closed = true
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Blocking bounded send. Returns false when the consumer dropped its `Receiver` or the round
+/// was cancelled. A cancel cannot interrupt a send blocked on a full channel (std has no
+/// `send_timeout`): the consumer must keep draining or drop `rx` after cancelling.
+fn send_item(tx: &Sender<StreamItem>, item: StreamItem) -> bool {
+    tx.send(item).is_ok()
+}
+
+/// Provider counts above `MAX_WIRE_TOKEN_COUNT` are clamped so no later sum can overflow.
+pub fn clamp_usage(u: &mut Usage) {
+    let m = limits::MAX_WIRE_TOKEN_COUNT
+    u.prompt_tokens = u.prompt_tokens.min(m)
+    u.completion_tokens = u.completion_tokens.min(m)
+    u.total_tokens = u.total_tokens.min(m)
+    u.prompt_cache_hit_tokens = u.prompt_cache_hit_tokens.map(fn(n) { n.min(m) })
+    u.prompt_cache_miss_tokens = u.prompt_cache_miss_tokens.map(fn(n) { n.min(m) })
+    u.reasoning_tokens = u.reasoning_tokens.map(fn(n) { n.min(m) })
+}
+
+/// A pump that dies without a verdict (a panic) tells the consumer so: a terminal error, never a
+/// dropped connection (which the agent would re-issue as a billed request).
+pub struct EndGuard {
+    pub tx: Sender<StreamItem>
+    pub done: bool
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let e = LlmError::new(
+                LlmErrorKind::Provider { retryable: false },
+                false,
+                "internal error in the stream decoder",
+            )
+            let _ = self.tx.send(StreamItem::End(Err(e)))
+        }
+    }
+}
+
+impl Read for Feeder {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+        if !self.flush() || self.tok.is_cancelled() {
+            self.closed = true
+            return Err(std::io::Error::new(ErrorKind::Other, "cancelled"))
+        }
+        if self.clock.mono_ms().saturating_sub(self.last_progress) >= self.progress_ms {
+            self.progress_hit = true
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "no progress"))
+        }
+        match self.body.read_some(buf) {
+            Ok(n) => Ok(n)
+            Err(e) => {
+                // Not `Interrupted`: readers retry that, and the error is sticky.
+                let io = std::io::Error::new(ErrorKind::Other, &e.message)
+                self.err = Some(e)
+                Err(io)
+            }
+        }
+    }
+}
+
+fn fmt_secs(ms: u64) -> String {
+    if ms % 1000 == 0 {
+        format("{}s", ms / 1000)
+    } else {
+        format("{ms}ms")
+    }
+}
+
+/// Classify a failed read (see `net::classify_http` for the request side).
+fn classify_read(f: &Feeder, io: &std::io::Error, idle_ms: u64) -> LlmError {
+    if f.closed || f.tok.is_cancelled() {
+        return LlmError::cancelled()
+    }
+    if f.progress_hit {
+        return LlmError::new(
+            LlmErrorKind::Stalled,
+            true,
+            &format("SSE stream stalled: no data for {}", fmt_secs(f.progress_ms)),
+        )
+    }
+    match &f.err {
+        Some(e) => {
+            match e.kind {
+                HttpKind::Cancelled => LlmError::cancelled()
+                HttpKind::Timeout(TimeoutKind::Idle) => {
+                    LlmError::new(
+                        LlmErrorKind::Stalled,
+                        true,
+                        &format("SSE stream stalled: no data for {}", fmt_secs(idle_ms)),
+                    )
+                }
+                HttpKind::Timeout(_) => {
+                    LlmError::new(
+                        LlmErrorKind::Stalled,
+                        true,
+                        &format("SSE stream stalled: no data for {}", fmt_secs(idle_ms)),
+                    )
+                }
+                HttpKind::TooLarge => {
+                    LlmError::new(
+                        LlmErrorKind::Provider { retryable: false },
+                        false,
+                        &format("SSE decode error: {}", e.message),
+                    )
+                }
+                HttpKind::Reset => {
+                    LlmError::new(
+                        LlmErrorKind::Truncated,
+                        true,
+                        &format(
+                            "SSE decode error: {}",
+                            errtext::body_drop(&e.message, e.io.is_some()),
+                        ),
+                    )
+                }
+                _ => {
+                    LlmError::new(
+                        LlmErrorKind::Truncated,
+                        true,
+                        &format("SSE decode error: {}", e.message),
+                    )
+                }
+            }
+        }
+        None => {
+            match io.kind() {
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+                    LlmError::new(LlmErrorKind::Truncated, true, &format("SSE decode error: {io}"))
+                }
+                _ => {
+                    LlmError::new(
+                        LlmErrorKind::Provider { retryable: false },
+                        false,
+                        &format("SSE decode error: {io}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// A provider error frame the provider marked retryable (overloaded, rate limited, server error).
+fn transient_frame(e: &LlmError) -> bool {
+    match e.kind {
+        LlmErrorKind::Provider { retryable } => retryable
+        _ => false
+    }
+}
+
+/// A frame error that outlived its replays is final: the agent re-issues only generation errors.
+fn demote_frame(mut e: LlmError) -> LlmError {
+    if transient_frame(&e) {
+        e.kind = LlmErrorKind::Provider { retryable: false }
+        e.retryable = false
+    }
+    e
+}
+
+fn truncated() -> LlmError {
+    LlmError::new(
+        LlmErrorKind::Truncated,
+        true,
+        "SSE stream ended without [DONE] or a finish_reason (truncated response)",
+    )
+}
+
+fn feeder_for(
+    raw: RawStream,
+    tx: &Sender<StreamItem>,
+    tok: &CancelToken,
+    clock: &Clock,
+    cfg: &PumpCfg,
+) -> (Feeder, std::sync::Arc<pkg::llm::net::Replay>) {
+    let replay = raw.replay.clone()
+    let mut resp = raw.response
+    let handle = resp.abort_handle()
+    let reg = tok.on_cancel(move fn() { handle.abort() })
+    let f = Feeder {
+        body: resp.body,
+        tx: tx.clone(),
+        tok: tok.clone(),
+        clock: clock.clone(),
+        progress_ms: cfg.progress_ms,
+        last_progress: clock.mono_ms(),
+        pending: Vec::new(),
+        err: None,
+        progress_hit: false,
+        closed: false,
+        reg: Some(reg),
+    }
+    (f, replay)
+}
+
+/// Read events until `[DONE]`, a terminal chunk plus EOF, or an error. Replays the request on a
+/// reset-class failure before the first decoded chunk (up to `max_reconnects`).
+fn run(raw: RawStream, tok: CancelToken, tx: Sender<StreamItem>, clock: Clock, cfg: PumpCfg) {
+    let (feeder, replay) = feeder_for(raw, &tx, &tok, &clock, &cfg)
+    let idle_ms = replay.target.idle.saturating_nanos() / 1_000_000
+    let mut reader = EventReader::new(feeder)
+    let mut dec = match Decoder::new(cfg.dialect) {
+        Ok(d) => d
+        Err(e) => {
+            let _ = tx.send(StreamItem::End(Err(e)))
+            return
+        }
+    }
+    let mut evs: Vec<StreamEvent> = Vec::new()
+    let mut emitted = false
+    let mut reconnects: u32 = 0
+    let mut stalls: u32 = 0
+    let mut clean_eof = false
+    let mut replay_body = replay.body.clone()
+    let result: Result<(), LlmError> = loop {
+        let step = reader.advance()
+        let failure: LlmError = match step {
+            Ok(Some(Kind::Event)) => {
+                evs.clear()
+                let fed = dec.feed(reader.data(), &mut evs)
+                match fed {
+                    Fed::Done => break Ok(())
+                    Fed::Err(e) => {
+                        // A transient provider error frame replays like a dropped connection.
+                        if !transient_frame(&e) && !e.is_conn_reset() {
+                            break Err(e)
+                        }
+                        e
+                    }
+                    Fed::Chunk => {
+                        for ev in evs.iter_mut() {
+                            if let StreamEvent::Usage(u) = ev {
+                                clamp_usage(u)
+                            }
+                        }
+                        // The serving upstream is read off every chunk as it passes.
+                        // No key pre-check (it would miss an escaped key).
+                        if cfg.dialect == Dialect::OpenAiChat {
+                            if let Some(l) = &replay.target.route {
+                                l.note_chunk(reader.data())
+                            }
+                        }
+                        // Pings and block boundaries are neither output nor progress.
+                        if dec.quiet() {
+                            continue
+                        }
+                        emitted = true
+                        let f = reader.get_mut()
+                        f.mark_progress()
+                        for ev in evs.drain(..) {
+                            coalesce(&mut f.pending, ev)
+                        }
+                        continue
+                    }
+                }
+            }
+            Ok(Some(Kind::Comment)) => continue
+            Ok(None) => {
+                if dec.terminal() {
+                    break Ok(())
+                }
+                clean_eof = true
+                truncated()
+            }
+            Err(io) => classify_read(reader.get_ref(), &io, idle_ms)
+        }
+        if failure.is_cancelled() {
+            break Err(failure)
+        }
+        let reset = failure.is_conn_reset() || transient_frame(&failure)
+        if reset && !emitted && reconnects < cfg.max_reconnects {
+            // A stall the replay could not re-route is replayed at most
+            // `MAX_UNSWITCHED_STALL_REPLAYS` times. The decision comes
+            // before the resend is awaited, so a capped replay never reaches the wire.
+            let stalled = failure.kind == LlmErrorKind::Stalled
+            let mut switched = false
+            if stalled {
+                switched = replay.switch_away(&mut replay_body)
+                stalls += 1
+                if !switched && stalls > limits::MAX_UNSWITCHED_STALL_REPLAYS {
+                    break Err(failure)
+                }
+            }
+            reconnects += 1
+            match replay.resend(&replay_body, &tok, &clock) {
+                Ok(again) => {
+                    let (f2, _) = feeder_for(again, &tx, &tok, &clock, &cfg)
+                    reader = EventReader::new(f2)
+                    dec = Decoder::new(cfg.dialect).unwrap()
+                    continue
+                }
+                Err(e) => break Err(e)
+            }
+        }
+        if reset && emitted && !clean_eof {
+            let msg = format(
+                "SSE stream interrupted after partial output (not replayed): {}",
+                failure.message,
+            )
+            break Err(LlmError::new(LlmErrorKind::Interrupted, false, &msg))
+        }
+        break Err(demote_frame(failure))
+    }
+    // Everything decoded so far reaches the consumer before the verdict.
+    let f = reader.get_mut()
+    let delivered = f.flush()
+    if delivered {
+        send_item(&tx, StreamItem::End(result))
+    }
+    if delivered {
+        drain(reader.get_mut())
+    }
+}
+
+/// After the terminal frame, read the rest so a finished body returns its connection to the pool.
+fn drain(f: &mut Feeder) {
+    let mut buf = [0u8; 4096]
+    let mut total = 0
+    while total < 64 * 1024 && !f.body.is_finished() {
+        match f.body.read_some(&mut buf) {
+            Ok(0) => break
+            Ok(n) => total += n
+            Err(_) => break
+        }
+    }
+}
+
+/// Spawn the pump thread over `raw` (SSE -> decoder -> StreamItem). Cancel shuts the socket.
+pub fn pump(raw: RawStream, cancel: &CancelToken) -> Receiver<StreamItem> {
+    let idle_ms = raw.replay.target.idle.saturating_nanos() / 1_000_000
+    pump_with(raw, cancel, &Clock::real(), PumpCfg::standard(idle_ms))
+}
+
+pub fn pump_with(
+    raw: RawStream,
+    cancel: &CancelToken,
+    clock: &Clock,
+    cfg: PumpCfg,
+) -> Receiver<StreamItem> {
+    let (tx, rx) = sync_channel::<StreamItem>(limits::PUMP_CHANNEL_BOUND)
+    let tok = cancel.clone()
+    let clock = clock.clone()
+    std::thread::spawn(
+        move fn() {
+            let mut guard = EndGuard { tx: tx.clone(), done: false }
+            if cfg.panic_for_test {
+                panic("injected pump panic")
+            }
+            run(raw, tok, tx, clock, cfg)
+            guard.done = true
+        },
+    )
+    rx
+}
+
+/// The gateway route of `model` on `cfg`'s backend (`model` resolved per `catalog::resolve_model_for`).
+pub fn upstreams_for(ctx: &LlmContext, cfg: &LlmCfg, model: &str) -> Upstreams {
+    let spec = pkg::llm::spec::detect(&cfg.server_url, &cfg.provider_kinds)
+    let m = pkg::llm::catalog::resolve_model_for(
+        spec.kind,
+        model,
+        pkg::llm::catalog::standard_tables(),
+    )
+    Upstreams::new(&ctx.gateway, &cfg.server_url, &m, spec.kind)
+}
+
+/// One LLM round: shape + encode + send + pump, through the caller's `LlmContext`. The history,
+/// system prompt and notes are lent to the round and handed back (shaping is idempotent), so a round
+/// copies none of them; only the small `opts` is cloned.
+pub fn start_round_with(
+    ctx: &LlmContext,
+    req: &mut pkg::llm::outbound::Outbound,
+    cfg: &LlmCfg,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<Receiver<StreamItem>, LlmError> {
+    let mut shaped = pkg::llm::outbound::Outbound {
+        system: req.system.take(),
+        messages: std::mem::take(&mut req.messages),
+        notes: std::mem::take(&mut req.notes),
+        tools: req.tools.clone(),
+        opts: req.opts.clone(),
+    }
+    let r = start_shaped(ctx, &mut shaped, cfg, cancel, clock)
+    req.system = shaped.system
+    req.messages = shaped.messages
+    req.notes = shaped.notes
+    r
+}
+
+fn start_shaped(
+    ctx: &LlmContext,
+    shaped: &mut pkg::llm::outbound::Outbound,
+    cfg: &LlmCfg,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<Receiver<StreamItem>, LlmError> {
+    let base = cfg.server_url.clone()
+    let spec = pkg::llm::spec::detect(&base, &cfg.provider_kinds)
+    pkg::llm::wire::check_supported(spec)?
+    // The route: model resolved; routing from what the route learned.
+    let up = upstreams_for(ctx, cfg, &shaped.opts.model)
+    shaped.opts.model = up.model.clone()
+    shaped.opts.routing = if spec.kind == ProviderKind::OpenRouter {
+        up.routing_opts(&cards_for_model(&up.model))
+    } else {
+        up.routing_opts(&[])
+    }
+    pkg::llm::outbound::shape(shaped, spec)
+    if ctx.stream_options_refused(&base) {
+        shaped.opts.stream_usage = false
+    }
+    let body_for = fn(w: &pkg::llm::wire::WireOpts) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new()
+        // Support was checked above; the dialect cannot change between latches.
+        let _ = pkg::llm::wire::encode(&*shaped, spec, w, &mut out)
+        out
+    }
+    let mut opts = pkg::llm::net::SendOpts::new(&base, cfg.api_key.clone())
+    opts.retry = cfg.retry.clone()
+    opts.first_byte_timeout = cfg.first_byte_timeout
+    opts.idle_timeout = cfg.idle_timeout
+    opts.route_model = Some(up.model.clone())
+    let raw = pkg::llm::net::send_ctx(ctx, spec, &opts, &body_for, cancel, clock)?
+    let idle_ms = raw.replay.target.idle.saturating_nanos() / 1_000_000
+    let mut pc = PumpCfg::standard(idle_ms)
+    pc.dialect = spec.dialect
+    Ok(pump_with(raw, cancel, clock, pc))
+}

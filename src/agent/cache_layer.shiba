@@ -1,0 +1,597 @@
+//! Agent: the dispatch-facing cache layer: which calls are cacheable, the key, lookup (exact, then a wider
+//! cached read sliced to the request), store, invalidation, and the texts the model sees on a hit.
+use std::collections::Map
+use std::json::{Object, Value}
+use std::sync::Arc
+
+use pkg::agent::cache::{canonical_arg_path, extract_file_info, CrossTurnCache}
+use pkg::agent::cache_text::strip_git_diff_block
+use pkg::agent::cache_text::{bash_command_is_read_only, bash_read_window, bash_supersession_key}
+use pkg::agent::cache_text::{read_window_span, single_path_args, slice_to_request}
+use pkg::base::limits::{CACHE_REPLAY_LIMIT_BYTES, DEFAULT_LIMIT, MAX_TOOL_RESULT_BYTES}
+use pkg::base::text::untrusted_header
+use pkg::tools::args::Args
+use pkg::tools::ctx::resolve_path
+use pkg::tools::fs::guard::canon_for_access
+use pkg::tools::fs::read_multi::{banner_for, BANNER_CLOSE, BANNER_OPEN, COVERED_NOTE, FAILURE_PREFIX}
+use pkg::tools::fs::read_render::frame_line
+use pkg::tools::fs::read_text_file::{key_notes, specs, Spec}
+
+/// Marks a content-free within-turn pointer (the prune pass never keeps one as a survivor).
+pub const CACHE_POINTER_MARKER: &str = "identical to the result shown above"
+
+/// Stands in for a cached read's unstaged-diff block.
+pub const CACHED_DIFF_DROPPED: &str = "[unstaged diff dropped from this cached read: the file is unchanged, but git state may have moved since (a commit, a stash). Use `bash: git diff -- <path>` for the current diff.]"
+
+/// Read-only tools whose results are stable within a turn.
+pub fn is_cacheable_tool(name: &str) -> bool {
+    name == "read_text_file" || name == "read_binary_file" || name == "glob" || name == "grep" ||
+        name == "symbols"
+}
+
+/// Cannot change the workspace (never clears or bumps a cache).
+pub fn is_non_mutating(name: &str) -> bool {
+    is_cacheable_tool(name) || name == "session_search" || name == "session_read" ||
+        name == "find_relevant" ||
+        name == "document_symbols"
+}
+
+pub fn is_cache_pointer(content: &str) -> bool {
+    content.starts_with("(cached from ") && content.contains(CACHE_POINTER_MARKER)
+}
+
+/// Hit text: a within-turn hit over the replay limit becomes a pointer; a cross-turn hit replays.
+pub fn cache_hit_message(cached: &str, cross_turn: bool) -> String {
+    let prefix = if cross_turn {
+        "(cached from an earlier turn)"
+    } else {
+        "(cached from earlier this turn)"
+    }
+    if cross_turn || cached.len() <= CACHE_REPLAY_LIMIT_BYTES {
+        format("{prefix}\n{cached}")
+    } else {
+        format(
+            "{prefix} — {CACHE_POINTER_MARKER}; {} bytes of unchanged content omitted to save context",
+            cached.len(),
+        )
+    }
+}
+
+/// A cross-turn-cache hit, always in full; only the label follows the turn it was stored in.
+pub fn cross_turn_hit_message(body: &str, cross_turn: bool) -> String {
+    if cross_turn {
+        cache_hit_message(body, true)
+    } else {
+        format("(cached from earlier this turn)\n{body}")
+    }
+}
+
+fn normalize(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut out = Object::new()
+            for (k, x) in o.iter() {
+                let nv = match x.as_str() {
+                    Some(s) if k == "path" || k == "pattern" => Value::text(
+                        s.trim_start_matches("./"),
+                    )
+                    _ => normalize(x)
+                }
+                let _ = out.insert(k.to_string(), nv)
+            }
+            out.sort_keys()
+            Value::object(out)
+        }
+        Value::Array(a) => Value::array(a.iter().map(normalize).collect())
+        _ => v.clone()
+    }
+}
+
+/// Sorted keys, leading `./` trimmed from `path`/`pattern`, compact.
+pub fn canonicalize_args(v: &Value) -> String {
+    std::json::to_string(&normalize(v))
+}
+
+/// Raw arguments carrying a `paths` key (the batch form).
+pub fn is_batch_read_text_file(args: &str) -> bool {
+    match std::json::parse(args) {
+        Ok(v) => v.get("paths").is_some()
+        Err(_) => false
+    }
+}
+
+pub fn is_multi_path_read(args: &str) -> bool {
+    if !is_batch_read_text_file(args) {
+        return false
+    }
+    match std::json::parse(args) {
+        Ok(v) => single_path_args(&v).is_none()
+        Err(_) => true
+    }
+}
+
+fn command_of(args: &str) -> Option<String> {
+    let v = std::json::parse(args).ok()?
+    Some(v.get_str("command")?.to_string())
+}
+
+fn is_read_only_bash(args: &str) -> bool {
+    if bash_supersession_key(args).is_some() {
+        return true
+    }
+    match command_of(args) {
+        Some(c) => bash_read_window(&c).is_some()
+        None => false
+    }
+}
+
+/// Eligible for the cross-turn cache (also gates the within-turn lookup and both inserts).
+pub fn is_cross_turn_cacheable(name: &str, args: &str) -> bool {
+    (is_cacheable_tool(name) || (name == "bash" && is_read_only_bash(args))) &&
+        !(name == "read_text_file" && is_multi_path_read(args))
+}
+
+/// One typed read as its canonical `path` object (offset/limit only when given).
+fn spec_value(s: &Spec) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("path", Value::text(&s.path))
+    if let Some(n) = s.offset {
+        let _ = o.insert("offset", i64::saturating_from(n).to_json())
+    }
+    if let Some(n) = s.limit {
+        let _ = o.insert("limit", i64::saturating_from(n).to_json())
+    }
+    let mut v = Value::object(o)
+    v.sort_keys()
+    v
+}
+
+/// A one-file read (`path` or `paths: [one]`, corrected keys) as its canonical `path` form.
+fn single_read_args(args: &Value, cwd: &str) -> Option<Value> {
+    let a = Args::new(args.clone())
+    // Corrected keys add a note a replay would lack: key them apart.
+    if !key_notes(&a).is_empty() {
+        return None
+    }
+    match specs(&a, cwd) {
+        Ok(sp) => {
+            if sp.len() == 1 {
+                Some(spec_value(&sp[0]))
+            } else {
+                None
+            }
+        }
+        Err(_) => single_path_args(args)
+    }
+}
+
+/// The 2+ file entries of a batch read.
+fn batch_specs(raw: &str, cwd: &str) -> Option<Vec<Spec>> {
+    let v = std::json::parse(raw).ok()?
+    let a = Args::new(v)
+    if !key_notes(&a).is_empty() {
+        return None
+    }
+    let sp = specs(&a, cwd).ok()?
+    if sp.len() < 2 {
+        return None
+    }
+    Some(sp)
+}
+
+/// Entries whose single-read body equals the batch's: distinct files, no limit-only windows.
+fn batch_cacheable(sp: &Vec<Spec>, cwd: &str) -> bool {
+    let mut seen: Vec<String> = Vec::new()
+    for s in sp.iter() {
+        // A batch limit alone, or with offset <= 1, is windowed unlike the single read.
+        if s.limit.is_some() && s.offset.unwrap_or(0) <= 1 {
+            return false
+        }
+        let p = canon_for_access(&resolve_path(cwd, &s.path))
+        if seen.contains(&p) {
+            return false
+        }
+        seen.push(p)
+    }
+    true
+}
+
+/// A batch section body as the single read's text (paging header first, then the frame); None
+/// when a note sits between header and frame (the layouts then differ).
+fn section_to_single(body: &str, frame: &str) -> Option<String> {
+    let fl = format("{frame}\n")
+    let h = body.strip_prefix(fl.as_str())?
+    if !h.starts_with("[showing lines") {
+        return Some(body.to_string())
+    }
+    let Some(n) = h.find('\n') else {
+        return None
+    }
+    let he = n + 1
+    let rest = &h[he..]
+    if rest.contains(frame) {
+        return None
+    }
+    Some(format("{}{fl}{rest}", &h[..he]))
+}
+
+/// The inverse of `section_to_single`.
+fn single_to_section(body: &str, frame: &str) -> Option<String> {
+    let fl = format("{frame}\n")
+    if !body.starts_with("[showing lines") {
+        if body.starts_with(fl.as_str()) {
+            return Some(body.to_string())
+        }
+        return None
+    }
+    let he = body.find('\n')? + 1
+    let rest = body[he..].strip_prefix(fl.as_str())?
+    if rest.contains(frame) {
+        return None
+    }
+    Some(format("{fl}{}{rest}", &body[..he]))
+}
+
+/// A result noting corrected argument keys is not the clean call's result.
+pub fn has_key_note(result: &str) -> bool {
+    result.contains("[note: unrecognized argument keys")
+}
+
+/// Per-file `(single args, single body)` of a fully returned batch read; empty when the result
+/// was cut, noted or has an unreadable section.
+fn batch_entries(raw: &str, cwd: &str, result: &str) -> Vec<(Value, String)> {
+    let mut out: Vec<(Value, String)> = Vec::new()
+    let Some(sp) = batch_specs(raw, cwd) else {
+        return out
+    }
+    if !batch_cacheable(&sp, cwd) || result.len() > MAX_TOOL_RESULT_BYTES / 2 ||
+        result.contains("files not returned") ||
+        has_key_note(result) {
+        return out
+    }
+    let frame = frame_line()
+    let mut marks: Vec<(usize, usize)> = Vec::new()
+    let mut from = 0usize
+    for s in sp.iter() {
+        let pre = format("{BANNER_OPEN}{}{BANNER_CLOSE}", banner_for(s))
+        if result.split(pre.as_str()).count() != 2 {
+            return out
+        }
+        let Some(r) = result[from..].find(pre.as_str()) else {
+            return out
+        }
+        let at = from + r
+        if at > 0 && result.as_bytes()[at - 1] != b'\n' {
+            return out
+        }
+        marks.push((at, at + pre.len()))
+        from = at + pre.len()
+    }
+    for (i, item) in sp.iter().enumerate() {
+        let end = if i + 1 < sp.len() {
+            marks[i + 1].0
+        } else {
+            result.len()
+        }
+        let body = &result[marks[i].1..end]
+        if !body.starts_with(COVERED_NOTE) && !body.starts_with(FAILURE_PREFIX) {
+            let Some(single) = section_to_single(body, &frame) else {
+                return Vec::new()
+            }
+            if !pkg::tools::fs::read_text_file::is_head_only_page(&single) {
+                out.push((spec_value(item), single))
+            }
+        }
+    }
+    out
+}
+
+/// Within-turn memo entries `(key args, body)` of a batch read, keyed as the single reads.
+pub fn batch_within_entries(raw: &str, cwd: &str, result: &str) -> Vec<(String, Arc<String>)> {
+    let mut out: Vec<(String, Arc<String>)> = Vec::new()
+    for (sv, body) in batch_entries(raw, cwd, result) {
+        out.push((cache_key_args("read_text_file", &sv, cwd), Arc::new(body)))
+    }
+    out
+}
+
+/// A batch read served whole from per-file entries; None unless every file hits.
+fn batch_lookup(raw: &str, cwd: &str, turn: u64, cache: &CrossTurnCache) -> Option<CrossTurnHit> {
+    let sp = batch_specs(raw, cwd)?
+    if !batch_cacheable(&sp, cwd) {
+        return None
+    }
+    let frame = frame_line()
+    let mut out = String::new()
+    let mut cross = false
+    for s in sp.iter() {
+        let sv = spec_value(s)
+        let key = cache_key_args("read_text_file", &sv, cwd)
+        let h = cross_turn_lookup(
+            "read_text_file",
+            &std::json::to_string(&sv),
+            Some(&sv),
+            cwd,
+            turn,
+            cache,
+            &key,
+        )?
+        cross = cross || h.cross_turn
+        out.push_str(&format("{BANNER_OPEN}{}{BANNER_CLOSE}", banner_for(s)))
+        out.push_str(&single_to_section(h.body.as_str(), &frame)?)
+    }
+    if out.len() > MAX_TOOL_RESULT_BYTES / 2 {
+        return None
+    }
+    Some(CrossTurnHit { body: Arc::new(out), cross_turn: cross })
+}
+
+/// Key argument component: canonical args, plus the canonical cwd unless an absolute `path`
+/// pins the target (`\0` cannot occur in JSON). A one-entry `paths` read keys as its `path` twin.
+pub fn cache_key_args(name: &str, args: &Value, cwd: &str) -> String {
+    let normalized = if name == "read_text_file" {
+        single_read_args(args, cwd)
+    } else {
+        None
+    }
+    let a = match &normalized {
+        Some(n) => n
+        None => args
+    }
+    let mut key = canonicalize_args(a)
+    let pinned = match a.get_str("path") {
+        Some(p) => pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(p))
+        None => false
+    }
+    if !pinned {
+        key.push('\0')
+        match std::fs::canonicalize(cwd) {
+            Ok(d) => key.push_str(&d.to_string_lossy())
+            Err(_) => key.push_str(cwd)
+        }
+    }
+    key
+}
+
+/// 1-based start and line count a `read_text_file` request asks for (tool defaults applied).
+fn requested_read_window(args: &Value) -> (u64, u64) {
+    let start = match args.get("offset").and_then(fn(x) { x.as_u64() }) {
+        Some(n) => n.max(1)
+        None => 1
+    }
+    let limit = args.get("limit").and_then(fn(x) { x.as_u64() }).unwrap_or_else(
+        fn() { DEFAULT_LIMIT as u64 },
+    )
+    (start, limit)
+}
+
+/// The `[showing lines A-B …]` span among the lines above the untrusted frame.
+fn read_header_span(result: &str) -> Option<(u64, u64)> {
+    let frame = untrusted_header("file content")
+    for l in result.lines() {
+        if l == frame.as_str() {
+            return None
+        }
+        if let Some(s) = read_window_span(l) {
+            return Some(s)
+        }
+    }
+    None
+}
+
+/// The `[start, end)` window a `read_text_file` result covered (no header = whole file).
+pub fn covered_read_range(name: &str, result: &str) -> Option<(u64, u64)> {
+    if name != "read_text_file" {
+        return None
+    }
+    let (s, e) = match read_header_span(result) {
+        Some((a, b)) => (a, b.saturating_add(1))
+        None => (1, u64::MAX)
+    }
+    if e > s {
+        Some((s, e))
+    } else {
+        None
+    }
+}
+
+/// A `read_text_file` window served from a fresh wider cached read, sliced to the request.
+pub fn containing_read_hit(
+    name: &str,
+    raw: &str,
+    args: Option<&Value>,
+    cwd: &str,
+    turn: u64,
+    cache: &CrossTurnCache,
+) -> Option<(Arc<String>, u64)> {
+    if name != "read_text_file" {
+        return None
+    }
+    let args = args?
+    let normalized = single_read_args(args, cwd)
+    let a = match &normalized {
+        Some(s) => s
+        None => {
+            if is_batch_read_text_file(raw) {
+                return None
+            }
+            args
+        }
+    }
+    let rel = a.get_str("path")?
+    let path = canon_for_access(&resolve_path(cwd, rel))
+    let (start, limit) = requested_read_window(a)
+    let (hit, t) = cache.lookup_containing_read_hit(
+        &path,
+        start,
+        start.saturating_add(limit),
+        turn,
+    )?
+    Some((Arc::new(slice_to_request(hit.as_str(), start, limit)), t))
+}
+
+/// A cached read without its unstaged-diff block (git state moves without touching the file).
+pub fn drop_cached_diff(name: &str, body: Arc<String>) -> Arc<String> {
+    if name != "read_text_file" {
+        return body
+    }
+    match strip_git_diff_block(body.as_str(), CACHED_DIFF_DROPPED) {
+        Some(s) => Arc::new(s)
+        None => body
+    }
+}
+
+/// A cross-turn hit and whether it was stored in an earlier turn.
+pub struct CrossTurnHit {
+    pub body: Arc<String>
+    pub cross_turn: bool
+}
+
+/// Cross-turn lookup: exact key, then the containing-read fallback.
+pub fn cross_turn_lookup(
+    name: &str,
+    raw: &str,
+    args: Option<&Value>,
+    cwd: &str,
+    turn: u64,
+    cache: &CrossTurnCache,
+    canonical_args: &str,
+) -> Option<CrossTurnHit> {
+    if name == "read_text_file" && is_multi_path_read(raw) {
+        return batch_lookup(raw, cwd, turn, cache)
+    }
+    if !is_cross_turn_cacheable(name, raw) {
+        return None
+    }
+    let (body, t) = match cache.lookup_hit(name, canonical_args, turn) {
+        Some(h) => h
+        None => containing_read_hit(name, raw, args, cwd, turn, cache)?
+    }
+    Some(
+        CrossTurnHit {
+            body: drop_cached_diff(name, body),
+            cross_turn: t < turn,
+        },
+    )
+}
+
+/// Insert with file identity, epoch and covered window. No-op for a
+/// non-cacheable call.
+pub fn cross_turn_store(
+    name: &str,
+    raw: &str,
+    cwd: &str,
+    turn: u64,
+    cache: &CrossTurnCache,
+    canonical_args: &str,
+    result: Arc<String>,
+) {
+    if name == "read_text_file" && is_multi_path_read(raw) {
+        for (sv, body) in batch_entries(raw, cwd, result.as_str()) {
+            let key = cache_key_args(name, &sv, cwd)
+            cross_turn_store(
+                name,
+                &std::json::to_string(&sv),
+                cwd,
+                turn,
+                cache,
+                &key,
+                Arc::new(body),
+            )
+        }
+        return
+    }
+    if !is_cross_turn_cacheable(name, raw) {
+        return
+    }
+    if name == "read_text_file" &&
+        (pkg::tools::fs::read_text_file::is_head_only_page(&result) || has_key_note(&result)) {
+        return
+    }
+    let normalized = if name == "read_text_file" {
+        match std::json::parse(raw) {
+            Ok(v) => single_read_args(&v, cwd).map(fn(n) { std::json::to_string(&n) })
+            Err(_) => None
+        }
+    } else {
+        None
+    }
+    let (path, mtime) = extract_file_info(
+        name,
+        match &normalized {
+            Some(n) => n.as_str()
+            None => raw
+        },
+        cwd,
+    )
+    let epoch = match &path {
+        Some(p) => cache.current_epoch(p)
+        None => None
+    }
+    let range = covered_read_range(name, result.as_str())
+    cache.insert(name, canonical_args, result, turn, path, mtime, epoch, range)
+}
+
+/// Known not to change what directory-spanning entries depend on (no generation bump).
+pub fn is_generation_safe(name: &str, raw: &str) -> bool {
+    if is_non_mutating(name) {
+        return true
+    }
+    name == "bash" &&
+        match command_of(raw) {
+            Some(c) => bash_command_is_read_only(&c)
+            None => false
+        }
+}
+
+/// Generation bump for state-changing calls, per-path edit epoch
+/// for `edit_file`/`write_file`. Every dispatch loop calls it after every call.
+pub fn cross_turn_invalidate(name: &str, raw: &str, cwd: &str, cache: &CrossTurnCache) {
+    if !is_generation_safe(name, raw) {
+        cache.bump_generation()
+    }
+    if name == "edit_file" || name == "write_file" {
+        if let Ok(v) = std::json::parse(raw) {
+            if let Some(p) = v.get_str("path") {
+                if let Some(c) = canonical_arg_path(cwd, p) {
+                    cache.bump_edit_epoch(&c)
+                }
+            }
+        }
+    }
+}
+
+/// The within-turn memo: `(tool, key)` -> result; cleared by any mutating call,
+/// and the clear generation drops inserts of calls that observed the filesystem before it.
+pub struct ToolCache {
+    map: Map<String, Map<String, Arc<String>>>
+    pub generation: u64
+}
+
+impl ToolCache {
+    pub fn new() -> ToolCache {
+        ToolCache {
+            map: Map::new(),
+            generation: 0,
+        }
+    }
+    pub fn get(&self, name: &str, key: &str) -> Option<Arc<String>> {
+        Some(self.map.get(name)?.get(key)?.clone())
+    }
+    pub fn insert(&mut self, name: &str, key: &str, body: Arc<String>) {
+        match self.map.get_mut(name) {
+            Some(b) => {
+                let _ = b.insert(key.to_string(), body)
+            }
+            None => {
+                let mut b: Map<String, Arc<String>> = Map::new()
+                let _ = b.insert(key.to_string(), body)
+                let _ = self.map.insert(name.to_string(), b)
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.map.clear()
+        self.generation = self.generation.saturating_add(1)
+    }
+}

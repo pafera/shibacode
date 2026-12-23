@@ -1,0 +1,689 @@
+//! web_search: backend-neutral results, the three backend response shapes (serde wording for
+//! shape errors), the shared transport seam.
+use std::encoding::base64::Engine
+use std::json::Value
+use std::sync::{CancelToken, LazyLock}
+use std::time::Duration
+
+use http::v2::{Client, Response}
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::base::serde_text
+use pkg::llm::breaker::CircuitBreaker
+use pkg::llm::transport::{client_builder, ProxyConfig, ProxySource}
+use pkg::tools::argty::{check, field, seq, Req, Ty}
+use pkg::tools::web::errtext::{from_http_error, ReqwestErr}
+use pkg::tools::web::net_guard::{decode_component, Url}
+use pkg::tools::web::retry::{retry_all_until, RetryConfig}
+use pkg::tools::web::serde_slice::{custom, dup, show, De, C, E}
+
+// ---- backend-neutral results ----------------------------------------
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String
+    pub url: String
+    pub content: String
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResults {
+    #[json(default)]
+    pub answer: Option<String>
+    #[json(default)]
+    pub results: Vec<SearchHit>
+}
+
+/// One search provider reduced to the question the chain asks.
+pub trait SearchBackend {
+    fn name(&self) -> &'static str
+    fn search(
+        &self,
+        query: &str,
+        max_results: u32,
+        headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<SearchResults, String>
+}
+
+// ---- Tavily ---------------------------------------------------------------
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct TavilyResult {
+    pub title: String
+    pub url: String
+    #[json(default)]
+    pub content: String
+    #[json(default)]
+    pub score: Option<f64>
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct TavilyResponse {
+    pub query: String
+    #[json(default)]
+    pub answer: Option<String>
+    #[json(default)]
+    pub results: Vec<TavilyResult>
+    #[json(default)]
+    pub response_time: Option<f64>
+}
+
+/// Parse a `TavilyResponse` with serde wording; the text only feeds the breaker, never the model.
+pub fn parse_tavily(bytes: &[u8]) -> Result<TavilyResponse, String> {
+    let v = std::json::parse_slice(bytes).map_err(fn(e) { format("{e}") })?
+    match std::json::from_value::<TavilyResponse>(&v) {
+        Ok(r) => Ok(r)
+        Err(e) => Err(format("{e}"))
+    }
+}
+
+pub fn from_tavily(t: &TavilyResponse) -> SearchResults {
+    SearchResults {
+        answer: t.answer.clone(),
+        results: t.results.iter().map(
+            fn(r) {
+                SearchHit {
+                    title: r.title.clone(),
+                    url: r.url.clone(),
+                    content: r.content.clone(),
+                }
+            },
+        ).collect(),
+    }
+}
+
+// ---- SearXNG -------------------------------------------------------------
+#[derive(Clone, PartialEq)]
+pub struct SearxngResult {
+    pub url: String
+    pub title: String
+    pub content: String
+}
+
+/// `answers` entries: plain strings (old) or objects with an `answer` text (untagged).
+#[derive(Clone, PartialEq)]
+pub enum SearxngAnswer {
+    Text(String)
+    Object { answer: String }
+}
+
+impl SearxngAnswer {
+    pub fn text(&self) -> &str {
+        match self {
+            SearxngAnswer::Text(s) => s.as_str()
+            SearxngAnswer::Object { answer } => answer.as_str()
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SearxngResponse {
+    pub query: String
+    pub results: Vec<SearxngResult>
+    pub answers: Vec<SearxngAnswer>
+}
+
+/// Answers trimmed, blanks dropped, joined by one space; empty is `None`.
+pub fn from_searxng(s: &SearxngResponse) -> SearchResults {
+    let mut parts: Vec<String> = Vec::new()
+    for a in s.answers.iter() {
+        let t = a.text().trim()
+        if !t.is_empty() {
+            parts.push(t.to_string())
+        }
+    }
+    let joined = parts.join(" ")
+    let answer = if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+    SearchResults {
+        answer,
+        results: s.results.iter().map(
+            fn(r) {
+                SearchHit {
+                    title: r.title.clone(),
+                    url: r.url.clone(),
+                    content: r.content.clone(),
+                }
+            },
+        ).collect(),
+    }
+}
+
+// ---- remote search ---------------------------------------
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct RemoteHit {
+    pub title: String
+    pub url: String
+    pub content: String
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct RemoteResponse {
+    #[json(default)]
+    pub answer: Option<String>
+    #[json(default)]
+    pub results: Vec<RemoteHit>
+}
+
+pub fn from_remote(p: &RemoteResponse) -> SearchResults {
+    SearchResults {
+        answer: p.answer.clone(),
+        results: p.results.iter().map(
+            fn(r) {
+                SearchHit {
+                    title: r.title.clone(),
+                    url: r.url.clone(),
+                    content: r.content.clone(),
+                }
+            },
+        ).collect(),
+    }
+}
+
+/// `serde_json::from_value::<RemoteResponse>(data)`: serde's text, no position.
+pub fn parse_remote_data(data: &Value) -> Result<RemoteResponse, String> {
+    let hit = Ty::Obj(
+        "RemoteHit",
+        vec![
+            field("title", Ty::Str, Req::Required),
+            field("url", Ty::Str, Req::Required),
+            field("content", Ty::Str, Req::Required),
+        ],
+    )
+    let ty = Ty::Obj(
+        "RemoteResponse",
+        vec![field("answer", Ty::Str, Req::OptDefault), field("results", seq(hit), Req::Default)],
+    )
+    check(data, &ty)?
+    Ok(build_response(data))
+}
+
+fn str_of(v: Option<&Value>) -> String {
+    match v {
+        Some(x) => match x.as_str() {
+            Some(s) => s.to_string()
+            None => String::new()
+        }
+        None => String::new()
+    }
+}
+
+/// `check` passed: a hit is an object or a positional `[title, url, content]`.
+fn build_hit(v: &Value) -> RemoteHit {
+    if let Some(a) = v.as_array() {
+        return RemoteHit {
+            title: str_of(a.get(0)),
+            url: str_of(a.get(1)),
+            content: str_of(a.get(2)),
+        }
+    }
+    RemoteHit {
+        title: str_of(v.get("title")),
+        url: str_of(v.get("url")),
+        content: str_of(v.get("content")),
+    }
+}
+
+fn build_response(v: &Value) -> RemoteResponse {
+    let (ans, res) = match v.as_array() {
+        Some(a) => (a.get(0), a.get(1))
+        None => (v.get("answer"), v.get("results"))
+    }
+    let answer = match ans {
+        Some(x) => x.as_str().map(fn(s) { s.to_string() })
+        None => None
+    }
+    let mut results: Vec<RemoteHit> = Vec::new()
+    if let Some(r) = res {
+        if let Some(items) = r.as_array() {
+            for it in items.iter() {
+                results.push(build_hit(it))
+            }
+        }
+    }
+    RemoteResponse { answer, results }
+}
+
+// ---- `serde_json::from_slice` (serde_slice.shiba) ----------------------------------------------------
+fn de_results(d: &mut De) -> Result<Vec<SearxngResult>, E> {
+    let open = d.open(false, "a sequence")?
+    let mut items: Vec<SearxngResult> = Vec::new()
+    let ret = results_body(d, &mut items)
+    d.close(open, ret)?
+    Ok(items)
+}
+
+fn results_body(d: &mut De, items: &mut Vec<SearxngResult>) -> Result<(), E> {
+    let mut first = true
+    while d.next_elem(&mut first)? {
+        items.push(de_result(d)?)
+    }
+    Ok(())
+}
+
+fn de_result(d: &mut De) -> Result<SearxngResult, E> {
+    let open = d.open(true, "struct SearxngResult")?
+    let mut r = SearxngResult { url: String::new(), title: String::new(), content: String::new() }
+    let ret = result_body(d, open, &mut r)
+    d.close(open, ret)?
+    Ok(r)
+}
+
+fn result_body(d: &mut De, open: u8, r: &mut SearxngResult) -> Result<(), E> {
+    let mut first = true
+    if open == b'[' {
+        if d.next_elem(&mut first)? {
+            r.url = d.string()?
+        }
+        if d.next_elem(&mut first)? {
+            r.title = d.string()?
+        }
+        if d.next_elem(&mut first)? {
+            r.content = d.string()?
+        }
+        return Ok(())
+    }
+    let mut seen = [false, false, false]
+    loop {
+        let Some(k) = d.next_key(&mut first)? else {
+            return Ok(())
+        }
+        let slot = if k == "url" {
+            0
+        } else if k == "title" {
+            1
+        } else if k == "content" {
+            2
+        } else {
+            3
+        }
+        if slot == 3 {
+            d.colon()?
+            d.ignore()?
+            continue
+        }
+        if seen[slot] {
+            return Err(dup(&k))
+        }
+        seen[slot] = true
+        d.colon()?
+        let v = d.string()?
+        if slot == 0 {
+            r.url = v
+        } else if slot == 1 {
+            r.title = v
+        } else {
+            r.content = v
+        }
+    }
+}
+
+/// Untagged `SearxngAnswer`: buffer the value, then try `Text`, then `Object`.
+fn de_answer(d: &mut De) -> Result<SearxngAnswer, E> {
+    let c = d.content()?
+    match c {
+        C::Str(s) => return Ok(SearxngAnswer::Text(s))
+        C::Map(kids) => {
+            let mut answer = String::new()
+            let mut seen = false
+            let mut ok = true
+            for (k, v) in kids.iter() {
+                if k == "answer" {
+                    if seen {
+                        ok = false
+                    }
+                    seen = true
+                    match v {
+                        C::Str(s) => {
+                            answer = s.clone()
+                        }
+                        _ => {
+                            ok = false
+                        }
+                    }
+                }
+            }
+            if ok {
+                return Ok(SearxngAnswer::Object { answer })
+            }
+        }
+        C::Other => {}
+    }
+    Err(custom("data did not match any variant of untagged enum SearxngAnswer"))
+}
+
+fn de_answers(d: &mut De) -> Result<Vec<SearxngAnswer>, E> {
+    let open = d.open(false, "a sequence")?
+    let mut items: Vec<SearxngAnswer> = Vec::new()
+    let ret = answers_body(d, &mut items)
+    d.close(open, ret)?
+    Ok(items)
+}
+
+fn answers_body(d: &mut De, items: &mut Vec<SearxngAnswer>) -> Result<(), E> {
+    let mut first = true
+    while d.next_elem(&mut first)? {
+        items.push(de_answer(d)?)
+    }
+    Ok(())
+}
+
+fn response_body(d: &mut De, open: u8, out: &mut SearxngResponse) -> Result<(), E> {
+    let mut first = true
+    if open == b'[' {
+        if d.next_elem(&mut first)? {
+            out.query = d.string()?
+        }
+        if d.next_elem(&mut first)? {
+            out.results = de_results(d)?
+        }
+        if d.next_elem(&mut first)? {
+            out.answers = de_answers(d)?
+        }
+        return Ok(())
+    }
+    let mut seen = [false, false, false]
+    loop {
+        let Some(k) = d.next_key(&mut first)? else {
+            return Ok(())
+        }
+        let slot = if k == "query" {
+            0
+        } else if k == "results" {
+            1
+        } else if k == "answers" {
+            2
+        } else {
+            3
+        }
+        if slot == 3 {
+            d.colon()?
+            d.ignore()?
+            continue
+        }
+        if seen[slot] {
+            return Err(dup(&k))
+        }
+        seen[slot] = true
+        d.colon()?
+        if slot == 0 {
+            out.query = d.string()?
+        } else if slot == 1 {
+            out.results = de_results(d)?
+        } else {
+            out.answers = de_answers(d)?
+        }
+    }
+}
+
+fn de_response(d: &mut De) -> Result<SearxngResponse, E> {
+    let open = d.open(true, "struct SearxngResponse")?
+    let mut out = SearxngResponse { query: String::new(), results: Vec::new(), answers: Vec::new() }
+    let ret = response_body(d, open, &mut out)
+    d.close(open, ret)?
+    Ok(out)
+}
+
+/// Parse a `SearxngResponse` with serde wording: every field defaulted.
+pub fn parse_searxng(bytes: &[u8]) -> Result<SearxngResponse, String> {
+    let mut d = De::new(bytes)
+    let r = de_response(&mut d).map_err(fn(e) { show(&e) })?
+    if let Err(e) = d.end() {
+        return Err(show(&e))
+    }
+    Ok(r)
+}
+
+fn de_strings(d: &mut De) -> Result<Vec<String>, E> {
+    let open = d.open(false, "a sequence")?
+    let mut items: Vec<String> = Vec::new()
+    let ret = strings_body(d, &mut items)
+    d.close(open, ret)?
+    Ok(items)
+}
+
+fn strings_body(d: &mut De, items: &mut Vec<String>) -> Result<(), E> {
+    let mut first = true
+    while d.next_elem(&mut first)? {
+        items.push(d.string()?)
+    }
+    Ok(())
+}
+
+/// `data: serde_json::Value`: the byte range of the validated value.
+fn de_data(d: &mut De) -> Result<(usize, usize), E> {
+    d.ws()
+    let a = d.pos()
+    d.content()?
+    Ok((a, d.pos()))
+}
+
+fn envelope_body(
+    d: &mut De,
+    open: u8,
+    errors: &mut Vec<String>,
+    data: &mut Option<(usize, usize)>,
+) -> Result<(), E> {
+    let mut first = true
+    if open == b'[' {
+        if d.next_elem(&mut first)? {
+            *errors = de_strings(d)?
+        }
+        if d.next_elem(&mut first)? {
+            *data = Some(de_data(d)?)
+        }
+        return Ok(())
+    }
+    let mut seen = [false, false]
+    loop {
+        let Some(k) = d.next_key(&mut first)? else {
+            return Ok(())
+        }
+        let slot = if k == "errors" {
+            0
+        } else if k == "data" {
+            1
+        } else {
+            2
+        }
+        if slot == 2 {
+            d.colon()?
+            d.ignore()?
+            continue
+        }
+        if seen[slot] {
+            return Err(dup(&k))
+        }
+        seen[slot] = true
+        d.colon()?
+        if slot == 0 {
+            *errors = de_strings(d)?
+        } else {
+            *data = Some(de_data(d)?)
+        }
+    }
+}
+
+fn de_envelope(d: &mut De) -> Result<(Vec<String>, Option<(usize, usize)>), E> {
+    let open = d.open(true, "struct ApiEnvelope")?
+    let mut errors: Vec<String> = Vec::new()
+    let mut data: Option<(usize, usize)> = None
+    let ret = envelope_body(d, open, &mut errors, &mut data)
+    d.close(open, ret)?
+    Ok((errors, data))
+}
+
+/// The remote search API envelope: `(errors, data)`, both defaulted.
+pub fn parse_remote_envelope(bytes: &[u8]) -> Result<(Vec<String>, Value), String> {
+    let mut d = De::new(bytes)
+    let (errors, range) = de_envelope(&mut d).map_err(fn(e) { show(&e) })?
+    if let Err(e) = d.end() {
+        return Err(show(&e))
+    }
+    let data = match range {
+        Some((a, z)) => std::json::parse_slice(&bytes[a..z]).unwrap_or_else(
+            fn(_) { Value::default() },
+        )
+        None => Value::default()
+    }
+    Ok((errors, data))
+}
+
+// ---- shared transport ---------------------------------------
+/// Search backends are config-chosen hosts: no `Screened`, no hop screening.
+#[derive(Clone)]
+pub struct Net {
+    pub http: Client
+    pub clock: Clock
+    pub retry: RetryConfig
+    /// One `Retry-After` second in ms (1000; 1 under test).
+    pub unit_ms: u64
+}
+
+static PROCESS_CLIENT: LazyLock<Client> = LazyLock::new(process_client)
+
+fn process_client() -> Client {
+    // reqwest's default policy follows redirects (up to 10) for these config-chosen hosts.
+    // `decode(false)`: no Accept-Encoding and no inflate (bomb guard).
+    client_builder(&ProxySource::Process).max_redirects(
+        limits::WEB_FETCH_MAX_REDIRECTS as u32,
+    ).decode(false).build()
+}
+
+impl Net {
+    pub fn production() -> Net {
+        Net {
+            http: PROCESS_CLIENT.force().clone(),
+            clock: Clock::real(),
+            retry: RetryConfig::default(),
+            unit_ms: 1000,
+        }
+    }
+    /// Direct connection, 1-2 ms retry backoff (test config).
+    pub fn for_test() -> Net {
+        let mut retry = RetryConfig::default()
+        retry.base_delay_ms = 1
+        retry.max_delay_ms = 2
+        Net {
+            http: client_builder(&ProxySource::Fixed(ProxyConfig::none())).max_redirects(
+                limits::WEB_FETCH_MAX_REDIRECTS as u32,
+            ).decode(false).build(),
+            clock: Clock::real(),
+            retry,
+            unit_ms: 1,
+        }
+    }
+}
+
+/// A fresh breaker with the web policy (3 failures, 60 s); tests build their own.
+pub fn new_breaker() -> CircuitBreaker {
+    CircuitBreaker::new(limits::WEB_BREAKER_THRESHOLD, limits::WEB_BREAKER_COOLDOWN_SECS * 1000)
+}
+
+/// A response whose body has not been read.
+pub struct Reply {
+    pub status: u16
+    pub retry_after: Option<u64>
+    resp: Response
+    url: String
+}
+
+impl Reply {
+    /// `resp.text().unwrap_or_default()`: lossy UTF-8, empty when the read fails.
+    pub fn text(mut self) -> String {
+        // Unbounded like reqwest's `text()`.
+        self.resp.body.read_text(usize::MAX / 2).unwrap_or_default()
+    }
+    /// `resp.bytes()`; the error is the `body read failed: {e}` payload.
+    pub fn bytes(mut self) -> Result<Vec<u8>, ReqwestErr> {
+        match self.resp.body.read_all(usize::MAX / 2) {
+            Ok(b) => Ok(b)
+            Err(e) => Err(from_http_error(&e, &self.url))
+        }
+    }
+}
+
+/// `Retry-After` as Tavily reads it: trimmed non-negative integer seconds, else absent.
+pub fn retry_after_secs(resp: &Response) -> Option<u64> {
+    resp.header("retry-after")?.trim().parse::<u64>().ok()
+}
+
+/// One logical request: `retry_on_transport_error` (every transport error feeds `breaker`, 3 tries).
+pub fn send(
+    net: &Net,
+    breaker: &CircuitBreaker,
+    label: &str,
+    url: &str,
+    cancel: &CancelToken,
+    build: &dyn Fn() -> http::Request,
+) -> Result<Reply, ReqwestErr> {
+    let resp = retry_all_until(
+        &net.retry,
+        breaker,
+        label,
+        &net.clock,
+        cancel,
+        fn() {
+            let req = build()
+            match net.http.send(&req, cancel) {
+                Ok(r) => Ok(r)
+                Err(e) => Err(from_http_error(&e, url))
+            }
+        },
+    )?
+    Ok(
+        Reply {
+            status: resp.status,
+            retry_after: retry_after_secs(&resp),
+            resp,
+            url: url.to_string(),
+        },
+    )
+}
+
+/// URL userinfo leaves the URL (so errors never show it) and
+/// becomes a sensitive Basic `authorization` value.
+pub fn split_userinfo(url: &str) -> (String, Option<String>) {
+    let Ok(u) = Url::parse(url) else {
+        return (url.to_string(), None)
+    }
+    if u.username.is_empty() && u.password.is_none() {
+        return (url.to_string(), None)
+    }
+    let user = decode_component(&u.username)
+    let mut pair = user.clone()
+    pair.push(':')
+    if let Some(p) = &u.password {
+        let pw = decode_component(p)
+        pkg::base::redact::register_secret(&pw)
+        pair.push_str(&pw)
+    }
+    let value = format("Basic {}", Engine::Standard.encode(pair.as_bytes()))
+    pkg::base::redact::register_secret(&value)
+    (u.without_credentials(), Some(value))
+}
+
+/// First 200 chars (`body.chars().take(200)`).
+pub fn snippet(text: &str) -> String {
+    text.chars().take(limits::SEARCH_ERROR_BODY_CHARS).collect::<String>()
+}
+
+/// Extra model headers, appended after the backend's own (reqwest `.header` appends), plus reqwest's default
+/// `accept: */*` unless the model set one.
+pub fn with_headers(mut r: http::Request, extra: &[(String, String)]) -> http::Request {
+    for (k, v) in extra.iter() {
+        r = r.header(k, v)
+    }
+    if !extra.iter().any(fn(h) { h.0.to_ascii_lowercase() == "accept" }) {
+        r = r.header("accept", "*/*")
+    }
+    r
+}
+
+/// `Duration` of `secs` seconds, never zero.
+pub fn secs(s: u64) -> Duration {
+    Duration::from_secs(s.max(1))
+}

@@ -1,0 +1,4 @@
+Review the current code changes in git as a whole, yourself. Obtain the combined diff with {diff_scope}. {EMPTY_DIFF_RULE} This work was implemented in a single pass WITHOUT per-task verification, so review every change on its merits — do not assume any part is already correct. Sweep every one of these lenses — a pass that checks one and stops is what turns a single review into three:
+{sweep}
+- COMPLETENESS: does the diff accomplish the stated goal with no task from the plan left unimplemented or only half-done, including the version bump and documentation updates the plan called for?
+Fix what you find by editing the affected files, and make no changes if there is nothing to fix. You MUST end your reply with a fenced ```findings block: a JSON array with one object per issue you found and fixed (fields: path, line, snippet, why_relevant), or an empty array `[]` when the diff is clean. An accurate empty array is what lets the goal proceed to commit.

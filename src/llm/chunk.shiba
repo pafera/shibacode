@@ -1,0 +1,924 @@
+//! Llm chunk: OpenAI-compatible `chat.completion.chunk` decode. A targeted byte scan builds
+//! the events with no `Value` tree; anything unusual falls back to the `Value` reference path.
+use std::json::Value
+
+use pkg::llm::net::{LlmError, LlmErrorKind}
+use pkg::llm::stream::StreamEvent
+use pkg::model::message::FinishReason
+use pkg::model::usage::Usage
+
+/// Consecutive malformed `data:` payloads tolerated before the stream errors out.
+pub const MAX_CONSECUTIVE_PARSE_FAILURES: u32 = pkg::base::limits::SSE_MAX_CONSECUTIVE_PARSE_FAILURES
+
+pub enum Fed {
+    /// A chunk parsed (events, possibly none, were appended).
+    Chunk
+    /// `data: [DONE]`.
+    Done
+    /// Too many malformed payloads in a row.
+    Err(LlmError)
+}
+
+pub struct ChunkDecoder {
+    pub fails: u32
+    /// A finish reason or an error object was seen: EOF is then expected.
+    pub terminal: bool
+    scratch: Vec<StreamEvent>
+}
+
+impl ChunkDecoder {
+    pub fn new() -> ChunkDecoder {
+        ChunkDecoder {
+            fails: 0,
+            terminal: false,
+            scratch: Vec::new(),
+        }
+    }
+    /// Decode one SSE `data:` payload, appending events to `out`. A malformed payload is skipped
+    /// (counted); the fifth in a row is an error. A good chunk clears the run.
+    pub fn feed(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Fed {
+        if data == "[DONE]" {
+            return Fed::Done
+        }
+        let mut fin = false
+        let mut ok = false
+        let mut why = String::new()
+        self.scratch.clear()
+        let mut sc = Scan {
+            s: data,
+            b: data.as_bytes(),
+            i: 0,
+        }
+        match scan_chunk(&mut sc, &mut self.scratch) {
+            Some(t) => {
+                ok = true
+                fin = t
+            }
+            None => {
+                self.scratch.clear()
+                match slow_chunk(data, &mut self.scratch) {
+                    Ok(t) => {
+                        ok = true
+                        fin = t
+                    }
+                    Err(e) => why = e
+                }
+            }
+        }
+        if ok {
+            self.fails = 0
+            if fin {
+                self.terminal = true
+            }
+            for ev in self.scratch.drain(..) {
+                out.push(ev)
+            }
+            return Fed::Chunk
+        }
+        self.fails += 1
+        if self.fails >= MAX_CONSECUTIVE_PARSE_FAILURES {
+            self.terminal = true
+            let msg = format(
+                "parse SSE chunk ({MAX_CONSECUTIVE_PARSE_FAILURES} consecutive failures): {data}: {why}",
+            )
+            return Fed::Err(LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &msg))
+        }
+        Fed::Chunk
+    }
+}
+
+/// One choice's events in assembler order: finish, reasoning, content, tool deltas.
+fn push_choice(
+    out: &mut Vec<StreamEvent>,
+    fin: Option<FinishReason>,
+    reasoning: Option<String>,
+    content: Option<String>,
+    tools: Vec<StreamEvent>,
+) {
+    if let Some(f) = fin {
+        out.push(StreamEvent::Finish(f))
+    }
+    if let Some(r) = reasoning {
+        if !r.is_empty() {
+            out.push(StreamEvent::Reasoning(r))
+        }
+    }
+    if let Some(c) = content {
+        if !c.is_empty() {
+            out.push(StreamEvent::Text(c))
+        }
+    }
+    for t in tools {
+        out.push(t)
+    }
+}
+
+// ---- fast path -------------------------------------------------------------------------
+struct Scan<'a> {
+    s: &'a str
+    b: &'a [u8]
+    i: usize
+}
+
+impl<'a> Scan<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() {
+            let c = self.b[self.i]
+            if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' {
+                self.i += 1
+            } else {
+                break
+            }
+        }
+    }
+    fn peek(&self) -> u8 {
+        if self.i < self.b.len() {
+            self.b[self.i]
+        } else {
+            0
+        }
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == c {
+            self.i += 1
+            true
+        } else {
+            false
+        }
+    }
+    fn lit(&mut self, word: &str) -> bool {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len()
+            true
+        } else {
+            false
+        }
+    }
+    /// A JSON string at the opening quote, unescaped.
+    fn string(&mut self) -> Option<String> {
+        if self.peek() != b'"' {
+            return None
+        }
+        let start = self.i + 1
+        let mut j = start
+        let n = self.b.len()
+        while j < n {
+            let c = self.b[j]
+            if c == b'"' {
+                self.i = j + 1
+                return Some(self.s[start..j].to_string())
+            }
+            if c == b'\\' {
+                break
+            }
+            if c < 0x20 {
+                return None
+            }
+            j += 1
+        }
+        if j >= n {
+            return None
+        }
+        let mut out = String::with_capacity(j - start + 16)
+        out.push_str(&self.s[start..j])
+        while j < n {
+            let c = self.b[j]
+            if c == b'"' {
+                self.i = j + 1
+                return Some(out)
+            }
+            if c < 0x20 {
+                return None
+            }
+            if c != b'\\' {
+                let from = j
+                while j < n && self.b[j] != b'"' && self.b[j] != b'\\' && self.b[j] >= 0x20 {
+                    j += 1
+                }
+                out.push_str(&self.s[from..j])
+                continue
+            }
+            j += 1
+            if j >= n {
+                return None
+            }
+            let e = self.b[j]
+            j += 1
+            match e {
+                b'"' => out.push('"')
+                b'\\' => out.push('\\')
+                b'/' => out.push('/')
+                b'b' => out.push('\u{8}')
+                b'f' => out.push('\u{c}')
+                b'n' => out.push('\n')
+                b'r' => out.push('\r')
+                b't' => out.push('\t')
+                b'u' => {
+                    let hi = hex4(self.b, j)?
+                    j += 4
+                    let mut cp = hi
+                    if hi >= 0xD800 && hi < 0xDC00 {
+                        if j + 6 > n || self.b[j] != b'\\' || self.b[j + 1] != b'u' {
+                            return None
+                        }
+                        let lo = hex4(self.b, j + 2)?
+                        if lo < 0xDC00 || lo > 0xDFFF {
+                            return None
+                        }
+                        j += 6
+                        cp = 0x10000 + (hi - 0xD800 << 10) + (lo - 0xDC00)
+                    } else if hi >= 0xDC00 && hi <= 0xDFFF {
+                        return None
+                    }
+                    out.push(char::from_u32(cp)?)
+                }
+                _ => return None
+            }
+        }
+        None
+    }
+    /// Skip one value, checking its shape (depth-limited).
+    fn skip(&mut self, depth: u32) -> bool {
+        if depth > 64 {
+            return false
+        }
+        self.ws()
+        let c = self.peek()
+        if c == b'"' {
+            return self.string().is_some()
+        }
+        if c == b'{' {
+            self.i += 1
+            self.ws()
+            if self.eat(b'}') {
+                return true
+            }
+            loop {
+                self.ws()
+                if self.string().is_none() {
+                    return false
+                }
+                self.ws()
+                if !self.eat(b':') {
+                    return false
+                }
+                if !self.skip(depth + 1) {
+                    return false
+                }
+                self.ws()
+                if self.eat(b',') {
+                    continue
+                }
+                return self.eat(b'}')
+            }
+        }
+        if c == b'[' {
+            self.i += 1
+            self.ws()
+            if self.eat(b']') {
+                return true
+            }
+            loop {
+                if !self.skip(depth + 1) {
+                    return false
+                }
+                self.ws()
+                if self.eat(b',') {
+                    continue
+                }
+                return self.eat(b']')
+            }
+        }
+        if c == b't' {
+            return self.lit("true")
+        }
+        if c == b'f' {
+            return self.lit("false")
+        }
+        if c == b'n' {
+            return self.lit("null")
+        }
+        let start = self.i
+        while self.i < self.b.len() {
+            let d = self.b[self.i]
+            if d.is_ascii_digit() || d == b'-' || d == b'+' || d == b'.' || d == b'e' || d == b'E' {
+                self.i += 1
+            } else {
+                break
+            }
+        }
+        self.i > start
+    }
+    /// `null`, or a string.
+    fn opt_string(&mut self) -> Option<Option<String>> {
+        self.ws()
+        if self.peek() == b'n' {
+            if self.lit("null") {
+                return Some(None)
+            }
+            return None
+        }
+        let s = self.string()?
+        Some(Some(s))
+    }
+}
+
+fn hex4(b: &[u8], at: usize) -> Option<u32> {
+    if at + 4 > b.len() {
+        return None
+    }
+    let mut v: u32 = 0
+    for k in 0..4 {
+        let c = b[at + k]
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u32
+        } else if c >= b'a' && c <= b'f' {
+            (c - b'a') as u32 + 10
+        } else if c >= b'A' && c <= b'F' {
+            (c - b'A') as u32 + 10
+        } else {
+            return None
+        }
+        v = v * 16 + d
+    }
+    Some(v)
+}
+
+/// Whole chunk; `Some(terminal)` on a clean scan, `None` to defer to the reference path.
+fn scan_chunk(sc: &mut Scan, out: &mut Vec<StreamEvent>) -> Option<bool> {
+    sc.ws()
+    if !sc.eat(b'{') {
+        return None
+    }
+    let mut usage: Option<StreamEvent> = None
+    let mut err: Option<StreamEvent> = None
+    let mut terminal = false
+    let mut body: Vec<StreamEvent> = Vec::new()
+    sc.ws()
+    if !sc.eat(b'}') {
+        loop {
+            sc.ws()
+            let key = sc.string()?
+            sc.ws()
+            if !sc.eat(b':') {
+                return None
+            }
+            sc.ws()
+            if key == "choices" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return None
+                    }
+                } else {
+                    if !scan_choices(sc, &mut body, &mut terminal) {
+                        return None
+                    }
+                }
+            } else if key == "usage" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return None
+                    }
+                } else if sc.peek() == b'{' {
+                    let from = sc.i
+                    if !sc.skip(0) {
+                        return None
+                    }
+                    let v = std::json::parse(&sc.s[from..sc.i]).ok()?
+                    usage = Some(StreamEvent::Usage(Usage::from_json(&v)))
+                } else {
+                    return None
+                }
+            } else if key == "error" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return None
+                    }
+                } else if sc.peek() == b'{' {
+                    let from = sc.i
+                    if !sc.skip(0) {
+                        return None
+                    }
+                    let v = std::json::parse(&sc.s[from..sc.i]).ok()?
+                    terminal = true
+                    let t = render_error(&v).ok()?
+                    err = Some(StreamEvent::Provider(t.unwrap_or_default()))
+                } else {
+                    return None
+                }
+            } else {
+                if !sc.skip(0) {
+                    return None
+                }
+            }
+            sc.ws()
+            if sc.eat(b',') {
+                continue
+            }
+            if sc.eat(b'}') {
+                break
+            }
+            return None
+        }
+    }
+    sc.ws()
+    if sc.i != sc.b.len() {
+        return None
+    }
+    if let Some(u) = usage {
+        out.push(u)
+    }
+    if let Some(e) = err {
+        out.push(e)
+    }
+    for ev in body {
+        out.push(ev)
+    }
+    Some(terminal)
+}
+
+fn scan_choices(sc: &mut Scan, out: &mut Vec<StreamEvent>, terminal: &mut bool) -> bool {
+    if !sc.eat(b'[') {
+        return false
+    }
+    sc.ws()
+    if sc.eat(b']') {
+        return true
+    }
+    loop {
+        sc.ws()
+        if !scan_choice(sc, out, terminal) {
+            return false
+        }
+        sc.ws()
+        if sc.eat(b',') {
+            continue
+        }
+        return sc.eat(b']')
+    }
+}
+
+fn scan_choice(sc: &mut Scan, out: &mut Vec<StreamEvent>, terminal: &mut bool) -> bool {
+    if !sc.eat(b'{') {
+        return false
+    }
+    let mut fin: Option<FinishReason> = None
+    let mut reasoning: Option<String> = None
+    let mut reasoning_content: Option<String> = None
+    let mut content: Option<String> = None
+    let mut tools: Vec<StreamEvent> = Vec::new()
+    sc.ws()
+    if !sc.eat(b'}') {
+        loop {
+            sc.ws()
+            let Some(key) = sc.string() else {
+                return false
+            }
+            sc.ws()
+            if !sc.eat(b':') {
+                return false
+            }
+            sc.ws()
+            if key == "finish_reason" {
+                match sc.opt_string() {
+                    Some(Some(s)) => fin = Some(FinishReason::parse(&s))
+                    Some(None) => {}
+                    None => return false
+                }
+            } else if key == "delta" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return false
+                    }
+                } else if !scan_delta(
+                    sc,
+                    &mut reasoning,
+                    &mut reasoning_content,
+                    &mut content,
+                    &mut tools,
+                ) {
+                    return false
+                }
+            } else if !sc.skip(0) {
+                return false
+            }
+            sc.ws()
+            if sc.eat(b',') {
+                continue
+            }
+            if sc.eat(b'}') {
+                break
+            }
+            return false
+        }
+    }
+    if fin.is_some() {
+        *terminal = true
+    }
+    let r = match reasoning {
+        Some(r) => Some(r)
+        None => reasoning_content
+    }
+    push_choice(out, fin, r, content, tools)
+    true
+}
+
+fn scan_delta(
+    sc: &mut Scan,
+    reasoning: &mut Option<String>,
+    reasoning_content: &mut Option<String>,
+    content: &mut Option<String>,
+    tools: &mut Vec<StreamEvent>,
+) -> bool {
+    if !sc.eat(b'{') {
+        return false
+    }
+    sc.ws()
+    if sc.eat(b'}') {
+        return true
+    }
+    loop {
+        sc.ws()
+        let Some(key) = sc.string() else {
+            return false
+        }
+        sc.ws()
+        if !sc.eat(b':') {
+            return false
+        }
+        sc.ws()
+        if key == "content" {
+            let Some(v) = sc.opt_string() else {
+                return false
+            }
+            *content = v
+        } else if key == "reasoning" {
+            let Some(v) = sc.opt_string() else {
+                return false
+            }
+            *reasoning = v
+        } else if key == "reasoning_content" {
+            let Some(v) = sc.opt_string() else {
+                return false
+            }
+            *reasoning_content = v
+        } else if key == "tool_calls" {
+            if sc.peek() == b'n' {
+                if !sc.lit("null") {
+                    return false
+                }
+            } else if !scan_tools(sc, tools) {
+                return false
+            }
+        } else if !sc.skip(0) {
+            return false
+        }
+        sc.ws()
+        if sc.eat(b',') {
+            continue
+        }
+        return sc.eat(b'}')
+    }
+}
+
+fn scan_tools(sc: &mut Scan, out: &mut Vec<StreamEvent>) -> bool {
+    if !sc.eat(b'[') {
+        return false
+    }
+    sc.ws()
+    if sc.eat(b']') {
+        return true
+    }
+    loop {
+        sc.ws()
+        if !scan_tool(sc, out) {
+            return false
+        }
+        sc.ws()
+        if sc.eat(b',') {
+            continue
+        }
+        return sc.eat(b']')
+    }
+}
+
+fn scan_tool(sc: &mut Scan, out: &mut Vec<StreamEvent>) -> bool {
+    if !sc.eat(b'{') {
+        return false
+    }
+    let mut index: u32 = 0
+    let mut id: Option<String> = None
+    let mut name: Option<String> = None
+    let mut args = String::new()
+    sc.ws()
+    if !sc.eat(b'}') {
+        loop {
+            sc.ws()
+            let Some(key) = sc.string() else {
+                return false
+            }
+            sc.ws()
+            if !sc.eat(b':') {
+                return false
+            }
+            sc.ws()
+            if key == "index" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return false
+                    }
+                } else {
+                    let start = sc.i
+                    let mut v: u64 = 0
+                    while sc.i < sc.b.len() && sc.b[sc.i].is_ascii_digit() {
+                        v = v * 10 + (sc.b[sc.i] - b'0') as u64
+                        sc.i += 1
+                        if v > 4294967295 {
+                            return false
+                        }
+                    }
+                    if sc.i == start {
+                        return false
+                    }
+                    let nx = sc.peek()
+                    if nx == b'.' || nx == b'e' || nx == b'E' {
+                        return false
+                    }
+                    index = u32::saturating_from(v)
+                }
+            } else if key == "id" {
+                let Some(v) = sc.opt_string() else {
+                    return false
+                }
+                id = v
+            } else if key == "function" {
+                if sc.peek() == b'n' {
+                    if !sc.lit("null") {
+                        return false
+                    }
+                } else if !scan_function(sc, &mut name, &mut args) {
+                    return false
+                }
+            } else if !sc.skip(0) {
+                return false
+            }
+            sc.ws()
+            if sc.eat(b',') {
+                continue
+            }
+            if sc.eat(b'}') {
+                break
+            }
+            return false
+        }
+    }
+    out.push(
+        StreamEvent::ToolDelta {
+            index,
+            id,
+            name,
+            args,
+        },
+    )
+    true
+}
+
+fn scan_function(sc: &mut Scan, name: &mut Option<String>, args: &mut String) -> bool {
+    if !sc.eat(b'{') {
+        return false
+    }
+    sc.ws()
+    if sc.eat(b'}') {
+        return true
+    }
+    loop {
+        sc.ws()
+        let Some(key) = sc.string() else {
+            return false
+        }
+        sc.ws()
+        if !sc.eat(b':') {
+            return false
+        }
+        sc.ws()
+        if key == "name" {
+            let Some(v) = sc.opt_string() else {
+                return false
+            }
+            *name = v
+        } else if key == "arguments" {
+            match sc.opt_string() {
+                Some(Some(v)) => *args = v
+                Some(None) => {}
+                None => return false
+            }
+        } else if !sc.skip(0) {
+            return false
+        }
+        sc.ws()
+        if sc.eat(b',') {
+            continue
+        }
+        return sc.eat(b'}')
+    }
+}
+
+// ---- reference path (Value) -------------------------------------------------------------
+/// A JSON scalar as bare text: strings unquoted, everything else compact JSON with sorted keys.
+fn json_scalar(v: &Value) -> String {
+    match v.as_str() {
+        Some(s) => s.to_string()
+        None => {
+            let mut c = v.clone()
+            c.sort_keys()
+            std::json::to_string(&c)
+        }
+    }
+}
+
+/// `ProviderError::render`: message; `code N`; `provider X`; `raw: ...` joined with `; `. `Err` on a wrong-typed field.
+pub fn render_error(e: &Value) -> Result<Option<String>, String> {
+    if !e.is_object() {
+        return Err("invalid type: expected struct ProviderError".to_string())
+    }
+    let mut parts: Vec<String> = Vec::new()
+    if let Some(m) = e.get("message") {
+        if !m.is_null() {
+            let Some(s) = m.as_str() else {
+                return Err("invalid type: error.message".to_string())
+            }
+            if !s.is_empty() {
+                parts.push(s.to_string())
+            }
+        }
+    }
+    if let Some(c) = e.get("code") {
+        if !c.is_null() {
+            parts.push(format("code {}", json_scalar(c)))
+        }
+    }
+    if let Some(meta) = e.get("metadata") {
+        if let Some(p) = meta.get_str("provider_name") {
+            parts.push(format("provider {p}"))
+        }
+        if let Some(raw) = meta.get("raw") {
+            let text = json_scalar(raw)
+            let text = match text.char_indices().nth(400) {
+                Some((at, _)) => format("{}…", &text[..at])
+                None => text
+            }
+            if !text.is_empty() {
+                parts.push(format("raw: {text}"))
+            }
+        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("; ")))
+    }
+}
+
+fn opt_str_field(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
+        None => Ok(None)
+        Some(x) => {
+            if x.is_null() {
+                Ok(None)
+            } else {
+                match x.as_str() {
+                    Some(s) => Ok(Some(s.to_string()))
+                    None => Err(format("invalid type for `{key}`: expected a string"))
+                }
+            }
+        }
+    }
+}
+
+fn slow_tool(t: &Value) -> Result<StreamEvent, String> {
+    if !t.is_object() {
+        return Err("invalid type: tool call delta".to_string())
+    }
+    let index = match t.get("index") {
+        None => 0
+        Some(i) => {
+            if i.is_null() {
+                0
+            } else {
+                let Some(n) = i.as_u64() else {
+                    return Err("invalid type for `index`".to_string())
+                }
+                if n > 4294967295 {
+                    return Err("index out of range".to_string())
+                }
+                n as u32
+            }
+        }
+    }
+    let id = opt_str_field(t, "id")?
+    let mut name: Option<String> = None
+    let mut args = String::new()
+    if let Some(f) = t.get("function") {
+        if !f.is_null() {
+            if !f.is_object() {
+                return Err("invalid type for `function`".to_string())
+            }
+            name = opt_str_field(f, "name")?
+            if let Some(a) = opt_str_field(f, "arguments")? {
+                args = a
+            }
+        }
+    }
+    Ok(
+        StreamEvent::ToolDelta {
+            index,
+            id,
+            name,
+            args,
+        },
+    )
+}
+
+/// Reference decode of one chunk; `Ok(terminal)` or the reason it is malformed.
+pub fn slow_chunk(data: &str, out: &mut Vec<StreamEvent>) -> Result<bool, String> {
+    let v = std::json::parse(data).map_err(
+        fn(e) { format("{} at line {} column {}", e.message(), e.line(), e.column()) },
+    )?
+    if !v.is_object() {
+        return Err("invalid type: expected struct ChatChunk".to_string())
+    }
+    let mut terminal = false
+    let mut usage: Option<StreamEvent> = None
+    if let Some(u) = v.get("usage") {
+        if !u.is_null() {
+            if !u.is_object() {
+                return Err("invalid type for `usage`".to_string())
+            }
+            usage = Some(StreamEvent::Usage(Usage::from_json(u)))
+        }
+    }
+    let mut err: Option<StreamEvent> = None
+    if let Some(e) = v.get("error") {
+        if !e.is_null() {
+            terminal = true
+            let t = render_error(e)?
+            err = Some(StreamEvent::Provider(t.unwrap_or_default()))
+        }
+    }
+    let mut body: Vec<StreamEvent> = Vec::new()
+    if let Some(cs) = v.get("choices") {
+        if !cs.is_null() {
+            let arr = cs.as_array().ok_or_else(fn() { "invalid type for `choices`".to_string() })?
+            for c in arr {
+                if !c.is_object() {
+                    return Err("invalid type: choice".to_string())
+                }
+                let fin = match opt_str_field(c, "finish_reason")? {
+                    Some(s) => Some(FinishReason::parse(&s))
+                    None => None
+                }
+                if fin.is_some() {
+                    terminal = true
+                }
+                let mut reasoning: Option<String> = None
+                let mut content: Option<String> = None
+                let mut tools: Vec<StreamEvent> = Vec::new()
+                if let Some(d) = c.get("delta") {
+                    if !d.is_null() {
+                        if !d.is_object() {
+                            return Err("invalid type for `delta`".to_string())
+                        }
+                        content = opt_str_field(d, "content")?
+                        let r1 = opt_str_field(d, "reasoning")?
+                        let r2 = opt_str_field(d, "reasoning_content")?
+                        reasoning = match r1 {
+                            Some(r) => Some(r)
+                            None => r2
+                        }
+                        if let Some(tc) = d.get("tool_calls") {
+                            if !tc.is_null() {
+                                let ta = tc.as_array().ok_or_else(
+                                    fn() { "invalid type for `tool_calls`".to_string() },
+                                )?
+                                for t in ta {
+                                    tools.push(slow_tool(t)?)
+                                }
+                            }
+                        }
+                    }
+                }
+                push_choice(&mut body, fin, reasoning, content, tools)
+            }
+        }
+    }
+    if let Some(u) = usage {
+        out.push(u)
+    }
+    if let Some(e) = err {
+        out.push(e)
+    }
+    for ev in body {
+        out.push(ev)
+    }
+    Ok(terminal)
+}

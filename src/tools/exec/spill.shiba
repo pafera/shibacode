@@ -1,0 +1,459 @@
+//! Tee a build driver's output to a file when the model pipes it into a filter, so a failed slow run's
+//! diagnostics never cost a re-run. Bodies are redacted; files are 0600 create-new.
+use pkg::base::limits::{BASH_SPILL_FLOOR_MS, BASH_SPILL_MAX_BYTES, BASH_SPILL_READ_CAP}
+use pkg::base::redact::redact_secrets
+use pkg::tools::exec::bash::{cmd_snippet, truncate}
+use pkg::tools::exec::fail_fast::read_tail
+use pkg::tools::exec::pipefail::{STATUS_BEARING_DRIVERS, closes_early, program}
+
+/// Downstream filters that read to EOF, so `tee` sees the whole stream.
+const FULL_READ_FILTERS: [&str; 5] = ["tail", "grep", "egrep", "fgrep", "rg"]
+
+/// One spliced pipeline's file. Deleted on drop.
+pub struct Tap {
+    pub upstream: String
+    /// A build driver: its failure is worth reporting, not only its timeout.
+    pub driver: bool
+    pub path: String
+}
+
+impl Tap {
+    /// Own an existing file: it is removed when the tap drops.
+    pub fn own(path: &str, upstream: &str, driver: bool) -> Tap {
+        Tap {
+            upstream: upstream.to_string(),
+            driver,
+            path: path.to_string(),
+        }
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.path.as_str())
+    }
+}
+
+pub struct Spill {
+    /// `command` with `tee` spliced in at each pipeline's first pipe.
+    pub script: String
+    taps: Vec<Tap>
+}
+
+/// A found splice: `(pipe offset, upstream stage, upstream is a driver)`.
+pub struct Splice {
+    pub at: usize
+    pub upstream: String
+    pub driver: bool
+}
+
+/// Exclusive 0600 create under a random name: a predictable path in a shared `/tmp` could be a planted symlink.
+fn create_spill_file() -> Option<String> {
+    let dir = std::env::temp_dir().to_string_lossy()
+    for tries in 0..100 {
+        let path = format("{dir}/shibacode-spill-{:016x}.log", std::random::u64())
+        let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(
+            path.as_str(),
+        ) else {
+            return Some(path)
+        }
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return None
+        }
+    }
+    None
+}
+
+impl Spill {
+    /// Some when some pipeline in `command` feeds a full-reading filter.
+    pub fn plan(command: &str) -> Option<Spill> {
+        // Shape first: no file for the common unpiped call.
+        let n = splices(command).len()
+        if n == 0 {
+            return None
+        }
+        let mut paths: Vec<String> = Vec::new()
+        for _ in 0..n {
+            let Some(p) = create_spill_file() else {
+                for p in &paths {
+                    let _ = std::fs::remove_file(p.as_str())
+                }
+                return None
+            }
+            paths.push(p)
+        }
+        let Some((script, found)) = tee_into(command, &paths) else {
+            for p in &paths {
+                let _ = std::fs::remove_file(p.as_str())
+            }
+            return None
+        }
+        let mut taps: Vec<Tap> = Vec::new()
+        for (i, item) in found.iter().enumerate() {
+            taps.push(Tap::own(&paths[i], &item.upstream, item.driver))
+        }
+        Some(Spill { script, taps })
+    }
+    /// A spill over prebuilt taps (tests; no script).
+    pub fn from_taps(taps: Vec<Tap>) -> Spill {
+        Spill { script: String::new(), taps }
+    }
+    /// The tap paths, in command order.
+    pub fn paths(&self) -> Vec<String> {
+        self.taps.iter().map(fn(t) { t.path.clone() }).collect()
+    }
+    /// The spill as a stdout section for a failed slow run of a build driver.
+    pub fn take(&self, exit_code: i32, duration_ms: u64) -> Option<String> {
+        if exit_code == 0 || duration_ms < BASH_SPILL_FLOOR_MS {
+            return None
+        }
+        self.section(exit_code, fn(t) { t.driver })
+    }
+    /// The spill of a fast or exit-0 run whose output still reports a FAILED test.
+    pub fn take_swallowed(&self) -> Option<String> {
+        self.section(1, fn(t) { t.driver })
+    }
+    /// The spill of a killed run, driver or not: the filter never flushed.
+    pub fn take_timed_out(&self) -> Option<String> {
+        self.section(-1, fn(t) { true })
+    }
+    /// One line totalling a green slow run's `test result:` lines when the filter showed fewer of them.
+    pub fn take_green_tally(
+        &self,
+        exit_code: i32,
+        duration_ms: u64,
+        shown: &str,
+    ) -> Option<String> {
+        if exit_code != 0 || duration_ms < BASH_SPILL_FLOOR_MS {
+            return None
+        }
+        let tap = self.latest(fn(t) { t.driver })?
+        let text = read_text(tap)?
+        let t = tally(&text)?
+        let seen = match tally(shown) {
+            Some(s) => s.0
+            None => 0
+        }
+        if seen < t.0 {
+            Some(
+                format(
+                    "\n[all {} `test result:` lines of the full run (the pipe above showed {seen}): {} passed, {} failed, {} ignored]",
+                    t.0,
+                    t.1,
+                    t.2,
+                    t.3,
+                ),
+            )
+        } else {
+            None
+        }
+    }
+    /// A slow run's whole output, kept past this call when the filter hid some of it (one session
+    /// re-ran a 4-5 min harness five times with a different `| tail -N`).
+    pub fn keep_hidden(&self, duration_ms: u64, shown: &str) -> Option<String> {
+        if duration_ms < BASH_SPILL_FLOOR_MS {
+            return None
+        }
+        let tap = self.latest(fn(_t) { true })?
+        let bytes = std::fs::read(tap.path.as_str()).ok()?
+        let lines = bytes.iter().filter(fn(b) { **b == 10 }).count()
+        let seen = shown.lines().count()
+        if lines <= seen {
+            return None
+        }
+        let dir = std::env::temp_dir().to_string_lossy()
+        let mut kept: Option<String> = None
+        for _ in 0..100 {
+            let path = format("{dir}/shibacode-out-{:016x}.log", std::random::u64())
+            let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(
+                path.as_str(),
+            ) else {
+                kept = Some(path)
+                break
+            }
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return None
+            }
+        }
+        let path = kept?
+        let clean = redact_secrets(&String::from_utf8_lossy(&bytes))
+        std::fs::write(path.as_str(), clean.as_bytes()).ok()?
+        Some(
+            format(
+                "\n[the full output of `{}` ({lines} lines; the pipe showed {seen}) is kept at {path} — read it with the `grep` or `read_text_file` TOOL (not a bash command: bash refuses that path) instead of re-running the command]",
+                tap.upstream,
+            ),
+        )
+    }
+    /// Whether some tap's upstream is `is_suite` and every such tap read whole shows a passing test, none
+    /// failed, and no `error` line.
+    pub fn suite_green<F>(&self, is_suite: F) -> bool where F: Fn(&str) -> bool {
+        let mut any = false
+        for t in self.taps.iter() {
+            if !is_suite(t.upstream.as_str()) {
+                continue
+            }
+            let whole = match std::fs::metadata(t.path.as_str()) {
+                Ok(m) => m.len() <= BASH_SPILL_READ_CAP as u64
+                Err(_) => false
+            }
+            if !whole {
+                return false
+            }
+            let Some(text) = read_text(t) else {
+                return false
+            }
+            let mut errored = false
+            for l in text.lines() {
+                let l = l.trim_start()
+                if l.starts_with("error:") || l.starts_with("error[") {
+                    errored = true
+                }
+            }
+            let ok = match tally(&text) {
+                Some(s) => s.1 > 0 && s.2 == 0
+                None => false
+            }
+            if errored || !ok {
+                return false
+            }
+            any = true
+        }
+        any
+    }
+    /// The whole text of the first tap whose upstream is `is_suite`; `None` when there is none or its
+    /// file outgrew `BASH_SPILL_READ_CAP` (a cut log cannot name every failure).
+    pub fn suite_output<F>(&self, is_suite: F) -> Option<String> where F: Fn(&str) -> bool {
+        let t = self.taps.iter().find(fn(t) { is_suite(t.upstream.as_str()) })?
+        let len = std::fs::metadata(t.path.as_str()).ok()?.len()
+        if len > BASH_SPILL_READ_CAP as u64 {
+            return None
+        }
+        read_text(t)
+    }
+    /// The last-written eligible non-empty tap (ties: the later one).
+    fn latest<F>(&self, eligible: F) -> Option<&Tap> where F: Fn(&Tap) -> bool {
+        let mut best: Option<&Tap> = None
+        let mut best_key: (u64, u32) = (0, 0)
+        for t in self.taps.iter() {
+            if !eligible(t) {
+                continue
+            }
+            let Ok(m) = std::fs::metadata(t.path.as_str()) else {
+                continue
+            }
+            if m.len() == 0 {
+                continue
+            }
+            let e = m.modified().duration_since_epoch()
+            let key = (e.as_secs(), e.subsec_nanos())
+            if best.is_none() || key >= best_key {
+                best = Some(t)
+                best_key = key
+            }
+        }
+        best
+    }
+    fn section<F>(&self, exit_code: i32, eligible: F) -> Option<String> where F: Fn(&Tap) -> bool {
+        let tap = self.latest(eligible)?
+        let text = redact_secrets(&read_text(tap)?)
+        let body = truncate(maybe_distill(text, exit_code), BASH_SPILL_MAX_BYTES)
+        Some(
+            format(
+                "\n--- full output of `{}` (the pipe above showed only part of it) ---\n{body}",
+                tap.upstream,
+            ),
+        )
+    }
+}
+
+fn maybe_distill(s: String, exit_code: i32) -> String {
+    if std::env::var("SHIBACODE_NO_DISTILL").is_ok() {
+        return s
+    }
+    pkg::tools::distill::distill_stream(&s, exit_code)
+}
+
+/// The last `BASH_SPILL_READ_CAP` bytes of `tap`'s file, lossily decoded.
+fn read_text(tap: &Tap) -> Option<String> {
+    read_tail(&tap.path, BASH_SPILL_READ_CAP as u64)
+}
+
+/// libtest's `test result:` lines in `text`, summed as `(lines, passed, failed, ignored)`.
+pub fn tally(text: &str) -> Option<(usize, u64, u64, u64)> {
+    let mut t: (usize, u64, u64, u64) = (0, 0, 0, 0)
+    for raw in text.lines() {
+        let Some(line) = raw.trim_start().strip_prefix("test result:") else {
+            continue
+        }
+        t = (
+            t.0 + 1,
+            t.1.saturating_add(count_of(line, "passed")),
+            t.2.saturating_add(count_of(line, "failed")),
+            t.3.saturating_add(count_of(line, "ignored")),
+        )
+    }
+    if t.0 > 0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn count_of(line: &str, word: &str) -> u64 {
+    for part in line.split(';') {
+        let p = part.trim().trim_start_matches(fn(c: char) { !c.is_ascii_digit() })
+        if let Some(num) = p.strip_suffix(word) {
+            if let Ok(v) = num.trim().parse::<u64>() {
+                return v
+            }
+        }
+    }
+    0
+}
+
+/// Each pipeline's first pipe that feeds a full-reading filter.
+pub fn splices(command: &str) -> Vec<Splice> {
+    for s in ["$(", "`", "<(", "<<"] {
+        if command.contains(s) {
+            return Vec::new()
+        }
+    }
+    let ms = marks(command)
+    let mut out: Vec<Splice> = Vec::new()
+    for (k, &(at, is_pipe)) in ms.iter().enumerate() {
+        let idx = k
+        // Only a pipeline's FIRST pipe: a later one would tee filtered text.
+        if !is_pipe || (idx > 0 && ms[idx - 1].1) {
+            continue
+        }
+        let start = if idx == 0 {
+            0
+        } else {
+            ms[idx - 1].0
+        }
+        let mut end = command.len()
+        for j in idx + 1..ms.len() {
+            if !ms[j].1 {
+                end = ms[j].0
+                break
+            }
+        }
+        let left = command[start..at].trim_start_matches(
+            fn(c: char) { c == '&' || c == '|' || c == ';' || c == '\n' },
+        )
+        let right = &command[at + 1..end]
+        let lefts = pkg::shell::api::effective_argvs(
+            &pkg::shell::api::without_harmless_redirects(left),
+        )
+        let Some(a) = lefts.last() else {
+            continue
+        }
+        let driver = program(a)
+        let downstream = pkg::shell::api::effective_argvs(right)
+        let Some(a) = downstream.first() else {
+            continue
+        }
+        let filter = program(a)
+        if !FULL_READ_FILTERS.contains(&filter.as_str()) {
+            continue
+        }
+        if downstream.iter().any(closes_early) {
+            continue
+        }
+        let is_driver = STATUS_BEARING_DRIVERS.contains(&driver.as_str())
+        out.push(
+            Splice {
+                at,
+                upstream: cmd_snippet(left.trim()),
+                driver: is_driver,
+            },
+        )
+    }
+    out
+}
+
+/// `command` with `{ tee PATH || :; }` spliced into each of [`splices`]'s pipes (one path each), and each
+/// splice; None when there is none or the counts differ. `|| :` keeps an unopenable file from turning the
+/// pipeline red under `pipefail`.
+pub fn tee_into(command: &str, paths: &Vec<String>) -> Option<(String, Vec<Splice>)> {
+    let found = splices(command)
+    if found.is_empty() || found.len() != paths.len() {
+        return None
+    }
+    let mut script = command.to_string()
+    let mut i = found.len()
+    while i > 0 {
+        i -= 1
+        let quoted = format("'{}'", paths[i].replace("'", "'\\''"))
+        let repl = format("| {{ tee {quoted} 2>/dev/null || :; }} |")
+        let at = found[i].at
+        script = format("{}{repl}{}", &script[..at], &script[at + 1..])
+    }
+    Some((script, found))
+}
+
+/// Byte offset of the first `|` that is a pipe: outside quotes, not `||`, `|&` or `>|`.
+pub fn first_pipe(command: &str) -> Option<usize> {
+    let b = command.as_bytes()
+    let mut sq = false
+    let mut dq = false
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == b'\\' && !sq {
+            i += 1
+        } else if c == b'\'' && !dq {
+            sq = !sq
+        } else if c == b'"' && !sq {
+            dq = !dq
+        } else if c == b'|' && !sq && !dq {
+            let next = if i + 1 < b.len() {
+                b[i + 1]
+            } else {
+                0
+            }
+            if next == b'|' {
+                i += 1
+            } else if next != b'&' && (i == 0 || b[i - 1] != b'>') {
+                return Some(i)
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+/// Every top-level pipe (`true`) and list operator (`&&`, `||`, `;`, newline; `false`) by byte offset
+/// (an operator's end).
+pub fn marks(command: &str) -> Vec<(usize, bool)> {
+    let b = command.as_bytes()
+    let mut sq = false
+    let mut dq = false
+    let mut i = 0usize
+    let mut out: Vec<(usize, bool)> = Vec::new()
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1 < b.len() {
+            b[i + 1]
+        } else {
+            0
+        }
+        if c == b'\\' && !sq {
+            i += 1
+        } else if c == b'\'' && !dq {
+            sq = !sq
+        } else if c == b'"' && !sq {
+            dq = !dq
+        } else if sq || dq {} else if (c == b'|' || c == b'&') && next == c {
+            i += 1
+            out.push((i + 1, false))
+        } else if c == b';' || c == 10 {
+            out.push((i + 1, false))
+        } else if c == b'|' && next != b'&' && (i == 0 || b[i - 1] != b'>') {
+            out.push((i, true))
+        }
+        i += 1
+    }
+    out
+}

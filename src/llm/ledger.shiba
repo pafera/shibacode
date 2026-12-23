@@ -1,0 +1,695 @@
+//! Llm: token-usage ledger, the `token_usage` table of `<data>/shibacode.db`.
+//! The schema SQL is fixed so existing databases keep opening. No `user_version`.
+//! Opened lazily on the first write; every failure is logged, never fatal.
+use std::collections::Map
+use std::sync::{CancelToken, LazyLock, Mutex, OnceLock, Sender, sync_channel}
+use std::time::Duration
+
+use sqlite::Connection
+use sqlite::Flags
+use sqlite::Value
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{LEDGER_BUSY_TIMEOUT_MS, LEDGER_PENDING_MAX_ROWS, LEDGER_QUEUE_BOUND, LEDGER_REOPEN_BACKOFF_MAX_MS, LEDGER_REOPEN_BACKOFF_MIN_MS}
+use pkg::model::usage::Usage
+
+/// Which request a row belongs to.
+#[derive(Clone, Default)]
+pub struct Origin {
+    pub session_id: String
+    pub turn_index: u32
+    pub round_index: u32
+    pub project_cwd: String
+    pub subagent_session_id: String
+    pub subagent_id: u64
+    pub upstream: String
+}
+
+const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS token_usage (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            server_url      TEXT    NOT NULL,
+            model           TEXT    NOT NULL,
+            prompt_tokens   INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            total_tokens    INTEGER NOT NULL,
+            request_count   INTEGER NOT NULL DEFAULT 1,
+            cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT    NOT NULL
+        );
+        DROP INDEX IF EXISTS idx_token_usage_time;
+        CREATE INDEX IF NOT EXISTS idx_token_usage_time_iso
+            ON token_usage(server_url, model, created_at);
+        CREATE TABLE IF NOT EXISTS user_prompt_deltas (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            cwd         TEXT NOT NULL,
+            text        TEXT NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_prompt_deltas_cwd_created
+            ON user_prompt_deltas(cwd, created_at DESC);
+        CREATE TABLE IF NOT EXISTS command_durations (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            cwd         TEXT    NOT NULL,
+            command_key TEXT    NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            created_at  TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_command_durations_lookup
+            ON command_durations(cwd, command_key, id DESC);
+ "
+
+/// Columns added after the table shipped; `ALTER` per column, duplicate-column errors swallowed.
+const ADDED_COLUMNS: [(&str, &str); 11] = [
+    ("cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("turn_index", "INTEGER NOT NULL DEFAULT 0"),
+    ("round_index", "INTEGER NOT NULL DEFAULT 0"),
+    ("cost_millicents", "INTEGER"),
+    ("project_cwd", "TEXT NOT NULL DEFAULT ''"),
+    ("subagent_session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("subagent_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("reported_cost_usd", "REAL"),
+    ("is_byok", "INTEGER NOT NULL DEFAULT 0"),
+    ("upstream", "TEXT NOT NULL DEFAULT ''"),
+]
+
+const INSERT_SQL: &str = "INSERT INTO token_usage (server_url, model, prompt_tokens, completion_tokens, total_tokens, request_count, cached_prompt_tokens, created_at, session_id, turn_index, round_index, cost_millicents, project_cwd, subagent_session_id, subagent_id, reported_cost_usd, is_byok, upstream)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+
+pub fn err(e: sqlite::Error, what: &str) -> String {
+    format("{what}: {}", e.message)
+}
+
+/// Create/upgrade the schema.
+pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    conn.exec(SCHEMA_SQL).map_err(fn(e) { err(e, "creating token_usage table") })?
+    for (col, decl) in ADDED_COLUMNS.iter() {
+        if let Err(e) = conn.exec(&format("ALTER TABLE token_usage ADD COLUMN {col} {decl}")) {
+            if !e.message.contains("duplicate column name") {
+                return Err(err(e, &format("adding token_usage.{col}")))
+            }
+        }
+    }
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id)",
+    ).map_err(fn(e) { err(e, "creating token_usage session index") })?
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_subagent_session
+             ON token_usage(subagent_session_id)",
+    ).map_err(fn(e) { err(e, "creating token_usage subagent session index") })?
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_project_session
+             ON token_usage(project_cwd, session_id)",
+    ).map_err(fn(e) { err(e, "creating token_usage project index") })?
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_created_at ON token_usage(created_at)",
+    ).map_err(fn(e) { err(e, "creating token_usage created_at index") })?
+    Ok(())
+}
+
+/// Sleep `ms` (ends early only on cancel; the token is private so never).
+fn pause(ms: u64) {
+    let _ = CancelToken::new().sleep(Duration::from_millis(ms))
+}
+
+fn is_busy(e: &sqlite::Error) -> bool {
+    e.is_busy() || e.is_locked()
+}
+
+/// WAL switch, pragma and schema, retried while BUSY: `journal_mode=WAL` on a fresh file reports
+/// "database is locked" at once (the busy handler is not consulted) when several connections
+/// open together.
+fn configure(conn: &Connection, deadline_ms: u64) -> Result<(), String> {
+    let started = Clock::real().mono_ms()
+    let mut wait = 2u64
+    loop {
+        let r: Result<(), (bool, String)> = match conn.set_journal_mode("WAL") {
+            Ok(_) => match conn.exec("PRAGMA synchronous = NORMAL") {
+                Ok(_) => init_schema(conn).map_err(fn(m) { (m.contains("database is locked"), m) })
+                Err(e) => Err((is_busy(&e), err(e, "synchronous")))
+            }
+            Err(e) => Err((is_busy(&e), err(e, "journal_mode")))
+        }
+        let Err((busy, m)) = r else {
+            return Ok(())
+        }
+        if !busy || Clock::real().mono_ms() - started >= deadline_ms {
+            return Err(m)
+        }
+        pause(wait)
+        wait = (wait * 2).min(50)
+    }
+}
+
+/// Paths whose pragmas and schema were already applied in this process.
+static READY: LazyLock<Mutex<Map<String, bool>>> = LazyLock::new(fn() { Mutex::new(Map::new()) })
+
+/// Reused read-only connections, one per database path.
+static READ_CONNS: LazyLock<Mutex<Map<String, Connection>>> = LazyLock::new(
+    fn() { Mutex::new(Map::new()) },
+)
+
+/// Open `path` with the ledger's pragmas and schema. The schema bootstrap runs
+/// once per path in a process; later opens reuse the already-migrated file.
+pub fn open_at(path: &str) -> Result<Connection, String> {
+    let conn = Connection::open(path, Flags::create()).map_err(
+        fn(e) { err(e, "opening SQLite database") },
+    )?
+    conn.busy_timeout(Duration::from_millis(LEDGER_BUSY_TIMEOUT_MS)).map_err(
+        fn(e) { err(e, "busy_timeout") },
+    )?
+    if !READY.with(fn(m) { m.contains_key(path) }) {
+        let mut guard = READY.lock()
+        if guard.get(path).is_none() {
+            configure(&conn, LEDGER_BUSY_TIMEOUT_MS)?
+            let _ = guard.insert(path.to_string(), true)
+        }
+    }
+    Ok(conn)
+}
+
+/// Run `f` on a cached read connection for `path`. The connection is opened on
+/// first use and reused for every later read of that database.
+pub fn with_read_conn<T, F>(path: &str, f: F) -> Result<
+    T,
+    String,
+> where F: FnOnce(&Connection) -> Result<T, String> {
+    let mut guard = READ_CONNS.lock()
+    if guard.get(path).is_none() {
+        let conn = open_at(path)?
+        let _ = guard.insert(path.to_string(), conn)
+    }
+    match guard.get(path) {
+        Some(conn) => f(conn)
+        None => Err("missing cached read connection".to_string())
+    }
+}
+
+/// Create the database if absent (`/cost` opens it).
+pub fn ensure_open() {
+    if let Ok(p) = db_path() {
+        let _ = open_at(&p)
+    }
+}
+
+pub fn db_path() -> Result<String, String> {
+    let dir = pkg::base::paths::data_dir().ok_or_else(
+        fn() { "could not resolve project data directory".to_string() },
+    )?
+    let d = dir.to_string_lossy()
+    std::fs::create_dir_all(d.as_str()).map_err(
+        fn(e) { format("creating data directory {d}: {e}") },
+    )?
+    let _ = std::fs::set_permissions(d.as_str(), std::fs::Permissions::from_mode(0o700))
+    Ok(dir.join("shibacode.db").to_string_lossy())
+}
+
+fn iso(unix: u64) -> String {
+    std::time::DateTime::from_unix(i64::saturating_from(unix), 0).to_rfc3339()
+}
+
+fn int(n: u64) -> Value {
+    Value::Integer(i64::saturating_from(n))
+}
+
+/// Insert one row.
+pub fn insert(
+    conn: &Connection,
+    server_url: &str,
+    model: &str,
+    u: &Usage,
+    cached: u64,
+    cost_millicents: Option<u64>,
+    o: &Origin,
+    now_unix: u64,
+) -> Result<(), String> {
+    let mut st = conn.prepare(INSERT_SQL).map_err(fn(e) { err(e, "inserting token_usage row") })?
+    let cost = match cost_millicents {
+        Some(c) => if c <= 9223372036854775807 {
+            Value::Integer(c as i64)
+        } else {
+            Value::Null
+        }
+        None => Value::Null
+    }
+    let reported = match u.cost_usd {
+        Some(c) => Value::Real(c)
+        None => Value::Null
+    }
+    let params: Vec<Value> = vec![
+        server_url.into(),
+        model.into(),
+        int(u.prompt_tokens),
+        int(u.completion_tokens),
+        int(u.prompt_tokens.saturating_add(u.completion_tokens)),
+        int(cached),
+        iso(now_unix).into(),
+        o.session_id.as_str().into(),
+        int(o.turn_index as u64),
+        int(o.round_index as u64),
+        cost,
+        o.project_cwd.as_str().into(),
+        o.subagent_session_id.as_str().into(),
+        int(o.subagent_id),
+        reported,
+        int(
+            if u.is_byok {
+                1
+            } else {
+                0
+            },
+        ),
+        o.upstream.as_str().into(),
+    ]
+    st.execute(&params).map_err(fn(e) { err(e, "inserting token_usage row") })?
+    Ok(())
+}
+
+/// One row waiting to be written (owned, so it can cross to the writer thread).
+pub struct Row {
+    server_url: String
+    model: String
+    usage: Usage
+    cached: u64
+    cost_millicents: Option<u64>
+    origin: Origin
+    now_unix: u64
+}
+
+/// A lazily opened connection that is retried, with backoff, after a failed open instead of
+/// being given up on for the whole run.
+pub struct Db {
+    path: Option<String>
+    conn: Option<Connection>
+    next_try_ms: u64
+    backoff_ms: u64
+    warned: bool
+    pending: Vec<Row>
+}
+
+impl Db {
+    /// `path` None = resolve `<data dir>/shibacode.db` at each attempt.
+    pub fn new(path: Option<String>) -> Db {
+        Db {
+            path,
+            conn: None,
+            next_try_ms: 0,
+            backoff_ms: LEDGER_REOPEN_BACKOFF_MIN_MS,
+            warned: false,
+            pending: Vec::new(),
+        }
+    }
+    /// Whether a connection is open now.
+    pub fn is_open(&self) -> bool {
+        self.conn.is_some()
+    }
+    /// Rows held back while the database is unavailable.
+    pub fn pending_rows(&self) -> usize {
+        self.pending.len()
+    }
+    fn try_open(&mut self, mono_ms: u64) {
+        if self.conn.is_some() || mono_ms < self.next_try_ms {
+            return
+        }
+        let r = match &self.path {
+            Some(p) => open_at(p)
+            None => match db_path() {
+                Ok(p) => open_at(&p)
+                Err(e) => Err(e)
+            }
+        }
+        match r {
+            Ok(c) => {
+                self.conn = Some(c)
+                self.backoff_ms = LEDGER_REOPEN_BACKOFF_MIN_MS
+            }
+            Err(e) => {
+                if !self.warned {
+                    self.warned = true
+                    eprintln(
+                        "warning: failed to open the token database ({e}); usage history is retried in the background",
+                    )
+                }
+                self.next_try_ms = mono_ms + self.backoff_ms
+                self.backoff_ms = (self.backoff_ms * 2).min(LEDGER_REOPEN_BACKOFF_MAX_MS)
+            }
+        }
+    }
+    /// False when the insert failed (the row was not stored).
+    fn write_row(&self, r: &Row) -> bool {
+        if let Some(conn) = &self.conn {
+            if let Err(e) = insert(
+                conn,
+                &r.server_url,
+                &r.model,
+                &r.usage,
+                r.cached,
+                r.cost_millicents,
+                &r.origin,
+                r.now_unix,
+            ) {
+                pkg::base::log::warn("ledger", &format("failed to record SQLite usage: {e}"))
+                return false
+            }
+        }
+        true
+    }
+    /// Retry the open now (ignoring the backoff) and write the held rows: a flush must mean durable.
+    pub fn drain(&mut self, mono_ms: u64) {
+        self.next_try_ms = 0
+        self.try_open(mono_ms)
+        if self.conn.is_some() {
+            let held = std::mem::take(&mut self.pending)
+            for h in held {
+                if !self.write_row(&h) {
+                    self.pending.push(h)
+                }
+            }
+        }
+    }
+    /// Write `row`, or hold it (bounded) while the database is unavailable. `mono_ms` is the
+    /// caller's monotonic clock reading.
+    pub fn record(&mut self, row: Row, mono_ms: u64) {
+        self.try_open(mono_ms)
+        if self.conn.is_none() {
+            if self.pending.len() < LEDGER_PENDING_MAX_ROWS {
+                self.pending.push(row)
+            }
+            return
+        }
+        // Failed inserts stay queued, as in `drain`.
+        let held = std::mem::take(&mut self.pending)
+        for h in held {
+            if !self.write_row(&h) {
+                self.pending.push(h)
+            }
+        }
+        if !self.write_row(&row) {
+            self.pending.push(row)
+        }
+    }
+}
+
+pub fn make_row(
+    server_url: &str,
+    model: &str,
+    u: &Usage,
+    cached: u64,
+    cost_millicents: Option<u64>,
+    o: &Origin,
+) -> Row {
+    Row {
+        server_url: server_url.to_string(),
+        model: model.to_string(),
+        usage: u.clone(),
+        cached,
+        cost_millicents,
+        origin: o.clone(),
+        now_unix: Clock::real().now_unix(),
+    }
+}
+
+static CONN: OnceLock<Mutex<Db>> = OnceLock::new()
+
+// ---- non-blocking writer thread ------------------------------------------------------------
+enum Msg {
+    Write(Row)
+    Flush(Sender<()>)
+}
+
+/// A writer thread behind a bounded queue: producers never wait on SQLite.
+pub struct Writer { tx: Sender<Msg> }
+
+impl Writer {
+    /// Start a writer for `path` (None = `<data dir>/shibacode.db`).
+    pub fn start(path: Option<String>) -> Writer {
+        let (tx, rx) = sync_channel::<Msg>(LEDGER_QUEUE_BOUND)
+        let _t = std::thread::spawn(
+            move fn() {
+                let mut db = Db::new(path)
+                let clock = Clock::real()
+                for m in rx.iter() {
+                    match m {
+                        Msg::Write(r) => db.record(r, clock.mono_ms())
+                        Msg::Flush(done) => {
+                            db.drain(clock.mono_ms())
+                            let _ = done.send(())
+                        }
+                    }
+                }
+            },
+        )
+        Writer { tx }
+    }
+    /// Queue a row; false (and the row is dropped) when the queue is full.
+    pub fn enqueue(&self, row: Row) -> bool {
+        self.tx.try_send(Msg::Write(row)).is_ok()
+    }
+    /// Wait until every row queued so far was handled; false when `limit` passed first.
+    pub fn flush(&self, limit: Duration) -> bool {
+        let clock = Clock::real()
+        let started = clock.mono_ms()
+        let limit_ms = u64::saturating_from(limit.as_millis())
+        let (done_tx, done_rx) = sync_channel::<()>(1)
+        let mut msg = Msg::Flush(done_tx)
+        while let Err(e) = self.tx.try_send(msg) {
+            if clock.mono_ms() - started >= limit_ms {
+                return false
+            }
+            msg = e.into_inner()
+            pause(2)
+        }
+        let left = limit_ms.saturating_sub(clock.mono_ms() - started)
+        done_rx.recv_timeout(Duration::from_millis(left)).is_ok()
+    }
+}
+
+static WRITER: OnceLock<Writer> = OnceLock::new()
+
+/// Queue one request's usage for the writer thread; never blocks, never fails the turn (a full
+/// queue drops the row with a warning). Pair with `flush` at shutdown.
+pub fn enqueue(
+    server_url: &str,
+    model: &str,
+    u: &Usage,
+    cached: u64,
+    cost_millicents: Option<u64>,
+    o: &Origin,
+) {
+    let w = WRITER.get_or_init(fn() { Writer::start(None) })
+    if !w.enqueue(make_row(server_url, model, u, cached, cost_millicents, o)) {
+        pkg::base::log::warn("ledger", "usage queue full; dropping a row")
+    }
+}
+
+/// Wait up to `limit` for queued rows to be written (call once on the way out); true when done.
+pub fn flush(limit: Duration) -> bool {
+    match WRITER.get() {
+        Some(w) => w.flush(limit)
+        None => true
+    }
+}
+
+// ---- spend reads (caps) ------------------------------------------------------------------------
+pub const REC: &str = "CASE WHEN cost_millicents IS NULL THEN 0 ELSE"
+
+pub fn u64_at(r: &sqlite::Row, i: i64) -> u64 {
+    if r.is_null(i) {
+        0
+    } else {
+        u64::saturating_from(r.i64(i))
+    }
+}
+
+/// Today's (`month` false) or this calendar month's rows per (provider, model) at `path`.
+pub fn spend_rows_at(path: &str, month: bool) -> Result<
+    Vec<pkg::config::budget::UsageRow>,
+    String,
+> {
+    let conn = open_at(path)?
+    let (filter, arg) = if month {
+        ("WHERE created_at >= DATE('now', 'start of month', ?1) || 'T00:00:00Z'", "-0 months")
+    } else {
+        ("WHERE created_at >= DATE('now', ?1) || 'T00:00:00Z'", "-0 days")
+    }
+    let sql = format(
+        "SELECT server_url, model, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(request_count), SUM(cached_prompt_tokens), COALESCE(SUM(cost_millicents), 0), SUM({REC} prompt_tokens END), SUM({REC} completion_tokens END), SUM({REC} request_count END), SUM({REC} cached_prompt_tokens END) FROM token_usage {filter} GROUP BY server_url, model ORDER BY server_url, model",
+    )
+    let params: Vec<Value> = vec![arg.into()]
+    pkg::base::sqlite_rows::or_err(
+        conn.query_map_rows(
+            sql.as_str(),
+            params.as_slice(),
+            fn(r) {
+                Ok(
+                    pkg::config::budget::UsageRow {
+                        server_url: r.text_lossy(0),
+                        model: r.text_lossy(1),
+                        prompt_tokens: u64_at(r, 2),
+                        completion_tokens: u64_at(r, 3),
+                        total_tokens: u64_at(r, 4),
+                        request_count: u64_at(r, 5),
+                        cached_prompt_tokens: u64_at(r, 6),
+                        rec_millicents: u64_at(r, 7),
+                        rec_prompt_tokens: u64_at(r, 8),
+                        rec_completion_tokens: u64_at(r, 9),
+                        rec_request_count: u64_at(r, 10),
+                        rec_cached_prompt_tokens: u64_at(r, 11),
+                    },
+                )
+            },
+        ),
+        "reading token_usage totals",
+    )
+}
+
+/// The cap and the read limit live in `base::limits`, where every limit-like
+/// const lives; re-exported here under the ledger's names.
+pub use pkg::base::limits::LEDGER_PROMPT_DELTAS_MAX_PER_CWD as MAX_PROMPT_DELTAS_PER_CWD
+pub use pkg::base::limits::LEDGER_PROMPT_DELTAS_READ as PROMPT_DELTAS_READ
+
+/// One `user_prompt_deltas` row.
+pub struct UserPromptDelta {
+    pub id: i64
+    pub cwd: String
+    pub text: String
+    pub created_at: String
+}
+
+/// Persist a just-submitted prompt so ArrowUp can find it immediately, without
+/// waiting for the session file to be flushed.
+///
+/// The text is redacted before the row is written, as `input_history.jsonl` is:
+/// a key pasted into a prompt would otherwise persist here for up
+/// to [`MAX_PROMPT_DELTAS_PER_CWD`] rows.
+pub fn save_user_prompt_delta(cwd: &str, text: &str) -> Result<(), String> {
+    save_user_prompt_delta_at(&db_path()?, cwd, text)
+}
+
+/// [`save_user_prompt_delta`] against the database at `path`.
+pub fn save_user_prompt_delta_at(path: &str, cwd: &str, text: &str) -> Result<(), String> {
+    let conn = open_at(path)?
+    let text = pkg::base::redact::redact_secrets(text)
+    let now = iso(Clock::real().now_unix())
+    let ins: Vec<Value> = vec![cwd.into(), text.as_str().into(), now.as_str().into()]
+    let mut st = conn.prepare(
+        "INSERT INTO user_prompt_deltas (cwd, text, created_at) VALUES (?1, ?2, ?3)",
+    ).map_err(fn(e) { err(e, "inserting user_prompt_delta row") })?
+    st.execute(&ins).map_err(fn(e) { err(e, "inserting user_prompt_delta row") })?
+    trim_user_prompt_deltas(&conn, cwd, MAX_PROMPT_DELTAS_PER_CWD)
+    Ok(())
+}
+
+/// Keep only the newest `keep` deltas for `cwd`.
+///
+/// Trims on insert rather than on a timer: one indexed DELETE on a connection
+/// already held, and it keeps the bound true at all times instead of only after a
+/// maintenance pass that may never run.
+///
+/// Ordered by `id` (monotonic) rather than `created_at`, so prompts submitted
+/// within one second still have a total order -- ordering by a second-resolution
+/// timestamp could leave more than `keep` rows, or delete an arbitrary one of a
+/// tied pair.
+///
+/// A failure is logged, not propagated: a failed trim costs disk space, while
+/// failing the call would lose the prompt the user just typed.
+pub fn trim_user_prompt_deltas(conn: &Connection, cwd: &str, keep: usize) {
+    let del: Vec<Value> = vec![cwd.into(), Value::Integer(i64::saturating_from(keep))]
+    let prepared = conn.prepare(
+        "DELETE FROM user_prompt_deltas
+         WHERE cwd = ?1
+           AND id NOT IN (
+               SELECT id FROM user_prompt_deltas
+               WHERE cwd = ?1
+               ORDER BY id DESC
+               LIMIT ?2
+           )",
+    )
+    match prepared {
+        Ok(mut t) => {
+            if let Err(e) = t.execute(&del) {
+                pkg::base::log::warn(
+                    "ledger",
+                    &format("trimming user_prompt_deltas failed: {}", e.message),
+                )
+            }
+        }
+        Err(e) => {
+            pkg::base::log::warn(
+                "ledger",
+                &format("trimming user_prompt_deltas failed: {}", e.message),
+            )
+        }
+    }
+}
+
+/// The most recent [`PROMPT_DELTAS_READ`] prompt deltas for `cwd`, newest first.
+/// A missing database is an empty list, not an error.
+///
+/// `created_at` is second-resolution, so two prompts typed within one second tie;
+/// the tie is broken by `id DESC` rather than
+/// letting SQLite pick an order per query.
+pub fn list_user_prompt_deltas(cwd: &str) -> Result<Vec<UserPromptDelta>, String> {
+    let Ok(path) = db_path() else {
+        return Ok(Vec::new())
+    }
+    list_user_prompt_deltas_at(&path, cwd)
+}
+
+/// [`list_user_prompt_deltas`] against the database at `path`.
+pub fn list_user_prompt_deltas_at(path: &str, cwd: &str) -> Result<Vec<UserPromptDelta>, String> {
+    let conn = open_at(path)?
+    let params: Vec<Value> = vec![
+        cwd.into(),
+        Value::Integer(i64::saturating_from(PROMPT_DELTAS_READ)),
+    ]
+    pkg::base::sqlite_rows::or_err(
+        conn.query_map_rows(
+            "SELECT id, cwd, text, created_at FROM user_prompt_deltas WHERE cwd = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            params.as_slice(),
+            fn(r) {
+                Ok(
+                    UserPromptDelta {
+                        id: r.i64(0),
+                        cwd: r.text_lossy(1),
+                        text: r.text_lossy(2),
+                        created_at: r.text_lossy(3),
+                    },
+                )
+            },
+        ),
+        "reading user_prompt_deltas",
+    )
+}
+
+/// Summed `(prompt, cached, completion)` over every route in the last `days` days at `path`
+pub fn workload_totals_at(path: &str, days: u32) -> Result<(u64, u64, u64), String> {
+    let conn = open_at(path)?
+    let arg = format("-{days} days")
+    let params: Vec<Value> = vec![arg.into()]
+    let mut out: (u64, u64, u64) = (0, 0, 0)
+    pkg::base::sqlite_rows::or_err(
+        conn.query_map_rows(
+            "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(cached_prompt_tokens),0), COALESCE(SUM(completion_tokens),0) FROM token_usage WHERE created_at >= DATE('now', ?1) || 'T00:00:00Z'",
+            params.as_slice(),
+            fn(r) {
+                out = (u64_at(r, 0), u64_at(r, 1), u64_at(r, 2))
+                Ok(())
+            },
+        ),
+        "workload totals",
+    )?
+    Ok(out)
+}
+
+/// `workload_totals_at` on the session ledger after the writer drained.
+pub fn workload_totals(days: u32) -> Result<(u64, u64, u64), String> {
+    let _ = flush(Duration::from_millis(LEDGER_BUSY_TIMEOUT_MS))
+    workload_totals_at(&db_path()?, days)
+}
+
+/// `spend_rows_at` on the session ledger after the writer drained (a just-finished turn counts).
+pub fn spend_rows(month: bool) -> Result<Vec<pkg::config::budget::UsageRow>, String> {
+    let _ = flush(Duration::from_millis(LEDGER_BUSY_TIMEOUT_MS))
+    spend_rows_at(&db_path()?, month)
+}

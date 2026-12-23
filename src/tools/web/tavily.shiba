@@ -1,0 +1,197 @@
+//! Tavily client: POST {base}/search, one retry on 429, breaker (3 failures, 60 s).
+use std::sync::{Arc, CancelToken, LazyLock}
+use std::time::Duration
+
+use pkg::base::limits
+use pkg::llm::breaker::CircuitBreaker
+use pkg::tools::web::search_types::{new_breaker, parse_tavily, send, snippet, with_headers, Net, Reply, TavilyResponse}
+
+#[derive(Debug)]
+pub enum TavilyError {
+    NoApiKey
+    Auth
+    RateLimited { retry_in_secs: u64 }
+    CircuitOpen { retry_in_secs: u64 }
+    Network(String)
+    Malformed(String)
+    Server {
+        status: u16
+        body: String
+    }
+}
+
+impl TavilyError {
+    /// Display text.
+    pub fn text(&self) -> String {
+        match self {
+            TavilyError::NoApiKey => "Tavily API key not set. Run: /websearch key <key> — or export TAVILY_API_KEY".to_string()
+            TavilyError::Auth => "Tavily auth failed — key invalid or revoked. Update with /websearch key <key>".to_string()
+            TavilyError::RateLimited { retry_in_secs } => format(
+                "Tavily rate-limited; retry in {retry_in_secs}s",
+            )
+            TavilyError::CircuitOpen { retry_in_secs } => format(
+                "Tavily circuit open; retry in {retry_in_secs}s",
+            )
+            TavilyError::Network(m) => format("Tavily network error: {m}")
+            TavilyError::Malformed(m) => format("Tavily returned malformed response: {m}")
+            TavilyError::Server { status, body } => format(
+                "Tavily server error (status {status}): {body}",
+            )
+        }
+    }
+}
+
+/// Body field order is the struct's: api_key, query, search_depth, include_answer, max_results.
+#[derive(Serialize)]
+struct TavilyRequest {
+    api_key: String
+    query: String
+    search_depth: String
+    include_answer: bool
+    max_results: u32
+}
+
+/// Process-wide, one per backend.
+static BREAKER: LazyLock<Arc<CircuitBreaker>> = LazyLock::new(fn() { Arc::new(new_breaker()) })
+
+pub struct Client {
+    pub base_url: String
+    pub breaker: Arc<CircuitBreaker>
+    net: Net
+    timeout: Duration
+}
+
+impl Client {
+    /// `https://api.tavily.com`, the process breaker; `timeout` is `[timeouts] tavily`.
+    pub fn configured(timeout: Duration) -> Client {
+        Client::with_base_url("https://api.tavily.com", timeout)
+    }
+    pub fn with_base_url(base_url: &str, timeout: Duration) -> Client {
+        Client {
+            base_url: base_url.to_string(),
+            breaker: BREAKER.force().clone(),
+            net: Net::production(),
+            timeout,
+        }
+    }
+    /// Own breaker, direct connection, 1 ms backoff: tests never share state.
+    pub fn for_test(base_url: &str) -> Client {
+        Client {
+            base_url: base_url.to_string(),
+            breaker: Arc::new(new_breaker()),
+            net: Net::for_test(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+    pub fn search(
+        &self,
+        api_key: &str,
+        query: &str,
+        max_results: u32,
+        headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<TavilyResponse, TavilyError> {
+        if api_key.is_empty() {
+            return Err(TavilyError::NoApiKey)
+        }
+        // Every search's key passes this one point.
+        pkg::base::redact::register_secret(api_key)
+        if self.breaker.allow_request(&self.net.clock).is_err() {
+            return Err(
+                TavilyError::CircuitOpen { retry_in_secs: limits::WEB_BREAKER_COOLDOWN_SECS },
+            )
+        }
+        let body = std::json::to_string(
+            &TavilyRequest {
+                api_key: api_key.to_string(),
+                query: query.to_string(),
+                search_depth: "basic".to_string(),
+                include_answer: true,
+                max_results,
+            },
+        ).into_bytes()
+        let url = format("{}/search", self.base_url.trim_end_matches('/'))
+        let first = self.post_once(&url, &body, headers, cancel).map_err(TavilyError::Network)?
+        if first.status == 429 {
+            // Honour Retry-After (capped), retry once; the retry itself is not a breaker vote.
+            let wait = first.retry_after.unwrap_or(limits::TAVILY_DEFAULT_RETRY_AFTER_SECS).min(
+                limits::TAVILY_MAX_RETRY_AFTER_SECS,
+            )
+            if cancel.sleep(Duration::from_millis(wait.saturating_mul(self.net.unit_ms))) {
+                return Err(TavilyError::Network("cancelled".to_string()))
+            }
+            let retry = self.post_once(&url, &body, headers, cancel).map_err(TavilyError::Network)?
+            if retry.status >= 200 && retry.status < 300 {
+                return self.handle_response(retry)
+            }
+            let retry_wait = retry.retry_after.unwrap_or(
+                limits::TAVILY_DEFAULT_RETRY_AFTER_SECS,
+            ).min(limits::TAVILY_MAX_RETRY_AFTER_SECS)
+            self.breaker.record_failure("429-retry-failed", &self.net.clock)
+            return Err(TavilyError::RateLimited { retry_in_secs: retry_wait })
+        }
+        self.handle_response(first)
+    }
+    /// The transport error is the reqwest Display text.
+    fn post_once(
+        &self,
+        url: &str,
+        body: &Vec<u8>,
+        headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<Reply, String> {
+        let timeout = self.timeout
+        let build = fn() -> http::Request {
+            with_headers(
+                http::Request::post(url).total_timeout(timeout).header(
+                    "content-type",
+                    "application/json",
+                ).body(body.clone()),
+                headers,
+            )
+        }
+        match send(&self.net, &self.breaker, "tavily", url, cancel, &build) {
+            Ok(r) => Ok(r)
+            Err(e) => Err(format("{e}"))
+        }
+    }
+    fn handle_response(&self, resp: Reply) -> Result<TavilyResponse, TavilyError> {
+        let clock = &self.net.clock
+        let status = resp.status
+        if status == 401 || status == 403 {
+            self.breaker.record_failure("auth", clock)
+            return Err(TavilyError::Auth)
+        }
+        if status == 429 {
+            let wait = resp.retry_after.unwrap_or(limits::TAVILY_DEFAULT_RETRY_AFTER_SECS).min(
+                limits::TAVILY_MAX_RETRY_AFTER_SECS,
+            )
+            self.breaker.record_failure("429", clock)
+            return Err(TavilyError::RateLimited { retry_in_secs: wait })
+        }
+        if status < 200 || status >= 300 {
+            let body = snippet(&resp.text())
+            self.breaker.record_failure(&format("{status}"), clock)
+            return Err(TavilyError::Server { status, body })
+        }
+        let bytes = match resp.bytes() {
+            Ok(b) => b
+            Err(e) => {
+                let msg = format("body read failed: {e}")
+                self.breaker.record_failure(&msg, clock)
+                return Err(TavilyError::Network(msg))
+            }
+        }
+        match parse_tavily(bytes.as_slice()) {
+            Ok(parsed) => {
+                self.breaker.record_success()
+                Ok(parsed)
+            }
+            Err(e) => {
+                let snip = snippet(&String::from_utf8_lossy(bytes.as_slice()))
+                self.breaker.record_failure(&format("json parse: {e}; body: {snip}"), clock)
+                Err(TavilyError::Malformed(snip))
+            }
+        }
+    }
+}

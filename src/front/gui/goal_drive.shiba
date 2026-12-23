@@ -1,0 +1,311 @@
+//! The GUI's `/goal`, `/task` and `/autoreview` entry points and the
+//! per-event step.
+//!
+//! The loop itself lives once in `pkg::goal` (shared with the TUI); what is
+//! GUI-shaped is the start/resume entry points — whose callers are a Tauri
+//! command and a *synchronous* `AgentHostFacade` method — and the driver config,
+//! which is chosen here and nowhere else.
+//!
+//! A goal owns its session's turns while it runs (`Modes::hold_background`), so
+//! a background wake cannot race the goal's own turn; that hold is released when
+//! the goal ends, and the branch is unregistered then too.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::front::goal
+use pkg::front::gui::agent_host::AgentHost
+use pkg::goal::driver::GoalDriverConfig
+use pkg::goal::driver::GoalStep
+use pkg::goal::registry
+use pkg::goal::registry::GoalDriver
+use pkg::goal::state::GoalSession
+use pkg::model::command::Command
+use pkg::model::event::Event
+use pkg::std::sync::CancelToken
+
+/// The GUI's wait text: it names the composer's cancel, not the TUI's `Esc`.
+const WAIT_MSG_GUI: &str = "waiting — press Stop to cancel"
+
+/// The GUI's driver config: `persist_on_halt` because `/resumegoal` is routed
+/// here, and the wait text above.
+fn config() -> GoalDriverConfig {
+    GoalDriverConfig { wait_message: WAIT_MSG_GUI, persist_on_halt: true }
+}
+
+/// The session's branch, which is the registry key.
+///
+/// `goal_branch_slot` is the cell the forwarder reads for `goal_branch` in the
+/// envelope, so a run that never wrote one has no branch to register under.
+fn branch_of(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    slot.lock().clone()
+}
+
+/// Register the run so the supervisor list and the overlap checks see it.
+///
+/// `GoalSession::to_live_goal` is the one builder: a second copy here would drift
+/// from the TUI's and from `run_goal`'s.
+fn register(session: &GoalSession, session_id: &str) {
+    registry::register(session.to_live_goal(GoalDriver::Gui, Some(session_id.to_string())))
+}
+
+/// Begin a `/goal` (or `/task`, with `task_mode`).
+///
+/// Returns the started line for the front end to show, or the reason it could
+/// not start. The slot is taken only on success, so a refusal leaves the session
+/// exactly as it was.
+pub fn start_goal(
+    host: &Arc<AgentHost>,
+    goal: &Arc<Mutex<Option<GoalSession>>>,
+    branch: &Arc<Mutex<Option<String>>>,
+    starting: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
+    session_id: &str,
+    text: String,
+    max_iter: u32,
+    cwd: &str,
+    task_mode: bool,
+) -> Result<String, String> {
+    if !try_reserve(goal, starting) {
+        return Err("a goal is already running".to_string())
+    }
+    let begun = goal::begin(text.clone(), max_iter, cwd, task_mode)
+    match begun {
+        Ok((session, status, prompt)) => {
+            let worktree = session.worktree_path.clone()
+            let live = session.to_live_goal(GoalDriver::Gui, Some(session_id.to_string()))
+            // Escrowed before the session moves into the slot, so a close during
+            // a stage transition cannot leak a registry row.
+            *branch.lock() = Some(live.branch.clone())
+            register(&session, session_id)
+            *goal.lock() = Some(session)
+            paused.store(false)
+            // The hold is what stops a background wake racing the goal's turn.
+            host.modes(session_id).map(fn(m) { m.hold_background.store(true) })
+            // The slot itself is the running-goal indicator now; the
+            // reservation only guarded the window before it was set. Leaving it
+            // set would wedge every later `/goal` in this session.
+            starting.store(false)
+            announce(host, session_id, &status, &prompt, worktree.as_deref())
+            Ok(status)
+        }
+        Err(why) => {
+            // The reservation is released on a failed start, or a second
+            // `/goal` in this session could never be attempted.
+            starting.store(false)
+            Err(why)
+        }
+    }
+}
+
+/// Say the goal started and inject its opening prompt.
+///
+/// The started line goes out as an `agent_event` rather than a command reply so
+/// it lands ahead of the goal's later lines; the prompt is echoed because the
+/// loop injects it straight onto the user queue, bypassing the front end's own
+/// send/echo path. A goal that cut a worktree also redirects tool execution into
+/// it first, so `SetCwd` is queued ahead of the first `Message`.
+fn announce(
+    host: &Arc<AgentHost>,
+    session_id: &str,
+    status: &str,
+    prompt: &str,
+    worktree: Option<&str>,
+) {
+    if let Some(emitter) = host.emitter_of(session_id) {
+        let goal_active = host.goal_running(session_id)
+        for line in [
+            Event::System(status.to_string()),
+            Event::UserEcho { text: prompt.to_string() },
+        ].iter() {
+            let projected = pkg::model::wire::project(line)
+            let env = pkg::front::gui::forwarder::envelope(
+                session_id,
+                goal_active,
+                false,
+                &projected,
+            )
+            emitter.emit(pkg::front::gui::forwarder::AGENT_EVENT, env)
+        }
+    }
+    if let Some(wt) = worktree {
+        let _ = host.send_input(session_id, Command::SetCwd(wt.to_string()))
+    }
+    let _ = host.send_input(session_id, Command::Message(prompt.to_string()))
+}
+
+/// Begin an `/autoreview`: review this branch against its parent in a worktree
+/// and leave the fixes there.
+pub fn start_review(
+    host: &Arc<AgentHost>,
+    goal: &Arc<Mutex<Option<GoalSession>>>,
+    branch: &Arc<Mutex<Option<String>>>,
+    starting: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
+    session_id: &str,
+    max_iter: u32,
+    cwd: &str,
+) -> Result<String, String> {
+    if !try_reserve(goal, starting) {
+        return Err("a goal is already running".to_string())
+    }
+    match goal::begin_review(max_iter, cwd) {
+        Ok((session, status, prompt)) => {
+            let worktree = session.worktree_path.clone()
+            let live = session.to_live_goal(GoalDriver::Gui, Some(session_id.to_string()))
+            *branch.lock() = Some(live.branch.clone())
+            register(&session, session_id)
+            *goal.lock() = Some(session)
+            paused.store(false)
+            host.modes(session_id).map(fn(m) { m.hold_background.store(true) })
+            starting.store(false)
+            announce(host, session_id, &status, &prompt, worktree.as_deref())
+            Ok(status)
+        }
+        Err(why) => {
+            starting.store(false)
+            Err(why)
+        }
+    }
+}
+
+/// Resume a paused goal (`/resumegoal`).
+///
+/// `resume` refuses when a goal is already running or no saved state exists;
+/// both are the caller's error, so the reservation is released on either.
+pub fn resume_goal(
+    host: &Arc<AgentHost>,
+    goal: &Arc<Mutex<Option<GoalSession>>>,
+    branch: &Arc<Mutex<Option<String>>>,
+    starting: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
+    session_id: &str,
+) -> Result<String, String> {
+    if goal.lock().is_some() {
+        return Err("a goal is already running".to_string())
+    }
+    let cwd = host.current_cwd(session_id).unwrap_or_default()
+    let mut slot = goal.lock()
+    match goal::resume(&mut slot, session_id, &cwd) {
+        Ok(resumed) => {
+            paused.store(false)
+            starting.store(false)
+            host.modes(session_id).map(fn(m) { m.hold_background.store(true) })
+            // Re-register so the supervisor sees it again, and republish the
+            // escrowed branch or a close mid-transition would find it empty.
+            let live = match slot.as_ref() {
+                Some(s) => Some(s.to_live_goal(GoalDriver::Gui, Some(session_id.to_string())))
+                None => None
+            }
+            drop(slot)
+            if let Some(live) = live {
+                *branch.lock() = Some(live.branch.clone())
+                registry::register(live)
+            }
+            announce(host, session_id, &resumed.label, &resumed.prompt, resumed.worktree.as_deref())
+            Ok(resumed.label)
+        }
+        Err(why) => Err(why)
+    }
+}
+
+/// What one step asks the front end to do, in the order it must happen.
+///
+/// Returned rather than applied through a callback: the forwarder thread emits
+/// envelopes and the host path queues commands, and neither can be captured by
+/// the non-capturing `fn` closures this language has.
+#[derive(Clone)]
+pub enum GoalEffect {
+    /// An `agent_event` to put in front of the window (`System` or `UserEcho`).
+    Emit(Event)
+    /// A command for the session's own queue.
+    Send(Command)
+}
+
+/// Advance the loop in response to one observed event.
+///
+/// `System` lines become `System` events; an `Inject` announces its label as a
+/// `System` line and echoes its prompt as a `UserEcho` before sending it as the
+/// next turn, exactly as `:532-553` does. When the goal ends the branch is
+/// unregistered and the background hold released, so a wake can run again; a
+/// terminal event sets `goal_paused` so `/resumegoal` is offered.
+///
+/// `host` is `None` when the caller is the forwarder thread: it reaches the
+/// agent through the queue it already owns, so the caller applies the effects
+/// and the `SetCwd`/hold release stay on the host's own close path.
+pub fn step_for_event(
+    ev: &Event,
+    goal: &Arc<Mutex<Option<GoalSession>>>,
+    branch: &Arc<Mutex<Option<String>>>,
+    paused: &Arc<AtomicBool>,
+    host: Option<&Arc<AgentHost>>,
+    session_id: &str,
+    cwd: &str,
+    cancel: &CancelToken,
+) -> Vec<GoalEffect> {
+    // Read before the step: gate both the cleanup and the paused bit on
+    // the goal having been active when the event arrived, so an event in a
+    // session that never ran one is not mistaken for a goal that just ended.
+    let was_active = goal.lock().is_some()
+    let mut slot = goal.lock()
+    let step = goal::step(ev, &mut slot, cwd, session_id, config(), cancel)
+    let ended = was_active && slot.is_none()
+    drop(slot)
+    let mut out: Vec<GoalEffect> = Vec::new()
+    if let Some(step) = step {
+        match step {
+            GoalStep::System(lines) => {
+                for line in lines {
+                    out.push(GoalEffect::Emit(Event::System(line)))
+                }
+            }
+            GoalStep::Inject { label, prompt } => {
+                out.push(GoalEffect::Emit(Event::System(label)))
+                // Echoed because the loop injects the prompt straight onto the
+                // user queue, bypassing the front end's send/echo path.
+                out.push(GoalEffect::Emit(Event::UserEcho { text: prompt.clone() }))
+                out.push(GoalEffect::Send(Command::Message(prompt)))
+            }
+        }
+    }
+    if !ended {
+        return out
+    }
+    // The run ended: nothing owns the session's turns any more.
+    let done = branch.lock().take()
+    if let Some(b) = done {
+        registry::unregister(&b)
+    }
+    if let Some(h) = host {
+        h.modes(session_id).map(fn(m) { m.hold_background.store(false) })
+        if let Some(now) = h.current_cwd(session_id) {
+            out.push(GoalEffect::Send(Command::SetCwd(now)))
+        }
+    }
+    // Only a terminal event pauses; a goal that reached `Finish` must not offer
+    // `/resumegoal`.
+    if is_terminal(ev) {
+        paused.store(true)
+    }
+    out
+}
+
+/// The events that end a goal *unsuccessfully*.
+fn is_terminal(ev: &Event) -> bool {
+    match ev {
+        Event::Error(_) => true
+        Event::TurnCancelled { .. } => true
+        Event::TurnPanicked { .. } => true
+        Event::ApiKeyRequired { .. } => true
+        _ => false
+    }
+}
+
+/// Take the goal slot, or answer `false` when one already holds it.
+fn try_reserve(goal: &Arc<Mutex<Option<GoalSession>>>, starting: &Arc<AtomicBool>) -> bool {
+    if goal.lock().is_some() {
+        return false
+    }
+    // `swap` is the whole check: two concurrent starts cannot both see `false`.
+    !starting.swap(true)
+}

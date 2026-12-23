@@ -1,0 +1,1 @@
+`git diff`, then `git diff --cached` for anything already staged

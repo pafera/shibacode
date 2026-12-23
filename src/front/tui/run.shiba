@@ -1,0 +1,727 @@
+//! The TUI's event loop.
+//!
+//! Four threads feed one `Select`, and the whole file is about keeping them
+//! from starving each other:
+//!
+//! - the **input reader** blocks in `read_timeout` and decodes bytes into
+//!   `term::Event`s. It holds a `tty` mutex around every read so
+//!   `suspend_for_external_editor` can stop it while `$EDITOR` owns the tty;
+//! - the **ticker** fires every `TUI_TICK_MS` for the blink and the idle
+//!   redraw. It is a `sync_channel(1)` whose `try_send` failure *is* the skip:
+//!   a queued tick that has not been consumed yet means the loop is behind, and
+//!   queueing another would only make it later;
+//! - **winch** catches `SIGWINCH`, and with it the two signals that end the
+//!   process (`SIGTERM`, `SIGHUP`). A resize
+//!   never carries a size — `Terminal::draw` re-reads the size every frame — so
+//!   that arm only has to fall through to the draw path;
+//! - the **agent**'s event channel, drained in batches of `TUI_DRAIN_CAP`.
+//!
+//! The drain cap and the recomputed `stream_only` are the subtle part. Draining
+//! without a bound lets a fast provider starve the key handler, so Esc stops
+//! working mid-turn; draining without recomputing `stream_only` per batch lets
+//! one token batch suppress the frame that carries a tool result.
+use std::signal::Signal
+use std::string::String
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::Receiver
+use std::sync::Select
+use std::sync::Sender
+use std::sync::TryRecvError
+use std::time::Duration
+use std::time::Instant
+use std::vec::Vec
+
+use term::Backend
+use term::CursorStyle
+use term::Input
+use term::KeyCode
+use term::KeyEvent
+use term::MouseKind
+use term::Terminal
+use term::TerminalOptions
+use term::Viewport
+use term::set_cursor_style
+
+use pkg::base::limits::TUI_BLINK_PERIOD_TICKS
+use pkg::base::limits::TUI_DRAIN_CAP
+use pkg::base::limits::TUI_INPUT_POLL_MS
+use pkg::base::limits::TUI_STATUS_THROTTLE_MS
+use pkg::base::limits::TUI_STREAM_FRAME_MIN_MS
+use pkg::base::limits::TUI_TICK_MS
+use pkg::base::limits::TUI_WHEEL_LINES
+use pkg::front::tui::TuiHandles
+use pkg::front::tui::TuiOutcome
+use pkg::front::tui::agent_handler::events::handle_agent
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::agent_handler::scrollback::flush_replay
+use pkg::front::tui::agent_handler::scrollback::pending_area_height
+use pkg::front::tui::is_stream_event
+use pkg::front::tui::key_handler::handle_key
+use pkg::front::tui::keybindings::normalize_key_event
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::owned_settings::from_app
+use pkg::front::tui::render::frame
+use pkg::front::tui::render::shiba::pose_differs
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::ServerStatus
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::terminal::PinnedCursorBackend
+use pkg::front::tui::terminal::compute_viewport_height
+use pkg::front::tui::terminal::exit_fullscreen_modal
+use pkg::front::tui::terminal::resize_viewport
+use pkg::front::tui::terminal::restore_terminal
+use pkg::front::tui::terminal::setup_terminal
+use pkg::front::tui::terminal::sync_modal_mode
+use pkg::llm::ctx::LlmContext
+use pkg::model::event::Event
+
+/// Run the interactive front end on this terminal.
+///
+/// The error-log redirect is installed around the *loop*, not around setup: an
+/// escape sequence written while the terminal is half-initialised would land in
+/// the log, and a native library writing to fd 2 after `restore_terminal` would
+/// land on a cooked terminal mid-line. Both orders are wrong in a way that only
+/// shows up as a corrupted screen.
+pub fn run(h: TuiHandles) -> Result<TuiOutcome, String> {
+    let mut terminal = setup_terminal()?
+    let redirect = pkg::base::stderr_redirect::redirect_stderr_to(h.error_log.path())
+    let result = run_inner(&mut terminal, h)
+    // Dropped before the restore so its own escapes go to the terminal.
+    drop(redirect)
+    restore_terminal(&mut terminal)?
+    result
+}
+
+/// The input reader: its decoded events, the tty lock it holds while reading,
+/// and the token that stops it.
+///
+/// The lock is separate from the stop token because the two answer different
+/// questions. `stop` ends the thread for good; `tty` only pauses it, which is
+/// what an external editor needs — the reader must resume afterwards.
+pub struct InputThread {
+    pub events: Receiver<term::Event>
+    pub tty: Arc<Mutex<()>>
+    pub stop: pkg::std::sync::CancelToken
+}
+
+/// Start the input reader on `fd`.
+///
+/// The wait is a `poll` with a timeout, not a read, so nothing is consumed
+/// before there is something to consume:
+///
+/// - with nothing buffered, the wait is unbounded, so an idle TUI costs no
+///   wakeups at all (this used to be a 25 ms read timeout, 40 wakes a
+///   second, every second, for a terminal nobody had touched);
+/// - with a partial sequence buffered, the wait is the `TUI_INPUT_POLL_MS`
+///   escape window, and a wait that runs out calls `feed_timeout` — which is
+///   what turns a lone `ESC` byte into the Esc key instead of a sequence that
+///   waits forever for a terminator that is never coming.
+///
+/// The `tty` mutex is held only across the read, so a suspend between two
+/// polls takes effect without dropping bytes already decoded.
+pub fn spawn_input(fd: i32) -> InputThread {
+    let (tx, rx) = std::sync::channel::<term::Event>()
+    let tty = Arc::new(Mutex::new(()))
+    let stop = pkg::std::sync::CancelToken::new()
+    let reader_lock = tty.clone()
+    let reader_stop = stop.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            let mut input = Input::new()
+            let mut buffer = vec![0u8; 1024]
+            while !reader_stop.is_cancelled() {
+                // A partial sequence is the only thing worth a deadline: it is
+                // the lone `ESC` case, and a full `ESC [` must not wait as if
+                // it were one.
+                let window = if input.is_pending() {
+                    Some(Duration::from_millis(TUI_INPUT_POLL_MS))
+                } else {
+                    None
+                }
+                let got = {
+                    let _held = reader_lock.lock()
+                    match std::io::tty::poll_readable(fd, window) {
+                        Ok(true) => {
+                            // Reading from the background would stop us on SIGTTIN.
+                            let _ = pkg::front::tui::foreground::reclaim(fd)
+                            Ok(Some(std::io::read(fd, &mut buffer)))
+                        }
+                        Ok(false) => Ok(None)
+                        Err(e) => Err(e)
+                    }
+                }
+                match got {
+                    Ok(Some(0)) => {
+                        // End of file: the tty is gone, so there is nothing left to read.
+                        break
+                    }
+                    Ok(Some(count)) => {
+                        // Deliberately no `feed_timeout` here. A successful
+                        // read means more bytes may be coming: a bracketed
+                        // paste split across two reads, or an escape sequence
+                        // whose tail is in flight. Timing it out would clear
+                        // the partial sequence and lose those bytes — which is
+                        // exactly how `line one` arrived as `ne one`.
+                        let events = input.feed(&buffer[0..count])
+                        let mut sent = true
+                        for e in events {
+                            if tx.send(e).is_err() {
+                                sent = false
+                                break
+                            }
+                        }
+                        if !sent {
+                            break
+                        }
+                    }
+                    Ok(None) => {
+                        // The window elapsed with a partial sequence still
+                        // buffered: a lone Esc becomes the Esc key, and any
+                        // other unfinished sequence is dropped. This is the
+                        // only place a timeout is right.
+                        if let Some(e) = input.feed_timeout() {
+                            if tx.send(e).is_err() {
+                                break
+                            }
+                        }
+                    }
+                    Err(_) => break
+                }
+            }
+        },
+    )
+    InputThread { events: rx, tty, stop }
+}
+
+/// Start the ticker. A full channel means the loop has not consumed the last
+/// tick, so this one is dropped — `MissedTickBehavior::Skip`.
+pub fn spawn_ticker(stop: pkg::std::sync::CancelToken) -> Receiver<()> {
+    let (tx, rx) = std::sync::sync_channel::<()>(1)
+    let ticker_stop = stop.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            while !ticker_stop.sleep(Duration::from_millis(TUI_TICK_MS)) {
+                // Full or closed: either way this tick is not worth queueing.
+                let _ = tx.try_send(())
+            }
+        },
+    )
+    rx
+}
+
+/// The exit status a terminating signal gives the process: 128 + the signal.
+///
+/// A resize is not an exit. Raw-mode Ctrl+C is a key, so a SIGINT here is always
+/// another process's `kill -INT`.
+pub fn exit_code_for(sig: Signal) -> Option<i32> {
+    match sig {
+        Signal::Terminate => Some(143)
+        Signal::Hangup => Some(129)
+        Signal::Interrupt => Some(130)
+        _ => None
+    }
+}
+
+/// Start the resize notifier, and the signal reaper that rides with it.
+///
+/// Carries nothing on purpose: the loop re-reads the terminal's size inside
+/// `Terminal::draw`, so a queued size would only be a stale copy of what the
+/// draw is about to read anyway.
+///
+/// TERM, HUP and INT share this one `catch` because the runtime hands every caught
+/// signal to the same process-wide pipe: a second reader thread would race this
+/// one for the bytes and each would see a random half.
+pub fn spawn_winch(stop: pkg::std::sync::CancelToken) -> Result<Receiver<()>, String> {
+    let signals = std::signal::catch(
+        &[Signal::WindowChange, Signal::Terminate, Signal::Hangup, Signal::Interrupt],
+    ).map_err(fn(e) { format("catching SIGWINCH: {e}") })?
+    let (tx, rx) = std::sync::sync_channel::<()>(1)
+    let winch_stop = stop.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            while !winch_stop.is_cancelled() {
+                let Some(sig) = signals.wait_timeout(Duration::from_millis(TUI_TICK_MS)) else {
+                    continue
+                }
+                match exit_code_for(sig) {
+                    // The signal reaper: stop every background job,
+                    // put the terminal back, then exit 128+signal. The session is not saved.
+                    Some(code) => {
+                        let _ = pkg::exec::pgroups::kill_all()
+                        pkg::front::tui::terminal::emergency_restore()
+                        std::process::exit(code)
+                    }
+                    None => {
+                        let _ = tx.try_send(())
+                    }
+                }
+            }
+        },
+    )
+    Ok(rx)
+}
+
+/// Whether this iteration should skip the paint.
+///
+/// Extracted from the loop so the five-way rule is a truth table a test can
+/// drive rather than five `||`s inside a `select!` arm:
+///
+/// - a ticker frame while Thinking waits for the status throttle, because the
+///   status line is time-varying and would otherwise repaint at 10 Hz for a
+///   change nobody can read;
+/// - a batch of nothing but streamed text waits for the stream floor, because a
+///   dropped stream frame is invisible (the next non-stream event draws
+///   immediately, and the ticker draws anyway);
+/// - an idle frame that would be byte-identical is skipped outright.
+pub fn should_draw(
+    from_ticker: bool,
+    thinking: bool,
+    since_draw: Duration,
+    stream_only: bool,
+    idle_unchanged: bool,
+) -> bool {
+    if idle_unchanged {
+        return false
+    }
+    if from_ticker && thinking && since_draw < Duration::from_millis(TUI_STATUS_THROTTLE_MS) {
+        return false
+    }
+    if stream_only && since_draw < Duration::from_millis(TUI_STREAM_FRAME_MIN_MS) {
+        return false
+    }
+    true
+}
+
+/// Run the loop on a terminal that is already in raw mode.
+pub fn run_inner(terminal: &mut Terminal<PinnedCursorBackend>, h: TuiHandles) -> Result<
+    TuiOutcome,
+    String,
+> {
+    let link = AgentLink::from_handle(&h.agent)
+    let settings_at_start = from_app_seeded(&h)
+    let mut app = seed_app(&h, &settings_at_start)
+    let mut client = LlmContext::new()
+    // The startup order is observable in scrollback: advisories, then the
+    // resume replay, then the probe banner.
+    emit_startup_advisories(&mut app, terminal, &h)?
+    if h.resumed_from_disk {
+        let plain: Vec<pkg::model::message::Message> = clone_messages(&h.replay)
+        flush_replay(&mut app, plain.as_slice(), terminal)?
+    }
+    if let Some(w) = h.startup_probe_warning.as_ref() {
+        flush_entry(&mut app, terminal, &LogEntry::System(w.clone()))?
+    }
+    // The context-length probe. Dispatched on a thread so the loop starts
+    // drawing immediately; the answer lands as `ContextLengthProbed` and the
+    // agent handler fills `app.context_length` in. `Pending` is what the status
+    // bar shows in the meantime, and leaving it there forever is why a session
+    // with no probe reads as "connecting" for its whole life.
+    if app.context_length.is_none() {
+        pkg::front::tui::agent_handler::model_probe::spawn_list_models_probe(
+            h.inject_tx.clone(),
+            client.clone(),
+            app.server_url.clone(),
+            app.model.clone(),
+            pkg::model::event::ContextProbePurpose::Startup,
+            "startup",
+        )
+    } else {
+        app.context_probe_status = pkg::front::tui::state::input_mode::ContextProbeStatus::Ok
+    }
+    // Watch this loop for hangs, and report one the previous run left behind.
+    // Held for the rest of the function: dropping it on the way out resolves any
+    // outstanding stall, because reaching the exit path proves the loop lived.
+    //
+    // Started here rather than in `boot` because `start_in_data_dir` returns the
+    // *previous* run's marker, which is a scrollback line — and scrollback only
+    // exists once the terminal does.
+    let mut hang_watchdog = pkg::base::hang_watchdog::HangWatchdog::start_in_data_dir()
+    let previous_marker = match hang_watchdog.as_mut() {
+        Some(pair) => match pair.1.take() {
+            Some(marker) => Some(marker.summary())
+            None => None
+        }
+        None => None
+    }
+    if let Some(text) = previous_marker {
+        flush_entry(&mut app, terminal, &LogEntry::System(text))?
+    }
+    // The first draw happens before the probe so the user sees a painted
+    // viewport even when the provider is slow to answer.
+    resize_viewport(&app, terminal)?
+    terminal.draw(fn(f) { frame(f, &app) })?
+    let input = spawn_input(0)
+    let stop = pkg::std::sync::CancelToken::new()
+    let ticker = spawn_ticker(stop.clone())
+    let winch = spawn_winch(stop.clone())?
+    let mut select = Select::new()
+    let input_at = select.recv(&input.events)
+    let ticker_at = select.recv(&ticker)
+    let winch_at = select.recv(&winch)
+    let agent_at = select.recv(&h.agent.events)
+    let inject_at = select.recv(&h.inject_rx)
+    let finished_at = select.recv(&h.agent.finished)
+    let _ = (input_at, ticker_at, winch_at, agent_at, inject_at, finished_at)
+    let mut last_draw = Instant::now()
+    let mut done = false
+    while !done {
+        // Beating at the top, not the bottom: a `Select` arm that never returns
+        // leaves the beat behind, which is the only thing a watchdog can
+        // observe. An end-of-body beat would only ever prove the last
+        // iteration finished.
+        pkg::base::hang_watchdog::global().beat()
+        let mut from_ticker = false
+        let mut stream_only = false
+        let mut idle_unchanged = false
+        let Some(index) = select.wait_timeout(Duration::from_millis(TUI_TICK_MS)) else {
+            continue
+        }
+        if index == ticker_at {
+            from_ticker = true
+            // Drained, not merely observed. `Select` reports readiness without
+            // consuming, so a tick left in the one-slot channel keeps the
+            // source ready and the loop spins at full speed instead of ticking
+            // at `TUI_TICK_MS`.
+            let _ = ticker.try_recv()
+            let prev_tick = app.shiba_tick
+            let was_cursor_visible = app.cursor_visible
+            app.shiba_tick = app.shiba_tick.wrapping_add(1)
+            app.cursor_visible = app.shiba_tick % TUI_BLINK_PERIOD_TICKS < TUI_BLINK_PERIOD_TICKS /
+                2
+            idle_unchanged = match app.status_state.status {
+                ServerStatus::Idle => true
+                ServerStatus::Thinking => false
+            } &&
+                app.cursor_visible == was_cursor_visible &&
+                !pose_differs(prev_tick, app.shiba_tick, false)
+            sync_modal_mode(&mut app, terminal)?
+        } else if index == input_at {
+            match input.events.try_recv() {
+                Ok(evt) => {
+                    match evt {
+                        term::Event::Key(key) => {
+                            let key = normalize_key_event(key)
+                            if !handle_key(
+                                key,
+                                &mut app,
+                                &link,
+                                h.cwd.as_str(),
+                                &mut client,
+                                terminal,
+                            )? {
+                                done = true
+                            }
+                        }
+                        term::Event::Mouse(m) => {
+                            // The wheel is mapped onto Up/Down so every modal
+                            // gains it for free and the two routes cannot
+                            // disagree about bounds. Capture is only enabled
+                            // while a modal is open, so this arm is otherwise
+                            // unreachable.
+                            let code = match m.kind {
+                                MouseKind::ScrollUp => Some(KeyCode::Up)
+                                MouseKind::ScrollDown => Some(KeyCode::Down)
+                                _ => None
+                            }
+                            if let Some(c) = code {
+                                if app.modal.is_some() {
+                                    for n in 0..TUI_WHEEL_LINES {
+                                        if !handle_key(
+                                            KeyEvent::new(c),
+                                            &mut app,
+                                            &link,
+                                            h.cwd.as_str(),
+                                            &mut client,
+                                            terminal,
+                                        )? {
+                                            done = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        term::Event::Paste(text) => app.input_paste(&text)
+                        term::Event::FocusGained => app.terminal_focused = true
+                        term::Event::FocusLost => app.terminal_focused = false
+                    }
+                }
+                // The reader is gone: its fd closed, or the thread ended. A
+                // disconnected channel is *permanently* ready in `Select`, so
+                // swallowing this would spin the loop at full speed redrawing
+                // an unchanged frame forever.
+                Err(TryRecvError::Disconnected) => done = true
+                Err(TryRecvError::Empty) => {}
+            }
+        } else if index == agent_at || index == inject_at {
+            let source = if index == agent_at {
+                &h.agent.events
+            } else {
+                &h.inject_rx
+            }
+            match source.try_recv() {
+                Ok(evt) => {
+                    stream_only = is_stream_event(&evt)
+                    handle_agent(evt, &mut app, terminal, &link, &client)?
+                    for n in 0..TUI_DRAIN_CAP {
+                        let Ok(next) = source.try_recv() else {
+                            break
+                        }
+                        // Recomputed per event: one non-stream event in
+                        // the batch has to draw immediately.
+                        stream_only = stream_only && is_stream_event(&next)
+                        handle_agent(next, &mut app, terminal, &link, &client)?
+                    }
+                }
+                Err(TryRecvError::Disconnected) => done = true
+                Err(TryRecvError::Empty) => {}
+            }
+        } else if index == winch_at {
+            // Nothing to read: the size is re-read inside `draw`.
+            let _ = winch.try_recv()
+        } else if index == finished_at {
+            done = true
+        }
+        if app.goal_step.is_some() {
+            let mut flight = app.goal_step.take()
+            if let Some(f) = flight.as_mut() {
+                match f.try_done() {
+                    Some(landed) => {
+                        pkg::front::tui::agent_handler::events::turn_events::finish_goal_step(
+                            landed,
+                            &mut app,
+                            terminal,
+                            &link,
+                        )?
+                        app.goal_step = None
+                    }
+                    None => app.goal_step = flight
+                }
+            }
+        }
+        match pkg::front::goal::remote_goal_line(&mut app.remote_goal) {
+            Some(line) => flush_entry(&mut app, terminal, &LogEntry::System(line))?
+            None => app.remote_goal = None
+        }
+        sync_modal_mode(&mut app, terminal)?
+        let thinking = match app.status_state.status {
+            ServerStatus::Thinking => true
+            ServerStatus::Idle => false
+        }
+        if should_draw(from_ticker, thinking, last_draw.elapsed(), stream_only, idle_unchanged) {
+            resize_viewport(&app, terminal)?
+            // Cursor hide/show only on transitions: at 10 Hz the terminal would
+            // otherwise process two escape sequences per tick.
+            if !app.cursor_visible && app.cursor_shown {
+                terminal.hide_cursor()?
+                app.cursor_shown = false
+            }
+            terminal.draw(fn(f) { frame(f, &app) })?
+            if app.cursor_visible && !app.cursor_shown {
+                terminal.show_cursor()?
+                write_cursor_style()
+                app.cursor_shown = true
+            }
+            last_draw = Instant::now()
+        }
+    }
+    stop.cancel()
+    input.stop.cancel()
+    // Taken, not merely dropped with the rest of the frame: the marker is
+    // resolved by the drop, and it has to happen while `app` is still alive
+    // enough to record it. `_held` keeps the value until the end of scope.
+    let _held = hang_watchdog.take()
+    if app.fullscreen_modal {
+        exit_fullscreen_modal(&mut app, terminal)?
+        app.fullscreen_modal = false
+    }
+    let error_log = match app.error_tracker.error_log.take() {
+        Some(shared) => {
+            // `ErrorLog` is `Clone`, so the guard's value is copied out rather
+            // than unwrapped: a probe thread may still hold a clone, and
+            // `Arc::try_unwrap` would fail on exactly the runs that logged.
+            let guard = shared.lock()
+            (*guard).clone()
+        }
+        None => h.error_log
+    }
+    Ok(
+        TuiOutcome {
+            settings: from_app(&app),
+            settings_at_start,
+            bash_approval_mode: app.bash_approval_mode,
+            error_log,
+            show_thinking: app.show_thinking,
+            sound_enabled: app.sound_enabled,
+            sound_volume: app.sound_volume,
+            speak_enabled: app.speak_enabled,
+        },
+    )
+}
+
+fn write_cursor_style() {
+    let seq = set_cursor_style(CursorStyle::SteadyBlock)
+    std::io::write(1, &seq)
+}
+
+fn clone_messages(
+    messages: &[Arc<pkg::model::message::Message>],
+) -> Vec<pkg::model::message::Message> {
+    let mut out: Vec<pkg::model::message::Message> = Vec::with_capacity(messages.len())
+    for m in messages {
+        out.push((**m).clone())
+    }
+    out
+}
+
+/// The `App` a session starts with, seeded from the settings it will run under.
+///
+/// `App::new` gives a test-shaped default; everything the user configured has to
+/// be copied in here or the first frame lies about the session. Each field is
+/// read from `Settings` rather than from the project file, so a CLI flag and a
+/// saved value cannot disagree.
+fn seed_app(h: &TuiHandles, owned: &pkg::front::tui::owned_settings::TuiOwnedSettings) -> App {
+    let mut app = App::new(h.settings.model.clone(), h.settings.server_url.clone())
+    // Without it `/models` and Copilot login report no channel.
+    app.agent_event_tx = Some(h.inject_tx.clone())
+    app.cwd = h.cwd.clone()
+    app.context_length = h.settings.context_length
+    app.plan_mode = h.settings.plan_mode
+    app.agent_mode = h.settings.agent_mode
+    app.auto_approve_mode = h.settings.auto_approve
+    app.sandbox_mode = h.settings.sandbox_mode
+    app.sandbox_permissions = h.settings.sandbox_permissions.clone()
+    app.bash_approval_mode = h.settings.bash_approval_mode.clone()
+    // `Settings` holds the threshold as a `u32` percent and `App` as a `u8`:
+    // the app's value is what the status bar multiplies by 100, so it is
+    // clamped here rather than at each read.
+    let threshold = h.settings.autocompact_threshold
+    app.autocompact_threshold = if threshold > 100 {
+        Some(100)
+    } else {
+        Some(u8::saturating_from(threshold))
+    }
+    app.prune_floor_tokens = h.settings.prune_floor_tokens
+    app.disabled_tools = h.settings.disabled_tools.clone()
+    app.extra_instruction_files = h.settings.extra_instruction_files.clone()
+    // The front end's connected set starts from the enabled entries of
+    // `mcp_servers`. Without this, `/mcp status` reports "(no servers connected)" for a server the
+    // session did connect, and the picker's toggles start out of step with the config file.
+    app.mcp_enabled_servers = Set::new()
+    let mcp_table = h.settings.get("mcp_servers")
+    let configured = pkg::mcp::config::servers_from_settings(mcp_table.as_ref())
+    for (n, c) in configured.iter() {
+        if c.is_enabled() {
+            let _ = app.mcp_enabled_servers.insert(n.clone())
+        }
+    }
+    app.parallel_subagents = h.settings.parallel_subagents
+    app.parallel_goals = h.settings.parallel_goals
+    app.parallel_tools = h.settings.parallel_tools
+    app.parallel_subagents_source = h.settings.parallel_subagents_source.clone()
+    app.parallel_goals_source = h.settings.parallel_goals_source.clone()
+    app.parallel_tools_source = h.settings.parallel_tools_source.clone()
+    app.show_thinking = h.settings.get_bool("show_thinking").unwrap_or(true)
+    app.show_tool_call_preview = h.settings.get_bool("show_tool_call_preview").unwrap_or(true)
+    // The head design is three-way (absent = default, `"off"` = none, else
+    // parse), so it goes through `parse_shiba_persist` rather than a
+    // `get_bool`. `App::new` starts at design C; this is what makes
+    // `shiba_design = "off"` in a project file actually turn the head off.
+    let shiba_setting = h.settings.get_str("shiba_design")
+    app.shiba_design = pkg::front::tui::parse_shiba_persist(shiba_setting.as_deref())
+    app.sound_enabled = h.settings.get_bool("sound_enabled").unwrap_or(true)
+    app.sound_volume = u8::saturating_from(h.settings.get_u64("sound_volume").unwrap_or(80))
+    app.speak_enabled = h.settings.get_bool("speak_enabled").unwrap_or(false)
+    app.custom_system_prompt = h.settings.get_str("custom_system_prompt")
+    app.voice_server_url = h.settings.get_str("voice_server_url")
+    app.voice_model = h.settings.get_str("voice_model")
+    app.subagent_server_url = h.settings.get_str("subagent_server_url")
+    app.subagent_model = h.settings.get_str("subagent_model")
+    app.compact_server_url = h.settings.get_str("compact_server_url")
+    app.compact_model = h.settings.get_str("compact_model")
+    app.vision_proxy_server_url = h.settings.get_str("vision_proxy_server_url")
+    app.vision_proxy_model = h.settings.get_str("vision_proxy_model")
+    app.fallback_server_url = h.settings.get_str("fallback_server_url")
+    app.fallback_model = h.settings.get_str("fallback_model")
+    app.secondary_fallback_server_url = h.settings.get_str("secondary_fallback_server_url")
+    app.secondary_fallback_model = h.settings.get_str("secondary_fallback_model")
+    app.cost_routing = h.settings.get_bool("cost_routing").unwrap_or(false)
+    app.routing_model = h.settings.get_str("routing_model")
+    app.previous_model_pair = match (
+        owned.previous_server_url.clone(),
+        owned.previous_model.clone(),
+    ) {
+        (Some(u), Some(m)) => Some((u, m))
+        _ => None
+    }
+    app.session_modes = Some(h.agent.modes.clone())
+    app.session_lock = None
+    app.sound_player = Some(
+        pkg::front::audio::player::SoundPlayer::new(app.sound_enabled, app.sound_volume),
+    )
+    if let Ok(path) = pkg::front::tui::history::History::default_path() {
+        app.history = pkg::front::tui::history::History::load(path)
+    }
+    app
+}
+
+/// The values the session started with, for `apply_to`'s "only what changed".
+fn from_app_seeded(h: &TuiHandles) -> pkg::front::tui::owned_settings::TuiOwnedSettings {
+    let store = pkg::config::project::Store::new(
+        match pkg::base::paths::data_dir() {
+            Some(d) => d.to_string_lossy()
+            None => String::new()
+        }.as_str(),
+    )
+    match store.load(&h.cwd) {
+        Some(model) => pkg::front::tui::owned_settings::from_model(&model)
+        // No project file yet: every owned key starts at its default, so
+        // `apply_to` writes the resolved values and nothing else.
+        None => pkg::front::tui::owned_settings::from_model(
+            &pkg::config::persist::Model::empty(false),
+        )
+    }
+}
+
+/// Emit the startup advisories the settings collected.
+fn emit_startup_advisories(
+    app: &mut App,
+    terminal: &mut Terminal<PinnedCursorBackend>,
+    h: &TuiHandles,
+) -> Result<(), String> {
+    let mut warnings: Vec<String> = Vec::new()
+    if let Some(e) = h.settings.config_error.as_ref() {
+        warnings.push(format("config: {e}"))
+    }
+    for w in &h.settings.warnings {
+        warnings.push(w.clone())
+    }
+    let texts = pkg::front::tui::startup_advisories::startup_advisory_texts(
+        &h.cwd,
+        None,
+        warnings.as_slice(),
+    )
+    for text in texts {
+        flush_entry(app, terminal, &LogEntry::System(text))?
+    }
+    if let Some(w) = pkg::agent::doctor::model_default_warning(
+        &h.settings.server_url,
+        &h.settings.model,
+    ) {
+        flush_entry(app, terminal, &LogEntry::System(w))?
+    }
+    // The one sandbox line, if any: asked-for-but-undeliverable, or
+    // delivered-but-never-asked-for. `startup_note` decides which, so this
+    // cannot implement half of it.
+    if let Some(note) = pkg::exec::sandbox::notes::startup_note(
+        h.settings.sandbox_mode,
+        h.settings.sandbox_explicit,
+        &h.settings.sandbox_permissions,
+    ) {
+        flush_entry(app, terminal, &LogEntry::System(note))?
+    }
+    let _ = pending_area_height(terminal, app)
+    let _ = compute_viewport_height(app, 0, 0)
+    Ok(())
+}

@@ -1,0 +1,244 @@
+//! Agent: tool execution on worker threads under the outer deadline; one multiplexed wait for
+//! every call in flight (results, progress relay, cancel, turn inbox). Approval happens before
+//! `spawn`, so the deadline never charges for it.
+use std::sync::{CancelToken, Receiver, Select, TryRecvError}
+use std::time::{Duration, Instant}
+
+use pkg::agent::run::RunCtx
+use pkg::agent::turn_io::TurnIo
+use pkg::base::limits::{MAX_DEADLINE_SECS, TOOL_CANCEL_GRACE_MS}
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry
+use pkg::tools::registry::{ToolError, ToolSpec}
+
+/// A worker's progress lines in flight to the dispatcher (dropped when full, as `try_send` is).
+const PROGRESS_BOUND: usize = 128
+
+pub type ToolOut = Result<registry::ToolResult, ToolError>
+
+pub enum Ran {
+    Done(ToolOut)
+    TimedOut
+    Cancelled
+    /// Cancelled, but the tool returned inside the grace window: its effects are real.
+    CancelledAfter(ToolOut)
+}
+
+enum Phase {
+    Running
+    /// The turn was cancelled: wait for the tool until the instant.
+    CancelGrace(Instant)
+    /// The deadline expired and the tool was told to stop: reap it until the instant.
+    TimeoutGrace(Instant)
+}
+
+/// One call in flight. Its event sender is a relay the dispatcher owns: once reaped (or abandoned
+/// after the grace), the worker can no longer reach the front end.
+pub struct Running {
+    pub idx: usize
+    rx: Receiver<ToolOut>
+    prx: Receiver<Event>
+    tool_cancel: CancelToken
+    deadline: Instant
+    phase: Phase
+    /// `pkg::tools::phase` key of this call.
+    pub phase_key: u64
+    /// An `Ok` reaped after the deadline is reported (`git_commit`: the commit landed).
+    late_ok: bool
+}
+
+/// Start `spec` on a worker; the deadline starts now. A panicking tool becomes `Panicked`.
+pub fn spawn(
+    idx: usize,
+    spec: &'static ToolSpec,
+    a: Args,
+    mut tctx: ToolCtx,
+    budget: Duration,
+) -> Running {
+    let tool_cancel = tctx.cancel.clone()
+    let (ptx, prx) = std::sync::sync_channel::<Event>(PROGRESS_BOUND)
+    tctx.events = Some(ptx)
+    let (tx, rx) = std::sync::sync_channel::<ToolOut>(1)
+    let phase_key = pkg::tools::phase::open()
+    // A panicking thread keeps its captures alive, so a supervisor joins it and reports.
+    let _sup = std::thread::spawn(
+        move fn() {
+            let inner = std::thread::spawn(
+                move fn() {
+                    pkg::tools::phase::bind(phase_key)
+                    let r = registry::invoke(spec, &a, &tctx)
+                    pkg::tools::phase::unbind()
+                    r
+                },
+            )
+            let r = match inner.join() {
+                Ok(r) => r
+                Err(p) => Err(ToolError::Panicked(p.message().to_string()))
+            }
+            let _ = tx.send(r)
+        },
+    )
+    // A configured budget past the cap would overflow `Instant`.
+    let cap = Duration::from_secs(MAX_DEADLINE_SECS)
+    let budget = if budget > cap {
+        cap
+    } else {
+        budget
+    }
+    Running {
+        idx,
+        rx,
+        prx,
+        tool_cancel,
+        deadline: Instant::now() + budget,
+        phase: Phase::Running,
+        phase_key,
+        late_ok: spec.name == "git_commit",
+    }
+}
+
+/// Relay a worker's progress lines to the front end (never blocking the dispatcher).
+fn forward(prx: &Receiver<Event>, ctx: &RunCtx) {
+    while let Ok(ev) = prx.try_recv() {
+        let _ = ctx.events.try_send(ev)
+    }
+}
+
+fn grace() -> Instant {
+    Instant::now() + Duration::from_millis(TOOL_CANCEL_GRACE_MS)
+}
+
+/// Advance one call's state machine without blocking; `Some` = resolved.
+fn poll(r: &mut Running, ctx: &RunCtx, cancel: &CancelToken, now: Instant) -> Option<Ran> {
+    forward(&r.prx, ctx)
+    let got = match r.rx.try_recv() {
+        Ok(out) => Some(out)
+        Err(TryRecvError::Disconnected) => Some(
+            Err(ToolError::Panicked("tool worker ended without a result")),
+        )
+        Err(TryRecvError::Empty) => None
+    }
+    if let Some(out) = got {
+        forward(&r.prx, ctx)
+        return match r.phase {
+            Phase::Running => match out {
+                // It stopped because the turn was cancelled: nothing it did is reportable.
+                Err(ToolError::Cancelled) if cancel.is_cancelled() => Some(Ran::Cancelled)
+                o => Some(Ran::Done(o))
+            }
+            Phase::CancelGrace(_) => match out {
+                Err(ToolError::Cancelled) => Some(Ran::Cancelled)
+                o => Some(Ran::CancelledAfter(o))
+            }
+            Phase::TimeoutGrace(_) => match out {
+                Ok(o) if r.late_ok => Some(Ran::Done(Ok(o)))
+                _ => Some(Ran::TimedOut)
+            }
+        }
+    }
+    match r.phase {
+        Phase::Running => {
+            if cancel.is_cancelled() {
+                // The tool's token is a child of the turn's: it aborts itself.
+                r.phase = Phase::CancelGrace(grace())
+            } else if now >= r.deadline {
+                r.tool_cancel.cancel()
+                r.phase = Phase::TimeoutGrace(grace())
+            }
+            None
+        }
+        Phase::CancelGrace(until) => if now >= until {
+            Some(Ran::Cancelled)
+        } else {
+            None
+        }
+        Phase::TimeoutGrace(until) => if now >= until {
+            Some(Ran::TimedOut)
+        } else {
+            None
+        }
+    }
+}
+
+fn wake_at(r: &Running) -> Instant {
+    match r.phase {
+        Phase::Running => r.deadline
+        Phase::CancelGrace(t) => t
+        Phase::TimeoutGrace(t) => t
+    }
+}
+
+/// Block until one of `running` resolves; removes and returns it. `running` must not be empty.
+pub fn wait_any(
+    running: &mut Vec<Running>,
+    ctx: &RunCtx,
+    cancel: &CancelToken,
+    io: &mut TurnIo,
+) -> (usize, Ran) {
+    loop {
+        let now = Instant::now()
+        let mut i = 0
+        while i < running.len() {
+            if let Some(ran) = poll(&mut running[i], ctx, cancel, now) {
+                let r = running.remove(i)
+                return (r.idx, ran)
+            }
+            i += 1
+        }
+        let mut next = wake_at(&running[0])
+        for r in running.iter() {
+            let w = wake_at(r)
+            if w < next {
+                next = w
+            }
+        }
+        let now = Instant::now()
+        if next <= now {
+            continue
+        }
+        let mut sel = Select::new()
+        for r in running.iter() {
+            let _ = sel.recv(&r.rx)
+            let _ = sel.recv(&r.prx)
+        }
+        let any_running = running.iter().any(
+            fn(r) {
+                match r.phase {
+                    Phase::Running => true
+                    _ => false
+                }
+            },
+        )
+        let i_cancel = if any_running {
+            sel.recv(cancel)
+        } else {
+            usize::MAX
+        }
+        let i_in = io.watch(&mut sel)
+        let woke = sel.wait_timeout(next.duration_since(now))
+        if woke == Some(i_in) && i_in != i_cancel {
+            io.pump()
+        }
+    }
+}
+
+/// One call, start to finish (sequential path and tests).
+pub fn run_worker(
+    spec: &'static ToolSpec,
+    a: Args,
+    ctx: &RunCtx,
+    cwd: &str,
+    id: &str,
+    cancel: &CancelToken,
+    budget: Duration,
+    io: &mut TurnIo,
+) -> Ran {
+    let tctx = pkg::agent::dispatch_one::tool_ctx(ctx, cwd, id, &cancel.child(), &None, &None)
+    let mut running = vec![spawn(0, spec, a, tctx, budget)]
+    let key = running[0].phase_key
+    let ran = wait_any(&mut running, ctx, cancel, io).1
+    let _ = pkg::tools::phase::take(key)
+    ran
+}

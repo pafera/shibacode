@@ -1,0 +1,261 @@
+//! Tools: the `terminal` tool, a persistent interactive pty session.
+//! One tool with an `action`; the session's `TerminalTable` is passed in
+//! (`ToolCtx.terminals`). Output is redacted at the sink.
+use std::path::PathBuf
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::base::limits::TERMINAL_TIMEOUT_HEADROOM_SECS
+use pkg::base::redact::redact_known_secrets
+use pkg::base::sensitive_paths
+use pkg::exec::sandbox::policy
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::terminal::{Sig, Status, TerminalTable, default_wait_ms}
+use pkg::model::wire::SandboxPermissions
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::bash_approval::sandbox_active_for
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// Dispatch budget: `send`/`read` block on quiescence, so the cap is lifted to the call's own
+/// `timeout_ms` plus headroom (`Tool::timeout`). The configured `[timeouts] terminal` is not reachable
+/// from a `fn(&Args)`: the built-in default stands in (see report).
+pub fn timeout(a: &Args) -> Option<Duration> {
+    match a.str("action") {
+        Some("send") => {}
+        Some("read") => {}
+        _ => return None
+    }
+    let ms = a.u64("timeout_ms").unwrap_or(default_wait_ms())
+    Some(
+        Duration::from_millis(
+            ms.saturating_add(TERMINAL_TIMEOUT_HEADROOM_SECS.saturating_mul(1000)),
+        ),
+    )
+}
+
+fn other(msg: String) -> ToolError {
+    ToolError::Other(msg)
+}
+
+fn require_id(args: &Args, action: &str) -> Result<u64, ToolError> {
+    match args.u64("id") {
+        Some(id) => Ok(id)
+        None => Err(ToolError::BadArguments(format("action \"{action}\" requires an `id`")))
+    }
+}
+
+/// The explicit status line every `send`/`read` result ends with.
+pub fn status_line(status: Status) -> String {
+    match status {
+        Status::Exited(code) => format("\n[exited: {code}]")
+        Status::Idle => {
+            "\n[idle — output stopped; this does NOT prove the command exited]".to_string()
+        }
+        Status::Timeout => "\n[timeout — still producing output]".to_string()
+    }
+}
+
+/// The confinement a terminal spawns under, or `None` when unconfined. Uses the
+/// resolved session sandbox setting; the live `/sandbox` flag is not on this `ToolCtx` (see report).
+fn spawn_policy(ctx: &ToolCtx) -> Option<Policy> {
+    let bypassed = match &ctx.approver {
+        Some(a) => a.approvals_bypassed()
+        None => false
+    }
+    if !sandbox_active_for(ctx.settings.sandbox_mode, ctx.settings.sandbox_explicit, bypassed) {
+        return None
+    }
+    let perms = match &ctx.sandbox_perms {
+        Some(p) => p.clone()
+        None => SandboxPermissions::default_policy()
+    }
+    let grant = match &ctx.approver {
+        Some(a) => a.network_grant()
+        None => None
+    }
+    policy::bash_policy(&PathBuf::from(&ctx.cwd), bypassed, &perms, grant)
+}
+
+/// The tool body over the session's table; the policy is the session's (`spawn_policy`).
+pub fn run(args: &Args, ctx: &ToolCtx, table: &TerminalTable) -> Result<String, ToolError> {
+    run_with(args, ctx, table, spawn_policy(ctx).as_ref())
+}
+
+/// [`run`] under an explicit confinement.
+pub fn run_with(
+    args: &Args,
+    ctx: &ToolCtx,
+    table: &TerminalTable,
+    policy: Option<&Policy>,
+) -> Result<String, ToolError> {
+    let text = dispatch(args, ctx, table, policy)?
+    Ok(redact_known_secrets(&text))
+}
+
+fn dispatch(args: &Args, ctx: &ToolCtx, table: &TerminalTable, policy: Option<&Policy>) -> Result<
+    String,
+    ToolError,
+> {
+    args.validate("terminal")?
+    let action = args.require_str("action")?
+    match action {
+        "open" => {
+            let command = args.str("command").unwrap_or("$SHELL")
+            // Tagged with the session's artifact key so session end kills it.
+            let session = match &ctx.session_path {
+                Some(p) => session_key(p)
+                None => None
+            }
+            let id = table.open_in_session(
+                command,
+                &ctx.cwd,
+                None,
+                policy,
+                session.as_deref(),
+            ).map_err(other)?
+            Ok(
+                format(
+                    "opened terminal [{id}] running: {command}\nUse terminal(action=\"send\", id={id}, input=...) to write, terminal(action=\"read\", id={id}) to read output.",
+                ),
+            )
+        }
+        "send" => {
+            let id = require_id(args, "send")?
+            let input = args.str("input").unwrap_or("")
+            if let Err(e) = table.send(id, None, input) {
+                return Err(other(e))
+            }
+            // Wait for the output to settle so the model gets the reply in one round trip.
+            let (out, status) = table.read_new(id, None, None, Some(wait_ms(args, ctx))).map_err(
+                other,
+            )?
+            Ok(format("{out}{}", status_line(status)))
+        }
+        "read" => {
+            let id = require_id(args, "read")?
+            let (out, status) = table.read_new(id, None, None, Some(wait_ms(args, ctx))).map_err(
+                other,
+            )?
+            if out.is_empty() {
+                Ok(format("(no new output){}\n", status_line(status)))
+            } else {
+                Ok(format("{out}{}", status_line(status)))
+            }
+        }
+        "signal" => {
+            let id = require_id(args, "signal")?
+            let sig = args.str("signal").and_then(fn(s) { Sig::parse(s) }).ok_or_else(
+                fn() {
+                    ToolError::BadArguments(
+                        "signal must be \"INT\", \"TERM\" or \"HUP\"".to_string(),
+                    )
+                },
+            )?
+            if let Err(e) = table.signal(id, None, sig) {
+                return Err(other(e))
+            }
+            Ok(format("sent {} to terminal [{id}]", sig.name()))
+        }
+        "close" => {
+            let id = require_id(args, "close")?
+            if let Err(e) = table.close(id, None) {
+                return Err(other(e))
+            }
+            Ok(format("closed terminal [{id}]"))
+        }
+        "list" => {
+            let lines = table.list(None)
+            if lines.is_empty() {
+                Ok("no open terminals".to_string())
+            } else {
+                Ok(lines.join("\n"))
+            }
+        }
+        o => Err(
+            ToolError::BadArguments(
+                format(
+                    "unknown action '{o}' — expected \"open\", \"send\", \"read\", \"signal\", \"close\", or \"list\"",
+                ),
+            ),
+        )
+    }
+}
+
+/// The session's artifact key: the transcript's file stem (`<key>.json.lock`, `session::lock`).
+pub fn session_key(session_path: &str) -> Option<String> {
+    match std::path::Path::new(session_path).file_stem() {
+        Some(stem) => Some(stem.to_string())
+        None => None
+    }
+}
+
+/// The wait a `send`/`read` runs under: the call's `timeout_ms`, else `[timeouts] terminal`, else the
+/// built-in default (`tool_timeout_secs("terminal")`).
+fn wait_ms(args: &Args, ctx: &ToolCtx) -> u64 {
+    match args.u64("timeout_ms") {
+        Some(ms) => ms
+        None => match ctx.settings.timeout_secs_of("terminal") {
+            Some(s) => s.saturating_mul(1000)
+            None => default_wait_ms()
+        }
+    }
+}
+
+pub fn result(text: String) -> ToolResult {
+    ToolResult {
+        text,
+        attachments: Vec::new(),
+        display: None,
+    }
+}
+
+/// The command `open`/`send` is approved as: `bash`'s approval is asked with it as a synthetic
+/// command. `None` for the other actions.
+pub fn approval_command(args: &Args) -> Option<String> {
+    match args.str("action") {
+        Some("open") => Some(args.str("command").unwrap_or("$SHELL").to_string())
+        Some("send") => Some(args.str("input").unwrap_or("").to_string())
+        _ => None
+    }
+}
+
+/// Screen a `send` payload that did not parse as a vettable shell command: split on code punctuation
+/// as well as whitespace, so an interpreter literal decomposes into the words it would run. The prompt
+/// reason, or `None`. Non-cacheable by construction (no scope key): the payload is a fragment of
+/// somebody else's language, so there is no stable subject to grant against.
+pub fn glued_payload_reason(payload: &str) -> Option<String> {
+    let mut words: Vec<&str> = Vec::new()
+    for w in payload.split(
+        fn(c: char) {
+            c.is_whitespace() ||
+                match c {
+                    '\'' | '"' | '(' | ')' | ',' | ';' | '`' | '=' | '+' => true
+                    _ => false
+                }
+        },
+    ) {
+        if !w.is_empty() {
+            words.push(w)
+        }
+    }
+    for w in words.iter() {
+        if let Some(bin) = sensitive_paths::network_binary(w) {
+            return Some(
+                format(
+                    "this terminal input runs `{bin}`, which can transmit local data to a remote host — it is interpreter input, not a shell command, so it cannot be checked the way `bash` is; network egress requires approval",
+                ),
+            )
+        }
+    }
+    for w in words.iter() {
+        if let Some(reason) = sensitive_paths::sensitive_reason(w) {
+            return Some(
+                format(
+                    "{reason} — named inside terminal input that cannot be checked as a shell command; access requires approval",
+                ),
+            )
+        }
+    }
+    None
+}

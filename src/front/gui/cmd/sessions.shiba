@@ -1,0 +1,680 @@
+//! The `sessions` module -- the sidebar's projects and sessions, the
+//! resume transcript, the prompt history and the error log.
+//!
+//! These answer on the WebSocket connection's own thread, which is already off
+//! the UI's path.
+//!
+//! Every path check goes through `user_dirs`: `validate_session_id` for a bare id,
+//! `validate_session_path` for a transcript. Reading a path the webview chose
+//! without that check would let any script distinguish "no such file" from "not a
+//! session", which is a probe.
+use std::collections::Map
+use std::json::Object
+use std::json::Value
+use std::sync::Arc
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::base::clock::Clock
+use pkg::base::paths::sessions_dir
+use pkg::config::persist
+use pkg::config::profiles
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::user_dirs
+use pkg::llm::ledger
+use pkg::model::message::Content
+use pkg::model::message::ContentPart
+use pkg::model::message::Message
+use pkg::model::message::Role
+use pkg::session::listing
+use pkg::session::listing::SessionListing
+use pkg::session::meta
+use pkg::session::store
+
+/// `sessions`'s commands. `None` means "not mine".
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    let _ = ctx
+    Some(
+        match cmd {
+            "list_projects" => list_projects(args)
+            "list_sessions_paginated" => list_sessions_paginated(args)
+            "search_sessions" => search_sessions(args)
+            "list_recent_sessions" => list_recent_sessions(args)
+            "search_recent_sessions" => search_recent_sessions(args)
+            "get_session_info" => get_session_info(args)
+            "load_session" => load_session(args)
+            "delete_sessions" => delete_sessions(args)
+            "list_user_prompts" => list_user_prompts(args)
+            "save_user_prompt_delta" => save_user_prompt_delta(args)
+            "list_global_prompts" => list_global_prompts(args)
+            "save_global_prompt" => save_global_prompt(args)
+            "delete_global_prompt" => delete_global_prompt(args)
+            "read_error_log" => read_error_log(args)
+            _ => return None
+        },
+    )
+}
+
+// --------------------------------------------------------------------- shared
+/// The sessions directory, as text (created on the way).
+fn sessions_dir_text() -> Result<String, CmdError> {
+    sessions_dir(None).map(fn(d) { d.to_string_lossy() }).map_err(CmdError::Internal)
+}
+
+/// `Option<String>` as the front end reads it: text, or an explicit `null`.
+fn opt_text(v: &Option<String>) -> Value {
+    match v {
+        Some(s) => Value::text(s)
+        None => Value::Null
+    }
+}
+
+fn num(n: usize) -> Value {
+    u64::saturating_from(n).to_json()
+}
+
+fn strings(items: &Vec<String>) -> Value {
+    let mut out: Vec<Value> = Vec::new()
+    for s in items.iter() {
+        out.push(Value::text(s))
+    }
+    Value::array(out)
+}
+
+/// A `usize` argument (`limit`, `offset`): `req_u64` rejects a negative or
+/// fractional number.
+fn req_usize(args: &Value, cmd: &str, key: &str) -> Result<usize, CmdError> {
+    args::req_u64(args, cmd, key).map(fn(n) { usize::saturating_from(n) })
+}
+
+/// One `SessionInfo`, field names exactly.
+pub fn session_info(l: &SessionListing) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("path".to_string(), Value::text(&l.path))
+    let _ = o.insert("cwd".to_string(), Value::text(&l.cwd))
+    let _ = o.insert("id".to_string(), Value::text(&l.id))
+    let _ = o.insert("model".to_string(), Value::text(&l.model))
+    let _ = o.insert("created_unix".to_string(), l.created_unix.to_json())
+    let _ = o.insert("updated_unix".to_string(), l.updated_unix.to_json())
+    let _ = o.insert("messages_count".to_string(), num(l.messages_count))
+    let _ = o.insert("first_user_preview".to_string(), opt_text(&l.first_user_preview))
+    let _ = o.insert("turns_count".to_string(), num(l.turns_count))
+    Value::object(o)
+}
+
+fn session_infos(ls: Vec<SessionListing>) -> Value {
+    let mut out: Vec<Value> = Vec::new()
+    for l in ls.iter() {
+        out.push(session_info(l))
+    }
+    Value::array(out)
+}
+
+// ------------------------------------------------------------------- projects
+/// What a session's sidecar knows and its usage rows do not: the project it ran
+/// in, when it started, and the prompt that began it.
+#[derive(Clone)]
+pub struct SessionFact {
+    /// The session file itself (the `.json` the sidecar names, or the `.json`
+    /// scanned). Non-empty only when that file is on disk: a `.meta` without
+    /// its session yields no fact at all.
+    pub path: String
+    pub cwd: String
+    pub created_unix: u64
+    pub first_user_preview: Option<String>
+}
+
+/// `(modified, len, companion exists)` -- the companion is the `.json` for a
+/// `.meta`, the `.meta` for a `.json`; either flips which file is authoritative.
+type Stamp = (Option<std::time::SystemTime>, u64, bool)
+
+/// `(id, updated_unix, fact)`, or `None` for an entry that yields no session.
+type Entry = Option<(String, u64, SessionFact)>
+
+/// The per-file sidecar cache behind [`session_facts`].
+pub struct FactsCache {
+    entries: Map<String, (Stamp, Entry)>
+    map: Arc<Map<String, SessionFact>>
+    generation: u64
+}
+
+impl FactsCache {
+    pub fn new() -> FactsCache {
+        FactsCache {
+            entries: Map::new(),
+            map: Arc::new(Map::new()),
+            generation: 0,
+        }
+    }
+}
+
+fn new_facts_cache() -> Mutex<FactsCache> {
+    Mutex::new(FactsCache::new())
+}
+
+static FACTS: LazyLock<Mutex<FactsCache>> = LazyLock::new(new_facts_cache)
+
+/// Every session on disk, keyed by id.
+///
+/// Sidecar-only, so this is a directory read rather than a transcript parse per
+/// session. Failure is an empty map, not an error: the cost panel's numbers come
+/// from the database, and losing the labels is not worth losing the panel.
+///
+/// Cached per file: only a sidecar whose stamp changed is re-read. Returns the map
+/// and a generation that bumps whenever the map changes.
+pub fn session_facts() -> (Arc<Map<String, SessionFact>>, u64) {
+    match sessions_dir(None) {
+        Ok(dir) => FACTS.with_mut(fn(c) { facts_cached_in(&dir.to_string_lossy(), c) })
+        Err(_) => (Arc::new(Map::new()), 0)
+    }
+}
+
+/// [`session_facts`] against an explicit directory, uncached, for tests.
+pub fn session_facts_in(dir: &str) -> Map<String, SessionFact> {
+    (*facts_cached_in(dir, &mut FactsCache::new()).0).clone()
+}
+
+/// The cache's core: one directory read, re-reading only the files whose stamp
+/// changed, and a new map (with a new generation) only when something did.
+pub fn facts_cached_in(dir: &str, cache: &mut FactsCache) -> (Arc<Map<String, SessionFact>>, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (cache.map.clone(), cache.generation)
+    }
+    let mut changed = false
+    let mut seen: Map<String, bool> = Map::new()
+    for entry in rd {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path().to_string_lossy()
+        let is_meta = match std::path::Path::new(path.as_str()).extension() {
+            Some("meta") => true
+            Some("json") => false
+            _ => continue
+        }
+        let companion = if is_meta {
+            match path.strip_suffix(".meta") {
+                Some(s) => std::fs::exists(s)
+                None => false
+            }
+        } else {
+            std::fs::exists(meta::meta_path(&path))
+        }
+        let Ok(fs_meta) = entry.metadata() else {
+            continue
+        }
+        let stamp: Stamp = (Some(fs_meta.modified()), fs_meta.len(), companion)
+        let _ = seen.insert(path.clone(), true)
+        let unchanged = match cache.entries.get(path.as_str()) {
+            Some((s, _)) => *s == stamp
+            None => false
+        }
+        if unchanged {
+            continue
+        }
+        // Same precedence as `list_all_in`: a `.meta` needs its session, a
+        // `.json` counts only without a sidecar.
+        let found = match (is_meta, companion) {
+            (true, true) => match path.strip_suffix(".meta") {
+                Some(session) => meta::read(session)
+                None => None
+            }
+            (false, false) => listing::meta_from_session(&path).ok()
+            _ => None
+        }
+        let e: Entry = match found {
+            Some(m) => {
+                Some(
+                    (
+                        m.id,
+                        m.updated_unix,
+                        SessionFact {
+                            path: match path.strip_suffix(".meta") {
+                                Some(s) => s.to_string()
+                                None => path.clone()
+                            },
+                            cwd: pkg::base::path_access::slashed(&m.cwd),
+                            created_unix: m.created_unix,
+                            first_user_preview: m.first_user_preview,
+                        },
+                    ),
+                )
+            }
+            None => None
+        }
+        let _ = cache.entries.insert(path, (stamp, e))
+        changed = true
+    }
+    let before = cache.entries.len()
+    let mut gone: Vec<String> = Vec::new()
+    for (p, _) in cache.entries.iter() {
+        if !seen.contains_key(p.as_str()) {
+            gone.push(p.clone())
+        }
+    }
+    for p in gone.iter() {
+        let _ = cache.entries.remove(p.as_str())
+    }
+    if cache.entries.len() != before {
+        changed = true
+    }
+    if changed || cache.generation == 0 {
+        // Newest-updated first, later inserts winning -- `list_all_in`'s order.
+        let mut all: Vec<(String, u64, SessionFact)> = Vec::new()
+        let mut keys: Vec<String> = Vec::new()
+        for (k, _) in cache.entries.iter() {
+            keys.push(k.clone())
+        }
+        for k in keys.iter() {
+            let Some(found) = cache.entries.get(k.as_str()) else {
+                continue
+            }
+            if let Some(x) = &found.1 {
+                all.push((x.0.clone(), x.1, x.2.clone()))
+            }
+        }
+        all.sort_by(fn(a, b) { b.1.cmp(&a.1) })
+        let mut m: Map<String, SessionFact> = Map::new()
+        for (id, _, fact) in all.iter() {
+            let _ = m.insert(id.clone(), fact.clone())
+        }
+        cache.map = Arc::new(m)
+        cache.generation += 1
+    }
+    (cache.map.clone(), cache.generation)
+}
+
+/// Group every session's `cwd` found under `dir`.
+///
+/// Reads the `.meta` sidecars, via the same core scan `/resume` uses, rather than
+/// parsing every session file whole: `cwd` and `updated_unix` are two fields at
+/// the top of a document that runs to megabytes, and this is the sidebar's first
+/// load.
+pub fn list_projects_in(dir: &str) -> Result<Vec<Value>, String> {
+    let mut order: Vec<String> = Vec::new()
+    let mut display: Map<String, String> = Map::new()
+    let mut agg: Map<String, (u64, u64)> = Map::new()
+    if std::fs::exists(dir) {
+        for l in listing::list_all_in(dir)?.iter() {
+            let key = pkg::base::path_access::path_key(&l.cwd)
+            match agg.get_mut(key.as_str()) {
+                Some(slot) => {
+                    slot.0 += 1
+                    if l.updated_unix > slot.1 {
+                        slot.1 = l.updated_unix
+                    }
+                }
+                None => {
+                    let _ = agg.insert(key.clone(), (1, l.updated_unix))
+                    let _ = display.insert(key.clone(), l.cwd.clone())
+                    order.push(key)
+                }
+            }
+        }
+    }
+    let mut rows: Vec<(String, Value)> = Vec::new()
+    for key in order.iter() {
+        let (count, updated) = match agg.get(key.as_str()) {
+            Some(v) => *v
+            None => (0, 0)
+        }
+        let raw = match display.get(key.as_str()) {
+            Some(v) => v.clone()
+            None => key.clone()
+        }
+        let cwd = pkg::base::path_access::slashed(&raw)
+        let name = match std::path::Path::new(cwd.as_str()).file_name() {
+            Some(n) => n.to_string()
+            None => cwd.clone()
+        }
+        let mut o = Object::new()
+        let _ = o.insert("cwd".to_string(), Value::text(&cwd))
+        let _ = o.insert("name".to_string(), Value::text(&name))
+        let _ = o.insert("session_count".to_string(), count.to_json())
+        let _ = o.insert("last_updated_unix".to_string(), updated.to_json())
+        rows.push((name, Value::object(o)))
+    }
+    rows.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+    let mut out: Vec<Value> = Vec::new()
+    for (_, v) in rows.iter() {
+        out.push(v.clone())
+    }
+    Ok(out)
+}
+
+fn list_projects(args: &Value) -> CmdResult {
+    let _ = args
+    let dir = sessions_dir_text()?
+    list_projects_in(&dir).map(fn(rows) { Value::array(rows) }).map_err(CmdError::Internal)
+}
+
+// ------------------------------------------------------------------- listings
+fn list_sessions_paginated(args: &Value) -> CmdResult {
+    let cmd = "list_sessions_paginated"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let limit = req_usize(args, cmd, "limit")?
+    let offset = req_usize(args, cmd, "offset")?
+    let dir = sessions_dir_text()?
+    let all = listing::list_for_cwd_in(&dir, &cwd).map_err(CmdError::Internal)?
+    let total_count = all.len()
+    let mut sessions: Vec<Value> = Vec::new()
+    let mut at = 0
+    for l in all.iter() {
+        if at >= offset && sessions.len() < limit {
+            sessions.push(session_info(l))
+        }
+        at += 1
+    }
+    let mut o = Object::new()
+    let _ = o.insert("sessions".to_string(), Value::array(sessions))
+    let _ = o.insert("total_count".to_string(), num(total_count))
+    Ok(Value::object(o))
+}
+
+fn search_sessions(args: &Value) -> CmdResult {
+    let cmd = "search_sessions"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let query = args::req_str(args, cmd, "query")?
+    let dir = sessions_dir_text()?
+    let ls = listing::search_for_cwd_in(&dir, &cwd, &query).map_err(CmdError::Internal)?
+    Ok(session_infos(ls))
+}
+
+fn list_recent_sessions(args: &Value) -> CmdResult {
+    let limit = req_usize(args, "list_recent_sessions", "limit")?
+    let dir = sessions_dir_text()?
+    let ls = listing::list_recent_sessions_in(&dir, limit).map_err(CmdError::Internal)?
+    Ok(session_infos(ls))
+}
+
+fn search_recent_sessions(args: &Value) -> CmdResult {
+    let cmd = "search_recent_sessions"
+    let query = args::req_str(args, cmd, "query")?
+    let limit = req_usize(args, cmd, "limit")?
+    let dir = sessions_dir_text()?
+    let ls = listing::search_recent_sessions_in(&dir, &query, limit).map_err(CmdError::Internal)?
+    Ok(session_infos(ls))
+}
+
+fn get_session_info(args: &Value) -> CmdResult {
+    let cmd = "get_session_info"
+    let id = args::req_str(args, cmd, "sessionId")?
+    // A bad id is Internal, not
+    // BadArguments -- only `read_error_log` names the argument error.
+    user_dirs::validate_session_id(&id).map_err(CmdError::Internal)?
+    let dir = sessions_dir(None).map_err(fn(e) { CmdError::Internal(e) })?
+    let path = dir.join(format("{id}.json")).to_string_lossy()
+    let l = listing::get_session_info(&path).map_err(CmdError::Internal)?
+    Ok(session_info(&l))
+}
+
+// ------------------------------------------------------------------ transcript
+/// One `ViewMessage`.
+///
+/// A user message's text parts are joined with `\n` and its image URLs collected;
+/// every other role carries one flattened text field and no images.
+pub fn view_message(m: &Message) -> Value {
+    let mut text = String::new()
+    let mut images: Vec<Value> = Vec::new()
+    match m.role {
+        Role::User => {
+            match &m.content {
+                Content::Text(s) => text = s.clone()
+                Content::Parts(parts) => {
+                    for p in parts.iter() {
+                        match p {
+                            ContentPart::Text { text: t, cache_control } => {
+                                if !text.is_empty() {
+                                    text.push('\n')
+                                }
+                                text.push_str(t)
+                            }
+                            ContentPart::ImageUrl { url, detail } => {
+                                images.push(Value::text(url))
+                            }
+                        }
+                    }
+                }
+                Content::Null => {}
+            }
+        }
+        _ => text = m.content.flatten_text()
+    }
+    let reasoning = match m.role {
+        Role::Assistant => opt_text(&m.reasoning)
+        _ => Value::Null
+    }
+    let mut calls: Vec<Value> = Vec::new()
+    if m.role == Role::Assistant {
+        for c in m.tool_calls.iter() {
+            let mut o = Object::new()
+            let _ = o.insert("id".to_string(), Value::text(&c.id))
+            let _ = o.insert("name".to_string(), Value::text(&c.name))
+            let _ = o.insert("arguments".to_string(), Value::text(&c.arguments))
+            calls.push(Value::object(o))
+        }
+    }
+    let call_id = match m.role {
+        Role::Tool => opt_text(&m.tool_call_id)
+        _ => Value::Null
+    }
+    let mut o = Object::new()
+    let _ = o.insert("role".to_string(), Value::text(m.role.as_str()))
+    let _ = o.insert("text".to_string(), Value::text(&text))
+    let _ = o.insert("reasoning".to_string(), reasoning)
+    let _ = o.insert("tool_calls".to_string(), Value::array(calls))
+    let _ = o.insert("tool_call_id".to_string(), call_id)
+    let _ = o.insert("images".to_string(), Value::array(images))
+    Value::object(o)
+}
+
+/// The transcript at `path` with its journal folded in, linearized and mapped.
+///
+/// `journal: true` is the whole point: the saver appends most turns to the
+/// `.journal` sidecar and rewrites the snapshot only once it outgrows it, so the
+/// snapshot alone drops every turn since the last one.
+pub fn load_session_at(path: &str) -> Result<Vec<Value>, String> {
+    let f = store::read_file(path, true, false)?
+    let mut out: Vec<Value> = Vec::new()
+    for m in f.tree.linearize().iter() {
+        out.push(view_message(m))
+    }
+    Ok(out)
+}
+
+fn load_session(args: &Value) -> CmdResult {
+    let path = args::req_str(args, "load_session", "path")?
+    let dir = sessions_dir(None).map_err(fn(e) { CmdError::Internal(e) })?
+    let resolved = user_dirs::validate_session_path(&path, &dir).map_err(CmdError::Internal)?
+    let msgs = load_session_at(&resolved.to_string_lossy()).map_err(CmdError::Internal)?
+    Ok(Value::array(msgs))
+}
+
+fn delete_sessions(args: &Value) -> CmdResult {
+    let paths = args::req_str_list(args, "delete_sessions", "paths")?
+    let dir = sessions_dir_text()?
+    let mut errors: Vec<String> = Vec::new()
+    for p in paths.iter() {
+        if let Err(e) = listing::delete_session_file(&dir, p) {
+            errors.push(format("{p}: {e}"))
+        }
+    }
+    Ok(strings(&errors))
+}
+
+// -------------------------------------------------------------------- prompts
+/// One `UserPromptEntry`.
+fn prompt_entry(
+    text: &str,
+    session_id: &str,
+    session_path: &str,
+    preview: &Option<String>,
+    updated_unix: u64,
+) -> Value {
+    let mut o = Object::new()
+    let _ = o.insert("text".to_string(), Value::text(text))
+    let _ = o.insert("session_id".to_string(), Value::text(session_id))
+    let _ = o.insert("session_path".to_string(), Value::text(session_path))
+    let _ = o.insert("session_preview".to_string(), opt_text(preview))
+    let _ = o.insert("updated_unix".to_string(), updated_unix.to_json())
+    Value::object(o)
+}
+
+/// Every user-typed message from all session files belonging to `cwd`, sorted
+/// most-recent-first.
+///
+/// Ordered by each message's own `created_unix`, not by the session file's
+/// last-write time: a session's prompts are typed across its whole life, so the
+/// file's `updated_unix` is the time of its *newest* message and says nothing
+/// about the rest. `seq` breaks a tie between two prompts stamped in the same
+/// second, and is the only ordering a session written before `created_unix`
+/// existed has.
+pub fn user_prompts(cwd: &str) -> Result<Vec<Value>, String> {
+    let dir = sessions_dir(None)?
+    let sessions = listing::list_for_cwd_in(&dir.to_string_lossy(), cwd)?
+    let mut out: Vec<((u64, usize), Value)> = Vec::new()
+    for l in sessions.iter() {
+        let Ok(file) = store::read_file(&l.path, true, false) else {
+            continue
+        }
+        let stamped = file.tree.linearize_stamped()
+        let mut seq = 0
+        for (m, created_unix) in stamped.iter() {
+            let at = seq
+            seq += 1
+            if m.role != Role::User {
+                continue
+            }
+            let raw = m.content.flatten_text().trim().to_string()
+            if raw.is_empty() {
+                continue
+            }
+            // Synthetic user messages are not prompts the human typed: a mid-turn
+            // steer carries the sender's text but belongs to the turn it steered,
+            // and a background-wake report was written by the agent. Offering
+            // either as "your previous prompt" would put words in the user's mouth.
+            if m.is_synthetic_turn() ||
+                raw.starts_with(pkg::agent::steer::BACKGROUND_WAKE_MARKER) ||
+                raw.starts_with(pkg::agent::rewind::STEER_MARKER) {
+                continue
+            }
+            let text = match pkg::session::goal_template::strip_goal_template(&raw) {
+                Some(s) => {
+                    if s.is_empty() {
+                        continue
+                    }
+                    s
+                }
+                None => raw.clone()
+            }
+            // An unstamped node -- a session written before the field existed, or
+            // a flat V2 migration -- has nothing better than its file's time.
+            let when = if *created_unix == 0 {
+                l.updated_unix
+            } else {
+                *created_unix
+            }
+            out.push(
+                ((when, at), prompt_entry(&text, &file.id, &l.path, &l.first_user_preview, when)),
+            )
+        }
+    }
+    // Recently-submitted prompts that have not been flushed to a session file yet,
+    // de-duplicated by text so a delta that matches a saved entry is not offered
+    // twice.
+    if let Ok(deltas) = ledger::list_user_prompt_deltas(cwd) {
+        let mut seen: Map<String, bool> = Map::new()
+        for (_, e) in out.iter() {
+            let _ = seen.insert(e.get_str("text").unwrap_or("").to_string(), true)
+        }
+        // Delta rows carry no timestamp of their own and the query already returns
+        // them newest-first, so they share one `now` and the stable sort below
+        // keeps that order rather than inventing one.
+        let now = Clock::real().now_unix()
+        for d in deltas.iter() {
+            if seen.insert(d.text.clone(), true).is_none() {
+                out.push(((now, 0), prompt_entry(&d.text, "", "", &None, now)))
+            }
+        }
+    }
+    // Descending on `(when, seq)`: the newest message first, and within one
+    // session the later of two same-second prompts first.
+    out.sort_by(fn(a, b) { b.0.cmp(&a.0) })
+    let mut rows: Vec<Value> = Vec::new()
+    for (_, v) in out.iter() {
+        rows.push(v.clone())
+    }
+    Ok(rows)
+}
+
+fn list_user_prompts(args: &Value) -> CmdResult {
+    let cwd = args::req_str(args, "list_user_prompts", "cwd")?
+    user_prompts(&cwd).map(fn(rows) { Value::array(rows) }).map_err(CmdError::Internal)
+}
+
+fn save_user_prompt_delta(args: &Value) -> CmdResult {
+    let cmd = "save_user_prompt_delta"
+    let cwd = args::req_str(args, cmd, "cwd")?
+    let text = args::req_str(args, cmd, "text")?
+    ledger::save_user_prompt_delta(&cwd, &text).map_err(CmdError::Internal)?
+    Ok(Value::Null)
+}
+
+// ------------------------------------------------------------- saved prompts
+fn global_path() -> Result<String, CmdError> {
+    persist::global_path().map_err(CmdError::Internal)
+}
+
+fn list_global_prompts(args: &Value) -> CmdResult {
+    let _ = args
+    let g = global_path()?
+    let mut out: Vec<Value> = Vec::new()
+    for p in profiles::list_global_prompts(&g).iter() {
+        let mut o = Object::new()
+        let _ = o.insert("title".to_string(), Value::text(&p.title))
+        let _ = o.insert("text".to_string(), Value::text(&p.text))
+        out.push(Value::object(o))
+    }
+    Ok(Value::array(out))
+}
+
+fn save_global_prompt(args: &Value) -> CmdResult {
+    let cmd = "save_global_prompt"
+    let title = args::req_str(args, cmd, "title")?
+    let text = args::req_str(args, cmd, "text")?
+    let g = global_path()?
+    let index = profiles::save_global_prompt(&g, &title, &text).map_err(CmdError::Internal)?
+    Ok(num(index))
+}
+
+fn delete_global_prompt(args: &Value) -> CmdResult {
+    let index = req_usize(args, "delete_global_prompt", "index")?
+    let g = global_path()?
+    profiles::delete_global_prompt(&g, index).map_err(CmdError::Internal)?
+    Ok(Value::Null)
+}
+
+// ------------------------------------------------------------------ error log
+/// `<sessions>/<id>.log`, `""` when there is no file.
+fn read_error_log(args: &Value) -> CmdResult {
+    let id = args::req_str(args, "read_error_log", "sessionId")?
+    // The one id-taking command that names the argument error: every other one
+    // funnels `validate_session_id`'s text through `Internal`.
+    user_dirs::validate_session_id(&id).map_err(CmdError::BadArguments)?
+    let dir = sessions_dir(None).map_err(fn(e) { CmdError::Internal(e) })?
+    let path = dir.join(format("{id}.log")).to_string_lossy()
+    let is_file = match std::fs::metadata(path.as_str()) {
+        Ok(m) => m.is_file()
+        Err(_) => false
+    }
+    if !is_file {
+        return Ok(Value::text(""))
+    }
+    match std::fs::read_to_string(path.as_str()) {
+        Ok(text) => Ok(Value::text(&text))
+        Err(e) => Err(CmdError::Internal(e.message()))
+    }
+}

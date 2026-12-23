@@ -1,0 +1,744 @@
+//! Tests: catalog parsing fixtures, `resolve_model_for`, `list_models` on a loopback
+//! server, and the recorded vector family `catalog` (`resolve_model_for`, `catalog_id`, `list_models`, `copilot_catalog`).
+use std::json::Value
+use std::sync::CancelToken
+
+use pkg::base::clock::Clock
+use pkg::llm::aux_http_tests::{route, serve, Fake, Req}
+use pkg::llm::catalog::*
+use pkg::llm::ctx::LlmContext
+use pkg::llm::error::LlmErrorKind
+use pkg::llm::spec::{detect, spec_for, ProviderKind, ProviderSpec}
+use pkg::testing::vectors
+
+const EDEN_CATALOG: &str = include_str("../../tests/data/llm/eden_models.json")
+
+const CORTECS_CATALOG: &str = include_str("../../tests/data/llm/cortecs_models.json")
+
+const EDEN_GROUPED: &str = include_str("../../tests/data/llm/eden_grouped_models.json")
+
+const COPILOT_CATALOG: &str = include_str("../../tests/data/llm/copilot_catalog.json")
+
+fn json(s: &str) -> Value {
+    std::json::parse(s).unwrap()
+}
+
+fn find<'a>(v: &'a Vec<ModelInfo>, id: &str) -> &'a ModelInfo {
+    v.iter().find(fn(m) { m.id == id }).unwrap()
+}
+
+fn num(s: &Option<String>) -> f64 {
+    s.as_ref().unwrap().parse::<f64>().unwrap()
+}
+
+// ---- fixture tests ----
+#[test]
+fn eden_catalog_maps_prices_and_context_lengths() {
+    let models = parse_eden(&json(EDEN_CATALOG)).unwrap()
+    let mini = find(&models, "openai/gpt-4o-mini")
+    assert_eq(mini.context_length, Some(128000))
+    let p = mini.pricing.as_ref().unwrap()
+    assert_eq(num(&p.prompt), 1.5e-7)
+    assert_eq(num(&p.completion), 6e-7)
+    // Multi-segment ids survive the fold.
+    assert_eq(
+        find(&models, "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731").context_length,
+        Some(1048576),
+    )
+}
+
+#[test]
+fn eden_row_without_pricing_yields_none() {
+    let models = parse_eden(&json(EDEN_CATALOG)).unwrap()
+    let bare = find(&models, "local/no-pricing-row")
+    assert(bare.pricing.is_none(), "pricing")
+    assert(bare.context_length.is_none(), "ctx")
+}
+
+#[test]
+fn deserializing_eden_rows_as_standard_loses_prices() {
+    let models = parse_standard(&json(EDEN_CATALOG)).unwrap()
+    let mini = find(&models, "openai/gpt-4o-mini")
+    let dropped = match &mini.pricing {
+        Some(p) => p.prompt.is_none() && p.completion.is_none()
+        None => true
+    }
+    assert(dropped, "Eden started emitting OpenRouter-shaped prices")
+}
+
+#[test]
+fn cortecs_row_carries_the_upstream_slugs() {
+    let rows = parse_cortecs(&json(CORTECS_CATALOG)).unwrap()
+    let row = rows.iter().find(fn(r) { r.0 == "glm-5.3-flash" }).unwrap()
+    assert_eq(row.1, vec!["tensorix".to_string(), "berget".to_string()])
+    assert(rows.iter().all(fn(r) { !r.1.is_empty() }), "every row names a provider")
+}
+
+#[test]
+fn eden_grouped_endpoints_map_onto_model_endpoints() {
+    let groups = parse_eden_grouped(&json(EDEN_GROUPED)).unwrap()
+    let g = groups.iter().find(fn(g) { g.0 == "glm-5.3" }).unwrap()
+    let db = g.1.iter().find(fn(e) { e.provider_name == "databricks" }).unwrap()
+    assert_eq(db.context_length, Some(1048576))
+    let p = db.pricing.as_ref().unwrap()
+    assert_eq(num(&p.prompt), 1.4e-6)
+    assert(p.input_cache_read.is_some(), "cache-read rate")
+    assert_eq(db.supports_tool_choice.as_ref().map(fn(t) { t.required }), Some(true))
+    // An endpoint id is not a grouped model id.
+    assert(!groups.iter().any(fn(g) { g.0 == "databricks/databricks-glm-5-3" }), "id spaces")
+}
+
+#[test]
+fn eden_regions_are_uppercased_and_global_title_cased() {
+    let v = json(
+        "{\"data\":[{\"id\":\"m\",\"endpoints\":[{\"owned_by\":\"a\",\"regions\":[{\"code\":\"eu\"},{\"code\":\"global\"},{}]},{\"regions\":[]}]}]}",
+    )
+    let g = parse_eden_grouped(&v).unwrap()
+    assert_eq(g[0].1[0].region, Some("EU/Global".to_string()))
+    assert_eq(g[0].1[1].region, None)
+    assert_eq(g[0].1[1].provider_name, String::new())
+}
+
+#[test]
+fn unknown_fields_do_not_fail_either_parse() {
+    assert(CORTECS_CATALOG.contains("supported_features"), "fixture drifted")
+    assert(EDEN_GROUPED.contains("input_dbu_cost_per_token"), "fixture drifted")
+    assert(parse_cortecs(&json(CORTECS_CATALOG)).is_some(), "cortecs")
+    assert(parse_eden_grouped(&json(EDEN_GROUPED)).is_some(), "eden grouped")
+}
+
+#[test]
+fn copilot_catalog_extracts_chat_models_with_context_length() {
+    let models = parse_copilot(&json(COPILOT_CATALOG), standard_tables()).unwrap()
+    let ids: Vec<&str> = models.iter().map(fn(m) { m.id.as_str() }).collect()
+    assert(ids.contains(&"gpt-4o") && ids.contains(&"claude-3.5-sonnet"), "chat rows")
+    let gpt = find(&models, "gpt-4o")
+    assert_eq(gpt.context_length, Some(128000))
+    assert_eq(gpt.copilot_multiplier, Some(0.0))
+    assert_eq(find(&models, "claude-3.5-sonnet").copilot_multiplier, None)
+    assert(!ids.contains(&"gpt-4-internal"), "disabled model")
+    assert(!ids.contains(&"text-embedding-ada-002"), "embeddings")
+}
+
+#[test]
+fn github_models_array_with_limits_and_multipliers() {
+    let v = json(
+        "[{\"id\":\"openai/gpt-4.1\",\"limits\":{\"max_input_tokens\":1048576}},{\"id\":\"x/unlisted\",\"limits\":null},{\"id\":\"y\"}]",
+    )
+    let m = parse_github(&v, standard_tables()).unwrap()
+    assert_eq(m[0].context_length, Some(1048576))
+    assert_eq(m[0].gh_multiplier, Some((0.2, 0.8)))
+    assert_eq(m[1].context_length, None)
+    assert_eq(m[1].gh_multiplier, None)
+    // The `{data}` envelope is not what this endpoint returns.
+    assert(parse_github(&json("{\"data\":[]}"), standard_tables()).is_none(), "envelope")
+}
+
+#[test]
+fn anthropic_rows_take_the_window_and_table_price() {
+    let v = json(
+        "{\"data\":[{\"id\":\"claude-opus-4-6-20260101\",\"max_input_tokens\":200000},{\"id\":\"zzz\"}]}",
+    )
+    let m = parse_anthropic(&v, standard_tables()).unwrap()
+    assert_eq(m[0].context_length, Some(200000))
+    assert_eq(num(&m[0].pricing.as_ref().unwrap().prompt), 5e-6)
+    assert_eq(m[0].pricing.as_ref().unwrap().input_cache_read, None)
+    assert(m[1].pricing.is_none(), "unknown id")
+}
+
+#[test]
+fn opencode_rows_take_limit_context_and_per_million_prices() {
+    // `cost.text.*.price` is USD per MILLION tokens; `Pricing` holds USD per token.
+    let v = json(
+        "{\"data\":[{\"id\":\"deepseek-v4.1-flash\",\"name\":\"DeepSeek V4.1 Flash 1214\",\"canonical_id\":\"deepseek/deepseek-v4.1-flash-1214\",\"type\":\"chat\",\"limit\":{\"context\":1000000},\"cost\":{\"text\":{\"input\":{\"price\":0.15,\"cache\":{\"read\":0.003}},\"output\":{\"price\":0.6}}}},{\"id\":\"no-cost\",\"type\":\"chat\",\"limit\":{\"context\":8000}},{\"id\":\"text-embedding-3-small\",\"type\":\"embedding\",\"limit\":{\"context\":8192}}]}",
+    )
+    let m = parse_opencode(&v).unwrap()
+    let ids: Vec<&str> = m.iter().map(fn(x) { x.id.as_str() }).collect()
+    assert(!ids.contains(&"text-embedding-3-small"), "embedding rows are not chat models")
+    let d = find(&m, "deepseek-v4.1-flash")
+    assert_eq(d.context_length, Some(1000000))
+    assert_eq(d.name, Some("DeepSeek V4.1 Flash 1214".to_string()))
+    assert_eq(d.canonical_id, Some("deepseek/deepseek-v4.1-flash-1214".to_string()))
+    assert_eq(
+        d.display_label(),
+        "deepseek-v4.1-flash — DeepSeek V4.1 Flash 1214 [deepseek/deepseek-v4.1-flash-1214]".to_string(),
+    )
+    assert_eq(
+        d.search_text(),
+        "deepseek-v4.1-flash DeepSeek V4.1 Flash 1214 deepseek/deepseek-v4.1-flash-1214".to_string(),
+    )
+    let nc = find(&m, "no-cost")
+    assert_eq(nc.name, None)
+    assert_eq(nc.canonical_id, None)
+    assert_eq(nc.display_label(), "no-cost".to_string())
+    assert_eq(nc.search_text(), "no-cost".to_string())
+    let p = d.pricing.as_ref().unwrap()
+    assert_eq(p.prompt, Some("0.00000015".to_string()))
+    assert_eq(p.completion, Some("0.0000006".to_string()))
+    assert_eq(p.input_cache_read, Some("0.000000003".to_string()))
+    // A non-string name/canonical is a malformed row, not a silently dropped one.
+    assert(
+        parse_opencode(&json("{\"data\":[{\"id\":\"m\",\"name\":1}]}")).is_none(),
+        "numeric name",
+    )
+    assert(
+        parse_opencode(&json("{\"data\":[{\"id\":\"m\",\"canonical_id\":true}]}")).is_none(),
+        "bool canonical",
+    )
+    // Null/absent name/canonical is fine (older listings).
+    assert(
+        parse_opencode(
+            &json("{\"data\":[{\"id\":\"m\",\"name\":null,\"canonical_id\":null}]}"),
+        ).is_some(),
+        "null labels",
+    )
+}
+
+#[test]
+fn display_label_dedupes_id_name_and_canonical() {
+    let v = json(
+        "{\"data\":[{\"id\":\"m\",\"name\":\"m\",\"canonical_id\":\"m\"},{\"id\":\"x\",\"name\":\"X Name\",\"canonical_id\":\"X Name\"},{\"id\":\"y\",\"name\":\"\",\"canonical_id\":\"\"}]}",
+    )
+    let m = parse_opencode(&v).unwrap()
+    assert_eq(find(&m, "m").display_label(), "m".to_string())
+    assert_eq(find(&m, "m").search_text(), "m".to_string())
+    assert_eq(find(&m, "x").display_label(), "x — X Name".to_string())
+    assert_eq(find(&m, "x").search_text(), "x X Name".to_string())
+    assert_eq(find(&m, "y").display_label(), "y".to_string())
+}
+
+#[test]
+fn opencode_is_dispatched_from_parse_for() {
+    let v = json("{\"data\":[{\"id\":\"m\",\"type\":\"chat\",\"limit\":{\"context\":4096}}]}")
+    let m = parse_for(ProviderKind::OpencodeGo, &v, standard_tables()).unwrap()
+    assert_eq(m[0].context_length, Some(4096))
+    assert_eq(parse_context(ProviderKind::OpencodeGo), "parsing OpenCode Go /v1/models")
+}
+
+#[test]
+fn pricing_string_is_trimmed_fixed_point() {
+    assert_eq(pricing_f64_to_string(1.5e-7), "0.00000015".to_string())
+    assert_eq(pricing_f64_to_string(3e-6), "0.000003".to_string())
+    assert_eq(pricing_f64_to_string(0.0), "0".to_string())
+    assert_eq(pricing_f64_to_string(2.0), "2".to_string())
+}
+
+#[test]
+fn standard_rows_are_strictly_typed() {
+    assert(parse_standard(&json("{\"data\":[{\"id\":1}]}")).is_none(), "numeric id")
+    assert(
+        parse_standard(&json("{\"data\":[{\"id\":\"a\",\"context_length\":\"8\"}]}")).is_none(),
+        "string ctx",
+    )
+    assert(
+        parse_standard(&json("{\"data\":[{\"id\":\"a\",\"context_length\":8.0}]}")).is_none(),
+        "float ctx",
+    )
+    assert(
+        parse_standard(
+            &json("{\"data\":[{\"id\":\"a\",\"pricing\":{\"prompt\":1e-7}}]}"),
+        ).is_none(),
+        "numeric price",
+    )
+    assert(
+        parse_standard(
+            &json("{\"data\":[{\"id\":\"a\",\"context_length\":null,\"pricing\":null}]}"),
+        ).is_some(),
+        "nulls",
+    )
+    assert(parse_standard(&json("{\"data\":{}}")).is_none(), "data not a list")
+    assert(parse_standard(&json("[]")).is_none(), "no envelope")
+}
+
+// ---- resolve_model_for / ids ----
+#[test]
+fn resolve_model_for_only_touches_openrouter() {
+    let t = standard_tables()
+    assert_eq(
+        resolve_model_for(ProviderKind::OpenRouter, "claude-sonnet-4.5", t),
+        "anthropic/claude-sonnet-4.5".to_string(),
+    )
+    assert_eq(
+        resolve_model_for(ProviderKind::OpenRouter, "deepseek-flash", t),
+        "deepseek/deepseek-v4.1-flash".to_string(),
+    )
+    assert_eq(
+        resolve_model_for(ProviderKind::OpenRouter, "anthropic/claude-sonnet-4.5", t),
+        "anthropic/claude-sonnet-4.5".to_string(),
+    )
+    assert_eq(
+        resolve_model_for(ProviderKind::DeepSeek, "deepseek-flash", t),
+        "deepseek-flash".to_string(),
+    )
+    assert_eq(
+        resolve_model_for(ProviderKind::Standard, "claude-sonnet-4.5", t),
+        "claude-sonnet-4.5".to_string(),
+    )
+    assert_eq(resolve_model_for(ProviderKind::OpenRouter, "", t), String::new())
+}
+
+#[test]
+fn injected_tables_drive_the_folds() {
+    fn none_id(m: &str) -> Option<String> {
+        None
+    }
+    fn gh(m: &str) -> Option<(f64, f64)> {
+        Some((9.0, 8.0))
+    }
+    fn cp(m: &str) -> Option<f64> {
+        Some(7.0)
+    }
+    let t = Tables {
+        or_catalog_id: none_id,
+        gh,
+        copilot: cp,
+        zenmux: gh,
+        anthropic: gh,
+    }
+    assert_eq(
+        resolve_model_for(ProviderKind::OpenRouter, "claude-sonnet-4.5", &t),
+        "claude-sonnet-4.5".to_string(),
+    )
+    let m = parse_github(&json("[{\"id\":\"a\"}]"), &t).unwrap()
+    assert_eq(m[0].gh_multiplier, Some((9.0, 8.0)))
+    let mut z = parse_standard(&json("{\"data\":[{\"id\":\"a\"}]}")).unwrap()
+    zenmux_backfill(&mut z, &t)
+    assert_eq(num(&z[0].pricing.as_ref().unwrap().prompt), 9.0)
+}
+
+#[test]
+fn endpoint_urls_per_kind() {
+    let u = fn(k: ProviderKind, b: &str, p: &str) -> String { endpoint_url(k, b, "dep", p) }
+    assert_eq(
+        u(ProviderKind::Standard, "http://h:1", "/v1/models"),
+        "http://h:1/v1/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Standard, "http://h:1/v1/", "/v1/models"),
+        "http://h:1/v1/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::GithubModels, "https://models.github.ai", "/v1/models"),
+        "https://models.github.ai/catalog/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::GithubModels, "https://models.github.ai", "/v1/embeddings"),
+        "https://models.github.ai/v1/embeddings".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Copilot, "https://api.githubcopilot.com", "/v1/models"),
+        "https://api.githubcopilot.com/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::EdenAi, "https://api.edenai.run", "/v1/models"),
+        "https://api.edenai.run/v3/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::EdenAi, "https://api.edenai.run/v3", "/v1/embeddings"),
+        "https://api.edenai.run/v3/embeddings".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Anthropic, "https://api.anthropic.com", "/v1/models"),
+        "https://api.anthropic.com/v1/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Azure, "https://r.openai.azure.com", "/v1/models"),
+        "https://r.openai.azure.com/openai/models?api-version=2024-10-21".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Azure, "https://r.openai.azure.com", "/v1/embeddings"),
+        "https://r.openai.azure.com/openai/deployments/dep/embeddings?api-version=2024-10-21".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Bedrock, "https://b.amazonaws.com", "/v1/models"),
+        "https://b.amazonaws.com/openai/v1/models".to_string(),
+    )
+    assert_eq(
+        u(ProviderKind::Vertex, "https://v/openapi/", "/v1/models"),
+        "https://v/openapi/models".to_string(),
+    )
+}
+
+// ---- list_models on a loopback server ----
+fn list(spec: &ProviderSpec, f: &Fake, base_path: &str, key: Option<&str>) -> Result<
+    Vec<ModelInfo>,
+    pkg::llm::error::LlmError,
+> {
+    let ctx = LlmContext::for_tests()
+    let base = format("{}{base_path}", f.url())
+    list_models(&ctx, spec, &base, "m", key, standard_tables(), &CancelToken::new(), &Clock::real())
+}
+
+#[test]
+fn list_models_sends_the_vendor_headers() {
+    let f = serve(vec![route("", 200, "{\"data\":[{\"id\":\"a\",\"max_input_tokens\":5}]}")])
+    let r = list(spec_for(ProviderKind::Anthropic), &f, "", Some("sk-ant-x")).unwrap()
+    assert_eq(r[0].context_length, Some(5))
+    let q = &f.requests()[0]
+    assert_eq(q.path, "/v1/models".to_string())
+    assert_eq(q.header("x-api-key"), Some("sk-ant-x"))
+    assert_eq(q.header("anthropic-version"), Some("2023-06-01"))
+    assert_eq(q.header("accept"), Some("*/*"))
+}
+
+#[test]
+fn list_models_github_accept_and_path() {
+    let f = serve(vec![route("", 200, "[{\"id\":\"openai/gpt-4o\"}]")])
+    let r = list(spec_for(ProviderKind::GithubModels), &f, "", Some("ghp_x")).unwrap()
+    assert_eq(r[0].gh_multiplier, Some((0.25, 1.0)))
+    let q = &f.requests()[0]
+    assert_eq(q.path, "/catalog/models".to_string())
+    assert_eq(q.header("accept"), Some("application/vnd.github+json"))
+    assert_eq(q.header("x-github-api-version"), Some("2026-03-10"))
+    assert_eq(q.header("authorization"), Some("Bearer ghp_x"))
+}
+
+#[test]
+fn llama_cpp_window_comes_from_props_once() {
+    let f = serve(
+        vec![
+            route("/props", 200, "{\"default_generation_settings\":{\"n_ctx\":4096}}"),
+            route("", 200, "{\"data\":[{\"id\":\"a\"},{\"id\":\"b\"}]}"),
+        ],
+    )
+    let r = list(spec_for(ProviderKind::Standard), &f, "/v1", None).unwrap()
+    assert_eq(
+        r.iter().map(fn(m) { m.context_length }).collect::<Vec<Option<u64>>>(),
+        vec![Some(4096u64), Some(4096u64)],
+    )
+    // A hosted kind never asks /props.
+    let g = serve(vec![route("", 200, "{\"data\":[{\"id\":\"a\"}]}")])
+    let r2 = list(spec_for(ProviderKind::OpenRouter), &g, "/api/v1", None).unwrap()
+    assert_eq(r2[0].context_length, None)
+    assert_eq(g.requests().len(), 1)
+}
+
+#[test]
+fn list_models_errors_keep_their_class() {
+    let f = serve(vec![route("", 401, "{\"error\":\"bad\"}")])
+    let e = list(spec_for(ProviderKind::Standard), &f, "", None).err().unwrap()
+    assert(e.needs_api_key(), "401 without key")
+    let f2 = serve(vec![route("", 403, "nope")])
+    let e2 = list(spec_for(ProviderKind::Standard), &f2, "", Some("k")).err().unwrap()
+    assert(e2.is_auth() && !e2.needs_api_key(), "403 with key")
+    let f3 = serve(vec![route("", 500, "boom")])
+    let e3 = list(spec_for(ProviderKind::Standard), &f3, "", None).err().unwrap()
+    assert(e3.message.contains("500 Internal Server Error: boom"), "http text")
+    let f4 = serve(vec![route("", 200, "<html>")])
+    let e4 = list(spec_for(ProviderKind::Standard), &f4, "", None).err().unwrap()
+    assert_eq(e4.message, "parsing /v1/models".to_string())
+}
+
+#[test]
+fn unreachable_server_says_how_to_start_one() {
+    let ctx = LlmContext::for_tests()
+    let e = list_models(
+        &ctx,
+        spec_for(ProviderKind::Standard),
+        "http://127.0.0.1:1",
+        "m",
+        None,
+        standard_tables(),
+        &CancelToken::new(),
+        &Clock::real(),
+    ).err().unwrap()
+    assert(e.message.contains("cannot reach http://127.0.0.1:1"), "hint")
+    assert(
+        !e.message.ends_with("http://127.0.0.1:1") && e.message.contains("refused"),
+        e.message.as_str(),
+    )
+}
+
+#[test]
+fn the_list_breaker_opens_after_five_transport_failures() {
+    let ctx = LlmContext::for_tests()
+    let spec = spec_for(ProviderKind::Standard)
+    let mut last = String::new()
+    for _ in 0..6 {
+        // A fresh clock per call: one call's 8-attempt backoff advances a shared manual clock
+        // past the breaker's 30 s cooldown, which would let the next call probe.
+        let clock = Clock::manual(1000)
+        last = list_models(
+            &ctx,
+            spec,
+            "http://127.0.0.1:1",
+            "m",
+            None,
+            standard_tables(),
+            &CancelToken::new(),
+            &clock,
+        ).err().unwrap().message
+    }
+    assert(last.starts_with("list_models circuit breaker open"), "breaker")
+}
+
+#[test]
+fn cleartext_to_a_remote_host_is_refused_before_any_request() {
+    let ctx = LlmContext::for_tests()
+    let e = list_models(
+        &ctx,
+        spec_for(ProviderKind::Standard),
+        "http://models.example.net/v1",
+        "m",
+        Some("sk-secret-key-1234567890"),
+        standard_tables(),
+        &CancelToken::new(),
+        &Clock::real(),
+    ).err().unwrap()
+    assert(!e.message.contains("sk-secret"), "no key in text")
+}
+
+// ---- recorded vector family `catalog` ----
+pub fn host_of(real: &str) -> pkg::base::url::Url {
+    pkg::base::url::parse(real).unwrap()
+}
+
+/// The loopback URL carrying the real URL's path and query.
+pub fn loopback(real: &str, port: u16) -> String {
+    let u = host_of(real)
+    let q = match &u.query {
+        Some(q) => format("?{q}")
+        None => String::new()
+    }
+    format("http://127.0.0.1:{port}{}{q}", u.path)
+}
+
+/// Spec for a vector's real URL; hosts containing `declared-<kind>` stand for a declared kind.
+pub fn spec_of(real: &str) -> &'static ProviderSpec {
+    let host = host_of(real).host
+    let declared = if host.contains("declared-responses") {
+        Some("openai-responses")
+    } else if host.contains("declared-standard") {
+        Some("standard")
+    } else {
+        None
+    }
+    let ov: Vec<(String, String)> = match declared {
+        Some(k) => vec![(pkg::base::url::normalize(real), k.to_string())]
+        None => Vec::new()
+    }
+    detect(real, ov.as_slice())
+}
+
+/// Error text with the loopback origin shown as the real one.
+pub fn unmask(text: &str, port: u16, real: &str) -> String {
+    let u = host_of(real)
+    text.replace(&format("http://127.0.0.1:{port}"), &format("{}://{}", u.scheme, u.host))
+}
+
+const HEADER_SET: [&str; 12] = [
+    "authorization",
+    "x-github-api-version",
+    "anthropic-version",
+    "accept",
+    "x-api-key",
+    "api-key",
+    "editor-version",
+    "editor-plugin-version",
+    "copilot-integration-id",
+    "openai-intent",
+    "user-agent",
+    "content-type",
+]
+
+/// Method, path and the pinned header subset of each captured request against the vector's `requests`.
+pub fn requests_match(want: &Vec<Value>, got: &Vec<Req>) -> Result<(), String> {
+    if want.len() != got.len() {
+        return Err(format("{} requests, want {}", got.len(), want.len()))
+    }
+    for (i, w) in want.iter().enumerate() {
+        let g = &got[i]
+        if let Some(m) = w.get_str("method") {
+            if g.method != m {
+                return Err(format("request {i}: method {}", g.method))
+            }
+        }
+        if let Some(p) = w.get_str("path") {
+            if g.path != p {
+                return Err(format("request {i}: path {} want {p}", g.path))
+            }
+        }
+        if let Some(b) = w.get_str("body") {
+            if g.body != b {
+                return Err(format("request {i}: body {:?} want {b:?}", g.body))
+            }
+        }
+        if let Some(h) = w.get_object("headers") {
+            for name in HEADER_SET.iter() {
+                let want_v = h.get(name).and_then(fn(v) { v.as_str() })
+                // user-agent is the transport's own unless the vector pins one.
+                if *name == "user-agent" && want_v.is_none() {
+                    continue
+                }
+                if g.header(name) != want_v {
+                    return Err(
+                        format("request {i}: header {name} = {:?}, want {want_v:?}", g.header(name)),
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn model_matches(m: &ModelInfo, w: &Value) -> bool {
+    if Some(m.id.as_str()) != w.get_str("id") {
+        return false
+    }
+    if m.context_length != w.get_u64("context_length") || m.created != w.get_u64("created") {
+        return false
+    }
+    let gh = match w.get_array("gh_multiplier") {
+        Some(a) => Some((a[0].as_f64().unwrap(), a[1].as_f64().unwrap()))
+        None => None
+    }
+    if m.gh_multiplier != gh {
+        return false
+    }
+    let cp = match w.get("copilot_multiplier") {
+        Some(v) => v.as_f64()
+        None => None
+    }
+    if m.copilot_multiplier != cp {
+        return false
+    }
+    match (w.get_object("pricing"), &m.pricing) {
+        (None, None) => true
+        (Some(p), Some(mp)) => {
+            let s = fn(k: &str) -> Option<String> {
+                p.get(k).and_then(fn(v) { v.as_str() }).map(fn(x) { x.to_string() })
+            }
+            s("prompt") == mp.prompt && s("completion") == mp.completion &&
+                s("input_cache_read") == mp.input_cache_read
+        }
+        _ => false
+    }
+}
+
+fn models_match(got: &Vec<ModelInfo>, want: &Vec<Value>) -> Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format("{} models, want {}", got.len(), want.len()))
+    }
+    for (i, m) in got.iter().enumerate() {
+        if !model_matches(m, &want[i]) {
+            return Err(format("row {i} ({}) differs", m.id))
+        }
+    }
+    Ok(())
+}
+
+fn run_list_case(c: &Value) -> Result<(), String> {
+    let input = c.get("input").unwrap()
+    let real = input.get_str("base_url").unwrap()
+    let status = u16::saturating_from(input.get_u64("status").unwrap_or(200))
+    let mut routes = Vec::new()
+    if let Some(p) = input.get_object("props") {
+        let ps = u16::saturating_from(p.get("status").unwrap().as_u64().unwrap())
+        routes.push(route("/props", ps, p.get("body").unwrap().as_str().unwrap()))
+    }
+    routes.push(route("", status, input.get_str("body").unwrap()))
+    let f = serve(routes)
+    let spec = spec_of(real)
+    let ctx = LlmContext::for_tests()
+    let r = list_models(
+        &ctx,
+        spec,
+        &loopback(real, f.port),
+        "",
+        input.get_str("api_key"),
+        standard_tables(),
+        &CancelToken::new(),
+        &Clock::real(),
+    )
+    let exp = c.get("expected").unwrap()
+    match (r, exp.get_array("ok"), exp.get_object("err")) {
+        (Ok(got), Some(want), _) => models_match(&got, want)?
+        (Err(e), _, Some(w)) => {
+            let want = w.get("message").unwrap().as_str().unwrap()
+            let got = unmask(&e.message, f.port, real)
+            if got != want {
+                return Err(format("error {got:?}, want {want:?}"))
+            }
+            let kind = match e.kind {
+                LlmErrorKind::Auth { status: _, key_sent: _ } => "auth"
+                _ => if got.contains(" \u{2192} ") {
+                    "http"
+                } else {
+                    "other"
+                }
+            }
+            if Some(kind) != w.get("kind").and_then(fn(v) { v.as_str() }) {
+                return Err(format("kind {kind}"))
+            }
+        }
+        (Ok(_), _, _) => return Err("ok, want error".to_string())
+        (Err(e), _, _) => return Err(format("error {}, want ok", e.message))
+    }
+    let want_reqs = c.get_array("requests").unwrap()
+    requests_match(want_reqs, &f.requests())
+}
+
+#[test]
+fn list_models_matches_recorded_vectors() {
+    let mut n = 0
+    let mut bad: Vec<String> = Vec::new()
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("list_models") {
+            continue
+        }
+        n += 1
+        if let Err(e) = run_list_case(c) {
+            bad.push(format("{}: {e}", c.get_str("name").unwrap()))
+        }
+    }
+    assert_eq(n, 65)
+    assert(bad.is_empty(), format("{} of {n} differ:\n{}", bad.len(), bad.join("\n")).as_str())
+}
+
+#[test]
+fn resolve_model_for_matches_recorded_vectors() {
+    let mut n = 0
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("resolve_model_for") {
+            continue
+        }
+        let i = c.get("input").unwrap()
+        let spec = spec_of(i.get_str("base_url").unwrap())
+        let got = resolve_model_for(spec.kind, i.get_str("model").unwrap(), standard_tables())
+        assert_eq(got, c.get_str("expected").unwrap().to_string())
+        n += 1
+    }
+    assert_eq(n, 42)
+}
+
+#[test]
+fn catalog_id_matches_recorded_vectors() {
+    let mut n = 0
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("catalog_id") {
+            continue
+        }
+        let got = or_catalog_id(c.get_str("input").unwrap())
+        assert_eq(got.as_ref().map(fn(s) { s.as_str() }), c.get_str("expected"))
+        n += 1
+    }
+    assert_eq(n, 13)
+}
+
+#[test]
+fn copilot_catalog_matches_recorded_vectors() {
+    let mut n = 0
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("copilot_catalog") {
+            continue
+        }
+        let exp = c.get("expected").unwrap()
+        match (parse_copilot(c.get("input").unwrap(), standard_tables()), exp.get_array("ok")) {
+            (Some(got), Some(want)) => models_match(&got, want).unwrap()
+            (None, None) => {}
+            _ => panic("ok/err disagree")
+        }
+        n += 1
+    }
+    assert_eq(n, 8)
+}

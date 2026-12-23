@@ -1,0 +1,1353 @@
+//! Tools: update_plan_task: status changes plus the done-gate.
+use std::json::Value
+
+use pkg::base::dir_grant::within_root
+use pkg::base::limits::PLAN_MAX_RENDERED_PATHS
+use pkg::model::event::{Event, PlanUpdate}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::plan::de
+use pkg::tools::plan::seam::plan_ctx
+use pkg::tools::plan::state::{PlanCtx, Seal, St, Verifier}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// Joins the per-task success line and its session-wide caveat.
+pub const CAVEAT: &str = " — note: "
+
+pub struct TaskUpdate {
+    pub task_id: String
+    pub status: String
+    pub note: Option<String>
+    /// `done` only, after a red gate run on this exact tree: why.
+    pub unverified: Option<String>
+}
+
+pub struct UpdateArgs {
+    pub plan_id: Option<String>
+    pub task_id: Option<String>
+    pub status: Option<String>
+    pub note: Option<String>
+    pub unverified: Option<String>
+    pub tasks: Option<Vec<TaskUpdate>>
+}
+
+const TASK_KEYS: &[&str] = &["task_id", "status", "note", "unverified"]
+
+const ARG_KEYS: &[&str] = &["plan_id", "task_id", "status", "note", "unverified", "tasks"]
+
+/// Largest corrected call quoted back, bytes.
+const RESEND_MAX: usize = 2048
+
+/// `v` with unknown keys renamed to the nearest free allowed key (`note*` -> `note`) or dropped.
+fn without_unknown(v: &Value, top: bool) -> Value {
+    let Some(obj) = v.as_object() else {
+        return v.clone()
+    }
+    let allowed = if top {
+        ARG_KEYS
+    } else {
+        TASK_KEYS
+    }
+    let mut out = std::json::Object::new()
+    for (k, x) in obj.iter() {
+        if allowed.contains(&k.as_str()) {
+            let nv = match (top && k == "tasks", x.as_array()) {
+                (true, Some(items)) => Value::array(
+                    items.iter().map(fn(it) { without_unknown(it, false) }).collect(),
+                )
+                _ => x.clone()
+            }
+            out.insert(k.to_string(), nv)
+        }
+    }
+    for (k, x) in obj.iter() {
+        if allowed.contains(&k.as_str()) ||
+            (top && obj.contains_key("tasks") && k.starts_with("note")) {
+            continue
+        }
+        let mut target = ""
+        if k.starts_with("note") {
+            target = "note"
+        } else {
+            for a in allowed {
+                if pkg::config::engine::edit_distance(k, a) <= 2 {
+                    target = a
+                    break
+                }
+            }
+        }
+        if target != "" && !obj.contains_key(target) && !out.contains_key(target) &&
+            (target != "note" || x.is_string()) &&
+            !(top && target == "tasks") {
+            out.insert(target.to_string(), x.clone())
+        }
+    }
+    Value::Object(out)
+}
+
+/// Unknown key: name it, list the allowed ones, hint the likely intent, give the fixed call.
+fn unknown_key(k: &str, allowed: &[&str], root: &Value) -> String {
+    let mut hint = String::new()
+    if allowed.contains(&"note") && k.starts_with("note") {
+        hint = " (did you mean `note`?)".to_string()
+    } else {
+        for a in allowed {
+            if pkg::config::engine::edit_distance(k, a) <= 2 {
+                hint = format(" (did you mean `{a}`?)")
+                break
+            }
+        }
+    }
+    let fixed = without_unknown(root, true)
+    let text = std::json::to_string(&fixed)
+    let usable = text.len() <= RESEND_MAX &&
+        match parse_args(&fixed) {
+            Ok(a) => a.updates().is_ok()
+            Err(_) => false
+        }
+    let tail = if usable {
+        format(" Resend as: {text}")
+    } else {
+        " Resend with the right key.".to_string()
+    }
+    format(
+        "update_plan_task: unknown key `{k}`{hint}; allowed: {}. Nothing was applied.{tail}",
+        allowed.join(", "),
+    )
+}
+
+fn parse_update(v: &Value, root: &Value) -> Result<TaskUpdate, String> {
+    let obj = v.as_object().ok_or_else(fn() { de::invalid(v, "struct PlanTaskUpdate") })?
+    let mut task_id: Option<String> = None
+    let mut status: Option<String> = None
+    let mut note: Option<String> = None
+    let mut unverified: Option<String> = None
+    for (k, x) in obj.iter() {
+        match k {
+            "task_id" => task_id = Some(de::want_string(x)?)
+            "status" => status = Some(de::want_string(x)?)
+            "note" => note = de::opt_string(Some(x))?
+            "unverified" => unverified = de::opt_string(Some(x))?
+            _ => return Err(unknown_key(k, TASK_KEYS, root))
+        }
+    }
+    let task_id = task_id.ok_or_else(fn() { "missing field `task_id`" })?
+    let status = status.ok_or_else(fn() { "missing field `status`" })?
+    Ok(TaskUpdate { task_id, status, note, unverified })
+}
+
+/// First unknown key, top level then `tasks[]`, with its allowed set.
+fn first_unknown(v: &Value) -> Option<(String, &'static [&'static str])> {
+    let obj = v.as_object()?
+    for (k, _) in obj.iter() {
+        if !ARG_KEYS.contains(&k.as_str()) {
+            return Some((k.to_string(), ARG_KEYS))
+        }
+    }
+    for it in obj.get("tasks")?.as_array()? {
+        for (k, _) in it.as_object()?.iter() {
+            if !TASK_KEYS.contains(&k.as_str()) {
+                return Some((k.to_string(), TASK_KEYS))
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_args(v: &Value) -> Result<UpdateArgs, String> {
+    if let Some((k, allowed)) = first_unknown(v) {
+        return Err(unknown_key(&k, allowed, v))
+    }
+    if let Some((m, _)) = pkg::tools::argty::mismatch("update_plan_task", v) {
+        return Err(m)
+    }
+    let obj = v.as_object().ok_or_else(fn() { de::invalid(v, "struct UpdatePlanTaskArgs") })?
+    let mut a = UpdateArgs {
+        plan_id: None,
+        task_id: None,
+        status: None,
+        note: None,
+        unverified: None,
+        tasks: None,
+    }
+    for (k, x) in obj.iter() {
+        match k {
+            "plan_id" => a.plan_id = de::opt_string(Some(x))?
+            "task_id" => a.task_id = de::opt_string(Some(x))?
+            "status" => a.status = de::opt_string(Some(x))?
+            "note" => a.note = de::opt_string(Some(x))?
+            "unverified" => a.unverified = de::opt_string(Some(x))?
+            "tasks" => {
+                if x.is_null() {
+                    a.tasks = None
+                } else {
+                    let items = x.as_array().ok_or_else(fn() { de::invalid(x, "a sequence") })?
+                    let mut out: Vec<TaskUpdate> = Vec::new()
+                    for it in items {
+                        out.push(parse_update(it, v)?)
+                    }
+                    a.tasks = Some(out)
+                }
+            }
+            _ => return Err(unknown_key(k, ARG_KEYS, v))
+        }
+    }
+    Ok(a)
+}
+
+impl UpdateArgs {
+    /// Both shapes as one list; `tasks` wins when both are present.
+    fn updates(self) -> Result<Vec<TaskUpdate>, String> {
+        if let Some(t) = self.tasks {
+            if t.is_empty() {
+                return Err("update_plan_task: `tasks` was empty — nothing to update")
+            }
+            return Ok(t)
+        }
+        match (self.task_id, self.status) {
+            (Some(task_id), Some(status)) => Ok(
+                vec![TaskUpdate { task_id, status, note: self.note, unverified: self.unverified }],
+            )
+            _ => Err(
+                "update_plan_task: give either `task_id` + `status`, or a `tasks` list of {task_id, status} objects",
+            )
+        }
+    }
+}
+
+/// Comma-joined paths, capped at `PLAN_MAX_RENDERED_PATHS` plus a remainder count.
+pub fn render_paths(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(PLAN_MAX_RENDERED_PATHS).map(
+        fn(p) { p.as_str() },
+    ).collect()
+    let mut out = shown.join(", ")
+    if paths.len() > PLAN_MAX_RENDERED_PATHS {
+        out.push_str(&format(" and {} more", paths.len() - PLAN_MAX_RENDERED_PATHS))
+    }
+    out
+}
+
+/// Writes holding the done-gate shut: only those a check/test can read. (count, paths).
+/// Writes with no paths mean a lost path list: trust the count and refuse.
+pub fn blocking_writes(gate: &dyn Verifier, cwd: &str) -> Option<(usize, Vec<String>)> {
+    blocking_writes_for(gate, cwd, None)
+}
+
+/// `blocking_writes` for `task`: writes made only while other tasks were in progress are theirs.
+pub fn blocking_writes_for(gate: &dyn Verifier, cwd: &str, task: Option<&str>) -> Option<(
+    usize,
+    Vec<String>,
+)> {
+    let writes = gate.writes_since_clean()
+    let paths = gate.unverified_writes()
+    let blocking: Vec<String> = paths.iter().filter(
+        fn(p) {
+            !is_scratch(cwd, p.as_str()) && gate.is_checkable(cwd, p.as_str()) &&
+                task.map_or(true, fn(t) { !gate.written_only_for_others(p.as_str(), t) })
+        },
+    ).cloned().collect()
+    let others_only = task.is_some() && !paths.is_empty() && blocking.is_empty()
+    if writes > 0 && !others_only && (paths.is_empty() || !blocking.is_empty()) {
+        let n = if blocking.is_empty() {
+            usize::saturating_from(writes)
+        } else {
+            blocking.len()
+        }
+        return Some((n, blocking))
+    }
+    None
+}
+
+/// A temp-dir write outside the cwd and outside any repo: a throwaway probe (one session:
+/// `/tmp/benchmap` had no repo, so its check fell back to the cwd's 445 s gate).
+pub fn is_scratch(cwd: &str, p: &str) -> bool {
+    let real = fn(x: &str) -> String {
+        match std::fs::canonicalize(x) {
+            Ok(c) => pkg::base::path_access::slashed(&c.to_string_lossy())
+            Err(_) => pkg::base::path_access::slashed(x)
+        }
+    }
+    // The file may be gone; its nearest existing ancestor says where it was.
+    let mut at = p.to_string()
+    while !std::fs::exists(at.as_str()) {
+        match at.rfind("/") {
+            Some(i) if i > 0 => at.truncate(i)
+            _ => break
+        }
+    }
+    let at = real(at.as_str())
+    let cwd = real(cwd)
+    let under = fn(x: &str, root: &str) -> bool {
+        let r = root.trim_end_matches("/")
+        x == r || x.starts_with(format("{r}/").as_str())
+    }
+    let temps = [
+        real(std::env::temp_dir().to_string_lossy().as_str()),
+        real("/tmp"),
+        real("/var/tmp"),
+    ]
+    !under(at.as_str(), cwd.as_str()) && !under(p, cwd.as_str()) && repo_root(&at).is_none() &&
+        temps.iter().any(fn(t) { under(at.as_str(), t.as_str()) })
+}
+
+/// Nearest ancestor (the path itself included) holding `.git` (a dir, or a worktree's `.git` file).
+pub fn repo_root(p: &str) -> Option<String> {
+    let mut cur = pkg::base::path_access::slashed(p)
+    loop {
+        if std::fs::exists(format("{cur}/.git").as_str()) {
+            return Some(
+                if cur.is_empty() {
+                    "/"
+                } else {
+                    cur
+                },
+            )
+        }
+        let Some(i) = cur.rfind("/") else {
+            return None
+        }
+        cur.truncate(i)
+    }
+}
+
+/// `Path::join`: an empty `rel` leaves a trailing separator.
+fn join_rel(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        format("{}/", root.trim_end_matches("/"))
+    } else {
+        format("{}/{rel}", root.trim_end_matches("/"))
+    }
+}
+
+/// `Path::join` for a general part: an absolute `part` replaces `base`.
+fn join_path(base: &str, part: &str) -> String {
+    if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(part)) {
+        part.to_string()
+    } else if base.ends_with('/') {
+        format("{base}{part}")
+    } else {
+        format("{base}/{part}")
+    }
+}
+
+/// Credit writes no remedy can clear (refused twice after a green gate): a write
+/// under a worktree since removed, and a write in another tree whose bytes now sit at the same path
+/// in a tree with a current green run of every gate declared there — the merged content was verified
+/// there, and the worktree's own gate would re-verify the same bytes. That tree is the cwd's repo or
+/// any other tree a gate passed in (per-task worktrees merged into `wt-land-batch`,
+/// green 1470/1470, and still refused because the cwd's checkout had not run it).
+pub fn credit_landed_writes(gate: &dyn Verifier, cwd: &str) {
+    let cwd = match std::fs::canonicalize(cwd) {
+        Ok(c) => pkg::base::path_access::slashed(&c.to_string_lossy())
+        Err(_) => pkg::base::path_access::slashed(cwd)
+    }
+    let Some(home) = repo_root(&cwd) else {
+        return
+    }
+    // `(gate dir, its repo root, green there?)`, cwd first.
+    let mut homes: Vec<(String, String, Option<bool>)> = vec![(cwd.clone(), home.clone(), None)]
+    for d in gate.gate_pass_dirs() {
+        let d = match std::fs::canonicalize(d.as_str()) {
+            Ok(c) => pkg::base::path_access::slashed(&c.to_string_lossy())
+            Err(_) => pkg::base::path_access::slashed(&d)
+        }
+        if let Some(r) = repo_root(&d) {
+            if !homes.iter().any(fn(h) { h.1 == r }) {
+                homes.push((d, r, None))
+            }
+        }
+    }
+    let mut credited: Vec<String> = Vec::new()
+    for p in gate.unverified_writes() {
+        if !std::fs::exists(p.as_str()) {
+            // not a gate: a path offset, not a containment check
+            // or created, then deleted (`never_at_head`).
+            if (!within_root(&p, &home) && repo_root(&p).is_none()) ||
+                pkg::tools::plan::task_dodges::never_at_head(&p) {
+                credited.push(p)
+            }
+            continue
+        }
+        // A temporary mutation undone with `git checkout`; a
+        // gitignored probe no gate builds.
+        if restored_to_head(&p) || is_ignored(&p) {
+            credited.push(p)
+            continue
+        }
+        let Some(r) = repo_root(&p) else {
+            continue
+        }
+        for h in homes.iter_mut() {
+            if h.1 == r {
+                continue
+            }
+            // not a gate: a same-repo path offset, not a containment check
+            let rel = match p.strip_prefix(format("{}/", r.trim_end_matches('/')).as_str()) {
+                Some(x) => x.to_string()
+                None => {
+                    if p.as_str() == r.as_str() {
+                        String::new()
+                    } else {
+                        continue
+                    }
+                }
+            }
+            let there = join_path(&h.1, &rel)
+            let ours = std::fs::read(p.as_str()).ok()
+            let same = ours.is_some() && std::fs::read(there.as_str()).ok() == ours
+            if !same && !committed_and_merged(&p, &r, &h.1) {
+                continue
+            }
+            if h.2.is_none() {
+                h.2 = Some(home_gates_green(gate, &h.0, &h.1))
+            }
+            if h.2 == Some(true) {
+                credited.push(p.clone())
+                break
+            }
+        }
+    }
+    gate.credit_writes(&credited)
+}
+
+/// `p` is clean at its tree's HEAD and that HEAD is in `home`'s history: the write landed, then `home`
+/// moved on (merged per-task worktrees held older bytes than main).
+fn committed_and_merged(p: &str, tree: &str, home: &str) -> bool {
+    let Some(r) = p.strip_prefix(format("{}/", tree.trim_end_matches('/')).as_str()) else {
+        return false
+    }
+    let rel = r.to_string()
+    let clean = match pkg::git::hardened::git_hardened(
+        tree,
+        &["status", "--porcelain", "--ignored", "--", rel.as_str()],
+    ) {
+        Ok(o) => o.status == 0 && o.stdout.is_empty()
+        Err(_) => false
+    }
+    if !clean {
+        return false
+    }
+    let tracked = match pkg::git::hardened::git_hardened(
+        tree,
+        &["ls-files", "--error-unmatch", "--", rel.as_str()],
+    ) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+    if !tracked {
+        return false
+    }
+    let head = match pkg::git::hardened::git_hardened(tree, &["rev-parse", "HEAD"]) {
+        Ok(o) if o.status == 0 => o.stdout.trim().to_string()
+        _ => return false
+    }
+    match pkg::git::hardened::git_hardened(
+        home,
+        &["merge-base", "--is-ancestor", head.as_str(), "HEAD"],
+    ) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+/// Every gate declared in `cwd` has a current green run on this tree.
+fn home_gates_green(gate: &dyn Verifier, cwd: &str, home: &str) -> bool {
+    let gates = pkg::tools::check::gates::declared_gates_sync(cwd)
+    if gates.is_empty() {
+        return false
+    }
+    let tree = pkg::git::tree_id::working_tree_id(cwd)
+    for g in gates.iter() {
+        if !gate.gate_passed(g, cwd, tree.as_deref()) &&
+            !green_but_for_uncheckable(gate, g, home, tree.as_deref()) {
+            return false
+        }
+    }
+    true
+}
+
+/// A gitignored file in its repo (`target/scratch/*.shiba`): no gate builds it. One session
+/// refused f1106's `done` over 7 such probes.
+fn is_ignored(p: &str) -> bool {
+    let Some(root) = repo_root(p) else {
+        return false
+    }
+    let Some(rel) = p.strip_prefix(format("{}/", root.trim_end_matches('/')).as_str()) else {
+        return false
+    }
+    match pkg::git::hardened::git_hardened(&root, &["check-ignore", "-q", "--", rel]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+/// `g` went green (in any tree of this repo) on a tree that differs from `now` only in files no check
+/// builds. The batch gate went green 1427/1427, then a docs commit changed the
+/// tree id and nothing could credit the landed writes again.
+fn green_but_for_uncheckable(gate: &dyn Verifier, g: &str, home: &str, now: Option<&str>) -> bool {
+    let Some(now) = now else {
+        return false
+    }
+    for t in gate.gate_pass_trees(g) {
+        let Ok(o) = pkg::git::hardened::git_hardened(
+            home,
+            &["diff", "--name-only", "--no-renames", t.as_str(), now],
+        ) else {
+            continue
+        }
+        if o.status == 0 &&
+            o.stdout.lines().all(
+                fn(l) { !pkg::lang::checkable::write_is_checkable(home, &join_path(home, l)) },
+            ) {
+            return true
+        }
+    }
+    false
+}
+
+/// A tracked file whose bytes match HEAD again: a temporary mutation undone (a
+/// revert-to-prove-the-test-fails, then `git checkout`, still demanded a 395 s `ci.sh` run).
+/// `--ignored` so an ignored file, which prints nothing when clean either, shows as `!!` and is not
+/// credited. A file that matches HEAD because it was *committed* is not a restore: its mtime predates
+/// that commit, a restore's postdates it.
+pub fn restored_to_head(p: &str) -> bool {
+    let path = std::path::Path::new(p)
+    let Some(d) = path.parent() else {
+        return false
+    }
+    let dir = d.to_string_lossy()
+    let Some(n) = path.file_name() else {
+        return false
+    }
+    let name = n.to_string()
+    if dir.is_empty() {
+        return false
+    }
+    let Ok(out) = pkg::git::hardened::git_hardened(
+        &dir,
+        &["status", "--porcelain", "--ignored", "--", name.as_str()],
+    ) else {
+        return false
+    }
+    if out.status != 0 || !out.stdout.is_empty() {
+        return false
+    }
+    let Ok(out) = pkg::git::hardened::git_hardened(
+        &dir,
+        &["log", "-1", "--format=%ct", "--", name.as_str()],
+    ) else {
+        return false
+    }
+    // Empty for an untracked file: not credited.
+    let committed: u64 = match out.stdout.trim().parse() {
+        Ok(c) => c
+        Err(_) => return false
+    }
+    let Ok(m) = std::fs::metadata(p) else {
+        return false
+    }
+    let mtime = m.modified().duration_since_epoch().as_secs()
+    // Strict, on whole seconds: an edit and its commit in one second must not pass.
+    committed < mtime
+}
+
+/// `cwd` below `home` (None when it is not).
+fn strip_root(cwd: &str, home: &str) -> Option<String> {
+    let h = home.trim_end_matches("/")
+    if cwd == h || cwd == home {
+        return Some(String::new())
+    }
+    let c = cwd.strip_prefix(format("{h}/").as_str())?
+    Some(c.to_string())
+}
+
+fn same_path(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => true
+        (Some(x), Some(y)) => x.trim_end_matches("/") == y.trim_end_matches("/")
+        _ => false
+    }
+}
+
+/// Blocking writes grouped by where the gate's own `check` must run (`None` = cwd). A write in another
+/// repo/worktree is checked there, at the cwd's offset when that exists.
+pub fn check_targets(cwd: &str, blocking: &[String]) -> Vec<(Option<String>, Vec<String>)> {
+    let home = repo_root(cwd)
+    let rel: Option<String> = match &home {
+        Some(h) => strip_root(cwd, h)
+        None => None
+    }
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new()
+    for p in blocking {
+        let target: Option<String> = match repo_root(p) {
+            Some(r) if Some(r.clone()) != home => {
+                let at = match &rel {
+                    Some(rel) => {
+                        let d = join_rel(&r, rel)
+                        if std::fs::metadata(d.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(
+                            false,
+                        ) {
+                            Some(d)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None
+                }
+                Some(
+                    match at {
+                        Some(d) => d
+                        None => r
+                    },
+                )
+            }
+            _ => None
+        }
+        let mut found = false
+        for g in out.iter_mut() {
+            if same_path(&g.0, &target) {
+                g.1.push(p.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push((target, vec![p.clone()]))
+        }
+    }
+    if out.is_empty() {
+        out.push((None, Vec::new()))
+    }
+    out
+}
+
+fn path_key(p: &str) -> Vec<String> {
+    p.split("/").map(fn(s) { s.to_string() }).collect()
+}
+
+/// Writes no check in this project can read (still unverified at task seal), in path order; `.md` excluded.
+fn unverifiable_writes(gate: &dyn Verifier, cwd: &str) -> Vec<String> {
+    let mut paths: Vec<String> = gate.unverified_writes().into_iter().filter(
+        fn(p) {
+            !p.to_lowercase().ends_with(".md") && (is_scratch(cwd, p) || !gate.is_checkable(cwd, p))
+        },
+    ).collect()
+    paths.sort_by(fn(a, b) { path_key(a).cmp(&path_key(b)) })
+    paths
+}
+
+/// Why the gate still refuses after it ran `check` itself: a green report that leaves writes blocking
+/// means the check cannot SEE them, not that the build is red.
+pub fn still_blocking_reason(report: &str, ran_in: &str) -> String {
+    if report.contains("no errors") {
+        format(
+            "the `check`{ran_in} this tool ran for you was green, but it cannot verify these files — the gate that does is listed below and has no green run yet",
+        )
+    } else {
+        format("the `check`{ran_in} this tool ran for you is not green")
+    }
+}
+
+/// `id` lowercased, alphanumerics only.
+fn loose_id(id: &str) -> String {
+    id.chars().filter(fn(c) { c.is_alphanumeric() }).flat_map(fn(c) { c.to_lowercase() }).collect()
+}
+
+fn emit(ctx: &ToolCtx, ev: Event) {
+    if let Some(tx) = &ctx.events {
+        let _ = tx.send(ev)
+    }
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let pc = plan_ctx(ctx)
+    run(&args.value, pc.as_deref(), ctx).map(
+        fn(text) { ToolResult { text, attachments: Vec::new(), display: None } },
+    )
+}
+
+fn still_blocking(plan: Option<&PlanCtx>, cwd: &str) -> bool {
+    match plan {
+        Some(p) => match &p.verifier {
+            Some(g) => blocking_writes(&***g, cwd).is_some()
+            None => false
+        }
+        None => false
+    }
+}
+
+fn queued_note(m: String, ctx: &ToolCtx, resent: &[String]) -> String {
+    let q = match &ctx.check_gate {
+        Some(g) => g.pending_done.ids()
+        None => None
+    }
+    // Resent queued `done`s twice in later batches.
+    let again = if resent.is_empty() {
+        String::new()
+    } else {
+        format(
+            " ({} were already queued before this call: leave them out of later calls.)",
+            resent.join(", "),
+        )
+    }
+    match q {
+        Some((_, ids)) if m.contains("unverified") => format(
+            "{m}\n\nQueued as `done`: {} — marked on their own after the next green `check`/`test` or declared-gate run; no need to resend them.{again}",
+            ids.join(", "),
+        )
+        _ => m
+    }
+}
+
+fn verifier_of(plan: Option<&PlanCtx>) -> Option<&dyn Verifier> {
+    match plan {
+        Some(p) => match &p.verifier {
+            Some(g) => Some(&***g)
+            None => None
+        }
+        None => None
+    }
+}
+
+/// Apply `done`s a gate refused once something has gone green since; the note to append to the
+/// current tool's output, or `None`.
+pub fn flush_pending_done(ctx: &ToolCtx) -> Option<String> {
+    let cg = ctx.check_gate.as_ref()?
+    let p = cg.pending_done.take_if_green()?
+    let mut tasks: Vec<Value> = Vec::new()
+    for (id, note) in p.tasks.iter() {
+        let mut o = std::json::Object::new()
+        let _ = o.insert("task_id".to_string(), Value::text(id))
+        let _ = o.insert("status".to_string(), Value::text("done"))
+        if let Some(n) = note {
+            let _ = o.insert("note".to_string(), Value::text(n))
+        }
+        tasks.push(Value::object(o))
+    }
+    let mut a = std::json::Object::new()
+    let _ = a.insert("plan_id".to_string(), Value::text(&p.plan_id))
+    let _ = a.insert("tasks".to_string(), Value::array(tasks))
+    let pc = plan_ctx(ctx)
+    // A verification refusal re-queues them itself. Any refusal must be shown: one session's
+    // lesson gate was swallowed here, spending its one full notice.
+    Some(
+        match run(&Value::object(a), pc.as_deref(), ctx) {
+            Ok(out) => format(
+                "plan '{}': the queued `done`s passed their gates now —\n{out}",
+                p.plan_id,
+            )
+            Err(e) => format(
+                "plan '{}': the queued `done`s were NOT marked —\n{}",
+                p.plan_id,
+                e.message(),
+            )
+        },
+    )
+}
+
+pub fn run(args: &Value, plan: Option<&PlanCtx>, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let parsed = parse_args(args).map_err(fn(e) { ToolError::BadArguments(e) })?
+    let last = match plan {
+        Some(p) => p.last_plan()
+        None => None
+    }
+    let plan_id = parsed.plan_id.clone().or(last).ok_or_else(
+        fn() {
+            ToolError::Other(
+                "update_plan_task: no `plan_id` given and no plan has been created in this session — call create_plan first, or pass plan_id",
+            )
+        },
+    )?
+    let mut updates = parsed.updates().map_err(fn(e) { ToolError::Other(e) })?
+    let mut added: Vec<String> = Vec::new()
+    // `m14-gate` for task `gate` reported "→ done" and changed nothing.
+    if let Some(p) = plan {
+        if let Some(known) = p.task_ids(&plan_id) {
+            if let Some(cg) = &ctx.check_gate {
+                cg.set_known_tasks(known.clone())
+            }
+            // `M7.X5` for task `M7X5`. Unique case/punct-blind match only.
+            for u in updates.iter_mut() {
+                if !known.contains(&u.task_id) {
+                    let hits: Vec<&String> = known.iter().filter(
+                        fn(k) { loose_id(k.as_str()) == loose_id(&u.task_id) },
+                    ).collect()
+                    if hits.len() == 1 {
+                        u.task_id = hits[0].clone()
+                    }
+                }
+            }
+            // An id the plan lacks joins it (the model's id is the record) instead of erroring.
+            for u in updates.iter() {
+                // An ambiguous near-match of a real id stays an error: it names one of them.
+                if !known.contains(&u.task_id) && !added.contains(&u.task_id) &&
+                    St::from_label(&u.status).is_some() &&
+                    !known.iter().any(fn(k) { loose_id(k) == loose_id(&u.task_id) }) {
+                    p.add_task(&plan_id, &u.task_id)
+                    added.push(u.task_id.clone())
+                }
+            }
+            let unknown: Vec<String> = updates.iter().map(fn(u) { u.task_id.clone() }).filter(
+                fn(id) { !known.contains(id) && !added.contains(id) },
+            ).collect()
+            if !unknown.is_empty() {
+                let named: Vec<String> = unknown.iter().map(fn(t) { format("'{t}'") }).collect()
+                return Err(
+                    ToolError::Other(
+                        format(
+                            "update_plan_task: plan '{plan_id}' has no task {} — nothing was applied. Its task ids are: {}",
+                            named.join(", "),
+                            known.join(", "),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    // Applied in order; a refusal stops (not skips) and names what already landed.
+    let mut done: Vec<String> = Vec::new()
+    let batch = updates.len() > 1
+    let ids: Vec<String> = updates.iter().map(fn(u) { u.task_id.clone() }).collect()
+    let dones: Vec<(String, Option<String>)> = updates.iter().map(
+        fn(u) {
+            let d = St::from_label(&u.status) == Some(St::Done)
+            (
+                if d {
+                    u.task_id.clone()
+                } else {
+                    String::new()
+                },
+                u.note.clone(),
+            )
+        },
+    ).collect()
+    let mut caveat: Option<String> = None
+    let prior: Vec<String> = match ctx.check_gate.as_ref().and_then(
+        fn(g) { g.pending_done.ids() },
+    ) {
+        Some((p, q)) if p == plan_id => q
+        _ => Vec::new()
+    }
+    let resent: Vec<String> = ids.iter().filter(fn(id) { prior.contains(id) }).cloned().collect()
+    for (i, u) in updates.iter().enumerate() {
+        // A refused 6-task batch was resent as 1 task, leaving 5 open.
+        let unapplied = format(
+            "\n\n(NOT applied from this call: {} — resend all of them once this clears)",
+            ids[i..].join(", "),
+        )
+        let result = apply_one(&plan_id, u, plan, ctx)
+        if let Some(cg) = &ctx.check_gate {
+            if !dones[i].0.is_empty() {
+                let refused = match &result {
+                    Err(ToolError::Gated(_)) => true
+                    _ => false
+                }
+                cg.note_done_refused(&u.task_id, refused)
+            }
+            match &result {
+                Ok(_) => cg.pending_done.unqueue(&u.task_id)
+                // Only the verification gate; a green clears it, a note the other.
+                Err(ToolError::Gated(_)) if still_blocking(plan, &ctx.cwd) => {
+                    let q: Vec<(String, Option<String>)> = dones[i..].iter().filter(
+                        fn(d) { !d.0.is_empty() },
+                    ).cloned().collect()
+                    // A queued `done` claims its work finished: later writes are not its.
+                    if let Some(v) = verifier_of(plan) {
+                        for d in &q {
+                            v.set_task_active(&d.0, false)
+                        }
+                    }
+                    if !q.is_empty() {
+                        cg.pending_done.queue(&plan_id, q)
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let result = match result {
+            Err(ToolError::Gated(m)) => Err(
+                ToolError::Gated(queued_note(m, ctx, resent.as_slice())),
+            )
+            r => r
+        }
+        match result {
+            Ok(line) => {
+                if batch {
+                    // The session-wide caveat repeated on all 12 tasks; say it once.
+                    match line.split_once(CAVEAT) {
+                        Some((head, tail)) => {
+                            if caveat.is_none() {
+                                caveat = Some(tail.to_string())
+                            }
+                            done.push(head.to_string())
+                        }
+                        None => done.push(line)
+                    }
+                } else {
+                    done.push(line)
+                }
+            }
+            Err(e) => {
+                if !batch {
+                    return Err(e)
+                }
+                if done.is_empty() {
+                    return Err(
+                        match e {
+                            ToolError::Gated(m) => ToolError::Gated(format("{m}{unapplied}"))
+                            other => ToolError::Other(format("{}{unapplied}", other.message()))
+                        },
+                    )
+                }
+                return Err(
+                    ToolError::Other(
+                        format("{}\n\n(applied first: {}){unapplied}", e.message(), done.join("; ")),
+                    ),
+                )
+            }
+        }
+    }
+    if let Some(c) = caveat {
+        done.push(format("note: {c}"))
+    }
+    // An unknown id with a valid status is added to the plan, with a note.
+    if !added.is_empty() {
+        done.push(
+            format(
+                "note: {} not in plan '{plan_id}', so added to it with the status given",
+                added.join(", "),
+            ),
+        )
+    }
+    Ok(done.join("\n"))
+}
+
+fn apply_one(plan_id: &str, a: &TaskUpdate, plan: Option<&PlanCtx>, ctx: &ToolCtx) -> Result<
+    String,
+    ToolError,
+> {
+    let status = St::from_label(&a.status).ok_or_else(
+        fn() {
+            ToolError::Other(
+                format(
+                    "invalid status '{}': expected one of in_progress, done, failed, blocked",
+                    a.status,
+                ),
+            )
+        },
+    )?
+    pkg::tools::plan::task_dodges::refuse_no_blocker(status, a)?
+    // A note citing a reject with no accept sealed a task.
+    if status == St::Done {
+        if let Some(n) = &a.note {
+            if a.unverified.is_none() && note_reports_reject(n) {
+                return Err(
+                    ToolError::Other(
+                        format(
+                            "update_plan_task: refusing to mark '{}' done: verified needs the latest review to accept; record it unverified with the note, or get an accepting review first",
+                            a.task_id,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    let gate: Option<&dyn Verifier> = verifier_of(plan)
+    // Done-gate: refuse while writes are unverified (mechanical, not advisory).
+    let mut waived: Option<String> = None
+    // The verifier's check carried `--allow-unsandboxed-build` (its report ends with the note).
+    let mut unsandboxed_check = false
+    if status == St::Done {
+        if let Some(g) = gate {
+            credit_landed_writes(g, &ctx.cwd)
+            let auto = match plan {
+                Some(p) => p.auto_verify
+                None => false
+            }
+            waived = done_gate(g, a, auto, &ctx.cwd, &ctx.cancel, &mut unsandboxed_check)?
+        }
+    }
+    if status == St::Done {
+        if let Some(p) = plan {
+            if let Some(sealer) = &p.sealer {
+                let verified = match gate {
+                    Some(g) => g.writes_since_clean() == 0
+                    None => true
+                }
+                let lines = sealer.seal(
+                    &Seal {
+                        plan_id: plan_id.to_string(),
+                        task_id: a.task_id.clone(),
+                        note: a.note.clone(),
+                        verified,
+                        cwd: ctx.cwd.clone(),
+                        turn: p.turn.load(),
+                    },
+                )
+                for l in lines {
+                    emit(ctx, Event::System(l))
+                }
+            }
+        }
+    }
+    if let Some(p) = plan {
+        p.record_task_status(plan_id, &a.task_id, status)
+    }
+    if let Some(g) = gate {
+        g.set_task_active(&a.task_id, status == St::InProgress)
+    }
+    emit(
+        ctx,
+        Event::PlanUpdate(
+            PlanUpdate {
+                plan_id: plan_id.to_string(),
+                task_id: a.task_id.clone(),
+                status: status.event(),
+                note: a.note.clone(),
+                description: None,
+            },
+        ),
+    )
+    // Note what the gate could not check.
+    let unverifiable = match gate {
+        Some(g) if status == St::Done => unverifiable_writes(g, &ctx.cwd)
+        _ => Vec::new()
+    }
+    let caveat = if unverifiable.is_empty() {
+        String::new()
+    } else {
+        format(
+            "{CAVEAT}no check in this project can read {}, so {} unverified",
+            render_paths(unverifiable.as_slice()),
+            if unverifiable.len() == 1 {
+                "that edit is"
+            } else {
+                "those edits are"
+            },
+        )
+    }
+    let waived = match waived {
+        Some(w) => format(" ({w})")
+        None => String::new()
+    }
+    let text = format(
+        "task '{}' in plan '{plan_id}' → {}{waived}{caveat}",
+        a.task_id,
+        status.label(),
+    )
+    Ok(pkg::lang::command::with_unsandboxed_note(text, unsandboxed_check))
+}
+
+/// `done` with `unverified`: allowed only while a red gate/suite run judged this exact tree and
+/// writes still block; otherwise refused, never ignored.
+fn waiver(gate: &dyn Verifier, cwd: &str, a: &TaskUpdate) -> Result<Option<String>, ToolError> {
+    let reason = match a.unverified.as_deref().map(fn(r) { r.trim() }) {
+        Some(r) if !r.is_empty() => r
+        _ => return Ok(None)
+    }
+    let Some((_, blocking)) = blocking_writes_for(gate, cwd, Some(a.task_id.as_str())) else {
+        return Ok(None)
+    }
+    if let Some(run) = gate.red_run_here() {
+        // A red run counts only where the task's own writes are.
+        let real = fn(p: &str) -> String {
+            std::fs::canonicalize(p).map(
+                fn(c) { pkg::base::path_access::slashed(&c.to_string_lossy()) },
+            ).unwrap_or(pkg::base::path_access::slashed(p))
+        }
+        let counts = match own_tree(gate, blocking.as_slice(), &a.task_id) {
+            Some(t) => std::path::Path::new(real(run.dir.as_str()).as_str()).starts_with(
+                real(t.as_str()).as_str(),
+            )
+            None => true
+        }
+        if counts {
+            return Ok(Some(format("UNVERIFIED: `{}` red on this tree; {reason}", run.label)))
+        }
+    }
+    if let Some(label) = green_here_writes_elsewhere(gate, cwd, blocking.as_slice(), &a.task_id) {
+        return Ok(
+            Some(
+                format(
+                    "UNVERIFIED: `{label}` green on this tree; {} write(s) in other trees not judged ({}); {reason}",
+                    blocking.len(),
+                    render_paths(blocking.as_slice()),
+                ),
+            ),
+        )
+    }
+    // Load 65-97 for hours; no remedy could clear the gate.
+    if let Some((load, cpus)) = overloaded() {
+        return Ok(
+            Some(
+                format(
+                    "UNVERIFIED: host overloaded (load {load:.1} on {cpus} CPUs), gate not run; {reason}",
+                ),
+            ),
+        )
+    }
+    Err(
+        ToolError::Gated(
+            format(
+                "update_plan_task: refusing to mark '{}' done `unverified` — no red run of the declared gate or whole-suite `test` has judged the current tree, no green one with every blocking write in another task's tree, and the host is not overloaded (load below 2x CPUs). Run `test` with no filter (or the declared gate) on the current tree first; `unverified` is only for a gate that stays red on failures that are not yours, or one the host is too loaded to run.{}",
+                a.task_id,
+                own_tree_hint(gate, blocking.as_slice(), &a.task_id),
+            ),
+        ),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+extern "c" {
+    fn getloadavg(loadavg: *mut f64, nelem: i32) -> i32
+}
+
+/// Unit tests never read the host load: at 2x CPUs the waiver turns every refusal test green.
+#[cfg(test)]
+fn overloaded() -> Option<(f64, usize)> {
+    None
+}
+
+/// Windows keeps no load average (`getloadavg`): never overloaded.
+#[cfg(all(not(test), target_os = "windows"))]
+fn overloaded() -> Option<(f64, usize)> {
+    None
+}
+
+/// Load and CPU count when the 1-min load is at least 2x the CPUs.
+#[cfg(all(not(test), not(target_os = "windows")))]
+fn overloaded() -> Option<(f64, usize)> {
+    let cpus = std::thread::available_parallelism().max(1)
+    let mut l = [0.0f64; 3]
+    // SAFETY: writes at most 3 doubles into a 3-element buffer.
+    let n = unsafe {
+        getloadavg(l.as_mut_ptr(), 3)
+    }
+    if n >= 1 && overloaded_at(l[0], cpus) {
+        Some((l[0], cpus))
+    } else {
+        None
+    }
+}
+
+pub fn overloaded_at(load: f64, cpus: usize) -> bool {
+    load >= 2.0 * cpus as f64
+}
+
+/// Points at `unverified` once a red run has judged this tree, or a green one has while every
+/// blocking write sits in another tree.
+fn waiver_hint(gate: &dyn Verifier, cwd: &str, task: &str) -> String {
+    if let Some(run) = gate.red_run_here() {
+        return format(
+            " If `{}` is red on this tree only on failures that are not yours (reproduce them on unmodified HEAD), resend with `unverified: \"<why>\"` instead of re-running it.",
+            run.label,
+        )
+    }
+    let blocking = match blocking_writes_for(gate, cwd, Some(task)) {
+        Some((_, b)) => b
+        None => Vec::new()
+    }
+    let own = own_tree_hint(gate, blocking.as_slice(), task)
+    if !own.is_empty() {
+        return own
+    }
+    match green_here_writes_elsewhere(gate, cwd, blocking.as_slice(), task) {
+        Some(label) => format(
+            " `{label}` is green on this tree and every write above is in another tree: if this task's work is here, resend with `unverified: \"<why>\"` rather than running a gate there.",
+        )
+        None => String::new()
+    }
+}
+
+/// The repo root holding the first blocking write that is `task`'s own.
+fn own_tree(gate: &dyn Verifier, blocking: &[String], task: &str) -> Option<String> {
+    let p = blocking.iter().find(fn(p) { gate.written_for(p.as_str(), task) })?
+    repo_root(p)
+}
+
+/// Names the tree where `task`'s own writes are and the run that clears them.
+fn own_tree_hint(gate: &dyn Verifier, blocking: &[String], task: &str) -> String {
+    match own_tree(gate, blocking, task) {
+        Some(t) => format(
+            " This task's own work is in {t}: a gate run on another tree judges it only once it is committed and merged there. Run the declared gate there (`cd {t} && <gate>`); green clears these writes, and red only on failures that are not yours (reproduce them on unmodified HEAD) then allows `unverified`.",
+        )
+        None => String::new()
+    }
+}
+
+/// The declared gate (label) green on the cwd's tree when every blocking write lies outside the
+/// cwd's repo and none is `task`'s own (seen: five
+/// unlanded tasks marked done on a green `main` that carried none of their work).
+fn green_here_writes_elsewhere(
+    gate: &dyn Verifier,
+    cwd: &str,
+    blocking: &[String],
+    task: &str,
+) -> Option<String> {
+    if own_tree(gate, blocking, task).is_some() {
+        return None
+    }
+    let cwd = std::fs::canonicalize(cwd).map(
+        fn(c) { pkg::base::path_access::slashed(&c.to_string_lossy()) },
+    ).unwrap_or(pkg::base::path_access::slashed(cwd))
+    let home = repo_root(&cwd)?
+    let canon = fn(p: &str) -> String {
+        pkg::base::path_access::canonicalize_for_access(p).unwrap_or(
+            pkg::base::path_access::slashed(p),
+        )
+    }
+    if blocking.is_empty() ||
+        blocking.iter().any(
+            fn(p) { std::path::Path::new(canon(p.as_str()).as_str()).starts_with(home.as_str()) },
+        ) {
+        return None
+    }
+    let gates = pkg::tools::check::gates::declared_gates_sync(&cwd)
+    let tree = pkg::git::tree_id::working_tree_id(&cwd)
+    let green = !gates.is_empty() &&
+        gates.iter().all(
+            fn(g) { gate.gate_passed_ignoring_outside(g, &cwd, tree.as_deref(), &home) },
+        )
+    if green {
+        Some(gates[0].split('#').next().unwrap_or("").trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Verification gate, then the lesson gate. Ok = the task may be sealed.
+fn done_gate(
+    gate: &dyn Verifier,
+    a: &TaskUpdate,
+    auto_verify: bool,
+    cwd: &str,
+    cancel: &std::sync::CancelToken,
+    unsandboxed: &mut bool,
+) -> Result<Option<String>, ToolError> {
+    let task_id = a.task_id.as_str()
+    let mine = Some(task_id)
+    let waived = waiver(gate, cwd, a)?
+    let mut verified_here = waived.is_some()
+    if !verified_here && auto_verify {
+        if let Some((_, blocking)) = blocking_writes_for(gate, cwd, mine) {
+            let groups = check_targets(cwd, blocking.as_slice())
+            // Every group runs before refusing: one session stopped at a red sibling repo.
+            let mut red: Vec<String> = Vec::new()
+            let mut first_red: Option<(String, String)> = None
+            for (i, (target, paths)) in groups.iter().enumerate() {
+                let report = match gate.run_check(target.as_deref(), cwd, cancel) {
+                    Ok(out) => out
+                    Err(e) => format("check could not run: {e}")
+                }
+                if report.contains(pkg::lang::command::UNSANDBOXED_NOTE) {
+                    *unsandboxed = true
+                }
+                if blocking_writes_for(gate, cwd, mine).is_none() {
+                    // Green clears every write; re-arm red and not-yet-checked trees.
+                    for p in &red {
+                        gate.record_write(p)
+                    }
+                    for g in &groups[i + 1..] {
+                        for p in &g.1 {
+                            gate.record_write(p)
+                        }
+                    }
+                    continue
+                }
+                for p in paths {
+                    red.push(p.clone())
+                }
+                if first_red.is_none() {
+                    let ran_in = match target {
+                        Some(t) => format(" (in {t})")
+                        None => String::new()
+                    }
+                    first_red = Some((still_blocking_reason(&report, &ran_in), report))
+                }
+            }
+            match (first_red, blocking_writes_for(gate, cwd, mine)) {
+                (_, None) => verified_here = true
+                (Some((why, report)), Some((n, blocking))) => {
+                    return Err(
+                        ToolError::Gated(
+                            format(
+                                "update_plan_task: refusing to mark '{task_id}' done — {n} unverified file write(s) ({}), and {why}. Fix these first, then mark the task done:{}\n\n{report}",
+                                render_paths(blocking.as_slice()),
+                                waiver_hint(gate, cwd, task_id),
+                            ),
+                        ),
+                    )
+                }
+                // Every group green yet still blocking: fall through to the plain refusal.
+                (None, Some(_)) => {}
+            }
+        }
+    }
+    if !verified_here {
+        if let Some((n, blocking)) = blocking_writes_for(gate, cwd, mine) {
+            let named = if blocking.is_empty() {
+                String::new()
+            } else {
+                // Name paths (a bare count forces re-verifying everything).
+                format(" ({})", render_paths(blocking.as_slice()))
+            }
+            return Err(
+                ToolError::Gated(
+                    format(
+                        "update_plan_task: refusing to mark '{task_id}' done — {n} unverified file write(s){named} since the last clean `check`. One green `check` (or `test`) clears all of them at once, whatever the count: run it, then mark the task done. (This gate ties 'done' to a verified build; grep-confirming an edit is not verification.){}",
+                        waiver_hint(gate, cwd, task_id),
+                    ),
+                ),
+            )
+        }
+    }
+    // Lesson gate: same failure twice (red build, failed cmd, refused edit) bearing on this task
+    // (it was in progress, or the failure touched its files); `save_note` clears it.
+    if gate.lesson_pending_for(task_id) {
+        gate.record_refused_done(task_id)
+        // The first refusal carries the explanation; the rest get a pointer.
+        if !gate.take_lesson_notice() {
+            return Err(
+                ToolError::Gated(
+                    format(
+                        "update_plan_task: refusing to mark '{task_id}' done — same pending-lesson gate as the earlier refusal. One `save_note` call clears it for all of them.",
+                    ),
+                ),
+            )
+        }
+        let notes = gate.failure_notes_for(task_id)
+        let observed = if notes.is_empty() {
+            String::new()
+        } else {
+            format(" ({})", notes.join("; "))
+        }
+        let excluded = gate.environmental_notes()
+        let excluded_note = if excluded.is_empty() {
+            String::new()
+        } else {
+            format(
+                "\n\nNot counted (environmental — a note cannot change the host): {}.",
+                excluded.join("; "),
+            )
+        }
+        return Err(
+            ToolError::Gated(
+                format(
+                    "update_plan_task: refusing to mark '{task_id}' done — this RUN hit the same failure repeatedly{observed} and no note has been saved.{excluded_note} The failures are the run's, not this task's; one note answers for all of them. If something non-obvious bit you, call `save_note` (kind=\"bug\" for a footgun, kind=\"decision\" for a constraint) so the next session inherits it. If it was routine, call `save_note` with kind=\"none\" and a one-line reason — that is a valid answer and clears this gate. `save_note` may go FIRST in this same batch: these calls run in order, so clearing the gate and marking every task done costs one round trip, not two.",
+                ),
+            ),
+        )
+    }
+    Ok(waived)
+}
+
+/// Does `note` cite a review reject with no accept? A note saying "2 reviews
+/// rejected" sealed a task.
+pub fn note_reports_reject(note: &str) -> bool {
+    let has = fn(words: &[&str]) -> bool {
+        note.split(fn(c: char) { !c.is_alphanumeric() }).any(
+            fn(t) { words.iter().any(fn(x) { t.eq_ignore_ascii_case(x) }) },
+        )
+    }
+    has(&["reject", "rejected", "rejects"]) && !has(&["accept", "accepted"])
+}

@@ -1,0 +1,387 @@
+//! Opt-in embedding pipeline for `find_relevant`.
+//! Off unless `[index.embeddings] enabled = true`. Source code leaves the machine here, so every request goes through
+//! the `Embedder` seam. Chunks are embedded in the background after a refresh; the only embedding
+//! on a turn's path is the one query vector.
+use std::collections::{Map, Set}
+use std::json::Value
+use std::sync::{Arc, CancelToken, LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::base::limits::{EMBED_BATCH_TIMEOUT_SECS, EMBED_CONCURRENCY, EMBED_DEFAULT_BATCH, EMBED_DEFAULT_MAX_CHARS, EMBED_QUERY_TIMEOUT_SECS}
+use pkg::base::path_access::join
+use pkg::index::store::Store
+use pkg::index::vectors::{PendingChunk, content_hash}
+use pkg::llm::ctx::LlmContext
+
+/// Which endpoint and model the chat provider talks to (the defaults for the embedding ones).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedInfo {
+    pub base_url: String
+    pub model: String
+}
+
+/// One `/v1/embeddings` call. The data policy is the embedder's (it holds the session).
+#[derive(Clone, Debug)]
+pub struct EmbedRequest {
+    pub endpoint: String
+    pub model: String
+    pub api_key: Option<String>
+    pub dims: Option<usize>
+    pub inputs: Vec<String>
+    pub timeout: Duration
+}
+
+/// The seam every embedding request leaves through. Production: `LlmEmbedder`; tests: a mock.
+pub trait Embedder {
+    fn info(&self) -> EmbedInfo
+    fn embed(&self, req: &EmbedRequest) -> Result<Vec<Vec<f32>>, String>
+}
+
+pub type SharedEmbedder = Arc<dyn Embedder + Send + Sync>
+
+/// `Embedder` over the session's `LlmContext` (policy refusal, proxy, breaker all inside `llm::embeddings::embed`).
+pub struct LlmEmbedder {
+    ctx: LlmContext
+    base_url: String
+    model: String
+    /// `provider_kinds` overrides for `spec::detect`.
+    overrides: Vec<(String, String)>
+    /// The background pass outlives the turn, so it never shares the turn's token.
+    cancel: CancelToken
+}
+
+impl LlmEmbedder {
+    pub fn new(
+        ctx: LlmContext,
+        base_url: &str,
+        model: &str,
+        overrides: Vec<(String, String)>,
+    ) -> LlmEmbedder {
+        LlmEmbedder {
+            ctx,
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            overrides,
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
+impl Embedder for LlmEmbedder {
+    fn info(&self) -> EmbedInfo {
+        EmbedInfo { base_url: self.base_url.clone(), model: self.model.clone() }
+    }
+    fn embed(&self, req: &EmbedRequest) -> Result<Vec<Vec<f32>>, String> {
+        let spec = pkg::llm::spec::detect(&req.endpoint, self.overrides.as_slice())
+        pkg::llm::embeddings::embed(
+            &self.ctx,
+            spec,
+            &req.endpoint,
+            &req.model,
+            req.api_key.as_deref(),
+            req.inputs.as_slice(),
+            req.dims,
+            req.timeout,
+            &self.cancel,
+        )
+    }
+}
+
+/// `[index.embeddings]` (global config only: a repo file must not point source uploads at another host).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[json(lenient)]
+pub struct EmbeddingsConfig {
+    #[json(default)]
+    pub enabled: bool
+    #[json(skip_if_none)]
+    pub endpoint: Option<String>
+    #[json(skip_if_none)]
+    pub model: Option<String>
+    #[json(skip_if_none)]
+    pub dims: Option<usize>
+    #[json(skip_if_none)]
+    pub batch_size: Option<usize>
+    #[json(skip_if_none)]
+    pub max_input_chars: Option<usize>
+}
+
+impl EmbeddingsConfig {
+    /// From the settings value `index.embeddings` (an object); anything unreadable is the disabled default.
+    pub fn from_value(v: &Value) -> EmbeddingsConfig {
+        std::json::from_value::<EmbeddingsConfig>(v).unwrap_or_default()
+    }
+}
+
+/// Resolved embedding settings for one call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedSettings {
+    pub endpoint: String
+    pub model: String
+    pub dims: Option<usize>
+    pub batch_size: usize
+    pub max_chars: usize
+    pub api_key: Option<String>
+}
+
+impl EmbedSettings {
+    /// `None` when disabled or when no endpoint/model can be resolved.
+    pub fn resolve(
+        cfg: &EmbeddingsConfig,
+        chat_url: Option<&str>,
+        chat_model: Option<&str>,
+    ) -> Option<EmbedSettings> {
+        if !cfg.enabled {
+            return None
+        }
+        let endpoint = match &cfg.endpoint {
+            Some(e) => e.trim().to_string()
+            None => chat_url?.trim().to_string()
+        }
+        let model = match &cfg.model {
+            Some(m) => m.trim().to_string()
+            None => chat_model?.trim().to_string()
+        }
+        if endpoint.is_empty() || model.is_empty() {
+            return None
+        }
+        Some(
+            EmbedSettings {
+                endpoint,
+                model,
+                dims: cfg.dims.filter(fn(d) { *d > 0 }),
+                batch_size: cfg.batch_size.unwrap_or(EMBED_DEFAULT_BATCH).clamp(1, 512),
+                max_chars: cfg.max_input_chars.unwrap_or(EMBED_DEFAULT_MAX_CHARS).max(64),
+                api_key: None,
+            },
+        )
+    }
+    fn embed(&self, emb: &dyn Embedder, inputs: Vec<String>, timeout: Duration) -> Result<
+        Vec<Vec<f32>>,
+        String,
+    > {
+        emb.embed(
+            &EmbedRequest {
+                endpoint: self.endpoint.clone(),
+                model: self.model.clone(),
+                api_key: self.api_key.clone(),
+                dims: self.dims,
+                inputs,
+                timeout,
+            },
+        )
+    }
+    /// The query vector (on the turn's path; short timeout).
+    pub fn embed_query(&self, emb: &dyn Embedder, query: &str) -> Result<Vec<f32>, String> {
+        let mut v = self.embed(
+            emb,
+            vec![query.to_string()],
+            Duration::from_secs(EMBED_QUERY_TIMEOUT_SECS),
+        )?
+        v.pop().ok_or(String::from("empty embedding response"))
+    }
+}
+
+/// Text sent for a chunk: path, symbol, then the chunk's lines, capped.
+fn chunk_input(p: &PendingChunk, lines: &[&str], max_chars: usize) -> String {
+    let start = (usize::saturating_from(p.start_line).max(1) - 1).min(lines.len())
+    let end = usize::saturating_from(p.end_line).clamp(start, lines.len())
+    let body = lines[start..end].join("\n")
+    let sym = match &p.symbol_name {
+        Some(s) => s.as_str()
+        None => ""
+    }
+    let full = format("{}\n{sym}\n{body}", p.rel_path)
+    full.chars().take(max_chars).collect()
+}
+
+/// What one background pass did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmbedStats {
+    /// Distinct texts sent to the server.
+    pub embedded: usize
+    /// Chunks linked to an already-stored vector (no request).
+    pub reused: usize
+    /// Chunks skipped (sensitive, unreadable, or empty).
+    pub skipped: usize
+}
+
+/// One distinct text to embed and every chunk that carries it.
+struct Todo {
+    hash: String
+    text: String
+    ids: Vec<i64>
+}
+
+/// Embed every chunk lacking a vector for `settings.model`. Stops at the first failed batch (vectors already written are kept).
+pub fn embed_pending(
+    store_path: &str,
+    cwd: &str,
+    settings: &EmbedSettings,
+    emb: &dyn Embedder + Send + Sync,
+) -> Result<EmbedStats, String> {
+    let mut store = Store::open_at(store_path)?
+    store.drop_other_models(&settings.model)?
+    let pending = store.pending_chunks(&settings.model)?
+    let mut stats = EmbedStats::default()
+    if pending.is_empty() {
+        return Ok(stats)
+    }
+    let (items, skipped) = build_items(cwd, pending, settings.max_chars)
+    stats.skipped = skipped
+    let hashes: Vec<String> = items.iter().map(fn(i) { i.1.clone() }).collect()
+    let known = store.known_hashes(&settings.model, hashes.as_slice())?
+    // Link reusable chunks now; dedupe the rest by content, first-seen order.
+    let mut reuse_links: Vec<(i64, String)> = Vec::new()
+    let mut todo: Vec<Todo> = Vec::new()
+    let mut at: Map<String, usize> = Map::new()
+    for (id, hash, text) in items {
+        if known.contains(&hash) {
+            reuse_links.push((id, hash))
+        } else if let Some(i) = at.get(&hash) {
+            todo[*i].ids.push(id)
+        } else {
+            let _ = at.insert(hash.clone(), todo.len())
+            todo.push(Todo { hash, text, ids: vec![id] })
+        }
+    }
+    stats.reused = reuse_links.len()
+    if !reuse_links.is_empty() {
+        store.put_vectors(&settings.model, &[], reuse_links.as_slice())?
+    }
+    let batch_timeout = Duration::from_secs(EMBED_BATCH_TIMEOUT_SECS)
+    let mut failure: Option<String> = None
+    let mut i = 0usize
+    while i < todo.len() && failure.is_none() {
+        // One wave of up to EMBED_CONCURRENCY batches in flight; results are stored in batch order.
+        let mut wave: Vec<&[Todo]> = Vec::new()
+        while wave.len() < EMBED_CONCURRENCY && i < todo.len() {
+            let end = (i + settings.batch_size).min(todo.len())
+            wave.push(&todo[i..end])
+            i = end
+        }
+        let mut replies: Vec<Result<Vec<Vec<f32>>, String>> = Vec::new()
+        std::thread::scope(
+            fn(sc) {
+                let mut handles = Vec::new()
+                for batch in wave.iter() {
+                    let inputs: Vec<String> = batch.iter().map(fn(t) { t.text.clone() }).collect()
+                    handles.push(sc.spawn(move fn() { settings.embed(emb, inputs, batch_timeout) }))
+                }
+                for h in handles {
+                    replies.push(
+                        h.join().unwrap_or_else(fn(_) { Err("embedding worker panicked") }),
+                    )
+                }
+            },
+        )
+        for (batch, r) in wave.iter().zip(replies) {
+            let vecs = match r {
+                Ok(v) => v
+                Err(e) => {
+                    if failure.is_none() {
+                        failure = Some(e)
+                    }
+                    continue
+                }
+            }
+            if failure.is_some() {
+                continue
+            }
+            stats.embedded += batch.len()
+            let mut vectors: Vec<(String, Vec<f32>)> = Vec::new()
+            let mut links: Vec<(i64, String)> = Vec::new()
+            for (t, v) in batch.iter().zip(vecs) {
+                for id in t.ids.iter() {
+                    links.push((*id, t.hash.clone()))
+                }
+                vectors.push((t.hash.clone(), v))
+            }
+            store.put_vectors(&settings.model, vectors.as_slice(), links.as_slice())?
+        }
+    }
+    store.gc_vectors(&settings.model)?
+    match failure {
+        Some(e) => Err(e)
+        None => Ok(stats)
+    }
+}
+
+/// `(chunk_id, hash, text)` per embeddable chunk, plus the skipped count. Sensitive paths are re-checked here
+/// even though the walker never indexes them: this is the step that uploads.
+fn build_items(root: &str, pending: Vec<PendingChunk>, max_chars: usize) -> (
+    Vec<(i64, String, String)>,
+    usize,
+) {
+    let mut files: Map<String, Option<String>> = Map::new()
+    let mut items: Vec<(i64, String, String)> = Vec::new()
+    let mut skipped = 0usize
+    for p in pending {
+        if pkg::base::sensitive_paths::sensitive_reason(&p.rel_path).is_some() {
+            skipped += 1
+            continue
+        }
+        if !files.contains_key(&p.rel_path) {
+            let _ = files.insert(
+                p.rel_path.clone(),
+                std::fs::read_to_string(&join(root, &p.rel_path)).ok(),
+            )
+        }
+        let Some(Some(text)) = files.get(&p.rel_path) else {
+            skipped += 1
+            continue
+        }
+        let lines: Vec<&str> = text.lines().collect()
+        let t = chunk_input(&p, lines.as_slice(), max_chars)
+        if t.trim().is_empty() {
+            skipped += 1
+            continue
+        }
+        items.push((p.chunk_id, content_hash(&t), t))
+    }
+    (items, skipped)
+}
+
+/// Stores with a background pass in flight (one pass per index at a time).
+static IN_FLIGHT: LazyLock<Mutex<Set<String>>> = LazyLock::new(new_in_flight)
+
+fn new_in_flight() -> Mutex<Set<String>> {
+    Mutex::new(Set::new())
+}
+
+/// Whether a background pass is running for `store_path`.
+pub fn in_flight(store_path: &str) -> bool {
+    IN_FLIGHT.with(fn(s) { s.contains(store_path) })
+}
+
+/// Start a background pass unless one is already running for `store_path`. Never joined by the caller.
+pub fn spawn_background(
+    store_path: &str,
+    cwd: &str,
+    settings: &EmbedSettings,
+    emb: &SharedEmbedder,
+) {
+    let fresh = IN_FLIGHT.with_mut(fn(s) { s.insert(store_path.to_string()) })
+    if !fresh {
+        return
+    }
+    let path = store_path.to_string()
+    let root = cwd.to_string()
+    let cfg = settings.clone()
+    let e = emb.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            let r = embed_pending(&path, &root, &cfg, &*e)
+            match r {
+                Ok(s) => pkg::base::log::info(
+                    "index",
+                    &format("background embedding pass done: {s:?}"),
+                )
+                Err(m) => pkg::base::log::info(
+                    "index",
+                    &format("background embedding pass stopped: {m}"),
+                )
+            }
+            IN_FLIGHT.with_mut(fn(s) { s.remove(path.as_str()) })
+        },
+    )
+}

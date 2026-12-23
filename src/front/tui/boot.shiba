@@ -1,0 +1,340 @@
+//! The interactive boot path.
+//!
+//! This is the only place that decides *what* the TUI runs on: which settings,
+//! which session, which agent. The order below is not arbitrary — each step
+//! depends on a value the one above it produces, and moving a step silently
+//! changes which file the exit line names:
+//!
+//! 1. resolve settings (so the probe knows the provider);
+//! 2. prewarm the model facts and probe the provider, both before first paint
+//!    so an unreachable server is reported now rather than after a prompt;
+//! 3. the goal janitor's sweeps, before the session lock, because a crashed
+//!    goal leaves a worktree only this pass reclaims;
+//! 4. open the session (`session::select::open` does resume *and* lock);
+//! 5. the per-session error-log path, derived from the session's stem;
+//! 6. spawn the agent, then run the TUI.
+//!
+//! A session lock held by another process exits 1 rather than stealing it: two
+//! front ends auto-saving one transcript is exactly the corruption the lock
+//! exists to prevent.
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::vec::Vec
+
+use pkg::agent::actor::AgentConfig
+use pkg::base::limits::HEADLESS_FLUSH_LIMIT_MS
+use pkg::base::limits::TUI_AGENT_SHUTDOWN_MS
+use pkg::base::log::ErrorLog
+use pkg::config::project::Store
+use pkg::config::settings::Settings
+use pkg::front::cli::CliArgs
+use pkg::front::headless::preflight
+use pkg::front::headless::preflight::Failure
+use pkg::front::headless::run::resume_choice
+use pkg::front::tui::TuiHandles
+use pkg::front::tui::TuiOutcome
+use pkg::front::tui::owned_settings::TuiOwnedSettings
+use pkg::front::tui::run::run as tui_run
+use pkg::model::message::Message
+use pkg::session::select::Resume
+
+/// Run the interactive front end. The process's exit code.
+pub fn run(a: &CliArgs) -> i32 {
+    let settings = match Settings::resolve_with(&a.overrides, &a.extra) {
+        Ok(s) => s
+        Err(m) => {
+            std::io::write(2, &format("shibacode: {m}\n"))
+            return 1
+        }
+    }
+    if let Err(m) = pkg::front::headless::run::apply_roots(a, &settings) {
+        std::io::write(2, &format("shibacode: {m}\n"))
+        return 1
+    }
+    // Before first paint: an unreachable provider is a message the user reads
+    // now, not after typing a prompt and waiting for it to fail.
+    let failures = preflight::blocking(&settings, !a.no_probe)
+    let startup_probe_warning = match blocking_failure_banner(&failures) {
+        Some(banner) => {
+            // Kept on stderr too: a headless or `--doctor` run never reaches the
+            // TUI, and the banner is the whole report there.
+            std::io::write(2, &format("{banner}\n"))
+            Some(banner)
+        }
+        None => None
+    }
+    let settings = preflight::prewarm(&settings)
+    // The janitor runs before the session lock: a crashed goal leaves an
+    // orphaned worktree that only this pass reclaims.
+    if !settings.no_session {
+        pkg::goal::janitor::startup_sweeps(&settings.cwd)
+    }
+    let opened = match pkg::session::select::open(settings.clone(), &resume_choice(a, false)) {
+        Ok(o) => o
+        Err(m) => {
+            std::io::write(2, &format("shibacode: {m}\n"))
+            return 1
+        }
+    }
+    for w in &opened.warnings {
+        std::io::write(2, &format("{w}\n"))
+    }
+    let session = opened.session
+    let session_path = session.path.clone()
+    let resumed_from_disk = opened.resumed
+    // The resumed conversation, oldest first: what the transcript shows above
+    // the first prompt. Empty for a new session, which is also the answer when
+    // the file could not be read — `open` already fell back and warned.
+    let mut replay: Vec<Arc<Message>> = Vec::new()
+    for node in session.tree.active_nodes() {
+        replay.push(node.message.clone())
+    }
+    let error_log_path = match session_error_log_path(session_path.as_deref(), &session.id) {
+        Ok(p) => p
+        Err(m) => {
+            std::io::write(2, &format("shibacode: {m}\n"))
+            return 1
+        }
+    }
+    // On resume, a previous run's sidecar names the log the user should open.
+    if resumed_from_disk {
+        if let Some((path, count)) = load_resumed_error_log_info(
+            session_path.as_deref().unwrap_or(""),
+        ) {
+            let plural = if count == 1 {
+                "error"
+            } else {
+                "errors"
+            }
+            std::io::write(2, &format("{count} previous {plural} logged to {path}\n"))
+        }
+    }
+    let error_log = ErrorLog::new(&error_log_path)
+    let (inject_tx, inject_rx) = std::sync::channel::<pkg::model::event::Event>()
+    let agent = pkg::agent::actor::spawn(
+        AgentConfig {
+            settings: settings.clone(),
+            session,
+            // The interactive front end answers approvals itself; a headless
+            // flag here would deny every one of them.
+            headless: false,
+            frontend: pkg::agent::actor::Frontend::Tui,
+            browser: None,
+        },
+    )
+    let handles = TuiHandles {
+        agent,
+        inject_tx,
+        inject_rx,
+        settings: settings.clone(),
+        cwd: settings.cwd.clone(),
+        session_path: session_path.clone(),
+        error_log,
+        replay,
+        resumed_from_disk,
+        startup_probe_warning,
+    }
+    let outcome = match tui_run(handles) {
+        Ok(o) => o
+        Err(m) => {
+            std::io::write(2, &format("shibacode: {m}\n"))
+            return 1
+        }
+    }
+    finish(a, &settings, outcome, session_path)
+}
+
+/// The persistence and reporting half of shutdown.
+///
+/// Split from `run` because it is the part that writes files: every step here
+/// is best-effort and logged rather than fatal, so a read-only config directory
+/// cannot stop the process from exiting cleanly.
+fn finish(
+    a: &CliArgs,
+    settings: &Arc<Settings>,
+    outcome: TuiOutcome,
+    session_path: Option<String>,
+) -> i32 {
+    let _ = a
+    // Stop every background job before the process exits: a detached child
+    // would outlive the terminal it was writing to.
+    let _ = pkg::exec::pgroups::kill_all()
+    let _ = pkg::agent::saver::flush(std::time::Duration::from_millis(HEADLESS_FLUSH_LIMIT_MS))
+    let _ = pkg::llm::ledger::flush(std::time::Duration::from_millis(HEADLESS_FLUSH_LIMIT_MS))
+    let end = outcome.settings.clone()
+    let start = outcome.settings_at_start.clone()
+    if !owned_settings_equal(&end, &start) {
+        save_owned(&settings.cwd, &end, &start)
+    }
+    // `g` is the `config.toml` path; its dir here was quarantined as "malformed".
+    let global_dir = match pkg::base::paths::global_config_path() {
+        Some(d) => d.to_string_lossy()
+        None => String::new()
+    }
+    if end.context_length != start.context_length {
+        let _ = pkg::config::service::save_context_length(
+            &global_dir,
+            &end.server_url,
+            &end.model,
+            end.context_length,
+        )
+    }
+    if end.show_thinking != start.show_thinking {
+        let _ = pkg::config::service::save_show_thinking(
+            &global_dir,
+            &end.server_url,
+            &end.model,
+            end.show_thinking,
+        )
+    }
+    let count = outcome.error_log.count()
+    let line = format_exit_line(outcome.error_log.path(), count)
+    std::io::write(1, &format("{line}\n"))
+    if count > 0 {
+        if let Some(p) = session_path.as_ref() {
+            outcome.error_log.write_map_sidecar(p)
+        }
+    }
+    let _ = TUI_AGENT_SHUTDOWN_MS
+    0
+}
+
+fn owned_settings_equal(a: &TuiOwnedSettings, b: &TuiOwnedSettings) -> bool {
+    a.server_url == b.server_url && a.model == b.model &&
+        a.previous_server_url == b.previous_server_url &&
+        a.previous_model == b.previous_model &&
+        a.context_length == b.context_length &&
+        a.autocompact_threshold == b.autocompact_threshold &&
+        a.prune_floor_tokens == b.prune_floor_tokens &&
+        a.bash_approval_mode == b.bash_approval_mode &&
+        a.show_thinking == b.show_thinking &&
+        a.show_tool_call_preview == b.show_tool_call_preview &&
+        a.sound_enabled == b.sound_enabled &&
+        a.sound_volume == b.sound_volume &&
+        a.speak_enabled == b.speak_enabled &&
+        a.shiba_design == b.shiba_design &&
+        a.voice_server_url == b.voice_server_url &&
+        a.voice_model == b.voice_model &&
+        a.subagent_server_url == b.subagent_server_url &&
+        a.subagent_model == b.subagent_model &&
+        a.compact_server_url == b.compact_server_url &&
+        a.compact_model == b.compact_model &&
+        a.fallback_server_url == b.fallback_server_url &&
+        a.fallback_model == b.fallback_model &&
+        a.secondary_fallback_server_url == b.secondary_fallback_server_url &&
+        a.secondary_fallback_model == b.secondary_fallback_model &&
+        a.vision_proxy_server_url == b.vision_proxy_server_url &&
+        a.vision_proxy_model == b.vision_proxy_model &&
+        a.disabled_tools == b.disabled_tools &&
+        a.extra_instruction_files == b.extra_instruction_files &&
+        a.sandbox == b.sandbox
+}
+
+/// Write the keys the session changed, and only those.
+///
+/// `load_for_update` rather than `load`: a malformed file is quarantined rather
+/// than silently replaced by defaults, which is the difference between "your
+/// settings are gone" and "here is the bad file, renamed".
+fn save_owned(cwd: &str, end: &TuiOwnedSettings, start: &TuiOwnedSettings) {
+    let Ok(store) = Store::from_env() else {
+        return
+    }
+    if let Ok(mut m) = store.load_for_update(cwd) {
+        let _ = end.apply_to(start, &mut m)
+        let _ = store.save(cwd, &m)
+    }
+}
+
+/// The stderr text and the TUI banner must say the same thing, so this is the
+/// one place that composes it. `None` when nothing blocks the next turn — the
+/// normal case, and `--no-probe`'s case.
+pub fn blocking_failure_banner(fs: &[Failure]) -> Option<String> {
+    if fs.is_empty() {
+        return None
+    }
+    Some(preflight::banner(fs))
+}
+
+/// `shibacode: log → {path}`, with the error count when there is one.
+///
+/// The arrow is U+2192, not `->`: the line is the last thing on the user's
+/// screen and it is read far more often than it is grepped.
+pub fn format_exit_line(path: &str, count: usize) -> String {
+    if count == 0 {
+        format("shibacode: log \u{2192} {path}")
+    } else if count == 1 {
+        format("shibacode: log \u{2192} {path} (1 error)")
+    } else {
+        format("shibacode: log \u{2192} {path} ({count} errors)")
+    }
+}
+
+/// `<sessions>/<session stem>.log` — the per-session error log.
+///
+/// Keyed on the transcript's stem, never on the session id: the two are minted
+/// separately, so an id-keyed file names a `<uuid>.json` that never exists and
+/// the orphan pruner unlinks it on the next launch.
+fn session_error_log_path(session_path: Option<&str>, session_id: &str) -> Result<String, String> {
+    let dir = pkg::base::paths::sessions_dir(None)?
+    let dir = dir.to_string_lossy()
+    let key = match session_path {
+        Some(p) => match std::path::Path::new(p).file_stem() {
+            Some(stem) => String::from(stem)
+            None => String::from(session_id)
+        }
+        None => String::from(session_id)
+    }
+    Ok(format("{dir}/{key}.log"))
+}
+
+/// The previous run's error log, from the `<session>.json.log.map` sidecar.
+///
+/// Every rejection here is a guard, not a formality: the sidecar is a plain file
+/// in the project's own directory, so a cloned repository can write one. An
+/// absolute path inside the sessions dir with a `.log` extension is the only
+/// shape this accepts, which is what stops the exit line from printing (and the
+/// user from opening) a path the repository chose.
+pub fn load_resumed_error_log_info(session_path: &str) -> Option<(String, usize)> {
+    let sessions = pkg::base::paths::sessions_dir(None).ok()?.to_string_lossy()
+    load_resumed_error_log_info_in(&sessions, session_path)
+}
+
+/// The same, against an explicit sessions directory.
+///
+/// Separate from the lookup above so the four rejection tests drive a temp dir
+/// instead of the real one: the sessions dir is process-wide and a test that
+/// writes into it is a test that fails on the next machine.
+pub fn load_resumed_error_log_info_in(sessions_dir: &str, session_path: &str) -> Option<(
+    String,
+    usize,
+)> {
+    if session_path.is_empty() || sessions_dir.is_empty() {
+        return None
+    }
+    let map_path = std::path::Path::new(session_path).with_extension(
+        "json.log.map",
+    ).to_string_lossy()
+    let raw = std::fs::read_to_string(map_path.as_str()).ok()?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.contains('\u{0}') || trimmed.lines().count() != 1 {
+        return None
+    }
+    let candidate = std::path::Path::new(trimmed)
+    if !candidate.is_absolute() {
+        return None
+    }
+    let canonical = std::fs::canonicalize(trimmed).ok()?.to_string_lossy()
+    let sessions_real = std::fs::canonicalize(sessions_dir).ok()?.to_string_lossy()
+    if !std::path::Path::new(canonical.as_str()).starts_with(sessions_real.as_str()) {
+        return None
+    }
+    if std::path::Path::new(canonical.as_str()).extension() != Some("log") {
+        return None
+    }
+    let count = match std::fs::read_to_string(canonical.as_str()) {
+        Ok(s) => s.lines().count()
+        Err(_) => 0
+    }
+    Some((canonical, count))
+}

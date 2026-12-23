@@ -1,0 +1,342 @@
+//! Lang core: types, detection, stream helpers, `Backend`.
+//! One struct plus the static table in `spec` drives every backend.
+use std::collections::HashMap
+use std::path::Path
+use std::sync::{LazyLock, Mutex}
+
+use pkg::lang::command
+use pkg::lang::command::LangCommand
+use pkg::lang::sentinels
+use pkg::lang::spec
+use pkg::lang::spec::LangSpec
+
+/// Standard message of `check` / `test` / `project_map` for an unsupported project.
+pub const NON_RUST_MESSAGE: &str = "shibacode v1 supports Rust, TypeScript, Python, C/C++, C#, Go, Java, Ruby, PHP, Swift, Kotlin, Dart, and Shibalang projects only"
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error
+    Warning
+    Note
+}
+
+impl Severity {
+    /// Lowercase name (as in JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error"
+            Severity::Warning => "warning"
+            Severity::Note => "note"
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Diagnostic {
+    pub severity: Severity
+    pub message: String
+    /// As the parser read it (relative or absolute); `check` resolves it.
+    pub path: String
+    /// 1-based.
+    pub line: u32
+    /// 1-based.
+    pub character: u32
+    pub code: Option<String>
+    /// The compiler's own rendered text (code frame, notes, help) when the parser has one.
+    pub rendered: Option<String>
+}
+
+#[derive(Clone)]
+pub struct TestFailure {
+    pub name: String
+    pub path: Option<String>
+    pub line: Option<u32>
+    pub message: String
+}
+
+#[derive(Clone, Default)]
+pub struct TestSummary {
+    pub passed: u32
+    pub failed: u32
+    pub ignored: u32
+    pub duration_ms: u64
+    pub failures: Vec<TestFailure>
+}
+
+/// How a runner is told to run a test target (a binary or file) rather than a test name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestTarget {
+    /// Prepend this flag, then the target: `cargo test --test <target>`.
+    Flag(&'static str)
+    /// Bare positional argument: `vitest run <target>`.
+    Positional
+}
+
+/// Stdout, `\n`, stderr: for a line-based parser that must scan both streams.
+pub fn merge_streams(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let mut merged: Vec<u8> = Vec::with_capacity(
+        stdout.len().saturating_add(stderr.len()).saturating_add(1),
+    )
+    merged.extend_from_slice(stdout)
+    merged.push(10)
+    merged.extend_from_slice(stderr)
+    merged
+}
+
+/// Index one past a well-formed CSI sequence starting at `i`.
+fn csi_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 1 >= bytes.len() || bytes[i] != 0x1b || bytes[i + 1] != b'[' {
+        return None
+    }
+    let mut j = i + 2
+    while j < bytes.len() && bytes[j] >= 0x20 && bytes[j] <= 0x3f {
+        j += 1
+    }
+    if j < bytes.len() && bytes[j] >= 0x40 && bytes[j] <= 0x7e {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+/// `bytes` without ANSI CSI sequences. `None`: no ESC byte, the input stands
+/// unchanged (no allocation). A malformed escape passes through byte for byte.
+pub fn strip_ansi(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.contains(&0x1b) {
+        return None
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len())
+    let mut i = 0
+    while i < bytes.len() {
+        if let Some(end) = csi_end(bytes, i) {
+            i = end
+            continue
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    Some(out)
+}
+
+/// `owned` when `strip_ansi` produced one, else `orig`.
+fn pick<'a>(orig: &'a [u8], owned: &'a Option<Vec<u8>>) -> &'a [u8] {
+    match owned {
+        Some(v) => v.as_slice()
+        None => orig
+    }
+}
+
+/// `file_name` matches one of `patterns` (`*` = any run; the file name only).
+pub fn matches_test_file(file_name: &str, patterns: &[&str]) -> bool {
+    for p in patterns {
+        if wildcard_match(file_name, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// `*`-only wildcard match anchored at both ends; the trailing segment must end the string.
+fn wildcard_match(s: &str, pattern: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect()
+    let Some(mut rest) = s.strip_prefix(parts[0]) else {
+        return false
+    }
+    if parts.len() == 1 {
+        return rest.is_empty()
+    }
+    let last = parts[parts.len() - 1]
+    let mut k = 1
+    while k + 1 < parts.len() {
+        let part = parts[k]
+        let Some(i) = rest.find(part) else {
+            return false
+        }
+        rest = &rest[i + part.len()..]
+        k += 1
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+type CacheEntry = Option<(String, &'static LangSpec)>
+
+static DETECT_CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> = LazyLock::new(new_cache)
+
+fn new_cache() -> Mutex<HashMap<String, CacheEntry>> {
+    Mutex::new(HashMap::new())
+}
+
+fn cache_get(start: &str) -> Option<CacheEntry> {
+    let g = DETECT_CACHE.force().lock()
+    g.get(&start.to_string()).cloned()
+}
+
+fn cache_put(start: &str, entry: CacheEntry) {
+    let mut g = DETECT_CACHE.force().lock()
+    let _ = g.insert(start.to_string(), entry)
+}
+
+/// The first backend whose sentinel is in exactly `dir`: no ancestor walk.
+/// Probe order is load-bearing: java before kotlin, rust before typescript.
+fn detect_at(dir: &str) -> Option<&'static LangSpec> {
+    // A bare Makefile fronts projects of every language, so it only wins when nothing else matches.
+    let mut makefile_only: Option<&'static LangSpec> = None
+    for s in spec::probe_order() {
+        let hit = if s.use_extension_sentinel {
+            sentinels::dir_has_sentinel_extension(dir, s.detect_files)
+        } else {
+            sentinels::dir_has_sentinel(dir, s.detect_files)
+        }
+        if hit {
+            if s.name == "cpp" &&
+                !sentinels::dir_has_sentinel(dir, &["CMakeLists.txt", "configure.ac"]) {
+                makefile_only = Some(s)
+                continue
+            }
+            return Some(s)
+        }
+    }
+    makefile_only
+}
+
+/// `root` is `f` or below it (a project-boundary test, not an access gate).
+fn inside(root: &str, f: &str) -> bool {
+    // not a gate: picks which cached detection may stand; no access depends on it
+    Path::new(root).starts_with(f)
+}
+
+fn backend_of(entry: CacheEntry) -> Option<Backend> {
+    match entry {
+        Some((root, s)) => Some(Backend::new(root, s))
+        None => None
+    }
+}
+
+/// Detect the project language for `cwd`, preferring the NEAREST marker: each ancestor is probed for
+/// every backend before moving up (a nested `package.json` beats an enclosing `Cargo.toml`). The walk
+/// stops at the repo root (the first ancestor holding `.git`). Cached per starting directory; a hit
+/// rooted above `start` yields to a marker `start` gained since.
+pub fn detect(cwd: &str) -> Option<Backend> {
+    let start = if Path::new(cwd).is_file() {
+        sentinels::parent_of(cwd)?
+    } else {
+        cwd.to_string()
+    }
+    let cached = cache_get(&start)
+    let mut fence: Option<String> = None
+    let mut cur: Option<String> = Some(start.clone())
+    while let Some(d) = cur {
+        if std::fs::exists(pkg::base::path_access::join(&d, ".git").as_str()) {
+            fence = Some(d)
+            break
+        }
+        cur = sentinels::parent_of(&d)
+    }
+    if let Some(c) = cached {
+        let rooted_here = match &c {
+            Some((root, _)) => Path::new(root.as_str()) == Path::new(start.as_str())
+            None => false
+        }
+        let stands = rooted_here ||
+            (detect_at(&start).is_none() &&
+                match &c {
+                    Some((root, _)) => match &fence {
+                        Some(f) => inside(root, f)
+                        None => true
+                    }
+                    None => true
+                })
+        if stands {
+            return backend_of(c)
+        }
+    }
+    let mut found: CacheEntry = None
+    let mut current: Option<String> = Some(start.clone())
+    while let Some(dir) = current {
+        if let Some(s) = detect_at(&dir) {
+            found = Some((dir, s))
+            break
+        }
+        if fence.as_ref() == Some(&dir) {
+            break
+        }
+        current = sentinels::parent_of(&dir)
+    }
+    cache_put(&start, found.clone())
+    backend_of(found)
+}
+
+/// The TypeScript backend rooted at `root`, whatever `detect` picks there.
+pub fn typescript_at(root: &str) -> Backend {
+    Backend::new(root.to_string(), &spec::TYPESCRIPT_SPEC)
+}
+
+/// A detected project: its root and the spec that drives it.
+pub struct Backend {
+    root: String
+    spec: &'static LangSpec
+}
+
+impl Backend {
+    pub fn new(root: String, spec: &'static LangSpec) -> Backend {
+        Backend { root, spec }
+    }
+    /// Nearest ancestor of `cwd` holding `spec`'s sentinel; no fence, no cache.
+    pub fn detect_spec(cwd: &str, spec: &'static LangSpec) -> Option<Backend> {
+        let root = if spec.use_extension_sentinel {
+            sentinels::nearest_ancestor_with_extensions(cwd, spec.detect_files)
+        } else {
+            sentinels::nearest_ancestor_with(cwd, spec.detect_files)
+        }
+        match root {
+            Some(r) => Some(Backend::new(r, spec))
+            None => None
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        self.spec.name
+    }
+    pub fn workspace_root(&self) -> &str {
+        self.root.as_str()
+    }
+    pub fn spec(&self) -> &'static LangSpec {
+        self.spec
+    }
+    pub fn check_command(&self) -> LangCommand {
+        command::check_command(self.spec, &self.root)
+    }
+    pub fn test_command(&self, filter: Option<&str>) -> LangCommand {
+        command::test_command(self.spec, &self.root, filter)
+    }
+    /// ANSI stripped once here, not per backend: a coloured pipe would parse as zero diagnostics.
+    pub fn parse_check_output(&self, stdout: &[u8], stderr: &[u8]) -> Vec<Diagnostic> {
+        let (so, se) = (strip_ansi(stdout), strip_ansi(stderr))
+        (self.spec.parse_check_output)(pick(stdout, &so), pick(stderr, &se))
+    }
+    /// Both streams, merged: every parser is a marker scan and the runners disagree about which pipe
+    /// carries the summary (libtest stdout; nextest and jest stderr).
+    pub fn parse_test_output(&self, stdout: &[u8], stderr: &[u8]) -> TestSummary {
+        let (so, se) = (strip_ansi(stdout), strip_ansi(stderr))
+        let (out, err) = (pick(stdout, &so), pick(stderr, &se))
+        // One stream empty is the common case: borrow it rather than copy.
+        if out.is_empty() {
+            return (self.spec.parse_test_output)(err)
+        }
+        if err.is_empty() {
+            return (self.spec.parse_test_output)(out)
+        }
+        (self.spec.parse_test_output)(merge_streams(out, err).as_slice())
+    }
+    pub fn test_filter_hint(&self) -> &'static str {
+        self.spec.test_filter_hint
+    }
+    pub fn test_target(&self) -> Option<TestTarget> {
+        self.spec.test_target
+    }
+    pub fn test_file_patterns(&self) -> &'static [&'static str] {
+        self.spec.test_file_patterns
+    }
+    pub fn project_map(&self) -> Result<String, String> {
+        (self.spec.project_map)(&self.root)
+    }
+}

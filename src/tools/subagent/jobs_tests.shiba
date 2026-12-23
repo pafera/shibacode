@@ -1,0 +1,877 @@
+//! Tests: the session job table (the parts that are not timing).
+//! The rest (one table per session, so owner scoping is the table) and the no-poll pipe pumps.
+use std::io::Read
+use std::process::{Command, Stdio}
+use std::sync::atomic::AtomicU64
+use std::sync::{Arc, Select}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits::{JOB_PENDING_LINE_MAX_BYTES, MAX_JOB_OUTPUT, MAX_JOBS}
+use pkg::exec::pgroups
+use pkg::tools::subagent::jobs
+use pkg::tools::subagent::jobs::{JobTable, Lines, ProbeHandle, WriteProbe}
+
+#[cfg(test)]
+fn table() -> Arc<JobTable> {
+    JobTable::shared(Clock::real())
+}
+
+/// Block on a job's done token (no sleeps).
+#[cfg(test)]
+fn wait_done(t: &JobTable, id: u64) {
+    let d = t.done_token(id).unwrap()
+    let mut sel = Select::new()
+    let _ = sel.recv(&d)
+    let _ = sel.wait()
+}
+
+#[test]
+fn append_bounded_keeps_the_tail_and_reports_the_cut() {
+    let mut s = String::new()
+    assert_eq(jobs::append_bounded(&mut s, "abc"), 0)
+    let big = "x".repeat(MAX_JOB_OUTPUT)
+    let cut = jobs::append_bounded(&mut s, &big)
+    assert_eq(cut, 3)
+    assert_eq(s.len(), MAX_JOB_OUTPUT)
+}
+
+#[test]
+fn registered_jobs_list_in_id_order_with_status() {
+    let t = table()
+    let a = t.register("sleep 1", None, "/tmp").unwrap()
+    let b = t.register("echo hi", None, "/tmp").unwrap()
+    assert(b > a, "ids increase")
+    t.finish(b, Some(0))
+    let l = t.list()
+    assert_eq(l.len(), 2)
+    assert_eq(l[0], format("[{a}] running — sleep 1"))
+    assert_eq(l[1], format("[{b}] finished exit=0 — echo hi"))
+}
+
+#[test]
+fn the_job_cap_refuses_with_the_kill_hint() {
+    let t = table()
+    for _ in 0..MAX_JOBS {
+        let _ = t.register("sleep 9", None, "/tmp").unwrap()
+    }
+    let e = t.register("one more", None, "/tmp").err().unwrap()
+    assert_eq(
+        e,
+        format(
+            "too many background jobs ({MAX_JOBS}); kill one with the `bash_job` tool, {{\"action\": \"kill\", \"id\": N}}, first",
+        ),
+    )
+}
+
+#[test]
+fn a_finished_job_is_announced_once() {
+    let t = table()
+    let id = t.register("cargo build", None, "/tmp").unwrap()
+    t.append_output(id, "compiling\nok\n")
+    t.finish(id, Some(0))
+    let n = t.take_finish_notices()
+    assert_eq(n.len(), 1)
+    assert_eq(
+        n[0],
+        format(
+            "Background job [{id}] succeeded — `cargo build`. Last 13 bytes of its output:\ncompiling\nok\nCall the `bash_job` tool with {{\"action\": \"output\", \"id\": {id}}} for the rest; do not re-run the command.",
+        ),
+    )
+    assert(t.take_finish_notices().is_empty(), "drained")
+}
+
+#[test]
+fn notice_verdicts_cover_failure_masking_and_silence() {
+    let t = table()
+    let a = t.register("make", None, "/tmp").unwrap()
+    t.finish(a, Some(2))
+    let b = t.register("cargo test | tail", None, "/tmp").unwrap()
+    t.note_masked_exit(b, "tail")
+    t.append_output(b, "x\n")
+    t.finish(b, Some(0))
+    let c = t.register("kill -9 $$", None, "/tmp").unwrap()
+    t.finish(c, None)
+    let n = t.take_finish_notices()
+    assert(
+        n[0].contains("failed (exit 2)") && n[0].contains("It produced no output."),
+        n[0].as_str(),
+    )
+    assert(n[1].contains("finished, but that exit 0 is `tail`'s, not the command's"), n[1].as_str())
+    assert(n[2].contains("ended without an exit code"), n[2].as_str())
+}
+
+#[test]
+fn reading_a_finished_job_counts_as_announced() {
+    let t = table()
+    let id = t.register("true", None, "/tmp").unwrap()
+    t.append_output(id, "one\n")
+    t.finish(id, Some(0))
+    let (out, status, code) = t.read_new(id).unwrap()
+    assert_eq(out, String::from("one\n"))
+    assert_eq(status, "finished")
+    assert_eq(code, Some(0))
+    assert(t.take_finish_notices().is_empty(), "read = told")
+    assert_eq(t.read_new(id).unwrap().0, String::new())
+}
+
+#[test]
+fn kill_reports_unknown_finished_and_running_jobs() {
+    let t = table()
+    assert_eq(t.kill(999_999).err().unwrap(), String::from("no background job with id 999999"))
+    let a = t.register("sleep 9", None, "/tmp").unwrap()
+    assert_eq(t.kill(a), Ok(true))
+    assert_eq(t.list()[0], format("[{a}] killed — sleep 9"))
+    assert(t.take_finish_notices().is_empty(), "a kill is not announced")
+    assert_eq(t.kill(a), Ok(false))
+}
+
+#[cfg(test)]
+fn same(a: &str, b: &str) -> bool {
+    a == b
+}
+
+#[test]
+fn prior_run_names_the_newest_earlier_run_of_the_same_command() {
+    let t = table()
+    let a = t.register("cargo test", None, "/tmp").unwrap()
+    t.finish(a, Some(0))
+    let b = t.register("cargo test", Some(42), "/tmp").unwrap()
+    let (_, pid) = t.prior_run(b, same).unwrap()
+    assert_eq(pid, Some(42))
+    assert(t.prior_run(a, same).is_none(), "nothing earlier")
+}
+
+#[test]
+fn libtest_failure_quotes_the_first_failing_block_unless_the_tail_has_it() {
+    let out = "running 2 tests\n---- a::b stdout ----\nthread panicked at x\n\n---- a::c stdout ----\nother\n\nfailures:\n    a::b\n"
+    let f = jobs::libtest_failure(out, "tail without it").unwrap()
+    assert_eq(f, String::from("---- a::b stdout ----\nthread panicked at x"))
+    assert(jobs::libtest_failure(out, "---- a::b stdout ----").is_none(), "already in the tail")
+    assert_eq(jobs::notice_part(Some(0), out, ""), String::new())
+    assert(
+        jobs::notice_part(Some(101), out, "").starts_with(" First failing test's output:\n"),
+        "named",
+    )
+}
+
+#[test]
+fn collect_instructions_names_the_tool_and_the_id() {
+    let s = jobs::collect_instructions(7)
+    assert(s.contains("{\"action\": \"wait\", \"id\": 7}"), s.as_str())
+    assert(s.ends_with("never pass `bash_job` to `bash`."), s.as_str())
+}
+
+#[test]
+fn a_detached_job_streams_lines_and_finishes() {
+    // Python, not `sh -c`: UnxUtils sh.exe on Windows fails to fork a multi-stage command line
+    // under load (`fork failed`, exit 1), which failed this test on the host, not the product.
+    let t = table()
+    let mut cmd = Command::new(&pkg::testing::python_exe())
+    cmd.arg("-c")
+    cmd.arg(
+        "import sys; print('one'); print('two', file=sys.stderr); sys.stdout.write('tail'); sys.stdout.flush(); sys.exit(3)",
+    )
+    let id = jobs::spawn_detached(&t, cmd, "probe", "/tmp").unwrap()
+    wait_done(&t, id)
+    let (out, status, code) = t.read_new(id).unwrap()
+    assert_eq(status, "finished")
+    assert_eq(code, Some(3))
+    assert(out.contains("one\n") && out.contains("two\n") && out.contains("tail\n"), out.as_str())
+}
+
+#[test]
+fn kill_under_stops_jobs_in_that_tree_only() {
+    let d = std::fs::TempDir::new().unwrap()
+    let root = std::fs::canonicalize(d.path()).unwrap().to_string_lossy()
+    let sub = format("{root}/wt")
+    std::fs::create_dir_all(sub.as_str()).unwrap()
+    let t = table()
+    let mut c1 = Command::new("sleep")
+    c1.arg("30")
+    c1.current_dir(sub.as_str())
+    let a = jobs::spawn_detached(&t, c1, "sleep 30", &sub).unwrap()
+    let mut c2 = Command::new("sleep")
+    c2.arg("30")
+    let b = jobs::spawn_detached(&t, c2, "sleep 30", "/").unwrap()
+    assert(t.kill_under(&root) >= 1, "the worktree's job")
+    wait_done(&t, a)
+    assert_eq(t.running_ids(), vec![b])
+    assert_eq(t.kill_all(), 1)
+    wait_done(&t, b)
+    assert(t.running_ids().is_empty(), "all stopped")
+}
+
+#[test]
+fn a_landing_cuts_the_current_token_and_arms_a_new_one() {
+    let t = table()
+    let before = t.landed_token()
+    t.signal_landed()
+    assert(before.is_cancelled(), "old token fired")
+    assert(!t.landed_token().is_cancelled(), "fresh token")
+}
+
+/// A live group nobody registered, standing in for a pid the OS reused.
+#[cfg(test)]
+fn unregistered_group() -> std::process::Child {
+    let mut c = Command::new("sleep")
+    c.arg("30")
+    c.process_group(0)
+    c.spawn().unwrap()
+}
+
+#[test]
+fn killing_a_finished_job_never_signals_an_unregistered_group() {
+    let t = table()
+    let mut other = unregistered_group()
+    let pid = other.id()
+    let id = t.register("old", Some(pid), "/tmp").unwrap()
+    t.finish(id, Some(0))
+    assert_eq(t.kill(id), Ok(false))
+    assert_eq(t.kill_all(), 0)
+    assert(pgroups::alive(pid), "the reused pid's group survives")
+    let _ = std::process::kill_group(pid, 9)
+    let _ = other.wait()
+}
+
+#[test]
+fn an_unterminated_job_line_is_cut_at_the_pending_cap() {
+    let t = table()
+    let id = t.register("yes | tr -d '\\n'", None, "/tmp").unwrap()
+    let mut l = Lines { pending: Vec::new() }
+    let chunk = vec![120u8; 64 * 1024]
+    let mut peak = 0
+    for _ in 0..3 * JOB_PENDING_LINE_MAX_BYTES / chunk.len() {
+        l.feed(chunk.as_slice(), &t, id)
+        peak = peak.max(l.pending.len())
+    }
+    assert(peak < JOB_PENDING_LINE_MAX_BYTES + chunk.len(), "pending stays bounded")
+    l.flush(&t, id)
+    assert(l.pending.is_empty(), "flushed")
+}
+
+// ---- the rest of the job tests, and the no-poll pumps --------------------------------------
+/// A tail returns only what is new, never the buffer again.
+#[test]
+fn output_reads_are_incremental() {
+    let t = table()
+    let id = t.register("sleep 1", None, "/tmp").unwrap()
+    t.append_output(id, "first\n")
+    let (out, status, _) = t.read_new(id).unwrap()
+    assert_eq(out, String::from("first\n"))
+    assert_eq(status, "running")
+    match (&t.read_new(id).unwrap().0, &String::new()) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("nothing new since the last read"),
+            ),
+        )
+    }
+    t.append_output(id, "second\n")
+    assert_eq(t.read_new(id).unwrap().0, String::from("second\n"))
+}
+
+/// Bounded, and the newest bytes survive.
+#[test]
+fn output_is_capped_and_drops_from_the_front() {
+    let t = table()
+    let id = t.register("chatty", None, "/tmp").unwrap()
+    t.append_output(id, &"a".repeat(MAX_JOB_OUTPUT))
+    t.append_output(id, &"b".repeat(1024))
+    let (out, _, _) = t.read_new(id).unwrap()
+    match (&out.len(), &MAX_JOB_OUTPUT) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the buffer must stay bounded"),
+            ),
+        )
+    }
+    assert(out.ends_with("bbbb"), "the newest output must survive")
+}
+
+/// After a front-trim the cursor must still point at genuinely unread content — otherwise trimming
+/// re-serves old output as new.
+#[test]
+fn trimming_does_not_resurface_already_read_output() {
+    let t = table()
+    let id = t.register("chatty", None, "/tmp").unwrap()
+    t.append_output(id, &"a".repeat(MAX_JOB_OUTPUT))
+    assert_eq(t.read_new(id).unwrap().0.len(), MAX_JOB_OUTPUT)
+    t.append_output(id, &"b".repeat(100))
+    match (&t.read_new(id).unwrap().0, &"b".repeat(100)) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("only the genuinely new bytes"),
+            ),
+        )
+    }
+}
+
+/// 3 bytes per char, so a byte-index trim would land
+/// mid-character.
+#[test]
+fn multibyte_output_survives_trimming() {
+    let t = table()
+    let id = t.register("unicode", None, "/tmp").unwrap()
+    t.append_output(id, &"日".repeat(MAX_JOB_OUTPUT / 3 + 100))
+    let (out, _, _) = t.read_new(id).unwrap()
+    for c in out.chars() {
+        assert(c == '日', "a byte-index trim split a character")
+    }
+}
+
+/// The cap is on live jobs.
+#[test]
+fn finished_jobs_do_not_consume_the_cap() {
+    let t = table()
+    let mut ids: Vec<u64> = Vec::new()
+    for _ in 0..MAX_JOBS {
+        ids.push(t.register("sleep 100", None, "/tmp").unwrap())
+    }
+    t.finish(ids[0], Some(0))
+    assert(t.register("now there is room", None, "/tmp").is_ok(), "a finished job frees its slot")
+}
+
+/// Nothing may be left running at shutdown.
+#[test]
+fn kill_all_marks_every_live_job_killed() {
+    let t = table()
+    t.register("sleep 100", None, "/tmp").unwrap()
+    t.register("sleep 200", None, "/tmp").unwrap()
+    assert_eq(t.kill_all(), 2)
+    for l in t.list() {
+        assert(l.contains("killed"), l.as_str())
+    }
+}
+
+/// A lone 0xE9 used to
+/// read as EOF, losing every later line and the exit code with them.
+#[test]
+fn non_utf8_byte_does_not_truncate_output_or_exit_code() {
+    let t = table()
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c")
+    cmd.arg("printf 'caf\\351\\n'; echo after")
+    let id = jobs::spawn_detached(&t, cmd, "non-utf8 test", "/tmp").unwrap()
+    wait_done(&t, id)
+    let (out, status, code) = t.read_new(id).unwrap()
+    assert_eq(status, "finished")
+    match (&code, &Some(0)) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("exit code lost"),
+            ),
+        )
+    }
+    assert(out.contains("caf\u{FFFD}"), out.as_str())
+    assert(out.contains("after"), out.as_str())
+}
+
+/// Waiting for
+/// EOF kept the job "running" and holding a slot until the grandchild exited. The done token fires
+/// once the drain grace is over, which is what `wait_done` blocks on.
+#[test]
+fn a_job_finishes_when_its_process_exits_despite_a_grandchild() {
+    // Python rather than `sh -c 'sleep 8 & ...'`: on Windows `sh` is UnxUtils sh.exe, whose
+    // `&` fails to fork under load ("fork failed"), failing the test on the host, not the product.
+    let t = table()
+    let mut cmd = Command::new(&pkg::testing::python_exe())
+    cmd.arg("-c")
+    cmd.arg(
+        "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); print('parent-done', flush=True)",
+    )
+    let id = jobs::spawn_detached(&t, cmd, "grandchild test", "/tmp").unwrap()
+    wait_done(&t, id)
+    let (out, status, code) = t.read_new(id).unwrap()
+    match (&status, &"finished") {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("a grandchild held the job open"),
+            ),
+        )
+    }
+    assert_eq(code, Some(0))
+    assert(out.contains("parent-done"), out.as_str())
+}
+
+/// A wave of jobs reads in the order it was started.
+#[test]
+fn notices_come_out_in_job_order() {
+    let t = table()
+    let a = t.register("first", None, "/tmp").unwrap()
+    let b = t.register("second", None, "/tmp").unwrap()
+    t.finish(b, Some(0))
+    t.finish(a, Some(0))
+    let notices = t.take_finish_notices()
+    assert_eq(notices.len(), 2)
+    assert(notices[0].contains(format("[{a}]").as_str()), notices[0].as_str())
+    assert(notices[1].contains(format("[{b}]").as_str()), notices[1].as_str())
+}
+
+/// A session that is ending must not queue work for a
+/// turn that will not run.
+#[test]
+fn shutdown_leaves_no_pending_notices() {
+    let t = table()
+    t.register("a", None, "/tmp").unwrap()
+    t.register("b", None, "/tmp").unwrap()
+    assert_eq(t.kill_all(), 2)
+    assert(t.take_finish_notices().is_empty(), "a shutdown kill is not news")
+    assert_eq(t.pending_finish_count(), 0)
+}
+
+/// The idle agent asks how many notices wait
+/// without consuming one, and a finish bumps the wake signal.
+#[test]
+fn pending_finish_count_peeks_and_finish_wakes() {
+    let t = table()
+    let rx = t.changes()
+    let id = t.register("sleep 9", None, "/tmp").unwrap()
+    match (&t.pending_finish_count(), &0) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("still running"),
+            ),
+        )
+    }
+    t.finish(id, Some(0))
+    assert_eq(t.pending_finish_count(), 1)
+    match (&t.pending_finish_count(), &1) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("peek marks nothing"),
+            ),
+        )
+    }
+    assert(rx.has_changed(), "finish must bump the wake signal")
+    assert_eq(t.take_finish_notices().len(), 1)
+    match (&t.pending_finish_count(), &0) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("drained"),
+            ),
+        )
+    }
+}
+
+/// A deploy killed through `bash_job` left its remote lock behind: SIGKILL skipped the script's
+/// `trap … EXIT`. An explicit stop must let it run.
+/// The line bash prints after installing the trap is the wait — no sleep, no polling.
+#[test]
+fn stopping_a_group_lets_its_exit_trap_run() {
+    // POSIX signal semantics: `stop_group` sends SIGTERM to the group so a shell's EXIT trap runs
+    // before the SIGKILL grace. On Windows `bash` is the WSL stub (no distribution) and there are
+    // no POSIX signals, so the trap can never run.
+    if cfg(target_os = "windows") {
+        return
+    }
+    let d = std::fs::TempDir::new().unwrap()
+    let marker = format("{}/trap-ran", std::fs::canonicalize(d.path()).unwrap().to_string_lossy())
+    let mut c = Command::new("bash")
+    c.arg("-c")
+    let script = format("trap 'echo ran > {marker}' EXIT; echo ready; sleep 30")
+    c.arg(&script)
+    c.stdout(Stdio::piped())
+    c.stderr(Stdio::null())
+    c.process_group(0)
+    let Ok(mut child) = c.spawn() else {
+        eprintln("skip: needs bash")
+        return
+    }
+    let pid = child.id()
+    let mut out = child.stdout.take().unwrap()
+    let mut buf = vec![0u8; 64]
+    let mut seen = String::new()
+    while !seen.contains("ready") {
+        match out.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n]))
+            Err(_) => break
+        }
+    }
+    assert(seen.contains("ready"), seen.as_str())
+    jobs::stop_group(pid)
+    let _ = child.wait()
+    assert(
+        std::path::Path::new(marker.as_str()).exists(),
+        "the EXIT trap must run on an explicit stop",
+    )
+}
+
+/// SIGTERM reaching the child first must not let the shell start `b` of `a; b`.
+#[test]
+fn stopping_a_group_does_not_run_its_next_command() {
+    if cfg(target_os = "windows") {
+        return
+    }
+    let d = std::fs::TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    for i in 0..25 {
+        let mut c = Command::new("sh")
+        c.arg("-c").arg(&format("touch {dir}/s{i}; sleep 30; touch {dir}/late{i}"))
+        c.process_group(0)
+        let mut child = c.spawn().unwrap()
+        while !std::path::Path::new(format("{dir}/s{i}").as_str()).exists() {
+            std::thread::sleep(Duration::from_millis(1))
+        }
+        std::thread::sleep(Duration::from_millis(10))
+        jobs::stop_group(child.id())
+        let _ = child.wait()
+        assert(
+            !std::path::Path::new(format("{dir}/late{i}").as_str()).exists(),
+            format("run {i}: the next command ran after the stop").as_str(),
+        )
+    }
+}
+
+/// Nor may a shell nested inside the job start its own next command.
+#[test]
+fn stopping_a_group_does_not_run_a_nested_shells_next_command() {
+    if cfg(target_os = "windows") {
+        return
+    }
+    let d = std::fs::TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    for i in 0..25 {
+        let mut c = Command::new("sh")
+        c.arg("-c").arg(
+            &format("sh -c 'touch {dir}/s{i}; sleep 30; touch {dir}/late{i}'; touch {dir}/late{i}"),
+        )
+        c.process_group(0)
+        let mut child = c.spawn().unwrap()
+        while !std::path::Path::new(format("{dir}/s{i}").as_str()).exists() {
+            std::thread::sleep(Duration::from_millis(1))
+        }
+        std::thread::sleep(Duration::from_millis(10))
+        jobs::stop_group(child.id())
+        let _ = child.wait()
+        std::thread::sleep(Duration::from_millis(30))
+        assert(
+            !std::path::Path::new(format("{dir}/late{i}").as_str()).exists(),
+            format("run {i}: a next command ran after the stop").as_str(),
+        )
+    }
+}
+
+/// The command's own SIGTERM handler still runs: it must not get SIGHUP from a dying shell first.
+#[test]
+fn stopping_a_group_lets_its_command_clean_up() {
+    if cfg(target_os = "windows") {
+        return
+    }
+    let d = std::fs::TempDir::new().unwrap()
+    let dir = d.path().to_string_lossy()
+    let there = fn(name: String) -> bool {
+        std::path::Path::new(format("{dir}/{name}").as_str()).exists()
+    }
+    for i in 0..15 {
+        let mut c = Command::new("sh")
+        let child_script = format(
+            "trap \"touch {dir}/clean{i}; exit\" TERM; touch {dir}/s{i}; while :; do sleep 0.02; done",
+        )
+        c.arg("-c").arg(&format("sh -c '{child_script}'; touch {dir}/late{i}"))
+        c.process_group(0)
+        let mut child = c.spawn().unwrap()
+        while !there(format("s{i}")) {
+            std::thread::sleep(Duration::from_millis(1))
+        }
+        jobs::stop_group(child.id())
+        let _ = child.wait()
+        let mut waited = 0
+        while !there(format("clean{i}")) && waited < 1500 {
+            std::thread::sleep(Duration::from_millis(5))
+            waited += 5
+        }
+        assert(there(format("clean{i}")), format("run {i}: the handler did not run").as_str())
+        assert(!there(format("late{i}")), format("run {i}: the next command ran").as_str())
+    }
+}
+
+/// `register` and `kill_under` canonicalise both sides, so a `..`-spelled cwd and a root spelled the
+/// way `TempDir` hands it out (non-canonical on macOS) still meet.
+#[test]
+fn kill_under_canonicalises_the_job_cwd_and_the_root() {
+    let d = std::fs::TempDir::new().unwrap()
+    let raw = d.path().to_string_lossy()
+    let sub = format("{raw}/wt")
+    std::fs::create_dir_all(sub.as_str()).unwrap()
+    let t = table()
+    let mut c = Command::new("sleep")
+    c.arg("30")
+    let a = jobs::spawn_detached(&t, c, "sleep 30", &format("{sub}/..")).unwrap()
+    match (&t.kill_under(&raw), &1) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the canonical root finds the job"),
+            ),
+        )
+    }
+    wait_done(&t, a)
+    assert(t.running_ids().is_empty(), "stopped")
+}
+
+/// Perf: a job that prints nothing must cost the parent no CPU. A 50 ms read tick per pump
+/// burned about a second of parent CPU per second of job time.
+#[test]
+fn a_silent_job_costs_the_parent_no_cpu() {
+    // The reader is `ps -o time=`; the Windows host has no `ps` on PATH (and no `sh` that can
+    // fork a pipeline reliably), so the measurement is POSIX-only.
+    if cfg(target_os = "windows") {
+        return
+    }
+    let t = table()
+    let before = cpu_ms()
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c")
+    cmd.arg("sleep 1")
+    let id = jobs::spawn_detached(&t, cmd, "quiet job", "/tmp").unwrap()
+    wait_done(&t, id)
+    let spent = cpu_ms().saturating_sub(before)
+    record(&format("parent CPU while a job printed nothing for 1 s: {spent} ms"))
+    if pkg::testing::bench::timing_asserts() {
+        assert(
+            spent < 150,
+            format("the parent burned {spent} ms on a silent 1 s job (polling?)").as_str(),
+        )
+    }
+}
+
+/// Append a measurement where the coordinator can read it (the harness hides a passing test's
+/// stderr; `exec/tests.shiba` writes its own file the same way).
+#[cfg(test)]
+fn record(line: &str) {
+    let path = format("{}/shibacode-jobs-measurements.txt", std::env::temp_dir().to_string_lossy())
+    let _ = std::fs::append(path, format("{line}\n"))
+}
+
+/// This process's CPU time in milliseconds, via `ps -o time=` (`MM:SS.cc` or `HH:MM:SS.cc`); the same
+/// reader as `exec/tests.shiba`, which is the file.
+#[cfg(test)]
+fn cpu_ms() -> u64 {
+    let pid = std::process::id()
+    let out = Command::new("ps").args(&["-o", "time=", "-p", &format("{pid}")]).output().unwrap()
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string()
+    let parts: Vec<&str> = t.split(':').collect()
+    let mut secs: u64 = 0
+    for (i, p) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            let mut it = p.split('.')
+            let head = it.next().unwrap_or("0")
+            let centis = it.next().unwrap_or("0")
+            secs = secs.saturating_mul(60).saturating_add(head.parse::<u64>().unwrap_or(0))
+            return secs.saturating_mul(1000).saturating_add(
+                centis.parse::<u64>().unwrap_or(0).saturating_mul(10),
+            )
+        }
+        secs = secs.saturating_mul(60).saturating_add(p.parse::<u64>().unwrap_or(0))
+    }
+    secs.saturating_mul(1000)
+}
+
+/// A write counter the test moves by hand.
+pub struct Counter { pub n: Arc<AtomicU64> }
+
+impl WriteProbe for Counter {
+    fn writes(&self) -> u64 {
+        self.n.load()
+    }
+}
+
+pub fn counter(n: &Arc<AtomicU64>) -> ProbeHandle {
+    Arc::new(Box::new(Counter { n: n.clone() }))
+}
+
+/// Std was
+/// edited under a running suite; its exit 101 described neither tree.
+#[test]
+fn a_job_the_tree_changed_under_says_so() {
+    let t = table()
+    let writes = Arc::new(AtomicU64::new(5))
+    let id = t.register("cargo test --workspace", None, "/tmp").unwrap()
+    t.note_write_probe(id, 5, counter(&writes))
+    writes.store(7)
+    t.finish(id, Some(101))
+    writes.store(9)
+    assert_eq(
+        t.raced_note(id),
+        Some(
+            String::from(
+                "\n[2 file write(s) landed while this ran, so its result describes a tree that no longer exists — re-run it before trusting either verdict]",
+            ),
+        ),
+    )
+    let n = t.take_finish_notices().remove(0)
+    assert(n.contains("no longer exists") && !n.contains("do not re-run"), n.as_str())
+    assert_eq(
+        n,
+        String::from(
+            "Background job [1] failed (exit 101) — `cargo test --workspace`.\n[2 file write(s) landed while this ran, so its result describes a tree that no longer exists — re-run it before trusting either verdict] It produced no output.\nCall the `bash_job` tool with {\"action\": \"output\", \"id\": 1} for the rest.",
+        ).replace("[1]", format("[{id}]").as_str()).replace(
+            "\"id\": 1}",
+            format("\"id\": {id}}}").as_str(),
+        ),
+    )
+    let quiet = t.register("cargo test", None, "/tmp").unwrap()
+    t.note_write_probe(quiet, 9, counter(&writes))
+    t.finish(quiet, Some(0))
+    assert_eq(t.raced_note(quiet), None)
+    assert(
+        t.take_finish_notices()[0].contains("do not re-run the command"),
+        "unraced keeps the advice",
+    )
+}
+
+#[test]
+fn a_running_or_unprobed_job_has_no_raced_note() {
+    let t = table()
+    let writes = Arc::new(AtomicU64::new(0))
+    let id = t.register("cargo test", None, "/tmp").unwrap()
+    t.note_write_probe(id, 0, counter(&writes))
+    writes.store(3)
+    assert_eq(t.raced_note(id), None, "not finished")
+    let plain = t.register("make", None, "/tmp").unwrap()
+    t.finish(plain, Some(1))
+    assert_eq(t.raced_note(plain), None, "no probe")
+    assert_eq(t.raced_note(9_999_999), None, "unknown id")
+}
+
+/// Only running gate jobs with a pid are queued behind.
+#[test]
+fn running_gate_pids_lists_only_running_gates() {
+    let t = table()
+    let gate = t.register("ci.sh gate", Some(4242), "/tmp").unwrap()
+    let other = t.register("cargo build", Some(4343), "/tmp").unwrap()
+    t.note_gate(gate)
+    assert(t.running_gate_pids().contains(&(gate, 4242)), "the gate")
+    assert(!t.running_gate_pids().iter().any(fn(e) { e.0 == other }), "not a gate")
+    t.finish(gate, Some(0))
+    assert(!t.running_gate_pids().iter().any(fn(e) { e.0 == gate }), "finished")
+}
+
+/// An exit hook runs before `finish` marks the job done, so a waiter that sees it
+/// finished also sees the hook's effect.
+#[test]
+fn exit_hook_runs_before_finish() {
+    let t = table()
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c").arg("sleep 0.3")
+    let id = jobs::spawn_detached(&t, cmd, "hook test", "/tmp").expect("spawn")
+    let ran = Arc::new(AtomicU64::new(0))
+    let r = ran.clone()
+    t.note_exit_hook(id, Box::new(move fn() { r.store(1) }))
+    wait_done(t.as_ref(), id)
+    let done = t.snapshot(64)
+    assert_eq(done.len(), 1)
+    assert_eq(done[0].status, "finished")
+    assert_eq(ran.load(), 1)
+}
+
+/// Owner scoping is the table, so two tables stand in for two sessions; the snapshot leaves the
+/// read cursor where it was.
+#[test]
+fn snapshot_is_owner_scoped_and_leaves_the_read_cursor() {
+    let t = table()
+    let other = table()
+    let a = t.register("sleep 9", None, "/tmp").unwrap()
+    other.register("sleep 8", None, "/tmp").unwrap()
+    t.append_output(a, "hello world\n")
+    let snap = t.snapshot(6)
+    assert_eq(snap.len(), 1)
+    assert_eq(snap[0].id, a)
+    assert_eq(snap[0].status, "running")
+    assert_eq(snap[0].tail, "world\n")
+    assert_eq(other.snapshot(64).len(), 1)
+    let (out, _, _) = t.read_new(a).unwrap()
+    assert_eq(out, "hello world\n")
+    t.finish(a, Some(0))
+    let snap = t.snapshot(64)
+    assert_eq(snap[0].exit_code, Some(0))
+}
+
+#[test]
+fn running_test_ids_lists_only_unfinished_gate_or_test_jobs() {
+    let t = table()
+    let g = t.register("sh scripts/gate.sh", None, "/tmp").unwrap()
+    let s = t.register("shibac test costs", None, "/tmp").unwrap()
+    let _ = t.register("sleep 9", None, "/tmp").unwrap()
+    let d = t.register("cargo test", None, "/tmp").unwrap()
+    t.finish(d, Some(0))
+    assert_eq(t.running_test_ids(), vec![g, s])
+}
+
+#[cfg(test)]
+struct SeenOutput { seen: std::sync::Mutex<Vec<String>> }
+
+impl jobs::BuildCredit for SeenOutput {
+    fn credit(&self, _at: u64, _code: Option<i32>) {}
+    fn credit_with_output(&self, _at: u64, _code: Option<i32>, output: &str) {
+        self.seen.lock().push(output.to_string())
+    }
+}
+
+/// The reaper passes a job's whole output to the credit, and an empty one when part of it fell out of
+/// the retained buffer, so a red suite is never judged from a partial failure list.
+#[test]
+fn the_reaper_passes_whole_output_or_nothing() {
+    let seen = Arc::new(SeenOutput { seen: std::sync::Mutex::new(Vec::new()) })
+    let handle: jobs::CreditHandle = Arc::new(Box::new(SeenOutputRef { inner: seen.clone() }))
+    let t = table()
+    for script in ["echo whole; exit 101", "head -c 400000 /dev/zero | tr '\\0' a; exit 101"] {
+        // The overflow case runs on Python, not `head | tr`: UnxUtils `sh` on Windows cannot fork
+        // the pipeline, so the buffer never fills there and the test would measure nothing.
+        let mut cmd = if script.starts_with("head") {
+            let mut c = Command::new(&pkg::testing::python_exe())
+            c.arg("-c")
+            c.arg("import sys; sys.stdout.write('a' * 400000); sys.exit(101)")
+            c
+        } else {
+            let mut c = Command::new("sh")
+            c.arg("-c")
+            c.arg(script)
+            c
+        }
+        let id = jobs::spawn_detached_credit(
+            &t,
+            cmd,
+            "probe",
+            "/tmp",
+            Some((handle.clone(), 0)),
+        ).unwrap()
+        wait_done(&t, id)
+    }
+    assert(MAX_JOB_OUTPUT < 400000, "the second job overflows the buffer")
+    let got = seen.seen.lock().clone()
+    assert_eq(got.len(), 2usize)
+    assert(got[0].contains("whole"), got[0].as_str())
+    assert(got[1].is_empty(), "a cut output is passed empty")
+}
+
+#[cfg(test)]
+struct SeenOutputRef { inner: Arc<SeenOutput> }
+
+impl jobs::BuildCredit for SeenOutputRef {
+    fn credit(&self, at: u64, code: Option<i32>) {
+        self.inner.credit(at, code)
+    }
+    fn credit_with_output(&self, at: u64, code: Option<i32>, output: &str) {
+        self.inner.credit_with_output(at, code, output)
+    }
+}

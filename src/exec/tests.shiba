@@ -1,0 +1,843 @@
+//! Tests: spawn (streaming, timeouts, env, group-kill, latency and memory checks).
+//! Env allow-lists, rlimits, pdeathsig and the no-poll stream loop.
+use std::fs
+use std::process::{Command, Stdio}
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, CancelToken, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::exec::spawn
+use pkg::exec::spawn::{SpawnHooks, SpawnOutput, cpu_limit_secs}
+
+#[cfg(test)]
+fn noop(is_stderr: bool, line: &str) {}
+
+#[cfg(test)]
+fn dir() -> (fs::TempDir, String) {
+    let t = fs::TempDir::new().unwrap()
+    let d = fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+#[cfg(test)]
+fn sh(cmd: &str, cwd: &str, secs: u64) -> SpawnOutput {
+    spawn::run_sh(cmd, cwd, Duration::from_secs(secs), &CancelToken::new(), &noop).unwrap()
+}
+
+#[cfg(test)]
+fn text(b: &Vec<u8>) -> String {
+    String::from_utf8_lossy(b)
+}
+
+/// True once `pid` no longer exists (zombies reaped), polling up to `wait_ms`.
+#[cfg(test)]
+fn gone(pid: u32, wait_ms: u64) -> bool {
+    let t0 = Instant::now()
+    loop {
+        if std::process::kill(pid, 0).is_err() {
+            return true
+        }
+        if t0.elapsed() > Duration::from_millis(wait_ms) {
+            return false
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+}
+
+/// Appends a measurement line to `$TMPDIR/shibacode-exec-measurements.txt` (tests cannot print).
+#[cfg(test)]
+fn record(line: &str) {
+    let path = format("{}/shibacode-exec-measurements.txt", std::env::temp_dir().to_string_lossy())
+    let _ = fs::append(path, format("{line}\n"))
+}
+
+#[cfg(test)]
+fn read_pid(path: &str) -> u32 {
+    let mut tries = 0
+    loop {
+        if let Ok(s) = fs::read_to_string(path) {
+            if let Ok(n) = s.trim().parse::<u32>() {
+                return n
+            }
+        }
+        tries += 1
+        assert(tries < 200, "pid file never appeared")
+        std::thread::sleep(Duration::from_millis(10))
+    }
+}
+
+#[test]
+fn runs_and_captures_both_streams() {
+    let (_t, d) = dir()
+    let o = sh("printf 'a\\nb\\n'; printf 'e1\\n' 1>&2", &d, 10)
+    assert_eq(text(&o.stdout), "a\nb\n".to_string())
+    assert_eq(text(&o.stderr), "e1\n".to_string())
+    assert_eq(o.exit_code, Some(0))
+    assert(!o.timed_out && !o.cancelled, "flags")
+}
+
+#[test]
+fn exit_status_and_signal() {
+    let (_t, d) = dir()
+    assert_eq(sh("exit 3", &d, 10).exit_code, Some(3))
+    assert_eq(sh("kill -9 $$", &d, 10).exit_code, None)
+}
+
+#[test]
+fn runs_in_cwd_and_stdin_is_null() {
+    let (_t, d) = dir()
+    let o = sh("pwd; cat", &d, 10)
+    assert_eq(text(&o.stdout), format("{d}\n"))
+}
+
+#[test]
+fn dollar_question_starts_at_zero() {
+    let (_t, d) = dir()
+    assert_eq(text(&sh("echo $?", &d, 10).stdout), "0\n".to_string())
+}
+
+#[test]
+fn streams_lines_and_final_unterminated_line() {
+    let (_t, d) = dir()
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let s2 = seen.clone()
+    let sink = fn(is_err: bool, line: &str) {
+        s2.lock().push(
+            format(
+                "{}:{line}",
+                if is_err {
+                    "e"
+                } else {
+                    "o"
+                },
+            ),
+        )
+    }
+    let o = spawn::run_sh(
+        "printf 'a\\r\\nb\\n'; printf 'e1\\n' 1>&2; printf 'no newline'",
+        &d,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        &sink,
+    ).unwrap()
+    assert_eq(text(&o.stdout), "a\r\nb\nno newline".to_string())
+    let mut got = seen.lock().clone()
+    got.sort()
+    assert_eq(
+        got,
+        vec!["e:e1".to_string(), "o:a".to_string(), "o:b".to_string(), "o:no newline".to_string()],
+    )
+}
+
+#[test]
+fn env_is_scrubbed_to_the_allow_list() {
+    let (_t, d) = dir()
+    std::env::set_var("SHIBA_TEST_API_KEY", "hunter2")
+    std::env::set_var("LC_SHIBA_TEST", "x")
+    let o = sh("env", &d, 10)
+    let t = text(&o.stdout)
+    assert(!t.contains("SHIBA_TEST_API_KEY"), "secret leaked")
+    assert(!t.contains("hunter2"), "secret value leaked")
+    assert(t.contains("LC_SHIBA_TEST=x"), "LC_* is forwarded")
+    assert(t.contains("PATH="), "PATH")
+    // The pins ride a PATH `git` shim, not exported `GIT_CONFIG_*`.
+    assert(!t.contains("GIT_CONFIG_"), "no git pins in a non-git child's env")
+    assert(t.contains("git-shim/"), "the shim dir leads PATH")
+    // Only allow-listed names, LC_*, the git pins and the shell's own bookkeeping survive.
+    for line in t.lines() {
+        let Some((name, _)) = line.split_once('=') else {
+            continue
+        }
+        let ok = spawn::ENV_ALLOW.contains(&name) || name.starts_with("LC_") ||
+            name.starts_with("GIT_CONFIG_") ||
+            name == "PWD" ||
+            name == "OLDPWD" ||
+            name == "SHLVL" ||
+            name == "_"
+        assert(ok, &format("unexpected env var {name}"))
+    }
+}
+
+#[test]
+fn hook_env_and_prologue_apply() {
+    let (_t, d) = dir()
+    let mut h = SpawnHooks::plain()
+    h.env.push(("FROM_HOOK".to_string(), "1".to_string()))
+    h.prologue = "X=7; ".to_string()
+    let o = spawn::run_sh_with(
+        "echo $FROM_HOOK $X",
+        &d,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        None,
+        &h,
+    ).unwrap()
+    assert_eq(text(&o.stdout), "1 7\n".to_string())
+}
+
+#[test]
+fn rlimits_reach_the_child() {
+    let (_t, d) = dir()
+    // CPU 2x the 7 s budget per core, FSIZE 1 GiB, NOFILE 4096 (rlimit_soft). One flag per call:
+    // `ulimit -t -f -n` labels its output instead of printing bare values. `-f` counts 1024-byte
+    // blocks in bash (macOS `/bin/sh`), 512 in dash.
+    let o = sh("ulimit -t; ulimit -f; ulimit -n", &d, 7)
+    let out = text(&o.stdout)
+    let cpu = cpu_limit_secs(Duration::from_secs(7))
+    assert(
+        out == format("{cpu}\n1048576\n4096\n") || out == format("{cpu}\n2097152\n4096\n"),
+        &format("limits: {out}"),
+    )
+}
+
+#[test]
+fn timeout_kills_the_whole_group() {
+    let (_t, d) = dir()
+    let cmd = "sleep 100 & echo $! > a.pid; (sleep 100 & echo $! > b.pid); sleep 100 & echo $! > c.pid; sleep 100"
+    let t0 = Instant::now()
+    // Ample for the shell to write all three pid files under load; the kill must still beat `sleep 100`.
+    let o = sh(cmd, &d, 5)
+    assert(o.timed_out, "must time out")
+    assert_eq(o.exit_code, None)
+    assert(t0.elapsed() < Duration::from_secs(60), "returned late")
+    for f in ["a.pid", "b.pid", "c.pid"] {
+        let pid = read_pid(&format("{d}/{f}"))
+        assert(gone(pid, 10000), &format("{f} ({pid}) survived the timeout"))
+    }
+    assert(gone(o.pid, 10000), "shell survived")
+}
+
+#[test]
+fn timeout_kill_latency_is_under_100ms() {
+    let (_t, d) = dir()
+    let mut worst = 0u64
+    for _ in 0..3 {
+        let t0 = Instant::now()
+        let o = spawn::run_sh(
+            "sleep 100",
+            &d,
+            Duration::from_millis(1000),
+            &CancelToken::new(),
+            &noop,
+        ).unwrap()
+        let over = u64::saturating_from(t0.elapsed().as_millis()) - 1000
+        if over > worst {
+            worst = over
+        }
+        assert(o.timed_out, "timed out")
+        assert(gone(o.pid, 5000), "shell gone right after return")
+    }
+    record(&format("timeout latency over deadline, worst of 3: {worst} ms"))
+    if pkg::testing::bench::timing_asserts() {
+        assert(worst < 100, &format("kill took {worst} ms past the deadline"))
+    }
+}
+
+#[test]
+fn cancel_kills_the_group_within_100ms() {
+    let (_t, d) = dir()
+    let tok = CancelToken::new()
+    // Cancel once the shell has written g.pid, not after a fixed delay; latency is measured from the cancel.
+    let k = tok.clone()
+    let pidf = format("{d}/g.pid")
+    let at = Arc::new(Mutex::new(None::<Instant>))
+    let at2 = at.clone()
+    let _c = std::thread::spawn(
+        move fn() {
+            while fs::read_to_string(pidf.as_str()).map(fn(t) { t.trim().is_empty() }).unwrap_or(
+                true,
+            ) {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            *at2.lock() = Some(Instant::now())
+            k.cancel()
+        },
+    )
+    let o = spawn::run_sh(
+        "sleep 100 & echo $! > g.pid; sleep 100",
+        &d,
+        Duration::from_secs(60),
+        &tok,
+        &noop,
+    ).unwrap()
+    let t_cancel = (*at.lock()).unwrap()
+    let over = u64::saturating_from(t_cancel.elapsed().as_millis())
+    record(&format("cancel latency: {over} ms"))
+    assert(o.cancelled && !o.timed_out, "cancelled")
+    if pkg::testing::bench::timing_asserts() {
+        assert(over < 100, &format("cancel took {over} ms"))
+    }
+    assert(gone(read_pid(&format("{d}/g.pid")), 10000), "grandchild survived cancel")
+    assert(gone(o.pid, 10000), "shell survived cancel")
+}
+
+#[test]
+fn cancel_after_pipes_closed_still_kills() {
+    let (_t, d) = dir()
+    let tok = CancelToken::new()
+    tok.cancel_after(Duration::from_millis(300))
+    let t0 = Instant::now()
+    let o = spawn::run_sh(
+        "exec >/dev/null 2>&1; sleep 30",
+        &d,
+        Duration::from_secs(60),
+        &tok,
+        &noop,
+    ).unwrap()
+    assert(o.cancelled, "cancelled")
+    assert(t0.elapsed() < Duration::from_secs(10), "late")
+    assert(gone(o.pid, 10000), "survived")
+}
+
+#[test]
+fn closed_pipes_do_not_disable_the_timeout() {
+    let (_t, d) = dir()
+    let t0 = Instant::now()
+    let o = sh("exec >/dev/null 2>&1; sleep 30", &d, 1)
+    assert(o.timed_out, "timed out")
+    assert(t0.elapsed() < Duration::from_secs(15), "late")
+}
+
+#[test]
+fn run_streaming_times_out_and_kills_group() {
+    let (_t, d) = dir()
+    // The pid file needs the shell to run before the timeout; 5 s is ample under load.
+    let o = sh("sleep 100 & echo $! > bg.pid", &d, 5)
+    assert(o.timed_out, "pipe-holding background child keeps the call open until the timeout")
+    assert(gone(read_pid(&format("{d}/bg.pid")), 10000), "process group not killed")
+}
+
+#[test]
+fn background_with_redirects_is_left_running() {
+    let (_t, d) = dir()
+    let o = sh("sleep 2 >/dev/null 2>&1 & echo started", &d, 10)
+    assert_eq(text(&o.stdout), "started\n".to_string())
+    assert_eq(o.exit_code, Some(0))
+}
+
+#[test]
+fn timeout_reports_what_was_still_running() {
+    let (_t, d) = dir()
+    let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let l2 = lines.clone()
+    let sink = fn(is_err: bool, line: &str) { l2.lock().push(line.to_string()) }
+    let o = spawn::run_sh(
+        "sleep 60 | tail -1",
+        &d,
+        Duration::from_secs(3),
+        &CancelToken::new(),
+        &sink,
+    ).unwrap()
+    assert(o.timed_out, "timed out")
+    let got = lines.lock().clone()
+    assert(got.iter().any(fn(l) { l.contains("`sleep 60`") }), &format("{got:?}"))
+    assert(o.partial_stderr.contains("`sleep 60`"), "partial_stderr names the leaf")
+}
+
+#[test]
+fn partial_output_keeps_complete_lines_only() {
+    let (_t, d) = dir()
+    let o = sh("echo one; printf two; printf 'e\\n' >&2; sleep 30", &d, 5)
+    assert(o.timed_out, "timed out")
+    assert_eq(o.partial_stdout, "one\n".to_string())
+    assert(o.partial_stderr.starts_with("e\n"), "stderr line")
+}
+
+#[test]
+fn partial_lines_rules() {
+    assert_eq(spawn::partial_lines(b"a\r\nb\npartial", false), "a\nb\n".to_string())
+    assert_eq(spawn::partial_lines(b"a\r\nb\npartial", true), "a\nb\npartial\n".to_string())
+    assert_eq(spawn::partial_lines(b"", true), String::new())
+}
+
+#[test]
+fn hung_leaves_names_the_busy_leaf_not_the_filter() {
+    let ps = "  10     1    10   15:00 sh -c cd /p && sh run.sh 2>&1 | tail -25\n  11    10    10   15:00 sh run.sh\n  12    10    10   15:00 tail -25\n  13    11    10   14:58 python3 - /p/target 11\n  14    13    10   14:58 /p/target/fannkuch/shiba\n  99     1    99   01:00 /other/group/leaf\n"
+    assert_eq(
+        spawn::hung_leaves_line(ps, 10),
+        Some(
+            "[still running when the timeout killed it: `/p/target/fannkuch/shiba` (pid 14, running 14:58)]".to_string(),
+        ),
+    )
+    assert_eq(spawn::hung_leaves_line(ps, 42), None)
+}
+
+#[test]
+fn capture_keeps_head_and_tail_and_names_the_gap() {
+    let mut c = spawn::Capture::new()
+    for i in 0..40 {
+        let b = 97 + u8::saturating_from(i % 26)
+        c.push(&vec![b; 512 * 1024])
+    }
+    let out = c.finish()
+    assert(out.starts_with(b"aaaa"), "head")
+    assert_eq(out[out.len() - 1], 97 + 39 % 26)
+    assert(
+        text(&out).contains(
+            "\n[output capture elided 12582912 bytes from the middle of the stream]\n",
+        ),
+        &format("{}", out.len()),
+    )
+}
+
+#[test]
+fn both_streams_large_without_deadlock() {
+    let (_t, d) = dir()
+    let o = sh("head -c 3000000 /dev/zero >&2; head -c 3000000 /dev/zero", &d, 20)
+    assert_eq(o.exit_code, Some(0))
+    assert_eq(o.stdout.len(), 3000000)
+    assert_eq(o.stderr.len(), 3000000)
+}
+
+/// Resident set size of this process in KiB, via `ps`.
+#[cfg(test)]
+fn rss_kib() -> u64 {
+    let pid = std::process::id()
+    let out = std::process::Command::new("ps").args(
+        &["-o", "rss=", "-p", &format("{pid}")],
+    ).output().unwrap()
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0)
+}
+
+#[test]
+fn hundred_megabytes_of_output_stay_under_a_fixed_memory_bound() {
+    let (_t, d) = dir()
+    let base = rss_kib()
+    let stop = Arc::new(AtomicBool::new(false))
+    let peak = Arc::new(Mutex::new(base))
+    let (s2, p2) = (stop.clone(), peak.clone())
+    let sampler = std::thread::spawn(
+        move fn() {
+            while !s2.load() {
+                let r = rss_kib()
+                if r > *p2.lock() {
+                    *p2.lock() = r
+                }
+                std::thread::sleep(Duration::from_millis(100))
+            }
+        },
+    )
+    let t0 = Instant::now()
+    let o = sh("yes | head -c 104857600", &d, 120)
+    let secs = t0.elapsed().as_millis()
+    stop.store(true)
+    let _ = sampler.join()
+    let grown_mib = (*peak.lock() - base) / 1024
+    record(
+        &format(
+            "100 MB output: {secs} ms, stdout kept {} bytes, RSS growth {grown_mib} MiB",
+            o.stdout.len(),
+        ),
+    )
+    assert_eq(o.exit_code, Some(0))
+    assert(o.stdout.len() <= pkg::base::limits::EXEC_CAPTURE_MAX_BYTES + 100, "capture bounded")
+    assert(grown_mib < 64, &format("RSS grew {grown_mib} MiB"))
+}
+
+// ---- cancel before spawn, ulimit units, process-group registry ----
+#[test]
+fn a_cancelled_call_spawns_nothing() {
+    let (_t, d) = dir()
+    let tok = CancelToken::new()
+    tok.cancel()
+    let o = spawn::run_sh("touch marker", &d, Duration::from_secs(5), &tok, &noop).unwrap()
+    assert(o.cancelled, "reported cancelled")
+    assert(!fs::exists(format("{d}/marker")), "never ran")
+}
+
+#[test]
+fn a_backgrounded_child_is_adopted_and_killed() {
+    let (_t, d) = dir()
+    let o = sh("sleep 98 >/dev/null 2>&1 &", &d, 10)
+    assert_eq(o.exit_code, Some(0))
+    assert(pkg::exec::pgroups::alive(o.pid), "the sleep outlived its shell")
+    assert_eq(pkg::exec::pgroups::kill_under(&d), 1)
+    let t0 = Instant::now()
+    while pkg::exec::pgroups::alive(o.pid) && t0.elapsed() < Duration::from_secs(30) {
+        let _ = CancelToken::new().sleep(Duration::from_millis(20))
+    }
+    assert(!pkg::exec::pgroups::alive(o.pid), "group killed")
+}
+
+#[test]
+fn a_running_call_is_registered_as_foreground() {
+    let (_t, d) = dir()
+    let tok = CancelToken::new()
+    let t2 = tok.clone()
+    let seen = Arc::new(AtomicBool::new(false))
+    let s2 = seen.clone()
+    let _w = std::thread::spawn(
+        move fn() {
+            // Poll: a fixed 300 ms wait raced the spawn under load.
+            let t0 = Instant::now()
+            while pkg::exec::pgroups::counts().0 == 0 && t0.elapsed() < Duration::from_secs(30) {
+                let _ = CancelToken::new().sleep(Duration::from_millis(20))
+            }
+            s2.store(pkg::exec::pgroups::counts().0 > 0)
+            t2.cancel()
+        },
+    )
+    let o = spawn::run_sh("sleep 30", &d, Duration::from_secs(20), &tok, &noop).unwrap()
+    assert(o.cancelled, "cancelled")
+    assert(seen.load(), "registered while running")
+}
+
+// ---- env allow-lists, rlimits, pdeathsig, no-poll streaming ----
+/// This process's CPU time in milliseconds, via `ps -o time=` (`MM:SS.cc` or `HH:MM:SS.cc`).
+#[cfg(test)]
+fn cpu_ms() -> u64 {
+    let pid = std::process::id()
+    let out = Command::new("ps").args(&["-o", "time=", "-p", &format("{pid}")]).output().unwrap()
+    parse_cpu(text(&out.stdout).trim())
+}
+
+#[cfg(test)]
+fn parse_cpu(t: &str) -> u64 {
+    let mut parts: Vec<&str> = Vec::new()
+    for p in t.split(':') {
+        parts.push(p)
+    }
+    let mut secs: u64 = 0
+    for (i, &p) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            let mut head = p
+            let mut centis: u64 = 0
+            let mut it = p.split('.')
+            if let Some(h) = it.next() {
+                head = h
+            }
+            if let Some(c) = it.next() {
+                centis = c.parse::<u64>().unwrap_or(0)
+            }
+            secs = secs.saturating_mul(60).saturating_add(head.parse::<u64>().unwrap_or(0))
+            return secs.saturating_mul(1000).saturating_add(centis.saturating_mul(10))
+        }
+        secs = secs.saturating_mul(60).saturating_add(p.parse::<u64>().unwrap_or(0))
+    }
+    secs.saturating_mul(1000)
+}
+
+/// Raw bytes are untouched,
+/// and each stream's lines keep their order.
+#[test]
+fn run_streaming_emits_lines_and_preserves_bytes() {
+    let (_t, d) = dir()
+    let out_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let err_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let (o2, e2) = (out_lines.clone(), err_lines.clone())
+    let sink = fn(is_err: bool, line: &str) {
+        if is_err {
+            e2.lock().push(line.to_string())
+        } else {
+            o2.lock().push(line.to_string())
+        }
+    }
+    let o = spawn::run_sh(
+        "printf 'a\\nb\\n'; printf 'e1\\n' 1>&2",
+        &d,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        &sink,
+    ).unwrap()
+    assert_eq(text(&o.stdout), "a\nb\n".to_string())
+    assert_eq(text(&o.stderr), "e1\n".to_string())
+    assert_eq(o.exit_code, Some(0))
+    assert_eq(out_lines.lock().clone(), vec!["a".to_string(), "b".to_string()])
+    assert_eq(err_lines.lock().clone(), vec!["e1".to_string()])
+}
+
+#[test]
+fn run_streaming_emits_final_unterminated_line() {
+    let (_t, d) = dir()
+    let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let l2 = lines.clone()
+    let sink = fn(is_err: bool, line: &str) { l2.lock().push(line.to_string()) }
+    let o = spawn::run_sh(
+        "printf 'no newline'",
+        &d,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        &sink,
+    ).unwrap()
+    assert_eq(text(&o.stdout), "no newline".to_string())
+    assert_eq(lines.lock().clone(), vec!["no newline".to_string()])
+}
+
+#[test]
+fn run_streaming_leaves_foreground_set_empty_after_completion() {
+    let (_t, d) = dir()
+    assert_eq(sh("true", &d, 5).exit_code, Some(0))
+    assert_eq(pkg::exec::pgroups::counts().0, 0)
+}
+
+/// Linux charges
+/// RLIMIT_NPROC to every task the UID owns, so a cap here breaks every fork inside the child.
+#[test]
+fn hardened_child_keeps_the_parents_process_limit_and_can_fork() {
+    let (_t, d) = dir()
+    let plain = Command::new("sh").args(&["-c", "ulimit -u"]).output().unwrap()
+    let expected = text(&plain.stdout).trim().to_string()
+    let o = sh("ulimit -u; echo piped | cat; echo \"$(echo subshell)\"", &d, 30)
+    assert(o.exit_code == Some(0), &format("stderr: {}", text(&o.stderr)))
+    assert_eq(text(&o.stdout), format("{expected}\npiped\nsubshell\n"))
+}
+
+#[test]
+fn kill_all_kills_a_registered_group() {
+    let (_t, d) = dir()
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c")
+    cmd.arg("sleep 30")
+    spawn::scrub_env(&mut cmd)
+    cmd.stdin(Stdio::null())
+    cmd.stdout(Stdio::null())
+    cmd.stderr(Stdio::null())
+    cmd.process_group(0)
+    let mut child = cmd.spawn().unwrap()
+    let pgid = child.id()
+    let _guard = pkg::exec::pgroups::Foreground::register(pgid)
+    assert_eq(pkg::exec::pgroups::counts().0, 1)
+    assert_eq(pkg::exec::pgroups::kill_all(), 1)
+    assert_eq(pkg::exec::pgroups::counts(), (0, 0))
+    let _ = child.wait()
+    let t0 = Instant::now()
+    while pkg::exec::pgroups::alive(pgid) && t0.elapsed() < Duration::from_secs(30) {
+        let _ = CancelToken::new().sleep(Duration::from_millis(20))
+    }
+    assert(!pkg::exec::pgroups::alive(pgid), "process group survived kill_all")
+}
+
+#[test]
+fn register_then_drop_leaves_the_set_empty() {
+    let before = pkg::exec::pgroups::counts().0
+    let guard = pkg::exec::pgroups::Foreground::register(999999)
+    assert_eq(pkg::exec::pgroups::counts().0, before + 1)
+    std::mem::drop(guard)
+    assert_eq(pkg::exec::pgroups::counts().0, before)
+}
+
+/// After `env_clear`, or it is wiped.
+#[test]
+fn toolchain_scrubs_request_no_colour() {
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c")
+    cmd.arg("env")
+    pkg::exec::env::scrub_env_toolchain(&mut cmd)
+    let out = cmd.output().unwrap()
+    let t = text(&out.stdout)
+    assert(t.contains("NO_COLOR=1"), &format("{t}"))
+    assert(t.contains("PATH="), "PATH must survive")
+}
+
+/// `terminal(open,
+/// "env")` must not be a one-command credential dump.
+#[test]
+fn pty_scrub_drops_credentials_and_keeps_the_shell_usable() {
+    let mut env: Vec<(String, String)> = Vec::new()
+    for pair in std::env::vars() {
+        env.push(pair)
+    }
+    env.push(("SHIBACODE_TEST_PTY_SECRET".to_string(), "sk-not-a-real-key".to_string()))
+    pkg::exec::env::scrub_env_pty(&mut env)
+    let mut secret = false
+    let mut path = false
+    let mut term = false
+    for item in &env {
+        let k = item.0.as_str()
+        if k == "SHIBACODE_TEST_PTY_SECRET" {
+            secret = true
+        }
+        if k == "PATH" {
+            path = true
+        }
+        if k == "TERM" {
+            term = true
+        }
+    }
+    assert(!secret, "an ambient secret survived the PTY scrub")
+    assert(path, "PATH must survive")
+    assert(term, "a PTY needs a TERM")
+}
+
+/// `PR_SET_PDEATHSIG` fires when the FORKING THREAD exits, so the child must die with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn pdeathsig_kills_child_when_parent_thread_exits() {
+    let (_t, d) = dir()
+    let pidfile = format("{d}/pid")
+    let (d2, p2) = (d.clone(), pidfile.clone())
+    let _w = std::thread::spawn(
+        move fn() {
+            let mut cmd = Command::new("sh")
+            let limits = spawn::harden(&mut cmd, &d2, Duration::from_secs(60), "sh")
+            cmd.arg("-c")
+            cmd.arg(&format("{limits}echo $$ > {p2}; sleep 30"))
+            cmd.stdout(Stdio::null())
+            cmd.stderr(Stdio::null())
+            let Ok(_child) = cmd.spawn() else {
+                return
+            }
+            // The child is running and has published its pid; returning ends its parent thread.
+            let _ = read_pid(&p2)
+        },
+    )
+    let _ = _w.join()
+    let pid = read_pid(&pidfile)
+    assert(gone(pid, 30000), "the child outlived its parent thread")
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn pdeathsig_kills_child_when_parent_thread_exits() {
+    eprintln("skip: needs Linux: PR_SET_PDEATHSIG")
+}
+
+/// A blocked parent costs no CPU: with a 15 ms poll loop this burned ~1 s per second of child time.
+#[test]
+fn a_sleeping_child_costs_the_parent_no_cpu() {
+    let (_t, d) = dir()
+    let before = cpu_ms()
+    let o = sh("sleep 1", &d, 20)
+    let spent = cpu_ms().saturating_sub(before)
+    record(&format("parent CPU while the child slept 1 s: {spent} ms"))
+    assert_eq(o.exit_code, Some(0))
+    if pkg::testing::bench::timing_asserts() {
+        assert(spent < 150, &format("the parent burned {spent} ms on a 1 s sleep (polling?)"))
+    }
+}
+
+#[test]
+fn spawn_and_exit_latency() {
+    let (_t, d) = dir()
+    let t0 = Instant::now()
+    let n = 5
+    for i in 0..n {
+        assert_eq(sh("true", &d, 10).exit_code, Some(0))
+    }
+    let each = t0.elapsed().as_millis_u64() / n
+    record(&format("spawn+exit `true`: {each} ms each"))
+}
+
+#[test]
+fn a_spawn_failure_reads_as_the_io_error_display_with_its_os_error() {
+    // `{e}` of the spawn io::Error (bash, check, test, run_recipe): `... (os error 2)`.
+    let mut cmd = Command::new("/nonexistent/shibacode-prog")
+    cmd.stdin(Stdio::null())
+    let e = spawn::run_command(
+        cmd,
+        "/",
+        Duration::from_secs(5),
+        &CancelToken::new(),
+        None,
+    ).err().unwrap()
+    assert_eq(e, "No such file or directory (os error 2)".to_string())
+}
+
+// ---- signal deaths print std's `ExitStatus` Display ----
+#[test]
+fn a_signal_death_carries_the_signal() {
+    let d = std::fs::TempDir::new().unwrap()
+    let cwd = d.path().to_string_lossy()
+    let o = sh("kill -TERM $$", &cwd, 10)
+    assert_eq(o.exit_code, None)
+    assert_eq(o.signal, Some(15))
+    assert_eq(o.status_text(), "signal: 15 (SIGTERM)".to_string())
+    assert_eq(sh("exit 3", &cwd, 10).status_text(), "exit status: 3".to_string())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_names_use_the_platform_numbering() {
+    let d = std::fs::TempDir::new().unwrap()
+    let cwd = d.path().to_string_lossy()
+    assert_eq(sh("kill -BUS $$", &cwd, 10).status_text(), "signal: 7 (SIGBUS)".to_string())
+    assert_eq(sh("kill -PWR $$", &cwd, 10).status_text(), "signal: 30 (SIGPWR)".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn signal_names_use_the_platform_numbering() {
+    let d = std::fs::TempDir::new().unwrap()
+    let cwd = d.path().to_string_lossy()
+    assert_eq(sh("kill -EMT $$", &cwd, 10).status_text(), "signal: 7 (SIGEMT)".to_string())
+    assert_eq(sh("kill -USR1 $$", &cwd, 10).status_text(), "signal: 30 (SIGUSR1)".to_string())
+}
+
+#[test]
+fn an_untimed_command_stops_on_cancel() {
+    let d = std::fs::TempDir::new().unwrap()
+    let cwd = d.path().to_string_lossy()
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c").arg("sleep 30")
+    cmd.process_group(0)
+    let cancel = CancelToken::new()
+    let c2 = cancel.clone()
+    let _t = std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(200))
+            c2.cancel()
+        },
+    )
+    let t0 = Instant::now()
+    let o = spawn::run_command_untimed(cmd, &cwd, &cancel).unwrap()
+    assert(o.cancelled && !o.timed_out, "cancelled")
+    assert(t0.elapsed() < Duration::from_secs(25), "killed promptly")
+    let mut ok = Command::new("sh")
+    ok.arg("-c").arg("echo hi")
+    let o2 = spawn::run_command_untimed(ok, &cwd, &CancelToken::new()).unwrap()
+    assert_eq(o2.exit_code, Some(0))
+    assert_eq(o2.stdout, b"hi\n".to_vec())
+}
+
+/// A checked project's build (`shibac check` -> cargo) needs the LLVM install root the user set;
+/// the allowlist forwards it, and still drops an arbitrary variable.
+#[test]
+fn toolchain_scrub_forwards_the_llvm_prefix_and_drops_other_vars() {
+    let parent = vec![
+        ("LLVM_SYS_231_PREFIX".to_string(), "/opt/llvm".to_string()),
+        ("SHIBACODE_TEST_SECRET".to_string(), "sk-not-a-real-key".to_string()),
+    ]
+    let mut cmd = Command::new("sh")
+    cmd.arg("-c")
+    cmd.arg("env")
+    pkg::exec::env::scrub_env_toolchain_from(&mut cmd, Some(parent.as_slice()))
+    let t = text(&cmd.output().unwrap().stdout)
+    assert(t.contains("LLVM_SYS_231_PREFIX=/opt/llvm"), t.as_str())
+    assert(!t.contains("SHIBACODE_TEST_SECRET"), t.as_str())
+}
+
+/// A cancelled `a; b` never runs `b`: the shell must not outlive the child it waits for.
+#[test]
+fn a_cancelled_command_list_does_not_run_its_next_command() {
+    if cfg(target_os = "windows") {
+        return
+    }
+    let (_t, d) = dir()
+    for i in 0..25 {
+        let tok = CancelToken::new()
+        let k = tok.clone()
+        let started = format("{d}/s{i}")
+        let _ = std::thread::spawn(
+            move fn() {
+                while !fs::exists(&started) {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                std::thread::sleep(Duration::from_millis(10))
+                k.cancel()
+            },
+        )
+        let o = spawn::run_sh(
+            &format("touch s{i}; sleep 30; touch late{i}"),
+            &d,
+            Duration::from_secs(20),
+            &tok,
+            &noop,
+        ).unwrap()
+        assert(o.cancelled, "cancelled")
+        std::thread::sleep(Duration::from_millis(30))
+        assert(
+            !fs::exists(format("{d}/late{i}")),
+            format("run {i}: the next command ran after the cancel").as_str(),
+        )
+    }
+}

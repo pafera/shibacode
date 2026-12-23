@@ -1,0 +1,388 @@
+//! tools::lsp: `code_action`, list or apply `textDocument/codeAction` behind an allow-list.
+//! Model-facing strings are exact.
+use std::json::Value
+use std::time::{Duration, Instant}
+
+use pkg::lsp::install_hints
+use pkg::lsp::language::detect_for_path
+use pkg::lsp::registry::{SessionResult, session_for}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard
+use pkg::tools::fs::guard::{Approval, check_toctou, display_rel, outside_write_path_reason}
+use pkg::tools::lsp::workspace_edit::{apply_edits_to_text, parse_workspace_edit}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// Kinds that may be applied, matched by plain prefix (`refactor.extract` admits `refactor.extractFunction`).
+pub const ALLOWED_APPLY_KIND_PREFIXES: [&str; 6] = [
+    "quickfix",
+    "refactor.extract",
+    "refactor.inline",
+    "refactor.rewrite",
+    "source.organizeImports",
+    "source.fixAll",
+]
+
+pub fn kind_is_appliable(kind: Option<&str>) -> bool {
+    match kind {
+        Some(k) => ALLOWED_APPLY_KIND_PREFIXES.iter().any(fn(p) { k.starts_with(*p) })
+        None => false
+    }
+}
+
+fn action_title(a: &Value) -> Option<&str> {
+    a.get("title")?.as_str()
+}
+
+fn action_kind(a: &Value) -> Option<&str> {
+    a.get("kind")?.as_str()
+}
+
+/// A `Command`'s `command` is a bare string; a `CodeAction`'s is an object carrying one.
+fn action_command_name(a: &Value) -> Option<&str> {
+    let c = a.get("command")?
+    match c.as_str() {
+        Some(s) => Some(s)
+        None => c.get("command")?.as_str()
+    }
+}
+
+/// Why `entry` cannot be applied, or `None`. A refusal carries a reason so the model can tell policy from a gap.
+pub fn refuse_reason(entry: &Value) -> Option<String> {
+    if let Some(d) = entry.get("disabled") {
+        if let Some(reason) = d.get("reason").and_then(fn(r) { r.as_str() }) {
+            return Some(format("disabled by the server: {reason}"))
+        }
+    }
+    // Before the kind gate: a bare `Command` has no `kind`, and "runs a command" is the better reason.
+    if entry.get("edit").is_none() {
+        return Some(
+            match action_command_name(entry) {
+                Some(cmd) => format(
+                    "carries a command ({cmd}) instead of an edit — running a server-authored command is refused, not executed",
+                )
+                None => "requires codeAction/resolve, which is not supported — refused rather than guessed at".to_string()
+            },
+        )
+    }
+    if !kind_is_appliable(action_kind(entry)) {
+        return Some(
+            format(
+                "kind {:?} is not on the allow-list ({})",
+                action_kind(entry).unwrap_or("(none)"),
+                ALLOWED_APPLY_KIND_PREFIXES.join(", "),
+            ),
+        )
+    }
+    None
+}
+
+pub enum Query {
+    Point {
+        line: u32
+        character: u32
+    }
+    Range {
+        start_line: u32
+        end_line: u32
+    }
+}
+
+pub struct Parsed {
+    pub path: String
+    pub apply: Option<String>
+}
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+fn text(s: String) -> ToolResult {
+    ToolResult { text: s, attachments: Vec::new(), display: None }
+}
+
+pub fn parse(args: &Args) -> Result<(Parsed, Query), ToolError> {
+    args.validate("code_action")?
+    let path = args.require_str("path")?.to_string()
+    let apply = args.str("apply").map(fn(s) { s.to_string() })
+    let line = args.u64("line").map(fn(n) { u32::saturating_from(n) })
+    let character = args.u64("character").map(fn(n) { u32::saturating_from(n) })
+    let range = args.get("range").and_then(fn(v) { v.as_array() })
+    let query = match (range, line, character) {
+        (Some(_), Some(_), _) => return fail(both_msg())
+        (Some(_), _, Some(_)) => return fail(both_msg())
+        (Some(r), None, None) => {
+            if r.len() != 2 {
+                return fail(
+                    format(
+                        "code_action: `range` must be exactly [startLine, endLine], got {} value(s)",
+                        r.len(),
+                    ),
+                )
+            }
+            let start = u32::saturating_from(r[0].as_u64().unwrap_or(0))
+            let end = u32::saturating_from(r[1].as_u64().unwrap_or(0))
+            if start > end {
+                return fail(format("code_action: `range` start ({start}) is after end ({end})"))
+            }
+            Query::Range { start_line: start, end_line: end }
+        }
+        (None, Some(l), Some(c)) => Query::Point { line: l, character: c }
+        (None, Some(_), None) => return fail(half_msg())
+        (None, None, Some(_)) => return fail(half_msg())
+        (None, None, None) => {
+            return fail(
+                "code_action: pass `line`+`character` (a point) or `range` ([startLine, endLine])".to_string(),
+            )
+        }
+    }
+    Ok((Parsed { path, apply }, query))
+}
+
+fn both_msg() -> String {
+    "code_action: pass either `line`+`character` or `range`, not both".to_string()
+}
+
+fn half_msg() -> String {
+    "code_action: `line` and `character` must both be given for a point query".to_string()
+}
+
+/// A range query's end character is a sentinel the server clamps to EOL; it is never used as an offset here.
+fn lsp_range(q: &Query) -> String {
+    match q {
+        Query::Point { line, character } => {
+            let l0 = line.saturating_sub(1)
+            let c0 = character.saturating_sub(1)
+            format(
+                "{{\"start\":{{\"line\":{l0},\"character\":{c0}}},\"end\":{{\"line\":{l0},\"character\":{c0}}}}}",
+            )
+        }
+        Query::Range { start_line, end_line } => {
+            let s0 = start_line.saturating_sub(1)
+            let e0 = end_line.saturating_sub(1)
+            format(
+                "{{\"start\":{{\"line\":{s0},\"character\":0}},\"end\":{{\"line\":{e0},\"character\":4294967295}}}}",
+            )
+        }
+    }
+}
+
+/// Target path: only the file named in the call is known before the LSP round trip.
+pub fn targets(args: &Args) -> Vec<String> {
+    match args.str("path") {
+        Some(p) => vec![p.to_string()]
+        None => Vec::new()
+    }
+}
+
+/// List mode reads, never writes; apply mode runs the write gate on the named file.
+pub fn approval(args: &Args, cwd: &str) -> Result<Option<Approval>, ToolError> {
+    let (p, _) = parse(args)?
+    if p.apply.is_none() {
+        return Ok(None)
+    }
+    Ok(file_ops::file_write_approval(cwd, &p.path))
+}
+
+fn validate_target(ctx: &ToolCtx, path: &str) -> Result<(), String> {
+    if let Some(reason) = outside_write_path_reason(&ctx.cwd, path) {
+        return Err(reason)
+    }
+    // The server chose these paths: the same walk every other write tool runs before touching bytes.
+    match check_toctou(path, &ctx.cwd, "write") {
+        Ok(_) => Ok(())
+        Err(e) => Err(error_text(e))
+    }
+}
+
+fn error_text(e: ToolError) -> String {
+    match e {
+        ToolError::Other(m) => m
+        other => format("{other:?}")
+    }
+}
+
+/// Put back every file already written and report the tree's actual state (best effort, not a transaction).
+fn rollback(
+    ctx: &ToolCtx,
+    committed: &[(String, String)],
+    failed_at: &str,
+    cause: &str,
+) -> ToolError {
+    let mut restored: Vec<String> = Vec::new()
+    let mut unrestored: Vec<String> = Vec::new()
+    for (path, before) in committed {
+        let label = display_rel(&ctx.cwd, path)
+        match std::fs::write(path.as_str(), before.as_str()) {
+            Ok(_) => restored.push(label)
+            Err(e) => unrestored.push(format("{label} ({})", e.message()))
+        }
+    }
+    let mut msg = format(
+        "code_action: writing {} failed ({cause}).",
+        display_rel(&ctx.cwd, failed_at),
+    )
+    if !restored.is_empty() {
+        msg.push_str(
+            &format(
+                " The {} file(s) already written were restored: {}.",
+                restored.len(),
+                restored.join(", "),
+            ),
+        )
+    }
+    if !unrestored.is_empty() {
+        msg.push_str(
+            &format(
+                " {} file(s) could NOT be restored and still hold the new content — the tree is in a mixed state, inspect these before continuing: {}.",
+                unrestored.len(),
+                unrestored.join(", "),
+            ),
+        )
+    }
+    if restored.is_empty() && unrestored.is_empty() {
+        msg.push_str(" Nothing had been written yet, so the tree is unchanged.")
+    }
+    ToolError::Other(msg)
+}
+
+pub fn render_list(actions: &[Value]) -> String {
+    if actions.is_empty() {
+        return "code_action: no actions available here".to_string()
+    }
+    let lines: Vec<String> = actions.iter().map(
+        fn(a) {
+            let title = action_title(a).unwrap_or("<untitled>")
+            let kind = action_kind(a).unwrap_or("(no kind)")
+            match refuse_reason(a) {
+                None => format("- {title:?} [{kind}] appliable")
+                Some(reason) => format("- {title:?} [{kind}] not appliable — {reason}")
+            }
+        },
+    ).collect()
+    format("code_action: {} action(s) available:\n{}", actions.len(), lines.join("\n"))
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let (a, query) = parse(args)?
+    let path = ctx.resolve(&a.path)
+    if !std::fs::metadata(path.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false) {
+        return fail(format("code_action: file not found: {path}"))
+    }
+    let session = match session_for(&ctx.cwd, Some(&path)).map_err(ToolError::Other)? {
+        SessionResult::Ok(s) => s
+        SessionResult::NotInstalled(lang) => return Ok(text(install_hints::render(lang)))
+    }
+    let Some(detected) = detect_for_path(&ctx.cwd, &path) else {
+        return fail(format("could not detect language for {path}"))
+    }
+    let uri = session.ensure_document_open(&path, detected.language.language_id()).map_err(
+        ToolError::Other,
+    )?
+    let params = std::json::parse(
+        &format(
+            "{{\"textDocument\":{{\"uri\":{}}},\"range\":{},\"context\":{{\"diagnostics\":[]}}}}",
+            std::json::to_string(&uri),
+            lsp_range(&query),
+        ),
+    ).unwrap()
+    // Cold start: right after `didOpen` the server may answer null/error; a settled `[]` is final.
+    let poll_start = Instant::now()
+    let response = loop {
+        match session.request("textDocument/codeAction", params.clone()) {
+            Ok(r) if !r.is_null() => break r
+            Ok(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Err(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Ok(_) => break std::json::parse("[]").unwrap()
+            Err(e) => return fail(e)
+        }
+    }
+    let actions: Vec<Value> = match response.as_array() {
+        Some(v) => v.clone()
+        None => Vec::new()
+    }
+    let Some(title) = a.apply else {
+        return Ok(text(render_list(&actions)))
+    }
+    let mut found: Option<&Value> = None
+    for act in &actions {
+        if action_title(act) == Some(title.as_str()) {
+            found = Some(act)
+            break
+        }
+    }
+    let Some(entry) = found else {
+        let available: Vec<&str> = actions.iter().filter_map(action_title).collect()
+        return fail(
+            format(
+                "code_action: no action titled {title:?} was offered here. Available: {}",
+                if available.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    available.join(", ")
+                },
+            ),
+        )
+    }
+    if let Some(reason) = refuse_reason(entry) {
+        return fail(format("code_action: refusing to apply {title:?} — {reason}"))
+    }
+    let file_edits = parse_workspace_edit(entry.get("edit").unwrap()).map_err(ToolError::Other)?
+    if file_edits.is_empty() {
+        return Ok(text(format("code_action: {title:?} returned no edits")))
+    }
+    // Phase 1: validate and prepare every file, write nothing.
+    let mut prepared: Vec<(String, String, String)> = Vec::new()
+    let mut failures: Vec<String> = Vec::new()
+    for fe in &file_edits {
+        if let Err(reason) = validate_target(ctx, &fe.path) {
+            failures.push(format("{} ({reason})", fe.path))
+            continue
+        }
+        let before = match std::fs::read_to_string(fe.path.as_str()) {
+            Ok(b) => b
+            Err(e) => {
+                failures.push(format("{}: could not read ({})", fe.path, e.message()))
+                continue
+            }
+        }
+        match apply_edits_to_text(&before, &fe.edits) {
+            Ok(after) => prepared.push((fe.path.clone(), before, after))
+            Err(e) => failures.push(format("{}: {e}", fe.path))
+        }
+    }
+    if !failures.is_empty() {
+        return fail(
+            format(
+                "code_action: nothing was written — {} of {} target file(s) could not be prepared:\n{}",
+                failures.len(),
+                file_edits.len(),
+                failures.join("\n"),
+            ),
+        )
+    }
+    // Phase 2: commit, restoring what landed if one fails.
+    let mut outputs: Vec<String> = Vec::new()
+    let mut committed: Vec<(String, String)> = Vec::new()
+    for (fpath, before, after) in prepared {
+        if let Err(e) = guard::guarded_write(ctx, &fpath, &after, "write") {
+            return Err(rollback(ctx, &committed, &fpath, &error_text(e)))
+        }
+        {
+            let mut g = ctx.files_changed.lock()
+            g.push(fpath.clone())
+        }
+        if let Some(u) = &ctx.undo {
+            u.record(fpath.clone(), before.clone(), after)
+        }
+        committed.push((fpath.clone(), before))
+        outputs.push(fpath)
+    }
+    let list = outputs.iter().map(fn(p) { format("  {p}") }).collect::<Vec<String>>().join("\n")
+    Ok(text(format("code_action: applied {title:?} to {} file(s):\n{list}", outputs.len())))
+}

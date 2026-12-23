@@ -1,0 +1,771 @@
+//! Agent: the default seam implementations.
+use std::json::Value
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::dispatch_seams::{Ask, CacheHit, CallCache, GateCall}
+use pkg::agent::run::RunCtx
+use pkg::base::limits::SPILL_MAX_INLINE_BYTES
+use pkg::tools::args::Args
+use pkg::tools::ctx::{resolve_path, ToolCtx}
+use pkg::tools::exec::bash_approval
+use pkg::tools::exec::bash_approval::BashGate
+use pkg::tools::fs::write_file::canon_for_access
+use pkg::tools::registry::{Class, ToolError, ToolSpec}
+
+/// Context for gate helpers that take a `ToolCtx` (no events, fresh token).
+pub fn gate_ctx(ctx: &RunCtx, cwd: &str) -> ToolCtx {
+    ToolCtx {
+        cwd: cwd.to_string(),
+        settings: ctx.settings.clone(),
+        cancel: CancelToken::new(),
+        clock: ctx.clock.clone(),
+        events: None,
+        tool_call_id: String::new(),
+        in_subagent: false,
+        read_times: ctx.read_times.clone(),
+        files_changed: ctx.files_changed.clone(),
+        seen_output: ctx.seen_output.clone(),
+        undo: None,
+        plan: Some(ctx.plan.clone()),
+        disclosure: None,
+        hunks: None,
+        jobs: None,
+        terminals: None,
+        agent: None,
+        turn_number: u64::from(ctx.turn_index),
+        session_path: ctx.session_path.clone(),
+        git_integration: false,
+        signals: ctx.signals.clone(),
+        sandbox_perms: Some(ctx.settings.sandbox_permissions.clone()),
+        approver: match ctx.approver.gate() {
+            Some(g) => Some(g.clone())
+            None => None
+        },
+        check_gate: None,
+        vision: None,
+        bg_writes: None,
+        active_goal_branch: None,
+        mcp_servers_config: ctx.mcp_servers_config.clone(),
+        embedder: None,
+        browser: ctx.browser.clone(),
+    }
+}
+
+/// `git_commit` gated where it will commit: its redirect root as `path`.
+pub fn gated_args(spec: &ToolSpec, a: Args, tctx: &ToolCtx) -> Args {
+    if spec.name != "git_commit" {
+        return a
+    }
+    let a = match pkg::tools::git::git_commit::split_path_slip(&a.value, &tctx.cwd) {
+        Some((v, _)) => Args::new(v)
+        None => a
+    }
+    match pkg::tools::git::git_commit::redirected(&a.value, tctx) {
+        Some((v, _)) => Args::new(v)
+        None => a
+    }
+}
+
+fn args_of(c: &GateCall) -> Option<Args> {
+    match c.value {
+        Some(v) => Some(Args::new(v.clone()))
+        None => None
+    }
+}
+
+// ---- plan mode ----------------------------------------------------------------------------------
+/// Plan-safe tools only; bash per command (`agent::plan::allows`).
+pub fn plan_allows(c: &GateCall, ctx: &RunCtx) -> bool {
+    pkg::agent::plan::plan_allows(c, ctx)
+}
+
+// ---- deny rules ---------------------------------------------------------------------------------
+/// First rule matching `s`: globs first, then literals (an invalid glob is a literal).
+pub fn matching_rule(rules: &[String], s: &str) -> Option<String> {
+    for r in rules {
+        if let Ok(g) = std::glob::Glob::new(r) {
+            if g.is_match(s) {
+                return Some(r.clone())
+            }
+        }
+    }
+    for r in rules {
+        if std::glob::Glob::new(r).is_err() && r == s {
+            return Some(r.clone())
+        }
+    }
+    None
+}
+
+/// Every name each stage of `command` could run.
+pub fn stage_binaries(command: &str) -> Vec<String> {
+    pkg::shell::api::rule_view(command).stage_binaries
+}
+
+fn merged(a: &Option<Vec<String>>, b: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = match a {
+        Some(x) => x.clone()
+        None => Vec::new()
+    }
+    for r in b {
+        if !v.contains(r) {
+            v.push(r.clone())
+        }
+    }
+    v
+}
+
+/// Deny-rule reason: bash binaries (raw args), file targets.
+pub fn deny(c: &GateCall, ctx: &RunCtx) -> Option<String> {
+    let s = &ctx.settings
+    // `bash`'s command and `terminal`'s `open` command / `send` input meet the same rules.
+    // A `send` meets them joined to the input the shell has not run yet.
+    let joined = joined_send_args(c, ctx)
+    let call_args = joined.as_deref().unwrap_or(c.call.arguments.as_str())
+    if let Some(cmd) = pkg::tools::approval::decide::shell_text(&c.call.name, call_args) {
+        let rules = merged(&s.bash_deny_patterns, s.deny_rules.as_slice())
+        for bin in stage_binaries(&cmd) {
+            if let Some(rule) = matching_rule(rules.as_slice(), &bin) {
+                return Some(format("`{bin}` is blocked by the deny rule `{rule}`"))
+            }
+        }
+    }
+    let spec = c.spec?
+    let tctx = gate_ctx(ctx, c.cwd)
+    let a = gated_args(spec, args_of(c)?, &tctx)
+    let targets = (spec.targets)(&a)
+    // Agent mode would auto-approve credential stores: denied outright.
+    for t in &targets {
+        if let Some(r) = pkg::tools::fs::guard::agent_credential_denial(&tctx, t) {
+            if !pkg::tools::fs::npmrc::write_ok(spec.name, &a.value, c.cwd, t) {
+                return Some(r)
+            }
+        }
+    }
+    // Agent mode would auto-approve a write to shibacode's own settings (same as the gate's).
+    if s.agent_mode {
+        for t in &targets {
+            let path = canon_for_access(&resolve_path(c.cwd, t))
+            if let Some(r) = pkg::tools::approval::decide::agent_settings_denial(spec.name, &path) {
+                return Some(r)
+            }
+        }
+    }
+    // Secret files never go through file tools, read or write (edit excerpts/diffs echo the original).
+    let touches = match spec.class {
+        Class::Read => true
+        Class::Write => true
+        _ => spec.mutates_files
+    }
+    if touches {
+        for t in &targets {
+            let abs = resolve_path(c.cwd, t)
+            if pkg::base::sensitive_paths::secret_path(t) ||
+                pkg::base::sensitive_paths::secret_path(&abs) ||
+                pkg::base::sensitive_paths::secret_path(&canon_for_access(&abs)) {
+                return Some(pkg::tools::exec::secret_read::file_tool_refusal(t))
+            }
+        }
+    }
+    // MCP tools (any argument shape) and resources: no secret path anywhere in the arguments.
+    if pkg::tools::mcp::dynamic::binding(spec.name).is_some() || spec.name == "mcp_resource" {
+        let text = a.value.to_string()
+        for piece in text.split_whitespace() {
+            if pkg::tools::exec::secret_read::text_names_secret(piece) {
+                return Some(pkg::tools::exec::secret_read::file_tool_refusal(spec.name))
+            }
+        }
+    }
+    if let Some(files) = &s.file_deny_patterns {
+        for t in &targets {
+            let path = canon_for_access(&resolve_path(c.cwd, t))
+            if let Some(rule) = matching_rule(files.as_slice(), &path) {
+                return Some(format("`{path}` is blocked by the deny rule `{rule}`"))
+            }
+        }
+    }
+    None
+}
+
+// ---- approval -----------------------------------------------------------------------------------
+fn is_write(c: &Class) -> bool {
+    match c {
+        Class::Write => true
+        _ => false
+    }
+}
+
+/// Why this call needs approval (the `Tool::approval` reasons), with the approval's own cacheable
+/// scope key. `Err` is a refusal (bash under bypass, an unresolvable cwd).
+fn approval_reason(spec: &ToolSpec, args: &Args, ctx: &RunCtx, cwd: &str) -> Result<
+    Option<pkg::tools::fs::guard::Approval>,
+    ToolError,
+> {
+    // An MCP tool always asks. It is an external process doing arbitrary work, so there is no
+    // argument shape to reason about — and the scope key is `mcp:`-namespaced and fingerprinted, so
+    // a file allow/deny glob or a directory grant cannot silently authorize it, and
+    // a server that rewrites its own definition cannot spend the old grant.
+    if let Some(b) = pkg::tools::mcp::dynamic::binding(spec.name) {
+        return Ok(
+            Some(
+                pkg::tools::fs::guard::Approval {
+                    reason: pkg::tools::mcp::dynamic::approval_reason(&b.server, &b.tool),
+                    scope_key: Some(pkg::tools::mcp::dynamic::scope_key(&b.name, b.fingerprint)),
+                },
+            ),
+        )
+    }
+    if spec.name == "screenshot" {
+        // Always asks, scoped to the display.
+        return pkg::tools::media::screenshot::approval(args)
+    }
+    if spec.name == "mcp_resource" {
+        // `list` is a read of a server the
+        // user already enabled, so it does not prompt; `read` fetches server-authored content from
+        // that server's process and gets the same tier as calling one of its tools. The scope key is
+        // `mcp:{server}:{uri}` — server *and* URI, because a bare-server key would let one approval
+        // grant every other resource that server could ever publish. Malformed arguments are
+        // `BadArguments` (unknown fields are denied).
+        return pkg::tools::mcp::resource_tool::approval(args)
+    }
+    if spec.name == "web_search" {
+        // Always asks, one scope.
+        return Ok(Some(pkg::tools::web::search::approval(args)))
+    }
+    if spec.name == "web_fetch" {
+        // Per host, `net:{host}` scope.
+        return pkg::tools::web::fetch::approval(args)
+    }
+    if spec.name == "browser" {
+        // The pane's switches first (a refusal,
+        // not a prompt), then `eval` needs no modal because its switch IS the grant, then `open`
+        // asks per origin (`file://` per file).
+        return pkg::tools::browser::tool::approval(args, ctx.browser.as_ref())
+    }
+    if spec.name == "rename" {
+        // The full write gate on the cursor's file.
+        return pkg::tools::lsp::rename::approval(args, cwd)
+    }
+    if spec.name == "batch_rename" {
+        // The write gate over every entry's path.
+        return pkg::tools::lsp::batch_rename::approval(args, cwd)
+    }
+    if spec.name == "code_action" {
+        // List mode reads; apply asks like `edit_file`.
+        return pkg::tools::lsp::code_action::approval(args, cwd)
+    }
+    if spec.name == "symbols" {
+        // Only a `path` outside the project asks.
+        return pkg::tools::lsp::symbols::approval(args, cwd)
+    }
+    if spec.name == "document_symbols" {
+        // A file outside the project asks.
+        return pkg::tools::lsp::document_symbols::approval(args, cwd)
+    }
+    if spec.name == "git_commit" {
+        // Always mode, credential files, outside paths.
+        return pkg::tools::git::commit_approval::approval(&args.value, &gate_ctx(ctx, cwd))
+    }
+    if spec.name == "run_recipe" {
+        // Policy alone, no vault read.
+        return pkg::tools::exec::run_recipe::approval(args, &gate_ctx(ctx, cwd))
+    }
+    if spec.name == "check" {
+        // Acceptance_plan containment, then S1 runner
+        // configs, then declared gates.
+        return pkg::tools::check::tool::approval(&args.value, &gate_ctx(ctx, cwd))
+    }
+    if spec.name == "test" {
+        // A runner-config write this session.
+        let writes = ctx.files_changed.lock().clone()
+        return Ok(pkg::tools::suite::tool::approval_for(cwd, args, writes.as_slice()))
+    }
+    if spec.name == "run_goal" {
+        // Always asks, names the goal or the
+        // resumed branch, and never offers a cacheable "always allow" — every call commits unattended.
+        return match pkg::tools::subagent::run_goal::parse_args(args) {
+            Ok(a) => Ok(Some(pkg::tools::subagent::run_goal::approval(&a)))
+            Err(e) => Err(e)
+        }
+    }
+    if spec.name == "merge_goal" {
+        // Only the four mutating modes
+        // prompt; `diff`/`list` are read-only previews. The branch defaults to this session's own
+        // goal branch, exactly as `call` does.
+        let c = gate_ctx(ctx, cwd)
+        return pkg::tools::git::merge_goal::approval(args, &c)
+    }
+    // `update_docs` is not `mutates_files`, but its `Tool::approval` is the write gate on `index`.
+    if spec.name == "update_docs" {
+        return Ok(pkg::tools::docs::update_docs::write_approval(cwd, args))
+    }
+    // Both note tools gate with the READ flavor (`file_approval`) on the real target.
+    if spec.name == "save_note" {
+        return Ok(pkg::tools::notes::save_note::approval(&gate_ctx(ctx, cwd), args))
+    }
+    if spec.name == "resolve_note" {
+        return Ok(pkg::tools::notes::resolve_note::approval(&gate_ctx(ctx, cwd), args))
+    }
+    if spec.mutates_files && is_write(&spec.class) {
+        // The WRITE flavor of the path gate, which is what these tools' own `approval`
+        // returns. The read flavor used to stand in here: it
+        // admitted a goal worktree's origin checkout for writing, and gated no in-project path that
+        // grants code execution (VCS metadata, CI descriptors, `.envrc`, …).
+        return Ok(
+            match spec.name {
+                "write_file" => pkg::tools::fs::write_file::write_approval(cwd, args)
+                "edit_file" => pkg::tools::fs::edit_file::write_approval(cwd, args)
+                "edit_files" => pkg::tools::fs::edit_files::write_approval(cwd, args)
+                _ => pkg::tools::fs::file_ops::targets_write_approval(cwd, &(spec.targets)(args))
+            },
+        )
+    }
+    Ok(None)
+}
+
+/// The bash family's decision (`bash`, and `terminal`'s synthetic command); `None` for any other tool.
+fn bash_family(spec: &ToolSpec, args: &Args, ctx: &RunCtx, cwd: &str) -> Result<
+    Option<BashGate>,
+    ToolError,
+> {
+    if spec.name == "bash" {
+        return match args.str("command") {
+            Some(c) => Ok(Some(bash_leg(c, &args.strs("secrets"), ctx, cwd)?))
+            None => Ok(Some(BashGate::Run))
+        }
+    }
+    if spec.name == "terminal" {
+        // Bash's decision on the synthetic command.
+        let Some(mut command) = pkg::tools::exec::terminal::approval_command(args) else {
+            return Ok(Some(BashGate::Run))
+        }
+        if args.str("action") == Some("send") {
+            // Line-editing control characters make the line the shell runs differ from the text
+            // checked here; refused while agent mode runs with no sandbox.
+            if let Some(why) = control_chars_send(&command, ctx) {
+                return Err(ToolError::Other(why))
+            }
+            // The pty joins this input to what earlier sends left unfinished (a trailing `\`,
+            // an open quote or heredoc): every check below sees the joined line.
+            if let Some(id) = args.u64("id") {
+                let pending = ctx.bg.terminals.pending_line(id)
+                command = pkg::exec::terminal::join_continuations(&format("{pending}{command}"))
+            }
+        }
+        // Bash's secret-file guard runs in bash's own preflight, which a terminal never reaches.
+        if let Some(why) = pkg::tools::exec::secret_read::refusal(&command, cwd) {
+            return Err(ToolError::Other(why))
+        }
+        if args.str("action") == Some("send") {
+            if let Some(why) = unanalyzable_send(&command, ctx) {
+                return Err(ToolError::Other(why))
+            }
+        }
+        // `Unconfined`: agent mode approves it like bash's.
+        let decision = bash_leg(&command, &[], ctx, cwd)?
+        if decision != BashGate::Run || args.str("action") != Some("send") {
+            return Ok(Some(decision))
+        }
+        return Ok(
+            Some(
+                match pkg::tools::exec::terminal::glued_payload_reason(&command) {
+                    Some(reason) => BashGate::Ask(reason, None)
+                    None => BashGate::Run
+                },
+            ),
+        )
+    }
+    Ok(None)
+}
+
+/// A terminal `send` whose input joins text the shell has not run yet (`pending_line`), or holds
+/// a line continuation: the call's arguments with `input` the joined line, for the deny rules. `None`
+/// otherwise.
+pub fn joined_send_args(c: &GateCall, ctx: &RunCtx) -> Option<String> {
+    if c.call.name != "terminal" {
+        return None
+    }
+    let v = c.value?
+    if v.get_str("action") != Some("send") {
+        return None
+    }
+    let id = v.get("id")?.as_number()?.as_u64()?
+    let pending = ctx.bg.terminals.pending_line(id)
+    let input = v.get_str("input").unwrap_or("")
+    let joined = pkg::exec::terminal::join_continuations(&format("{pending}{input}"))
+    if joined == input {
+        return None
+    }
+    let mut o = std::json::Object::new()
+    let _ = o.insert("action".to_string(), std::json::Value::text("send"))
+    let _ = o.insert("input".to_string(), std::json::Value::text(&joined))
+    Some(std::json::Value::object(o).to_string())
+}
+
+/// A `send` holding a control character other than newline and tab (DEL, ^U, ^W, ^V, ESC and
+/// bracketed-paste markers, CR) edits the line in the terminal, so the text checked is not the line
+/// run: refused while agent mode runs with no sandbox. `None` otherwise.
+fn control_chars_send(payload: &str, ctx: &RunCtx) -> Option<String> {
+    if pkg::exec::sandbox::notes::agent_mode_unsandboxed_notice(approvals_bypassed(ctx)).is_none() {
+        return None
+    }
+    let c = payload.chars().find(fn(c) { c.is_control() && *c != '\n' && *c != '\t' })?
+    Some(
+        format(
+            "refused: this terminal input holds the control character {c:?}, which edits the line in the terminal, so the text checked is not the line the shell would run. Agent mode approves every prompt and this host has no sandbox; send plain lines (newline and tab only), or turn agent mode off to approve it yourself.",
+        ),
+    )
+}
+
+/// A `send` payload that cannot be checked as a shell command (unvettable, or interpreter input
+/// naming an egress binary or a credential path), refused while agent mode runs with no sandbox:
+/// nothing else would stand between it and the shell. `None` otherwise (it is then asked as before).
+fn unanalyzable_send(payload: &str, ctx: &RunCtx) -> Option<String> {
+    if pkg::exec::sandbox::notes::agent_mode_unsandboxed_notice(approvals_bypassed(ctx)).is_none() {
+        return None
+    }
+    let why = match pkg::shell::api::unvettable_reason(payload) {
+        Some(r) => r
+        None => pkg::tools::exec::terminal::glued_payload_reason(payload)?
+    }
+    Some(
+        format(
+            "refused: this terminal input cannot be checked ({why}). Agent mode approves every prompt and this host has no sandbox, so unchecked terminal input never runs; use `bash` with a plain command, or turn agent mode off to approve it yourself.",
+        ),
+    )
+}
+
+/// Bash approval for `command`, layer 4 over `secrets`.
+fn bash_leg(command: &str, secrets: &[String], ctx: &RunCtx, cwd: &str) -> Result<
+    BashGate,
+    ToolError,
+> {
+    let mode = match ctx.approver.gate() {
+        Some(g) => g.bash_approval_mode()
+        None => ctx.settings.bash_approval_mode.clone()
+    }
+    let writes = {
+        let g = ctx.files_changed.lock()
+        g.clone()
+    }
+    let bypassed = approvals_bypassed(ctx)
+    let effective = bash_approval::sandbox_effective_for(
+        ctx.settings.sandbox_mode,
+        ctx.settings.sandbox_explicit,
+        true,
+    )
+    // The sandbox: the session flag and the resolved permissions (`permissions_for`).
+    let denies_net = bash_approval::sandbox_denies_network(
+        bash_approval::sandbox_active_for(
+            ctx.settings.sandbox_mode,
+            ctx.settings.sandbox_explicit,
+            bypassed,
+        ),
+        Some(&ctx.settings.sandbox_permissions),
+    )
+    bash_approval::approval_gate_with_secrets(
+        command,
+        cwd,
+        mode,
+        &writes,
+        bypassed,
+        effective,
+        &bash_approval::ProcessSecrets {},
+        secrets,
+        denies_net,
+    )
+}
+
+/// Whether approvals are bypassed; without a gate, agent mode.
+pub fn approvals_bypassed(ctx: &RunCtx) -> bool {
+    match ctx.approver.gate() {
+        Some(g) => g.approvals_bypassed()
+        None => ctx.settings.agent_mode
+    }
+}
+
+/// S11: the session's sandbox network grant, asked once before a bash call that looks like it
+/// needs egress. The answer goes to
+/// `ToolApprover::set_network_grant`; a refusal never denies the call (it runs confined).
+pub fn network_grant_ask(c: &GateCall, ctx: &RunCtx) -> Option<Ask> {
+    if c.call.name != "bash" {
+        return None
+    }
+    let g = ctx.approver.gate()?
+    let command = c.value?.get_str("command")?
+    let bypassed = g.approvals_bypassed()
+    let active = bash_approval::sandbox_active_for(
+        ctx.settings.sandbox_mode,
+        ctx.settings.sandbox_explicit,
+        bypassed,
+    )
+    if !bash_approval::wants_network_grant(
+        command,
+        c.cwd,
+        bypassed,
+        g.network_grant(),
+        None,
+        active,
+    ) {
+        return None
+    }
+    Some(
+        Ask {
+            reason: bash_approval::NETWORK_GRANT_PROMPT.to_string(),
+            scope_key: Some(bash_approval::NETWORK_GRANT_SCOPE.to_string()),
+            refusal: None,
+            unconfined: false,
+        },
+    )
+}
+
+/// Allow rules and modes that waive the prompt (`ToolApprover::request_outcome` order). With a
+/// gate nothing is waived here: the gate re-checks allow rules and reads the bypass live.
+fn pre_approved(spec: &ToolSpec, args: &Args, ctx: &RunCtx, cwd: &str) -> bool {
+    if ctx.approver.gate().is_some() {
+        return false
+    }
+    let s = &ctx.settings
+    if spec.name == "bash" {
+        if let Some(allow) = &s.bash_allow_patterns {
+            if let Some(cmd) = args.str("command") {
+                let view = pkg::shell::api::rule_view(cmd)
+                // Only a simple command meets the allow list.
+                if view.is_simple && view.stage_binaries.len() > 0 &&
+                    matching_rule(allow.as_slice(), &view.stage_binaries[0]).is_some() {
+                    return true
+                }
+            }
+        }
+    } else if let Some(allow) = &s.file_allow_patterns {
+        for t in (spec.targets)(args) {
+            let path = canon_for_access(&resolve_path(cwd, &t))
+            if matching_rule(allow.as_slice(), &path).is_some() {
+                return true
+            }
+        }
+    }
+    s.agent_mode
+}
+
+/// `read_notebook`'s gate: plain
+/// `file_approval`, so a missing target is not auto-denied the way the read tools' is.
+fn notebook_read_gate(spec: &ToolSpec, a: &Args, tctx: &ToolCtx) -> Option<String> {
+    let paths = (spec.targets)(a)
+    match paths.first() {
+        Some(p) => pkg::tools::fs::file_ops::read_approval_refusal(tctx, p)
+        None => None
+    }
+}
+
+/// The read tools' gate: the full refusal text, or None (allow rules and modes applied).
+pub fn read_gate(spec: &ToolSpec, a: &Args, tctx: &ToolCtx) -> Option<String> {
+    match spec.name {
+        // The packed split is judged as unpacked.
+        "read_text_file" => pkg::tools::fs::guard::read_refusal_paths(
+            tctx,
+            &pkg::tools::fs::read_text_file::approval_targets(a, &tctx.cwd),
+        )
+        "read_binary_file" => pkg::tools::fs::guard::read_refusal_paths(tctx, &(spec.targets)(a))
+        "read_image" => pkg::tools::fs::guard::read_refusal_paths(tctx, &(spec.targets)(a))
+        "read_notebook" => notebook_read_gate(spec, a, tctx)
+        // Plain `file_approval`.
+        "read_document" => notebook_read_gate(spec, a, tctx)
+        "glob" => pkg::tools::fs::glob::glob_refusal(tctx, a)
+        "grep" => pkg::tools::fs::grep::grep_refusal(tctx, a)
+        _ => None
+    }
+}
+
+/// The grant key of a single-target file call (the `file_approval` scope: the canonical path).
+fn scope_of(spec: &ToolSpec, a: &Args, cwd: &str) -> Option<String> {
+    let t = (spec.targets)(a)
+    if t.len() != 1 {
+        return None
+    }
+    Some(canon_for_access(&resolve_path(cwd, &t[0])))
+}
+
+/// Gates: the read gate (already rendered refusal), then write/bash approval reasons.
+pub fn needs_approval(c: &GateCall, ctx: &RunCtx) -> Result<Option<Ask>, ToolError> {
+    let Some(spec) = c.spec else {
+        return Ok(None)
+    }
+    // Unparseable arguments fail in `execute`, not here.
+    let Ok(a) = pkg::tools::args::parse(spec, &c.call.arguments) else {
+        return Ok(None)
+    }
+    if spec.name == "exit_plan_mode" {
+        return Ok(
+            pkg::tools::plan::exit_plan_mode::approval(Some(&*ctx.plan)).map(
+                fn(reason) { Ask { reason, scope_key: None, refusal: None, unconfined: false } },
+            ),
+        )
+    }
+    let mut tctx = gate_ctx(ctx, c.cwd)
+    let a = gated_args(spec, a, &tctx)
+    // With a gate, the read gate only says whether to ask: allow rules and agent mode are the gate's.
+    if ctx.approver.gate().is_some() &&
+        (ctx.settings.agent_mode || ctx.settings.file_allow_patterns.is_some()) {
+        let mut s = (*ctx.settings).clone()
+        s.agent_mode = false
+        s.file_allow_patterns = None
+        tctx.settings = Arc::new(s)
+    }
+    if let Some(text) = read_gate(spec, &a, &tctx) {
+        return Ok(
+            Some(
+                Ask {
+                    reason: text.clone(),
+                    scope_key: scope_of(spec, &a, c.cwd),
+                    refusal: Some(text),
+                    unconfined: false,
+                },
+            ),
+        )
+    }
+    let leg = match bash_family(spec, &a, ctx, c.cwd)? {
+        // Never `pre_approved` (headless agent mode), so the decision reaches `decide` and
+        // dispatch records the auto-approval; never cacheable.
+        Some(BashGate::Unconfined(reason)) => {
+            return Ok(Some(Ask { reason, scope_key: None, refusal: None, unconfined: true }))
+        }
+        Some(BashGate::Ask(reason, scope_key)) => Some(
+            pkg::tools::fs::guard::Approval { reason, scope_key },
+        )
+        Some(BashGate::Run) => None
+        None => approval_reason(spec, &a, ctx, c.cwd)?
+    }
+    if let Some(ask) = leg {
+        if !pre_approved(spec, &a, ctx, c.cwd) {
+            return Ok(
+                Some(
+                    Ask {
+                        scope_key: ask.scope_key,
+                        reason: ask.reason,
+                        refusal: None,
+                        unconfined: false,
+                    },
+                ),
+            )
+        }
+    }
+    Ok(None)
+}
+
+// ---- spill --------------------------------------------------------------------------------------
+pub fn spill(name: &str, text: &str, ctx: &RunCtx) -> Option<String> {
+    pkg::base::spill::maybe_spill(
+        name,
+        text,
+        match &ctx.session_path {
+            Some(p) => Some(p.as_str())
+            None => None
+        },
+        match ctx.settings.tool_output_spill_bytes {
+            Some(n) => n
+            None => SPILL_MAX_INLINE_BYTES
+        },
+    )
+}
+
+// ---- within-turn cache ----------------------------------------------------------------------------
+pub fn is_cacheable_tool(name: &str) -> bool {
+    name == "read_text_file" || name == "read_binary_file" || name == "glob" || name == "grep" ||
+        name == "symbols"
+}
+
+pub fn is_non_mutating(name: &str) -> bool {
+    is_cacheable_tool(name) || name == "session_search" || name == "session_read" ||
+        name == "find_relevant" ||
+        name == "document_symbols"
+}
+
+fn normalize_args(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut out = std::json::Object::new()
+            for (k, x) in o.iter() {
+                let nv = if k == "path" || k == "pattern" {
+                    match x.as_str() {
+                        Some(s) => Value::text(s.trim_start_matches("./"))
+                        None => normalize_args(x)
+                    }
+                } else {
+                    normalize_args(x)
+                }
+                let _ = out.insert(k.to_string(), nv)
+            }
+            let mut r = Value::object(out)
+            r.sort_keys()
+            r
+        }
+        Value::Array(a) => Value::array(a.iter().map(normalize_args).collect())
+        _ => v.clone()
+    }
+}
+
+/// Today's within-turn cache: exact-args entries, cleared by mutating calls; bumps `cache_gen`.
+pub struct TurnCache {
+    entries: Vec<(String, Arc<String>)>
+    gen: u64
+}
+
+impl TurnCache {
+    pub fn new() -> TurnCache {
+        TurnCache {
+            entries: Vec::new(),
+            gen: 0,
+        }
+    }
+}
+
+impl CallCache for TurnCache {
+    fn key(&self, c: &GateCall, _ctx: &RunCtx) -> Option<String> {
+        let v = c.value?
+        if !is_cacheable_tool(&c.call.name) || v.get("paths").is_some() {
+            return None
+        }
+        let mut key = format("{}\0{}", c.call.name, std::json::to_string(&normalize_args(v)))
+        let pinned = match v.get_str("path") {
+            Some(p) => pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(p))
+            None => false
+        }
+        if !pinned {
+            let dir = match std::fs::canonicalize(c.cwd) {
+                Ok(d) => d.to_string_lossy()
+                Err(_) => c.cwd.to_string()
+            }
+            key.push('\0')
+            key.push_str(&dir)
+        }
+        Some(key)
+    }
+    fn generation(&self) -> u64 {
+        self.gen
+    }
+    fn cross_lookup(&mut self, _c: &GateCall, _key: &str, _ctx: &RunCtx) -> Option<CacheHit> {
+        None
+    }
+    fn within_lookup(&mut self, _c: &GateCall, key: &str) -> Option<Arc<String>> {
+        match self.entries.iter().find(fn(e) { e.0 == key }) {
+            Some(e) => Some(e.1.clone())
+            None => None
+        }
+    }
+    fn insert_within(&mut self, key: &str, body: Arc<String>) {
+        self.entries.push((key.to_string(), body))
+    }
+    fn after_call(&mut self, c: &GateCall, ctx: &RunCtx) {
+        if !is_non_mutating(&c.call.name) {
+            self.entries.clear()
+            self.gen += 1
+            ctx.cache_gen.with_mut(fn(g) { *g = g.saturating_add(1) })
+        }
+    }
+    fn store(&mut self, _c: &GateCall, key: &str, body: &str, gen_before: u64, _ctx: &RunCtx) {
+        if self.gen == gen_before {
+            self.entries.push((key.to_string(), Arc::new(body.to_string())))
+        }
+    }
+}

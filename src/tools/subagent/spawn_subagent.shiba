@@ -1,0 +1,453 @@
+//! Tools: `spawn_subagent` arguments, sandboxing of its working directory, budgets, named
+//! subagent types and the advertised schema. The run itself is the agent layer's (`AgentHost`).
+use std::json::Value
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::base::limits::{DEFAULT_SUBAGENT_BUDGET_SECS, MODEL_ENUM_CAP, RECENT_MODEL_CHOICES, SUBAGENT_BUDGET_MAX_SECS, SUBAGENT_BUDGET_MIN_SECS, SUBAGENT_MAX_TOOL_CALLS, SUBAGENT_TIMEOUT_HEADROOM_SECS, SUBAGENT_TOOL_CALLS_MAX, SUBAGENT_TOOL_CALLS_MIN}
+use pkg::config::settings::Settings
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::ToolError
+
+pub const BASE_DESCRIPTION: &str = "Delegate a self-contained sub-task to a fresh agent; its context is discarded on return, yours is not. You MUST call this instead of read_text_file/grep/glob/bash when the task touches more than 2 files, needs a whole-repo search for an unknown path, answers an open 'how does X work' or 'where is Y', or would pull more than ~300 lines into your context. Not for single-file edits or one short read. Brief it precisely: scope, files, success criteria, and the return shape (paths + line refs + a one-paragraph conclusion, no raw contents). Reviews: one round per commit, another only if the last reported findings; parallel reviewers need differing scopes (identical briefs are refused). It has your tools except spawning. In a worktree it makes itself (not `isolation:\\\\\\\"worktree\\\\\\\"`, which is applied for you) it commits its task there on its own branch with tests passing; merge finished branches one at a time with `git merge`, never by `git apply`/patch files into the main checkout."
+
+const SUBAGENT_TYPE_DESC: &str = "Optional named subagent type, e.g. \"reviewer\" or \"searcher\". The available names are listed in this tool's description. Omit for a general-purpose subagent."
+
+const MODEL_DESC: &str = "Model for this subagent, from those used recently or configured. Omit to inherit yours, the right default; name one only for a different trade-off. It wins over a `subagent_type`'s own model; when `subagent_model` is configured, other models are ignored."
+
+#[derive(Clone)]
+pub struct SubagentArgs {
+    pub prompt: String
+    pub working_directory: Option<String>
+    pub subagent_type: Option<String>
+    pub model: Option<String>
+    pub budget_seconds: Option<u64>
+    pub max_tool_calls: Option<u64>
+    pub sandbox: bool
+    pub no_bypass: bool
+    /// `isolation: "worktree"` (not implemented, see `isolation_unsupported`).
+    pub worktree: bool
+    pub background: bool
+    /// Per-call `reasoning` (an effort label or `inherit`); wins over `subagent_reasoning`.
+    pub reasoning: Option<String>
+}
+
+pub fn parse_args(a: &Args) -> Result<SubagentArgs, ToolError> {
+    a.validate("spawn_subagent")?
+    let prompt = a.require_str("prompt")?.to_string()
+    let worktree = match a.get("isolation") {
+        Some(v) => match v.as_str() {
+            Some("worktree") => true
+            Some(o) => return Err(
+                ToolError::BadArguments(format("unknown variant `{o}`, expected `worktree`")),
+            )
+            None => false
+        }
+        None => false
+    }
+    Ok(
+        SubagentArgs {
+            prompt,
+            working_directory: a.str("working_directory").map(fn(s) { s.to_string() }),
+            subagent_type: a.str("subagent_type").map(fn(s) { s.to_string() }),
+            model: a.str("model").map(fn(s) { s.to_string() }),
+            budget_seconds: a.u64("budget_seconds"),
+            max_tool_calls: a.u64("max_tool_calls"),
+            sandbox: a.bool("sandbox").unwrap_or(false),
+            no_bypass: a.bool("no_bypass").unwrap_or(false),
+            worktree,
+            background: a.bool("background").unwrap_or(false),
+            reasoning: a.str("reasoning").map(fn(s) { s.to_string() }),
+        },
+    )
+}
+
+/// An isolated subagent told to make its own worktree works in two trees.
+pub fn makes_own_worktree(prompt: &str) -> bool {
+    prompt.contains("worktree add") || prompt.contains("wt.sh")
+}
+
+/// Requested tool-call cap clamped to [20, 500]; 200 when omitted.
+// max_tool_calls (default 200, clamped 20..=500) sets the cap and the salvage threshold.
+pub fn effective_max_tool_calls(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(SUBAGENT_MAX_TOOL_CALLS).max(SUBAGENT_TOOL_CALLS_MIN).min(
+        SUBAGENT_TOOL_CALLS_MAX,
+    )
+}
+
+/// Requested budget clamped to [60, 7200]; the configured default otherwise.
+pub fn effective_budget(requested: Option<u64>, configured: Duration) -> Duration {
+    effective_budget_for(requested, None, configured)
+}
+
+/// [`effective_budget`], where a custom `max_tool_calls` without a budget scales the default by
+/// `calls / 200` (clamped).
+// Ceiling 7200 s; the default scales by max_tool_calls / 200 when no budget is given.
+pub fn effective_budget_for(
+    requested: Option<u64>,
+    max_tool_calls: Option<u64>,
+    configured: Duration,
+) -> Duration {
+    match requested {
+        None => match max_tool_calls {
+            None => configured
+            Some(_) => {
+                let n = effective_max_tool_calls(max_tool_calls)
+                let s = configured.as_secs().saturating_mul(n) / SUBAGENT_MAX_TOOL_CALLS
+                Duration::from_secs(s.max(SUBAGENT_BUDGET_MIN_SECS).min(SUBAGENT_BUDGET_MAX_SECS))
+            }
+        }
+        Some(s) => Duration::from_secs(
+            s.max(SUBAGENT_BUDGET_MIN_SECS).min(SUBAGENT_BUDGET_MAX_SECS),
+        )
+    }
+}
+
+/// Dispatch budget: the run's budget plus headroom. Without `budget_seconds` the ceiling stands in
+/// for the configured default (the run's own budget still ends it first).
+pub fn timeout(a: &Args) -> Option<Duration> {
+    let b = match a.u64("budget_seconds") {
+        Some(s) => s.max(SUBAGENT_BUDGET_MIN_SECS).min(SUBAGENT_BUDGET_MAX_SECS)
+        None => SUBAGENT_BUDGET_MAX_SECS.max(DEFAULT_SUBAGENT_BUDGET_SECS)
+    }
+    Some(Duration::from_secs(b.saturating_add(SUBAGENT_TIMEOUT_HEADROOM_SECS)))
+}
+
+fn canon(p: &str) -> Option<String> {
+    match std::fs::canonicalize(p) {
+        Ok(c) => Some(c.to_string_lossy())
+        Err(_) => None
+    }
+}
+
+/// `rel` under `parent_cwd`, canonical; refuses a path that leaves it.
+pub fn resolve_within(parent_cwd: &str, rel: Option<&str>) -> Result<String, String> {
+    let rel = rel.unwrap_or(".")
+    let joined = if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(rel)) {
+        rel.to_string()
+    } else {
+        format("{}/{rel}", parent_cwd.trim_end_matches('/'))
+    }
+    let c = canon(&joined).ok_or_else(fn() { format("working_directory does not exist: {rel}") })?
+    let parent = canon(parent_cwd).ok_or_else(fn() { "parent cwd does not canonicalize" })?
+    let p = parent.trim_end_matches('/')
+    if !(c == p || c.starts_with(format("{p}/").as_str()) || p.is_empty()) {
+        return Err(
+            format(
+                "working_directory escapes parent cwd: {rel}. Subagents are sandboxed to the parent working directory. To consult files in another project or path, read them directly with read_text_file, grep, or glob using an absolute path — those tools allow reading outside the working directory.",
+            ),
+        )
+    }
+    Ok(c)
+}
+
+/// The envelope every subagent result carries: `cwd: <dir it ran in>` (first line; the parent resolves
+/// relative paths by it), then `model: <id it ran on>` (one session's parent recorded the wrong model for reviewers).
+pub fn with_cwd_envelope(cwd: &str, model: &str, msg: &str) -> String {
+    with_note(cwd, model, None, msg)
+}
+
+/// [`with_cwd_envelope`] with an optional one-line note under the model line.
+pub fn with_note(cwd: &str, model: &str, note: Option<&str>, msg: &str) -> String {
+    match note {
+        Some(n) => format("cwd: {cwd}\nmodel: {model}\nnote: {n}\n{msg}")
+        None => format("cwd: {cwd}\nmodel: {model}\n{msg}")
+    }
+}
+
+/// The note when a configured `subagent_model` dropped a different per-call `model`; `ran_on` is the actual model.
+pub fn ignored_model_note(asked: &str, ran_on: &str) -> Option<String> {
+    if asked == ran_on {
+        return None
+    }
+    Some(format("model \"{asked}\" ignored: subagent_model is set, ran on \"{ran_on}\""))
+}
+
+// ---- named types --------------------------------------------------------------------------------------
+/// An external agent (`claude -p`) run as this type instead of the native LLM loop.
+/// The child executes its own tools outside shibacode's dispatch/approval/sandbox;
+/// only its event stream is shared (see `agent::subagent_external`).
+#[derive(Clone, PartialEq)]
+pub struct ExternalSpec {
+    pub program: String
+    pub model: Option<String>
+    pub tools: Vec<String>
+    pub permission_mode: String
+    /// `--max-turns` for the child; 0 = omit (the child's own default).
+    pub max_turns: u64
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SubagentType {
+    pub name: String
+    pub description: String
+    pub server_url: Option<String>
+    pub model: Option<String>
+    pub prompt: Option<String>
+    pub tools: Vec<String>
+    /// `Some` = run an external agent process rather than the native loop.
+    pub external: Option<ExternalSpec>
+}
+
+impl SubagentType {
+    /// Tools to withhold: everything available not on the type's list (an empty list keeps all).
+    pub fn disabled_from(&self, available: &[String]) -> Vec<String> {
+        if self.tools.is_empty() {
+            return Vec::new()
+        }
+        available.iter().filter(
+            fn(n) { !self.tools.iter().any(fn(t) { t == *n }) },
+        ).cloned().collect()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct ExternalRaw {
+    program: Option<String>
+    model: Option<String>
+    tools: Vec<Value>
+    permission_mode: Option<String>
+    max_turns: Option<u64>
+}
+
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct TypeRaw {
+    name: Option<String>
+    description: String
+    server_url: Option<String>
+    model: Option<String>
+    prompt: Option<String>
+    tools: Vec<Value>
+    external: Option<Value>
+}
+
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.filter(fn(x) { !x.trim().is_empty() })
+}
+
+/// One `external` block; defaults give a read-only Claude review (`plan` permissions,
+/// Read/Grep/Glob only). An explicitly empty `tools` list means no tools.
+fn spec_from_value(v: &Value) -> ExternalSpec {
+    let r: ExternalRaw = std::json::from_value(v).unwrap_or_default()
+    let mut tools: Vec<String> = r.tools.iter().filter_map(
+        fn(x) { x.as_str().map(fn(s) { s.to_string() }) },
+    ).collect()
+    if tools.is_empty() && v.get("tools").is_none() {
+        tools = vec!["Read".to_string(), "Grep".to_string(), "Glob".to_string()]
+    }
+    ExternalSpec {
+        program: non_empty(r.program).unwrap_or_else(fn() { "claude".to_string() }),
+        model: non_empty(r.model),
+        tools,
+        permission_mode: non_empty(r.permission_mode).unwrap_or_else(fn() { "plan".to_string() }),
+        max_turns: r.max_turns.unwrap_or(0),
+    }
+}
+
+/// One `subagent_types` entry; `None` without a name.
+pub fn type_from_value(v: &Value) -> Option<SubagentType> {
+    let r: TypeRaw = std::json::from_value(v).unwrap_or_default()
+    Some(
+        SubagentType {
+            name: r.name?,
+            description: r.description,
+            server_url: r.server_url,
+            model: r.model,
+            prompt: r.prompt,
+            tools: r.tools.iter().filter_map(
+                fn(x) { x.as_str().map(fn(s) { s.to_string() }) },
+            ).collect(),
+            external: r.external.as_ref().map(spec_from_value),
+        },
+    )
+}
+
+/// The configured types (`subagent_types`), in order.
+pub fn types_from(s: &Settings) -> Vec<SubagentType> {
+    match s.get("subagent_types") {
+        Some(v) => match v.as_array() {
+            Some(a) => a.iter().filter_map(type_from_value).collect()
+            None => Vec::new()
+        }
+        None => Vec::new()
+    }
+}
+
+/// Case-insensitive lookup.
+pub fn find<'a>(types: &'a [SubagentType], name: &str) -> Option<&'a SubagentType> {
+    types.iter().find(fn(t) { t.name.eq_ignore_ascii_case(name) })
+}
+
+pub fn tool_description(base: &str, types: &[SubagentType]) -> String {
+    if types.is_empty() {
+        return base.to_string()
+    }
+    let mut out = String::from(base)
+    out.push_str("\n\nAvailable subagent types (pass as `subagent_type`):")
+    for t in types {
+        out.push_str(&format("\n  - {}", t.name))
+        if !t.description.is_empty() {
+            out.push_str(&format(": {}", t.description))
+        }
+        if !t.tools.is_empty() {
+            out.push_str(&format(" [tools: {}]", t.tools.join(", ")))
+        }
+        if let Some(e) = &t.external {
+            out.push_str(&format(" [external: {}]", e.program))
+        }
+    }
+    out.push_str("\nOmit `subagent_type` for a general-purpose subagent.")
+    out
+}
+
+pub fn unknown_type_error(name: &str, types: &[SubagentType]) -> String {
+    let known: Vec<String> = types.iter().map(fn(t) { t.name.clone() }).collect()
+    format(
+        "unknown subagent_type '{name}'. Configured types: {}",
+        if known.is_empty() {
+            String::from("(none)")
+        } else {
+            known.join(", ")
+        },
+    )
+}
+
+// ---- model choices ------------------------------------------------------------------------------------
+/// `(url, model)` pairs, most recent first -> distinct `(model, url)`, at most `limit`.
+pub fn model_choices_from(pairs: Vec<(String, String)>, limit: usize) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    for (url, model) in pairs {
+        if out.iter().any(fn(e) { e.0 == model }) {
+            continue
+        }
+        out.push((model, url))
+        if out.len() == limit {
+            break
+        }
+    }
+    out
+}
+
+/// The user's recent `(url, model)` pairs (global config).
+pub fn recent_pairs() -> Vec<(String, String)> {
+    match pkg::config::persist::global_path() {
+        Ok(g) => pkg::config::service::list_recent_model_pairs(&g)
+        Err(_) => Vec::new()
+    }
+}
+
+/// The user's configured `(url, model)` pairs (global config, no network).
+pub fn configured_pairs() -> Vec<(String, String)> {
+    match pkg::config::persist::global_path() {
+        Ok(g) => pkg::config::service::list_configured_model_pairs(&g)
+        Err(_) => Vec::new()
+    }
+}
+
+/// Recent choices (capped at `RECENT_MODEL_CHOICES`) followed by configured models not already
+/// listed, the whole capped at `MODEL_ENUM_CAP`. Note the direction
+/// flip: the inputs are `(url, model)`, the result `(model, url)`.
+pub fn merge_choices(recent: Vec<(String, String)>, configured: Vec<(String, String)>) -> Vec<(
+    String,
+    String,
+)> {
+    let mut out = model_choices_from(recent, RECENT_MODEL_CHOICES)
+    for (url, model) in configured {
+        if out.len() >= MODEL_ENUM_CAP {
+            break
+        }
+        if !out.iter().any(fn(e) { e.0 == model }) {
+            out.push((model, url))
+        }
+    }
+    out
+}
+
+pub fn recent_model_choices() -> Vec<(String, String)> {
+    merge_choices(recent_pairs(), configured_pairs())
+}
+
+pub fn unknown_model_error(name: &str, choices: &[(String, String)]) -> String {
+    let offered: Vec<String> = choices.iter().map(fn(c) { c.0.clone() }).collect()
+    format(
+        "unknown model '{name}' — it is not among the models this user has used. Available: {}",
+        if offered.is_empty() {
+            String::from("(none)")
+        } else {
+            offered.join(", ")
+        },
+    )
+}
+
+fn json_str(s: &str) -> String {
+    s.to_json().to_string()
+}
+
+/// The advertised tool def when types or recent models change it; `None` = the static
+/// `data/tools/spawn_subagent.json`.
+pub fn advertised(
+    static_def: &str,
+    types: &[SubagentType],
+    choices: &[(String, String)],
+) -> Option<String> {
+    if types.is_empty() && choices.is_empty() {
+        return None
+    }
+    let mut s = static_def.to_string()
+    if !types.is_empty() {
+        let old = format("\"description\":{}", json_str(BASE_DESCRIPTION))
+        let new = format("\"description\":{}", json_str(&tool_description(BASE_DESCRIPTION, types)))
+        s = s.replacen(old.as_str(), new.as_str(), 1)
+        let prop = format(
+            "\"subagent_type\":{{\"description\":{},\"type\":\"string\"}},",
+            json_str(SUBAGENT_TYPE_DESC),
+        )
+        s = s.replacen("\"working_directory\":", format("{prop}\"working_directory\":").as_str(), 1)
+    }
+    if !choices.is_empty() {
+        let names: Vec<String> = choices.iter().map(fn(c) { json_str(&c.0) }).collect()
+        let prop = format(
+            "\"model\":{{\"description\":{},\"enum\":[{}],\"type\":\"string\"}},",
+            json_str(MODEL_DESC),
+            names.join(","),
+        )
+        let plain = format(
+            "\"model\":{{\"description\":{},\"type\":\"string\"}},",
+            json_str(MODEL_DESC),
+        )
+        s = s.replacen(plain.as_str(), prop.as_str(), 1)
+    }
+    Some(s)
+}
+
+// ---- the agent-layer run ------------------------------------------------------------------------------
+/// What runs a subagent (implemented by `pkg::agent::subagent_spawn`).
+pub trait AgentHost {
+    /// Run (or start in the background) one subagent; the tool's text.
+    fn spawn(&self, args: &SubagentArgs, ctx: &ToolCtx) -> Result<String, ToolError>
+    /// `run_goal` (implemented in `agent`).
+    fn run_goal(&self, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let _ = (args, ctx)
+        Err(ToolError::Other("run_goal: this tool is not available in this build"))
+    }
+    /// `delegate_edit` (implemented in `agent`).
+    fn delegate_edit(&self, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let _ = (args, ctx)
+        Err(ToolError::Other("delegate_edit: this tool is not available in this build"))
+    }
+    /// `subagent_status` (implemented in `agent`).
+    fn subagent_status(&self, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let _ = (args, ctx)
+        Err(ToolError::Other("subagent_status: this tool is not available in this build"))
+    }
+    /// `message_subagent` (implemented in `agent`).
+    fn message_subagent(&self, args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let _ = (args, ctx)
+        Err(ToolError::Other("message_subagent: this tool is not available in this build"))
+    }
+}
+
+pub type SharedHost = Arc<dyn AgentHost + Send + Sync>

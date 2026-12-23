@@ -1,0 +1,1030 @@
+//! Tools: bash (`sh -c` in project root, env scrub, group kill, truncation), assembled
+//! stage by stage, stages numbered S1..
+use std::process::Command
+use std::time::Duration
+
+use pkg::base::limits::{BASH_BUILD_DEFAULT_TIMEOUT_SECS, BASH_FAIL_FAST_LOG_TAIL_BYTES, BASH_SLOW_COMMAND_FLOOR_MS, BASH_TURN_LATCHES_MAX}
+use pkg::base::limits::{BASH_DEFAULT_TIMEOUT_SECS, BASH_MAX_TIMEOUT_SECS, ELAPSED_NOTE_FLOOR_MS, TIMEOUT_HEADROOM_SECS}
+use pkg::base::limits::{BASH_MAX_STDERR_BYTES, BASH_MAX_STDOUT_BYTES, TRUNCATE_MARKER_BUDGET_BYTES, TRUNCATE_TAIL_BYTES}
+use pkg::base::redact
+use pkg::base::text
+use pkg::exec::env
+use pkg::exec::sandbox::policy
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::sandbox::wrap
+use pkg::exec::spawn
+use pkg::exec::spawn::{SpawnHooks}
+use pkg::model::event::Event
+use pkg::model::wire::{NetworkPermission, SandboxPermissions}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::bash_approval::{ProcessSecrets, SecretSource, sandbox_active_for}
+use pkg::tools::exec::cred_proxy::ProxyHandle
+use pkg::tools::exec::gnu_timeout::requested_with_gnu
+use pkg::tools::exec::rewrite::{Rewrite, rewrite}
+use pkg::tools::exec::{bash_durations, bash_env, bash_notes, bash_undo, bash_words, devcontainer, fail_fast, foreign_context, repeat_failures, rg_type}
+use pkg::tools::exec::{gate_credit, subsumption}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// The model's arguments after parsing.
+pub struct BashArgs {
+    pub command: String
+    pub timeout_secs: Option<u64>
+    pub background: bool
+    /// `run_in_background: false` was passed explicitly.
+    pub foreground_forced: bool
+    pub secrets: Vec<String>
+}
+
+pub fn parse_args(args: &Args) -> Result<BashArgs, ToolError> {
+    args.validate("bash")?
+    let command = args.require_str("command")?.to_string()
+    Ok(
+        BashArgs {
+            command,
+            timeout_secs: args.u64("timeout_seconds"),
+            background: args.bool("run_in_background").unwrap_or(false),
+            foreground_forced: args.bool("run_in_background") == Some(false),
+            secrets: args.strs("secrets"),
+        },
+    )
+}
+
+/// The effective internal timeout: the request (or the configured default, at least 1 s) capped at one hour.
+pub fn effective_timeout_secs(requested: Option<u64>, configured: Duration) -> u64 {
+    let mut base = configured.as_secs()
+    if base < 1 {
+        base = 1
+    }
+    if base > BASH_MAX_TIMEOUT_SECS {
+        base = BASH_MAX_TIMEOUT_SECS
+    }
+    let want = match requested {
+        Some(s) => s
+        None => base
+    }
+    if want > BASH_MAX_TIMEOUT_SECS {
+        BASH_MAX_TIMEOUT_SECS
+    } else {
+        want
+    }
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    call_in(args, ctx, &ProcessSecrets {})
+}
+
+/// [`call`] with `secrets:` resolved through `src`.
+pub fn call_in(args: &Args, ctx: &ToolCtx, src: &dyn SecretSource) -> Result<
+    ToolResult,
+    ToolError,
+> {
+    let a = parse_args(args)?
+    let text = run(&a, ctx, src)?
+    Ok(
+        ToolResult {
+            text,
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+/// Prefix of the isolated data dir of a test-shaped command.
+const TEST_DATA_PREFIX: &str = "shibacode-test-data-"
+
+/// The request, or `BASH_BUILD_DEFAULT_TIMEOUT_SECS` for an unset one on a cargo build when `[timeouts] bash` is
+/// not configured (S6).
+pub fn requested_timeout_secs(
+    requested: Option<u64>,
+    command: &str,
+    configured: Option<u64>,
+) -> Option<u64> {
+    if requested.is_some() {
+        return requested
+    }
+    if configured.is_none() && bash_words::runs_cargo_build(command) {
+        return Some(BASH_BUILD_DEFAULT_TIMEOUT_SECS)
+    }
+    None
+}
+
+/// The dispatcher's deadline for a call: the call's own timeout plus headroom.
+/// `[timeouts] bash` is not reachable from a `fn(&Args)`, so the built-in default stands in.
+pub fn dispatch_timeout(a: &Args) -> Option<Duration> {
+    let command = a.str("command").unwrap_or("")
+    let secs = requested_timeout_secs(a.u64("timeout_seconds"), command, None).unwrap_or(
+        BASH_DEFAULT_TIMEOUT_SECS,
+    )
+    let capped = if secs > BASH_MAX_TIMEOUT_SECS {
+        BASH_MAX_TIMEOUT_SECS
+    } else {
+        secs
+    }
+    Some(Duration::from_secs(capped.saturating_add(TIMEOUT_HEADROOM_SECS)))
+}
+
+/// The confinement a shell spawns under, or `None` when unconfined (rooted at
+/// `ctx.cwd`). Reads the resolved session sandbox setting: the live `/sandbox` flag is not on `ToolCtx`.
+pub fn spawn_policy(ctx: &ToolCtx) -> Option<Policy> {
+    let bypassed = match &ctx.approver {
+        Some(a) => a.approvals_bypassed()
+        None => false
+    }
+    if !sandbox_active_for(ctx.settings.sandbox_mode, ctx.settings.sandbox_explicit, bypassed) {
+        return None
+    }
+    let perms = match &ctx.sandbox_perms {
+        Some(p) => p.clone()
+        None => SandboxPermissions::default_policy()
+    }
+    let grant = match &ctx.approver {
+        Some(a) => a.network_grant()
+        None => None
+    }
+    policy::bash_policy(&std::path::PathBuf::from(&ctx.cwd), bypassed, &perms, grant)
+}
+
+/// `program args…` under `policy`, unless `cwd` is in a project whose devcontainer is active, in which
+/// case it runs in that container.
+pub fn command_at(
+    program: &str,
+    args: &Vec<String>,
+    policy: Option<&Policy>,
+    cwd: &str,
+) -> Command {
+    match devcontainer::command_for(cwd, program, args, policy) {
+        Some(c) => c
+        None => wrap::command_at(program, args, policy, cwd)
+    }
+}
+
+/// Whether the network-grant prompt would still be put to a human: the exact negation of
+/// `ensure_network_grant`'s early returns. The denial note may only promise a prompt then.
+fn network_grant_askable(ctx: &ToolCtx) -> bool {
+    let Some(a) = &ctx.approver else {
+        return false
+    }
+    let bypassed = a.approvals_bypassed()
+    if bypassed || a.network_grant().is_some() {
+        return false
+    }
+    let perms = match &ctx.sandbox_perms {
+        Some(p) => p.clone()
+        None => SandboxPermissions::default_policy()
+    }
+    perms.network == NetworkPermission::Ask &&
+        sandbox_active_for(ctx.settings.sandbox_mode, ctx.settings.sandbox_explicit, bypassed)
+}
+
+/// A foreground command silent and CPU-flat this long is cut as hung.
+const FOREGROUND_IDLE_CUT: Duration = Duration::from_secs(300)
+
+#[cfg(not(test))]
+fn foreground_idle_cut() -> Duration {
+    FOREGROUND_IDLE_CUT
+}
+
+/// Tests: per-thread hang cuts, `(thread id, cut)`.
+#[cfg(test)]
+static TEST_CUTS: std::sync::LazyLock<std::sync::Mutex<Vec<(
+    u64,
+    Duration,
+)>>> = std::sync::LazyLock::new(new_cuts)
+
+#[cfg(test)]
+fn new_cuts() -> std::sync::Mutex<Vec<(u64, Duration)>> {
+    std::sync::Mutex::new(Vec::new())
+}
+
+/// The hang cut: [`FOREGROUND_IDLE_CUT`], or this thread's test cut.
+#[cfg(test)]
+fn foreground_idle_cut() -> Duration {
+    let me = std::thread::current().id()
+    TEST_CUTS.force().with(
+        fn(v) { v.iter().find(fn(e) { e.0 == me }).map(fn(e) { e.1 }) },
+    ).unwrap_or(FOREGROUND_IDLE_CUT)
+}
+
+/// Tests: cut this thread's foreground commands after `cut` (`None`: back to [`FOREGROUND_IDLE_CUT`]).
+#[cfg(test)]
+pub fn set_test_idle_cut(cut: Option<Duration>) {
+    let me = std::thread::current().id()
+    TEST_CUTS.force().with_mut(
+        fn(v) {
+            v.retain(fn(e) { e.0 != me })
+            if let Some(c) = cut {
+                v.push((me, c))
+            }
+        },
+    )
+}
+
+/// Turn-scoped once-latches (`first_cd_escape` / `first_foreign_root`). `true` when
+/// the turn has no signals; otherwise the first ask for `(kind, dir)` this turn.
+static LATCHES: std::sync::LazyLock<std::sync::Mutex<Vec<(
+    String,
+    String,
+)>>> = std::sync::LazyLock::new(new_latches)
+
+fn new_latches() -> std::sync::Mutex<Vec<(String, String)>> {
+    std::sync::Mutex::new(Vec::new())
+}
+
+fn first_in_turn(ctx: &ToolCtx, kind: &str, dir: &str) -> bool {
+    if ctx.signals.is_none() {
+        return true
+    }
+    let sess = match &ctx.session_path {
+        Some(p) => p.clone()
+        None => String::new()
+    }
+    let turn = format("{kind}\u{0}{sess}\u{0}{}", ctx.turn_number)
+    LATCHES.with_mut(
+        fn(v) {
+            if v.iter().any(fn(e) { e.0 == turn && e.1 == dir }) {
+                return false
+            }
+            if v.len() >= BASH_TURN_LATCHES_MAX {
+                let _ = v.remove(0)
+            }
+            v.push((turn.clone(), dir.to_string()))
+            true
+        },
+    )
+}
+
+/// The cd-escape banner for this call, latched once per directory per session.
+fn cd_note(ctx: &ToolCtx, escaped_to: &Option<String>) -> String {
+    let Some(to) = escaped_to else {
+        return String::new()
+    }
+    // Session-wide, not per turn (the full note recurred every turn).
+    let first = match &ctx.signals {
+        Some(sig) => sig.first_cd_escape(to)
+        None => true
+    }
+    let foreign = if first {
+        foreign_context::foreign_instructions_gated(
+            ctx.cwd.as_str(),
+            to.as_str(),
+            fn(root) { first_in_turn(ctx, "root", root) },
+        )
+    } else {
+        String::new()
+    }
+    bash_notes::cd_escape_note(&ctx.cwd, Some(to.as_str()), first, &foreign)
+}
+
+fn run(a: &BashArgs, ctx: &ToolCtx, src: &dyn SecretSource) -> Result<String, ToolError> {
+    // Phase marks name the step an outer-deadline expiry caught.
+    let mark = pkg::tools::phase::mark
+    // S1: prepares the project devcontainer when opted in and trusted; a failure is recorded and refuses at spawn.
+    mark("devcontainer")
+    let _ = devcontainer::ensure_ready(&ctx.cwd)
+    mark("rewrite")
+    // S2 cd strip; S3-S5, S20, S22 rewrites.
+    let stripped = strip_redundant_leading_cd(&a.command, &ctx.cwd)
+    let rw = rewrite_command(&stripped, &ctx.cwd, ctx)
+    let command = rw.command.clone()
+    // S6.
+    let timeout = Duration::from_secs(
+        effective_timeout_secs(
+            requested_timeout_secs(
+                requested_with_gnu(a.timeout_secs, rw.gnu_secs),
+                &command,
+                ctx.settings.timeout_secs_of("bash"),
+            ),
+            ctx.settings.bash_timeout,
+        ),
+    )
+    // S7: background jobs live at start (the `sleep` poll note).
+    let running_jobs: Vec<u64> = match &ctx.jobs {
+        Some(t) => t.running_ids()
+        None => Vec::new()
+    }
+    // S8.
+    if !is_dir(&ctx.cwd) {
+        let msg = format(
+            "the working directory no longer exists: {}\nthis often happens when a git worktree was removed mid-session.\nreset the session's working directory (e.g. `/new`, or re-run shibacode from a valid directory) before running commands.",
+            ctx.cwd,
+        )
+        return Ok(format_body(-1, "", &msg, &ctx.cwd))
+    }
+    // Before preflight records the command's writes: a refused run writes nothing.
+    if a.background {
+        if let Some(e) = pkg::tools::exec::test_redirect::background_suite_form_refusal(
+            ctx,
+            &command,
+        ) {
+            return Err(e)
+        }
+    } else {
+        if let Some(e) = pkg::tools::exec::test_redirect::suite_form_refusal(ctx, &command) {
+            return Err(e)
+        }
+    }
+    // S9-S14.
+    mark("preflight")
+    if let Some(r) = pkg::tools::exec::bash_refusal::preflight_run_and_record(&command, ctx) {
+        return r
+    }
+    // ---- secrets ----
+    // S15-S18: resolved before anything spawns; `proxy` lives until `run` returns (the approval's lifetime).
+    mark("secrets")
+    let (injected, proxy) = resolve_secrets(a, &command, ctx, src)?
+    mark("detach_check")
+    // S19: which tree the output describes (a `cd` out of cwd makes the spawn dir the wrong label).
+    let escaped_to = pkg::shell::api::cd_escape_dir(&ctx.cwd, &command)
+    let reported_cwd = match &escaped_to {
+        Some(d) => d.clone()
+        None => ctx.cwd.clone()
+    }
+    if let Some(s) = &ctx.signals {
+        s.set_last_bash_escape(escaped_to.as_deref())
+    }
+    // A whole re-run of a red gate runs its failures alone first.
+    if !rw.gates_here.is_empty() ||
+        pkg::tools::exec::unsuited_commit::runs_whole_suite(&ctx.cwd, &command) {
+        if let Some(r) = pkg::tools::gate::check_gate_rerun::refusal(&ctx.check_gate) {
+            return Err(ToolError::Gated(pkg::tools::exec::bash_refusal::nothing_ran(r, &command)))
+        }
+    }
+    // S29: detached execution, before the undo snapshot (its effects land over the job's lifetime).
+    if a.background {
+        return pkg::tools::subagent::seam::bash_background(&command, ctx)
+    }
+    // The tree a whole suite starts on: its red run is judged against that HEAD only.
+    let suite_start = if ctx.check_gate.is_some() {
+        pkg::tools::exec::unsuited_commit::suite_start_for(&ctx.cwd, &command)
+    } else {
+        None
+    }
+    // With it, the write count before the spawn: a write while it runs races it.
+    let suite_writes_at_start = match (&suite_start, &ctx.check_gate) {
+        (Some(_), Some(g)) => Some(g.writes_total())
+        _ => None
+    }
+    // S30: a foreground repeat of work done over this same tree is answered from the ledger, before the
+    // test data dir and the undo snapshot. The second ask always runs.
+    let expansion = subsumption::expand(&ctx.cwd, &command)
+    if let Some(e) = &expansion {
+        if let Some(gate) = &ctx.check_gate {
+            if let Some(prior) = gate_credit::ledger_answer(gate, &ctx.cwd, &e.stages) {
+                // Before `claim_skip`, which spends the one free skip.
+                if !gate_credit::has_uncredited_gate(ctx, &command) && gate.claim_skip(&command) {
+                    return Ok(subsumption::redundant_run_result(&command, &prior))
+                }
+            }
+        }
+    }
+    // A repeat of a >= floor foreground command starts detached (unless forced foreground).
+    // A command that held the foreground past the slow floor before is started detached; verification
+    // gates, secrets and explicit `run_in_background: false` stay foreground.
+    // A known gate (`gate.sh`, `ci.sh gate`, a declared gate) starts detached even on its first run.
+    // No job table (a build without background jobs): stay in the foreground, never error.
+    let can_detach = !a.foreground_forced && a.secrets.is_empty() && ctx.jobs.is_some()
+    let is_gate = can_detach && bash_durations::is_gate_command(&ctx.cwd, &command)
+    if is_gate {
+        let started = pkg::tools::subagent::seam::bash_background(&command, ctx)?
+        return Ok(bash_durations::gate_background_note(&started))
+    }
+    if can_detach && !bash_durations::runs_gate_stage(&command) &&
+        !bash_words::contains_project_verification(&ctx.cwd, &command) {
+        if let Some(key) = bash_durations::command_duration_key(&command) {
+            if let Some(secs) = bash_durations::auto_background_secs(
+                &bash_durations::recent(&ctx.cwd, &key),
+            ) {
+                let started = pkg::tools::subagent::seam::bash_background(&command, ctx)?
+                return Ok(bash_durations::auto_background_note(&started, secs))
+            }
+        }
+    }
+    // S23-S26, S31: bash_env, shell, confinement, isolated test data dir.
+    mark("spawn_hooks")
+    let prep = spawn_hooks_with(&command, ctx, bash_env::load(), injected)
+    // The script as built (prologue first) decides whether the exit is every stage's.
+    let status_is_real = pkg::tools::check::gates::run_is_creditable(
+        &command,
+        &format("{}{}", prep.hooks.prologue, rw.script),
+    )
+    // S32: write-observer snapshots, before the undo snapshot.
+    mark("write_snapshots")
+    let sw = pkg::tools::exec::script_writes::snapshot(&command, &ctx.cwd)
+    let si = pkg::tools::exec::sed_inplace::snapshot(&command, &ctx.cwd)
+    let cm = pkg::tools::exec::comm_note::snapshot(&command, &ctx.cwd)
+    let rn = pkg::tools::exec::reset_note::head_before(&command, &ctx.cwd)
+    let stash = pkg::tools::exec::stash_note::dirty_before(&command, &ctx.cwd)
+    let lost = pkg::tools::exec::restore_note::dirty_before(&command, &ctx.cwd)
+    // S33: the undo snapshot takes the rewritten command.
+    mark("undo_snapshot")
+    let undo = bash_undo::begin(&command, ctx)
+    pkg::tools::exec::git_watch::before(prep.policy.as_ref(), &ctx.cwd)
+    // S35: views take the ORIGINAL command (read-only: none).
+    let views = if pkg::shell::api::command_is_read_only(&a.command) {
+        pkg::tools::exec::changed_views::none()
+    } else {
+        pkg::tools::exec::changed_views::take(ctx)
+    }
+    let tool_call_id = ctx.tool_call_id.clone()
+    let sink = ctx.events.clone()
+    let on_line = fn(is_stderr: bool, line: &str) {
+        if let Some(tx) = &sink {
+            let id = if tool_call_id.is_empty() {
+                None
+            } else {
+                Some(tool_call_id.clone())
+            }
+            let _ = tx.try_send(
+                Event::ToolProgress {
+                    id,
+                    name: "bash".to_string(),
+                    line: redact::redact_secrets(line),
+                    is_stderr,
+                },
+            )
+        }
+    }
+    let line_sink: Option<&dyn Fn(bool, &str)> = if ctx.events.is_some() {
+        Some(&on_line)
+    } else {
+        None
+    }
+    // A group silent and CPU-flat for 300 s is killed as hung (`sleep` commands wait on purpose).
+    let idle_cut = if a.command.contains("sleep") {
+        None
+    } else {
+        Some(foreground_idle_cut())
+    }
+    mark("run")
+    let (out, hung) = spawn::run_streaming_cut(
+        &rw.script,
+        &ctx.cwd,
+        timeout,
+        idle_cut,
+        &ctx.cancel,
+        line_sink,
+        &prep.hooks,
+    ).map_err(
+        fn(e) {
+            ToolError::Other(format("failed to run command (working directory: {}): {e}", ctx.cwd))
+        },
+    )?
+    if out.cancelled {
+        return Err(ToolError::Cancelled)
+    }
+    if out.timed_out {
+        ctx.note_self_timeout()
+        // A timed-out run was slow: record it so the next one starts detached.
+        let ms = u64::saturating_from(out.elapsed.as_millis())
+        if ms >= BASH_SLOW_COMMAND_FLOOR_MS {
+            if let Some(key) = bash_durations::command_duration_key(&command) {
+                bash_durations::record(&ctx.cwd, &key, ms)
+            }
+        }
+        // S37: a killed command may have half-written the tree.
+        mark("undo_diff")
+        bash_undo::finish(ctx, &undo, &a.command)
+        let mut stdout = truncate(
+            redact::redact_shapes_only(&redact::redact_known_secrets(&out.partial_stdout)),
+            BASH_MAX_STDOUT_BYTES,
+        )
+        if let Some(sp) = &rw.spill {
+            stdout.push_str(&sp.take_timed_out().unwrap_or_default())
+        }
+        let stderr = truncate(
+            redact::redact_shapes_only(&redact::redact_known_secrets(&out.partial_stderr)),
+            BASH_MAX_STDERR_BYTES,
+        )
+        let note = match hung {
+            Some(idle) => format(
+                "command killed as hung after {}s with no output and no CPU use across its process tree: `{}`. Waiting longer would not help — find the stuck step (the line above names it) and bound it with `timeout N`",
+                idle.as_secs(),
+                cmd_snippet(&a.command),
+            )
+            None => format(
+                "command timed out after {}s: `{}`; use `timeout_seconds` to extend",
+                timeout.as_secs(),
+                cmd_snippet(&a.command),
+            )
+        } +
+            bash_notes::backgrounded_kill_note(&a.command).as_str()
+        let stderr = if stderr.is_empty() {
+            note
+        } else {
+            format("{stderr}\n{note}")
+        }
+        return Ok(
+            format(
+                "{}{}{}{}{}{}",
+                bash_notes::option_after_dashdash_note(&stderr),
+                cd_note(ctx, &escaped_to),
+                bash_undo::gap_note(ctx, &undo) +
+                    &pkg::tools::exec::git_watch::after(ctx, prep.policy.as_ref()),
+                pkg::tools::exec::changed_views::note_of(&views, ctx),
+                format_result(-1, &stdout, &stderr, &reported_cwd),
+                proxy_audit(&proxy),
+            ),
+        )
+    }
+    // S37.
+    mark("undo_diff")
+    bash_undo::finish(ctx, &undo, &a.command)
+    mark("post")
+    let exit = match out.exit_code {
+        Some(c) => c
+        None => -1
+    }
+    // The credential chokepoint: placed at capture so the overflow event, distillation and truncation inherit it.
+    let full_stdout = redact::redact_shapes_only(
+        &redact::redact_known_secrets(&String::from_utf8_lossy(&out.stdout)),
+    )
+    let full_stderr = redact::redact_shapes_only(
+        &redact::redact_known_secrets(&String::from_utf8_lossy(&out.stderr)),
+    )
+    let ms = u64::saturating_from(out.elapsed.as_millis())
+    // S39: history is read BEFORE this run is recorded, so the note contrasts what came before.
+    let mut history: Vec<u64> = Vec::new()
+    // Slow failed runs count too: a red gate is the one that gets re-run.
+    if ms >= BASH_SLOW_COMMAND_FLOOR_MS {
+        if let Some(key) = bash_durations::command_duration_key(&command) {
+            if exit == 0 {
+                history = bash_durations::recent(&ctx.cwd, &key)
+            }
+            bash_durations::record(&ctx.cwd, &key, ms)
+        }
+    }
+    // S40: gate credit, lint stages, ledger, lesson latch.
+    gate_credit::credit_run(
+        ctx,
+        &command,
+        &rw,
+        &gate_credit::RunFacts {
+            exit,
+            duration_ms: ms,
+            status_is_real,
+            expansion: expansion.as_ref(),
+            stdout_stderr: (full_stdout.as_str(), full_stderr.as_str()),
+            suite_start,
+            suite_writes_at_start,
+        },
+    )
+    // S41: a failed, oversized run is logged in full even though the model only gets the truncated one.
+    if exit != 0 &&
+        (full_stdout.len() > BASH_MAX_STDOUT_BYTES || full_stderr.len() > BASH_MAX_STDERR_BYTES) {
+        if let Some(tx) = &ctx.events {
+            let _ = tx.try_send(
+                Event::ToolOutputOverflow {
+                    name: "bash".to_string(),
+                    full_output: format_result(exit, &full_stdout, &full_stderr, &reported_cwd),
+                },
+            )
+        }
+    }
+    // S42: notes computed on the full streams.
+    let session = match &ctx.session_path {
+        Some(p) => pkg::tools::exec::terminal::session_key(p)
+        None => None
+    }
+    let repeat_note = repeat_failures::note(
+        session.as_deref(),
+        &[full_stdout.as_str(), full_stderr.as_str()],
+    )
+    let capped = bash_notes::capped_filter_note(&command, &full_stdout) +
+        &rg_type::rg_unknown_type_note(&command, &full_stdout) +
+        &pkg::tools::exec::comm_note::note(&cm) +
+        &pkg::tools::exec::script_writes::note(&sw) +
+        &pkg::tools::exec::sed_inplace::note(&si) +
+        &pkg::tools::exec::reset_note::note(&rn) +
+        &pkg::tools::exec::head_note::note(&command, &ctx.cwd) +
+        &pkg::tools::exec::stash_note::note(stash) +
+        &if exit == 0 {
+            pkg::tools::exec::restore_note::note(&lost, bash_undo::covered(ctx, &undo))
+        } else {
+            String::new()
+        } +
+        &pkg::tools::exec::def_hint::note(&command, &ctx.cwd, exit, &full_stdout) +
+        &bash_notes::commit_before_verify_note(&command, exit) +
+        &bash_notes::bsd_sed_note(exit, &full_stderr) +
+        &bash_notes::unsandboxed_build_note(&command, &(full_stdout.clone() + &full_stderr)) +
+        &pkg::tools::subagent::bash_job::polling_note(ctx, &command) +
+        &gate_credit::gate_note(ctx, &command)
+    let fail_fast_note = if command.contains("cargo") {
+        let log = match fail_fast::redirected_log(&command, &ctx.cwd) {
+            Some(p) => fail_fast::read_tail(&p, BASH_FAIL_FAST_LOG_TAIL_BYTES).unwrap_or_default()
+            None => String::new()
+        }
+        let all = format("{full_stdout}\n{full_stderr}\n{log}")
+        let red = fail_fast::looks_red(exit, &all)
+        let rewritten = if rw.no_fail_fast {
+            fail_fast::rewritten_notice(red)
+        } else {
+            String::new()
+        }
+        rewritten +
+            &if red {
+                fail_fast::failed_targets_note(&command, &all, ms)
+            } else {
+                String::new()
+            }
+    } else {
+        String::new()
+    }
+    // S43: distill errors-first, then judge swallowed failures on the DISTILLED streams.
+    let full_stdout = distill(full_stdout, exit)
+    let full_stderr = distill(full_stderr, exit)
+    let swallowed = bash_notes::swallowed_test_failure_note(
+        exit,
+        &full_stdout,
+        &full_stderr,
+        &command,
+    )
+    let mut stdout = truncate(full_stdout, BASH_MAX_STDOUT_BYTES)
+    let stderr = truncate(full_stderr, BASH_MAX_STDERR_BYTES)
+    if let Some(sp) = &rw.spill {
+        let mut section = sp.take(exit, ms)
+        if section.is_none() && !swallowed.is_empty() {
+            section = sp.take_swallowed()
+        }
+        if section.is_none() {
+            section = sp.take_green_tally(exit, ms, &stdout)
+        }
+        if section.is_none() {
+            section = sp.keep_hidden(ms, &stdout)
+        }
+        stdout.push_str(&section.unwrap_or_default())
+    }
+    // S44: the 17 slots, in order. Everything above the frame is tool-authored.
+    let confined = prep.policy.is_some()
+    let missing = {
+        let m = bash_notes::missing_utility_note(&stderr)
+        if m.is_empty() {
+            // `2>&1` routes the shell's own diagnostic to stdout.
+            bash_notes::missing_utility_note(&stdout)
+        } else {
+            m
+        }
+    }
+    let poll = bash_notes::sleep_poll_note(&command, &running_jobs)
+    let slow_or_poll = if poll.is_empty() {
+        let has_gate = exit == 0 && ms >= BASH_SLOW_COMMAND_FLOOR_MS &&
+            bash_words::contains_project_verification(&ctx.cwd, &command)
+        let leaves = match &expansion {
+            Some(e) => if e.from_script && e.stages.len() > 1 {
+                Some(e.leaf_list())
+            } else {
+                None
+            }
+            None => None
+        }
+        bash_notes::slow_foreground_command_note(
+            &command,
+            exit,
+            ms,
+            &history,
+            leaves.as_deref(),
+            has_gate,
+        )
+    } else {
+        poll
+    }
+    let partial = pkg::tools::fs::read_partial::bash_note(ctx.turn_number, &ctx.cwd, &command)
+    // Both notes end in a newline.
+    let partial = if exit == 0 {
+        partial +
+            &pkg::tools::fs::reread::bash_note(
+                ctx.turn_number,
+                pkg::tools::fs::reread::scope_of_ctx(ctx),
+                &ctx.cwd,
+                &command,
+            )
+    } else {
+        partial
+    }
+    let home = std::env::var("HOME").ok()
+    let cargo_home = std::env::var("CARGO_HOME").ok()
+    let denied_net = match &prep.policy {
+        Some(p) => !p.network
+        None => false
+    }
+    Ok(
+        format(
+            "{}{}{}{}{}{}{}{}{}{}{slow_or_poll}{partial}{}{}{}{}{}",
+            rw.notices.join(""),
+            cd_note(ctx, &escaped_to) + &prep.env_note,
+            missing + &bash_notes::option_after_dashdash_note(&stderr),
+            bash_notes::sandbox_target_dir_note(&ctx.cwd, exit),
+            bash_notes::sandbox_readonly_cache_note(
+                exit != 0 && confined,
+                exit,
+                &stdout,
+                &stderr,
+                home.as_deref(),
+                cargo_home.as_deref(),
+            ),
+            bash_notes::sandbox_permission_off_note(&ctx.sandbox_perms, exit, &stderr),
+            bash_notes::sandbox_network_note(
+                &command,
+                exit,
+                confined && denied_net,
+                network_grant_askable(ctx),
+            ),
+            bash_notes::shell_syntax_note(&command, &stderr),
+            bash_notes::slow_test_filter_note(&command) +
+                &bash_notes::cargo_home_redirect_note(&command),
+            swallowed +
+                &verification_notes(ctx, &command, exit, status_is_real || rw.first_verifies),
+            elapsed_note(ms) + &repeat_note + &capped + &fail_fast_note,
+            bash_undo::gap_note(ctx, &undo) +
+                &pkg::tools::exec::git_watch::after(ctx, prep.policy.as_ref()),
+            pkg::tools::exec::changed_views::note_of(&views, ctx),
+            format_result(exit, &stdout, &stderr, &reported_cwd),
+            proxy_audit(&proxy),
+        ),
+    )
+}
+
+/// Slot 11's gate half: counts the shape, then the masked/narrowed notes; both
+/// predict an `update_plan_task` refusal, so they are silent under `auto_verify`.
+pub fn verification_notes(ctx: &ToolCtx, command: &str, exit: i32, status_is_real: bool) -> String {
+    bash_notes::count_verification_shape(ctx, command, status_is_real)
+    let auto_verify = match &ctx.plan {
+        Some(p) => p.auto_verify
+        None => false
+    }
+    let Some(gate) = &ctx.check_gate else {
+        return String::new()
+    }
+    if auto_verify || exit != 0 {
+        return String::new()
+    }
+    let pending = gate.unverified_writes().len()
+    if pending == 0 {
+        return String::new()
+    }
+    let cwd = ctx.cwd.as_str()
+    let stage = bash_words::verification_masked_by_pipe(cwd, command)
+    let reason = bash_words::narrowed_verification_reason(cwd, command)
+    bash_notes::masked_verification_note(exit, pending, stage.as_deref()) +
+        &bash_notes::narrowed_verification_note(exit, pending, reason)
+}
+
+// ---- secrets ----
+pub const SECRETS_BACKGROUND_REFUSAL: &str = "a command that uses `secrets` cannot also run in the background — the job would outlive the approval that authorized it. Run it in the foreground (raise `timeout_seconds` if it is slow)."
+
+/// The env to inject (direct values, then proxy base URLs) and the proxy to hold. A refusal
+/// reads no vault value; the plan takes the REWRITTEN command (approval took the original).
+fn resolve_secrets(a: &BashArgs, command: &str, ctx: &ToolCtx, src: &dyn SecretSource) -> Result<
+    (Vec<(String, String)>, Option<ProxyHandle>),
+    ToolError,
+> {
+    if !a.secrets.is_empty() && a.background {
+        return Err(ToolError::Other(SECRETS_BACKGROUND_REFUSAL.to_string()))
+    }
+    let planned = pkg::tools::exec::bash_approval::plan_in(
+        src,
+        &ctx.cwd,
+        &a.secrets,
+        command,
+    ).map_err(fn(d) { ToolError::Other(d) })?
+    let Some((plan, grants)) = planned else {
+        return Ok((Vec::new(), None))
+    }
+    let bypassed = match &ctx.approver {
+        Some(ap) => ap.approvals_bypassed()
+        None => false
+    }
+    let active = sandbox_active_for(
+        ctx.settings.sandbox_mode,
+        ctx.settings.sandbox_explicit,
+        bypassed,
+    )
+    let denies = pkg::tools::exec::bash_approval::sandbox_denies_network(
+        active,
+        ctx.sandbox_perms.as_ref(),
+    )
+    if pkg::tools::exec::bash_approval::proxy_unreachable(&plan, &grants, denies) {
+        return Err(
+            ToolError::Other(pkg::tools::exec::bash_approval::PROXY_DENIED_NET_REFUSAL.to_string()),
+        )
+    }
+    let materialized = src.read(&plan.names).map_err(fn(d) { ToolError::Other(d) })?
+    let mut direct: Vec<(String, String)> = Vec::new()
+    let mut bindings: Vec<(pkg::config::grants::types::ProxyBinding, String)> = Vec::new()
+    for (name, value) in materialized {
+        match grants.iter().find(fn(g) { g.secret == name }).and_then(fn(g) { g.proxy.clone() }) {
+            Some(b) => bindings.push((b, value))
+            None => direct.push((name, value))
+        }
+    }
+    if bindings.is_empty() {
+        return Ok((direct, None))
+    }
+    let handle = src.proxy(bindings).map_err(
+        fn(e) { ToolError::Other(format("could not start the credential proxy: {e}")) },
+    )?
+    direct.extend(handle.env_vars())
+    Ok((direct, Some(handle)))
+}
+
+/// The proxy's audit line, last in the result (tool-authored, below the shell bytes).
+fn proxy_audit(proxy: &Option<ProxyHandle>) -> String {
+    match proxy {
+        Some(h) => format("{}\n", h.summary())
+        None => String::new()
+    }
+}
+
+fn is_dir(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_dir()
+        Err(_) => false
+    }
+}
+
+// ---- hook points ----
+/// Pre-exec rewrites (gnu_timeout, read_window, fail_fast, spill, pipefail): `exec::rewrite`.
+fn rewrite_command(command: &str, cwd: &str, ctx: &ToolCtx) -> Rewrite {
+    rewrite(command, cwd, ctx)
+}
+
+/// What one foreground spawn needs besides the script: hooks, the confinement actually applied, the
+/// `bash_env` note, and the isolated data dir that must outlive the run.
+pub struct Prepared {
+    pub hooks: SpawnHooks
+    pub policy: Option<Policy>
+    pub env_note: String
+    /// Held for the run: dropping it removes the directory mid-write.
+    pub data_dir: Option<std::fs::TempDir>
+}
+
+/// S23 prologue + S25 shell and confinement + S26 env order (scrub, `bash_env`, secrets) + S31.
+/// The per-worktree `CARGO_TARGET_DIR` (S28).
+pub fn spawn_hooks(command: &str, ctx: &ToolCtx, benv: bash_env::BashEnv) -> Prepared {
+    spawn_hooks_with(command, ctx, benv, Vec::new())
+}
+
+/// [`spawn_hooks`] with `secrets` set right after the `bash_env` vars.
+pub fn spawn_hooks_with(
+    command: &str,
+    ctx: &ToolCtx,
+    benv: bash_env::BashEnv,
+    secrets: Vec<(String, String)>,
+) -> Prepared {
+    let mut h = SpawnHooks::plain()
+    h.shell = bash_notes::shell_for(command)
+    // The prologue goes BEFORE the pipefail prefix: `Rewrite.script` already carries that.
+    h.prologue = benv.prologue
+    h.env = benv.vars
+    // ---- secrets ----
+    // ORDER LOAD-BEARING: `run_sh_with` scrubs first; everything after only sets vars.
+    h.env.extend(secrets)
+    // Background and foreground runs both point a
+    // build inside a goal worktree at that worktree's target dir. This is the one place either
+    // path assembles its env, so one call covers both.
+    pkg::exec::build_cache::apply_worktree_target_dir(&mut h.env, &ctx.cwd)
+    let policy = confine(ctx, &mut h)
+    let mut data_dir: Option<std::fs::TempDir> = None
+    if bash_words::looks_like_a_test_run(command) {
+        // A scratch command only names the variable `isolate_data_dir` sets; the spawn builds the real one.
+        let mut scratch = Command::new("sh")
+        if let Ok(d) = env::isolate_data_dir(&mut scratch, TEST_DATA_PREFIX) {
+            h.env.push(("SHIBACODE_DATA_DIR".to_string(), d.path().to_string_lossy()))
+            data_dir = Some(d)
+        }
+    }
+    Prepared {
+        hooks: h,
+        policy,
+        env_note: benv.note,
+        data_dir,
+    }
+}
+
+/// S25: the session's confinement and the devcontainer-aware command builder (`SpawnHooks.policy/.builder`).
+/// Returns the policy applied, so the confinement notes only fire for a confined run.
+fn confine(ctx: &ToolCtx, h: &mut SpawnHooks) -> Option<Policy> {
+    let policy = spawn_policy(ctx)
+    h.policy = policy.clone()
+    h.builder = Some(command_at)
+    policy
+}
+
+/// Error-first compression of a large stream (`SHIBACODE_NO_DISTILL` disables it).
+fn distill(s: String, exit: i32) -> String {
+    if std::env::var("SHIBACODE_NO_DISTILL").is_ok() {
+        return s
+    }
+    pkg::tools::distill::distill_stream(&s, exit)
+}
+
+/// Ref for an elided middle: `blob` goes to the distill store so `expand_output` resolves it.
+fn omitted_ref(blob: &str) -> String {
+    pkg::tools::distill::store_omitted(blob.to_string())
+}
+
+// ---- plain-path helpers ----
+/// `cd <cwd>` + `&&`/`;` at the start of the command is redundant (also quoted).
+pub fn strip_redundant_leading_cd(command: &str, cwd: &str) -> String {
+    let forms = vec![cwd.to_string(), format("\"{cwd}\""), format("'{cwd}'")]
+    for form in &forms {
+        for sep in [" && ", "; ", ";"] {
+            let prefix = format("cd {form}{sep}")
+            if let Some(rest) = command.strip_prefix(prefix.as_str()) {
+                return rest.to_string()
+            }
+        }
+    }
+    command.to_string()
+}
+
+/// `<(` or `>(` outside quotes.
+pub fn uses_process_substitution(command: &str) -> bool {
+    let b = command.as_bytes()
+    let mut sq = false
+    let mut dq = false
+    let mut i = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == b'\\' && !sq {
+            i += 1
+        } else if c == b'\'' && !dq {
+            sq = !sq
+        } else if c == b'"' && !sq {
+            dq = !dq
+        } else if (c == b'<' || c == b'>') && !sq && !dq && i + 1 < b.len() && b[i + 1] == b'(' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Command preview for messages: whitespace collapsed, at most 80 bytes plus `…`.
+pub fn cmd_snippet(command: &str) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect()
+    let collapsed = words.join(" ")
+    if collapsed.len() <= 80 {
+        collapsed
+    } else {
+        format("{}…", text::head(&collapsed, 80))
+    }
+}
+
+/// `[ran in 6.4s]` for runs of a second or more.
+pub fn elapsed_note(duration_ms: u64) -> String {
+    if duration_ms < ELAPSED_NOTE_FLOOR_MS {
+        return String::new()
+    }
+    format("[ran in {:.1}s]\n", duration_ms as f64 / 1000.0)
+}
+
+/// Clip to `max_bytes` keeping head and tail; the elided middle is named by a ref marker.
+pub fn truncate(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s
+    }
+    let budget = if max_bytes > TRUNCATE_MARKER_BUDGET_BYTES {
+        max_bytes - TRUNCATE_MARKER_BUDGET_BYTES
+    } else {
+        0
+    }
+    let tail_budget = if TRUNCATE_TAIL_BYTES < budget / 2 {
+        TRUNCATE_TAIL_BYTES
+    } else {
+        budget / 2
+    }
+    let (head_part, tail_part) = text::head_and_tail(&s, budget, tail_budget)
+    let elided_start = head_part.len()
+    let elided_end = s.len() - tail_part.len()
+    let id = omitted_ref(&s[elided_start..elided_end])
+    let marker = text::elision_marker(&id, elided_end - elided_start)
+    format("{head_part}\n{marker}\n{tail_part}")
+}
+
+/// Result text: framed shell output (the frame sits below tool-authored notes).
+pub fn format_result(exit: i32, stdout: &str, stderr: &str, cwd: &str) -> String {
+    text::untrusted_frame("command output", &format_body(exit, stdout, stderr, cwd))
+}
+
+/// stdout alone on a clean exit; otherwise the labelled block with the working directory.
+pub fn format_body(exit: i32, stdout: &str, stderr: &str, cwd: &str) -> String {
+    if exit == 0 && stderr.is_empty() {
+        return if stdout.is_empty() {
+            "(no output)\n".to_string()
+        } else {
+            stdout.to_string()
+        }
+    }
+    let out = if stdout.is_empty() {
+        "(empty)"
+    } else {
+        stdout
+    }
+    let err = if stderr.is_empty() {
+        "(empty)"
+    } else {
+        stderr
+    }
+    format("Exit code: {exit}\nworking directory: {cwd}\n\nstdout:\n{out}\n\nstderr:\n{err}")
+}

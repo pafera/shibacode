@@ -1,0 +1,317 @@
+//! Anthropic request bodies checked against recorded expected vectors
+//! (`tests/vectors/anthropic_request_bodies.json`), byte for byte; scripted cases run through
+//! `net::send_to` against a capturing loopback server (retry latches are real).
+use std::io::{Read, Write}
+use std::json::Value
+use std::net::TcpListener
+use std::sync::{Arc, CancelToken, Mutex}
+use std::thread
+
+use pkg::base::clock::Clock
+use pkg::llm::ctx::LlmContext
+use pkg::llm::net::{SendOpts, send_to}
+use pkg::llm::outbound::{Outbound, RequestOpts, ToolForce}
+use pkg::llm::spec::{chat_url, detect, headers}
+use pkg::llm::wire::{encode, WireOpts}
+use pkg::model::message::{Content, ContentPart, Message, Origin, Role, ToolCall}
+use pkg::testing::vectors
+
+fn content_of(v: &Value) -> Content {
+    match v {
+        Value::String(s) => Content::Text(s.clone())
+        Value::Array(parts) => {
+            let mut out = Vec::new()
+            for p in parts.iter() {
+                if p.get_str("type") == Some("image_url") {
+                    let iu = p.get("image_url").unwrap()
+                    out.push(
+                        ContentPart::ImageUrl {
+                            url: iu.get_str("url").unwrap().to_string(),
+                            detail: iu.get_str("detail").map(fn(d) { d.to_string() }),
+                        },
+                    )
+                } else {
+                    out.push(
+                        ContentPart::Text {
+                            text: p.get_str("text").unwrap().to_string(),
+                            cache_control: None,
+                        },
+                    )
+                }
+            }
+            Content::Parts(out)
+        }
+        _ => Content::Null
+    }
+}
+
+#[derive(Deserialize)]
+struct MsgShape {
+    role: String
+    content: Value
+    #[json(rename = "reasoning_content", lenient)]
+    reasoning: Option<String>
+    #[json(lenient)]
+    reasoning_signature: Option<String>
+    #[json(lenient)]
+    tool_call_id: Option<String>
+}
+
+#[derive(Deserialize)]
+struct InShape {
+    messages: Vec<Value>
+    tools: Vec<Value>
+}
+
+fn message_of(v: &Value) -> Message {
+    let w = std::json::from_value::<MsgShape>(v).unwrap()
+    let role = match w.role {
+        "system" => Role::System
+        "user" => Role::User
+        "assistant" => Role::Assistant
+        _ => Role::Tool
+    }
+    let mut m = Message {
+        role,
+        content: content_of(&w.content),
+        reasoning: w.reasoning,
+        reasoning_signature: w.reasoning_signature,
+        tool_calls: Vec::new(),
+        tool_call_id: w.tool_call_id,
+        origin: Origin::Human,
+    }
+    if let Some(calls) = v.get_array("tool_calls") {
+        for c in calls.iter() {
+            let f = c.get("function").unwrap()
+            m.tool_calls.push(
+                ToolCall {
+                    id: c.get_str("id").unwrap().to_string(),
+                    name: f.get_str("name").unwrap().to_string(),
+                    arguments: f.get_str("arguments").unwrap().to_string(),
+                },
+            )
+        }
+    }
+    m
+}
+
+/// The advertised OpenAI-shape array (what `registry::advertised` produces).
+fn tools_json(tools: &Vec<Value>) -> String {
+    let mut arr: Vec<Value> = Vec::new()
+    for t in tools.iter() {
+        let mut f = std::json::Object::new()
+        let _ = f.insert("name".to_string(), Value::text(t.get_str("name").unwrap()))
+        let _ = f.insert("description".to_string(), Value::text(t.get_str("description").unwrap()))
+        let _ = f.insert("parameters".to_string(), t.get("parameters").unwrap().clone())
+        let mut o = std::json::Object::new()
+        let _ = o.insert("type".to_string(), Value::text("function"))
+        let _ = o.insert("function".to_string(), Value::object(f))
+        arr.push(Value::object(o))
+    }
+    std::json::to_string(&Value::array(arr))
+}
+
+pub fn outbound_of(input: &Value) -> Outbound {
+    let base = input.get_str("base_url").unwrap()
+    let mut o = RequestOpts::new(input.get_str("model").unwrap(), base)
+    o.reasoning_effort = input.get_str("reasoning").map(fn(s) { s.to_string() })
+    o.retain_completed_reasoning = input.get_bool("retain_completed_reasoning").unwrap_or(false)
+    o.max_tokens = input.get_u64("max_output_tokens")
+    let s = input.get("sampling").unwrap()
+    o.temperature = s.get("temperature").and_then(fn(t) { t.as_f64() })
+    o.top_p = s.get("top_p").and_then(fn(t) { t.as_f64() })
+    o.top_k = s.get("top_k").and_then(fn(t) { t.as_u64() }).map(fn(k) { u32::saturating_from(k) })
+    o.min_p = s.get("min_p").and_then(fn(t) { t.as_f64() })
+    o.repeat_penalty = s.get("repeat_penalty").and_then(fn(t) { t.as_f64() })
+    o.force_tool = match input.get_str("force_tool") {
+        Some("required") => ToolForce::Required
+        Some("if_enforced") => ToolForce::IfEnforced
+        _ => ToolForce::Unforced
+    }
+    let shape = std::json::from_value::<InShape>(input).unwrap()
+    let msgs: Vec<Arc<Message>> = shape.messages.iter().map(
+        fn(m) { Arc::new(message_of(m)) },
+    ).collect()
+    let tools = &shape.tools
+    let mut out = Outbound {
+        system: None,
+        messages: msgs,
+        notes: Vec::new(),
+        tools: if tools.is_empty() {
+            None
+        } else {
+            Some(Arc::new(tools_json(tools)))
+        },
+        opts: o,
+    }
+    // What `start_round` does before encoding.
+    let spec = detect(base, Vec::new().as_slice())
+    pkg::llm::outbound::shape(&mut out, spec)
+    out
+}
+
+/// Context around the first differing byte.
+fn diff_at(want: &str, got: &str) -> String {
+    let w = want.as_bytes()
+    let g = got.as_bytes()
+    let mut i = 0
+    while i < w.len() && i < g.len() && w[i] == g[i] {
+        i += 1
+    }
+    let from = if i > 60 {
+        i - 60
+    } else {
+        0
+    }
+    let wt = String::from_utf8_lossy(&w[from..(i + 100).min(w.len())])
+    let gt = String::from_utf8_lossy(&g[from..(i + 100).min(g.len())])
+    format("at byte {i}\n  want ...{wt}\n  got  ...{gt}")
+}
+
+/// Serves the `script` statuses in order, then an SSE 200; every request body is captured.
+fn capture_server(script: Vec<(u16, String)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                b2.lock().push(text[body_at..].to_string())
+                let reply = if i < script.len() {
+                    let (code, body) = &script[i]
+                    format(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    )
+                } else {
+                    let data = "data: {\"type\":\"message_stop\"}\n\n"
+                    format(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                        data.len(),
+                    )
+                }
+                i += 1
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+/// Every body sent through the real latch loop, in order.
+fn through_send(req: &Outbound, script: Vec<(u16, String)>) -> Vec<String> {
+    let spec = detect(&req.opts.base_url, Vec::new().as_slice())
+    let (port, bodies) = capture_server(script)
+    let body_for = fn(w: &WireOpts) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new()
+        let _ = encode(req, spec, w, &mut out)
+        out
+    }
+    let url = format("http://127.0.0.1:{port}/v1/messages")
+    let o = SendOpts::new(&req.opts.base_url, None)
+    let tok = CancelToken::new()
+    let r = send_to(&LlmContext::for_tests(), &url, Vec::new(), &o, &body_for, &tok, &Clock::real())
+    // A refused latch (nothing to patch) ends in the provider error; the bodies sent are what counts.
+    let _ = r
+    let v = bodies.lock().clone()
+    v
+}
+
+#[test]
+fn request_bodies_match_the_rust_client() {
+    let mut n = 0
+    let mut scripted = 0
+    let mut bad: Vec<String> = Vec::new()
+    for c in &vectors::anthropic_request_bodies() {
+        assert_eq(c.get_str("fn"), Some("anthropic_request_body"))
+        let input = c.get("input").unwrap()
+        let req = outbound_of(input)
+        let want = c.get_str("expected").unwrap()
+        let name = c.get_str("name").unwrap()
+        let spec = detect(&req.opts.base_url, Vec::new().as_slice())
+        let script = input.get_array("script").unwrap()
+        let all: Vec<String> = if script.is_empty() {
+            let mut out: Vec<u8> = Vec::new()
+            encode(&req, spec, &WireOpts::none(), &mut out).unwrap()
+            let b = String::from_utf8(out).unwrap()
+            vec![b]
+        } else {
+            scripted += 1
+            let sc: Vec<(u16, String)> = script.iter().map(
+                fn(s) {
+                    (
+                        u16::saturating_from(s.get_u64("status").unwrap()),
+                        s.get_str("body").unwrap().to_string(),
+                    )
+                },
+            ).collect()
+            through_send(&req, sc)
+        }
+        let rust_all: Vec<String> = c.get_array("bodies").unwrap().iter().map(
+            fn(b) { b.as_str().unwrap().to_string() },
+        ).collect()
+        assert_eq(rust_all.last().map(fn(l) { l.as_str() }), Some(want))
+        if all.len() != rust_all.len() || all.len() as u64 != c.get_u64("requests").unwrap() {
+            bad.push(format("{name}: {} requests, expected {}", all.len(), rust_all.len()))
+        } else {
+            // Every request of a retry script, not only the first and the last.
+            for (i, (g, w)) in all.iter().zip(rust_all.iter()).enumerate() {
+                if g != w {
+                    bad.push(format("{name} body {i}/{} {}", all.len(), diff_at(w, g)))
+                }
+            }
+        }
+        // URL path and headers.
+        let url = chat_url(spec, &req.opts.base_url)
+        let path = c.get_str("path").unwrap()
+        if !url.ends_with(path) {
+            bad.push(format("{name}: url {url} does not end with {path}"))
+        }
+        let want_h = c.get("headers").unwrap().as_object().unwrap()
+        let got_h = headers(spec, input.get_str("api_key"))
+        for (k, v) in want_h.iter() {
+            let found = got_h.iter().any(fn(h) { h.0 == *k && Some(h.1.as_str()) == v.as_str() })
+            if !found {
+                bad.push(format("{name}: header {k} = {:?} not produced", v.as_str()))
+            }
+        }
+        for (k, _) in got_h.iter() {
+            if !want_h.contains_key(k) {
+                bad.push(format("{name}: header {k} not expected"))
+            }
+        }
+        n += 1
+    }
+    assert_eq(n, 103)
+    assert_eq(scripted, 9)
+    assert(bad.is_empty(), format("{} of {n} differ:\n{}", bad.len(), bad.join("\n")).as_str())
+}

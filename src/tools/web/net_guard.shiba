@@ -1,0 +1,957 @@
+//! Web net_guard: the SSRF screen and the WHATWG URL (`url` 2.5.8) parse and
+//! serialisation of the URLs it judges.
+use std::io
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}
+use std::sync::CancelToken
+use std::sync::mpsc::channel
+use std::thread
+use std::time::Duration
+
+/// `fn(IpAddr) -> bool`: the address class refused (production: `ip_is_blocked`).
+pub type BlockedFn = fn(IpAddr) -> bool
+
+/// Exact host, or `www.` on exactly one side, case-insensitive.
+pub fn same_site(approved: &str, target: &str) -> bool {
+    // not a gate on paths: hosts, compared exactly or across one `www.` label (no prefix/suffix match).
+    let a = approved.to_ascii_lowercase()
+    let t = target.to_ascii_lowercase()
+    a == t || t == format("www.{a}") || a == format("www.{t}")
+}
+
+/// Only http(s) (case-sensitive prefix).
+pub fn is_fetchable(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+pub fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4_blocked(v4)
+        IpAddr::V6(v6) => v6_blocked(v6)
+    }
+}
+
+fn v4_blocked(v4: Ipv4Addr) -> bool {
+    let o = v4.octets()
+    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast() ||
+        v4.is_unspecified() ||
+        v4.is_broadcast() ||
+        o[0] == 0 ||
+        (o[0] == b'd' && (o[1] & 0xc0) == 64) ||
+        (o[0] == 198 && (o[1] & 0xfe) == 18) ||
+        (o[0] == 192 && o[1] == 0 && o[2] == 0) ||
+        o[0] >= 240
+}
+
+fn hi(x: u16) -> u8 {
+    ((x >> 8) & 0xff) as u8
+}
+
+fn lo(x: u16) -> u8 {
+    (x & 0xff) as u8
+}
+
+fn v6_blocked(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_multicast() || v6.is_unspecified() {
+        return true
+    }
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4_blocked(v4)
+    }
+    let s = v6.segments()
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 {
+        return v4_blocked(Ipv4Addr::new(hi(s[6]), lo(s[6]), hi(s[7]), lo(s[7])))
+    }
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return v4_blocked(Ipv4Addr::new(hi(s[3]), lo(s[3]), lo(s[4]), hi(s[5])))
+    }
+    if s[0] == 0x2002 {
+        return v4_blocked(Ipv4Addr::new(hi(s[1]), lo(s[1]), hi(s[2]), lo(s[2])))
+    }
+    (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0
+}
+
+/// IP literal → `ip_is_blocked`; `localhost` / `*.localhost`; no host → blocked. No DNS.
+pub fn redirect_host_blocked(url: &Url) -> bool {
+    redirect_host_blocked_with(url, ip_is_blocked)
+}
+
+pub fn redirect_host_blocked_with(url: &Url, blocked: BlockedFn) -> bool {
+    match &url.host {
+        Host::V4(ip) => blocked(IpAddr::V4(*ip))
+        Host::V6(ip) => blocked(IpAddr::V6(*ip))
+        Host::Domain(d) => {
+            let d = d.to_ascii_lowercase()
+            // not a gate on paths: the `.localhost` TLD, a host suffix.
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Host::None => true
+    }
+}
+
+/// `redirect_host_blocked`, then a domain is resolved; any blocked address or a failed
+/// lookup refuses.
+pub fn redirect_target_blocked(url: &Url) -> bool {
+    redirect_target_blocked_with(url, ip_is_blocked, &CancelToken::new())
+}
+
+/// A cancel during the lookup refuses (as unresolvable).
+pub fn redirect_target_blocked_with(url: &Url, blocked: BlockedFn, cancel: &CancelToken) -> bool {
+    if redirect_host_blocked_with(url, blocked) {
+        return true
+    }
+    let Host::Domain(host) = &url.host else {
+        return false
+    }
+    let port = url.port_or_known_default().unwrap_or(80)
+    match lookup(host, port, cancel) {
+        Some(Ok(addrs)) => addrs.iter().any(fn(a) { blocked(a.ip_addr()) })
+        _ => true
+    }
+}
+
+/// The pre-flight screen; `Some(reason)` refuses.
+pub fn host_resolution_blocked(url: &Url) -> Option<String> {
+    host_resolution_blocked_with(url, ip_is_blocked, &CancelToken::new())
+}
+
+pub fn host_resolution_blocked_with(
+    url: &Url,
+    blocked: BlockedFn,
+    cancel: &CancelToken,
+) -> Option<String> {
+    if redirect_host_blocked_with(url, blocked) {
+        return Some("host is a private/loopback/link-local address".to_string())
+    }
+    // Looks up `host_str()`: an IPv6 literal keeps its brackets (and so fails to resolve).
+    let host = url.host_str()?
+    let port = url.port_or_known_default().unwrap_or(80)
+    match lookup(&host, port, cancel) {
+        Some(Ok(addrs)) => {
+            for a in addrs.iter() {
+                if blocked(a.ip_addr()) {
+                    return Some(format("{host} resolves to a private/loopback/link-local address"))
+                }
+            }
+            None
+        }
+        Some(Err(e)) => Some(format("DNS resolution failed: {e}"))
+        None => Some(format("DNS resolution failed: {}", "operation cancelled"))
+    }
+}
+
+/// Any blocked address refuses; an empty list passes.
+pub fn screen(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    screen_with(host, addrs, ip_is_blocked)
+}
+
+pub fn screen_with(host: &str, addrs: &[SocketAddr], blocked: BlockedFn) -> Result<(), String> {
+    for a in addrs {
+        let ip = a.ip_addr()
+        if blocked(ip) {
+            return Err(
+                format("web_fetch: refusing to connect to {host}: resolves to blocked address {ip}"),
+            )
+        }
+    }
+    Ok(())
+}
+
+/// `SCHEME_CHARS` (non-zero entries).
+fn scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.' || b == b'~' || b == b':'
+}
+
+/// `URI_CHARS` (non-zero entries).
+fn uri_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$&'()*+,-./:;=?@[]_~".contains(&b)
+}
+
+/// `validate_authority_bytes`: the authority's end, `None` on error.
+fn authority_end(s: &[u8]) -> Option<usize> {
+    if s.is_empty() {
+        return None
+    }
+    let mut colons = 0u32
+    let (mut open, mut close, mut pct) = (false, false, false)
+    let mut end = s.len()
+    let mut at = s.len()
+    for (i, &b) in s.iter().enumerate() {
+        if b == b'/' || b == b'?' || b == b'#' {
+            end = i
+            break
+        }
+        if !uri_char(b) {
+            if b != b'%' {
+                return None
+            }
+            pct = true
+        } else if b == b':' {
+            if colons >= 8 {
+                return None
+            }
+            colons += 1
+        } else if b == b'[' {
+            if pct || open {
+                return None
+            }
+            open = true
+        } else if b == b']' {
+            if !open || close {
+                return None
+            }
+            close = true
+            colons = 0
+            pct = false
+        } else if b == b'@' {
+            at = i
+            colons = 0
+            pct = false
+        }
+    }
+    if open != close || colons > 1 || (end > 0 && at == end - 1) || pct {
+        return None
+    }
+    Some(end)
+}
+
+/// Whether `http` 1.5.0 `Uri::try_from` takes an absolute URL string (scheme and
+/// authority rules; the path-and-query byte scan is not repeated). tower-http's `resolve_uri` answers with
+/// the 3xx itself when it does not.
+pub fn http_uri_parses(text: &str) -> bool {
+    let s = text.as_bytes()
+    if s.is_empty() || s.len() > 65534 {
+        return false
+    }
+    if s[0] == b'/' || (s.len() == 1 && s[0] == b'*') {
+        return true
+    }
+    let lower = text.to_ascii_lowercase()
+    let mut rest: Option<usize> = None
+    if lower.starts_with("http://") {
+        rest = Some(7)
+    } else if lower.starts_with("https://") {
+        rest = Some(8)
+    } else if s.len() > 3 {
+        for (i, &b) in s.iter().enumerate() {
+            if !scheme_char(b) {
+                break
+            }
+            if b == b':' {
+                if s.len() < i + 3 || &s[i + 1..i + 3] != b"//" {
+                    break
+                }
+                if i > 64 {
+                    return false
+                }
+                rest = Some(i + 3)
+                break
+            }
+        }
+    }
+    match rest {
+        None => authority_end(s) == Some(s.len())
+        Some(k) => match authority_end(&s[k..]) {
+            Some(end) => end > 0
+            None => false
+        }
+    }
+}
+
+/// `lookup_host` on a helper thread; `None` when `cancel` fires first (the thread ends with the resolver).
+pub fn lookup(host: &str, port: u16, cancel: &CancelToken) -> Option<Result<
+    Vec<SocketAddr>,
+    io::Error,
+>> {
+    if cancel.is_cancelled() {
+        return None
+    }
+    if let Some(ip) = IpAddr::parse(host) {
+        return Some(Ok(vec![SocketAddr::new(ip, port)]))
+    }
+    let (sender, receiver) = channel::<Option<Result<Vec<SocketAddr>, io::Error>>>()
+    let waker = sender.clone()
+    let name = host.to_string()
+    thread::spawn(
+        move fn() {
+            let _ = sender.send(Some(std::net::lookup_host(&name, port)))
+        },
+    )
+    let registration = cancel.on_cancel(
+        move fn() {
+            let _ = waker.send(None)
+        },
+    )
+    loop {
+        if let Ok(found) = receiver.recv_timeout(Duration::from_secs(3600)) {
+            drop(registration)
+            return found
+        }
+    }
+}
+
+// ---- `url` crate (WHATWG) ----
+/// A URL's host as the `url` crate types it.
+#[derive(Clone)]
+pub enum Host {
+    None
+    Domain(String)
+    V4(Ipv4Addr)
+    V6(Ipv6Addr)
+}
+
+/// A parsed absolute URL; `serialize` is the `url` crate's `as_str`.
+#[derive(Clone)]
+pub struct Url {
+    pub scheme: String
+    pub username: String
+    pub password: Option<String>
+    pub host: Host
+    /// `None` when absent or the scheme's default.
+    pub port: Option<u16>
+    pub path: String
+    pub query: Option<String>
+    pub fragment: Option<String>
+    /// `scheme:rest` with no `//` authority (`mailto:x`).
+    pub opaque: bool
+}
+
+fn is_special(scheme: &str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" ||
+        scheme == "file"
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80)
+        "https" => Some(443)
+        "ws" => Some(80)
+        "wss" => Some(443)
+        "ftp" => Some(21)
+        _ => None
+    }
+}
+
+// Percent-encode sets (WHATWG).
+const SET_FRAGMENT: u8 = 1
+
+const SET_QUERY: u8 = 2
+
+const SET_SPECIAL_QUERY: u8 = 3
+
+const SET_PATH: u8 = 4
+
+const SET_USERINFO: u8 = 5
+
+const SET_C0: u8 = 6
+
+fn in_set(b: u8, set: u8) -> bool {
+    if b < 0x20 || b > 0x7e {
+        return true
+    }
+    if set == SET_C0 {
+        return false
+    }
+    if set == SET_FRAGMENT {
+        return b == b' ' || b == b'"' || b == b'<' || b == b'>' || b == b'`'
+    }
+    let query = b == b' ' || b == b'"' || b == b'#' || b == b'<' || b == b'>'
+    if set == SET_QUERY {
+        return query
+    }
+    if set == SET_SPECIAL_QUERY {
+        return query || b == b'\''
+    }
+    let path = query || b == b'?' || b == b'`' || b == b'{' || b == b'}'
+    if set == SET_PATH {
+        return path
+    }
+    path || b == b'/' || b == b':' || b == b';' || b == b'=' || b == b'@' || b == b'[' ||
+        b == b'\\' ||
+        b == b']' ||
+        b == b'^' ||
+        b == b'|'
+}
+
+fn encode(text: &str, set: u8) -> String {
+    let hex = b"0123456789ABCDEF"
+    let mut out: Vec<u8> = Vec::with_capacity(text.len())
+    for &b in text.as_bytes() {
+        if in_set(b, set) {
+            out.push(b'%')
+            out.push(hex[(b >> 4) as usize])
+            out.push(hex[(b & 15) as usize])
+        } else {
+            out.push(b)
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let b = text.as_bytes()
+    let mut out: Vec<u8> = Vec::with_capacity(b.len())
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+/// Percent-decoded UTF-8 (lossy), as reqwest reads URL credentials.
+pub fn decode_component(text: &str) -> String {
+    std::encoding::percent::decode_lossy(text)
+}
+
+/// Leading/trailing C0 and space trimmed, every tab and newline removed.
+fn clean(input: &str) -> String {
+    let b = input.as_bytes()
+    let mut start = 0
+    let mut end = b.len()
+    while start < end && b[start] <= 0x20 {
+        start += 1
+    }
+    while end > start && b[end - 1] <= 0x20 {
+        end -= 1
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(end - start)
+    for &c in b[start..end].iter() {
+        if c != b'\t' && c != b'\n' && c != b'\r' {
+            out.push(c)
+        }
+    }
+    String::from_utf8_lossy(&out)
+}
+
+/// The scheme prefix (`alpha *(alnum / + / - / .)` then `:`), lowercased, and the rest.
+fn split_scheme(text: &str) -> Option<(String, String)> {
+    let b = text.as_bytes()
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return None
+    }
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == b':' {
+            return Some((text[..i].to_ascii_lowercase(), text[i + 1..].to_string()))
+        }
+        if !c.is_ascii_alphanumeric() && c != b'+' && c != b'-' && c != b'.' {
+            return None
+        }
+    }
+    None
+}
+
+fn find_any(text: &str, from: usize, stops: &[u8]) -> usize {
+    let b = text.as_bytes()
+    for i in from..b.len() {
+        if stops.contains(&b[i]) {
+            return i
+        }
+    }
+    b.len()
+}
+
+impl Url {
+    /// `Url::parse` (absolute only). Errors are the `url` crate's `ParseError` Display.
+    pub fn parse(input: &str) -> Result<Url, String> {
+        let text = clean(input)
+        let Some((scheme, rest)) = split_scheme(&text) else {
+            return Err("relative URL without a base".to_string())
+        }
+        parse_after_scheme(scheme, &rest)
+    }
+    /// `Url::join`: `reference` resolved against `self`.
+    pub fn join(&self, reference: &str) -> Result<Url, String> {
+        let text = clean(reference)
+        let special = is_special(&self.scheme)
+        if let Some((scheme, rest)) = split_scheme(&text) {
+            let rb = rest.as_bytes()
+            let slashed = !rb.is_empty() && (rb[0] == b'/' || rb[0] == b'\\')
+            if !(special && scheme == self.scheme && !slashed) {
+                return parse_after_scheme(scheme, &rest)
+            }
+            return self.join(&rest)
+        }
+        if self.opaque {
+            return Err("relative URL without a base".to_string())
+        }
+        let b = text.as_bytes()
+        let slash = fn(c: u8) -> bool { c == b'/' || (special && c == b'\\') }
+        if b.len() >= 2 && slash(b[0]) && slash(b[1]) {
+            return parse_after_scheme(self.scheme.clone(), &text)
+        }
+        let origin = self.origin_prefix()
+        if !b.is_empty() && slash(b[0]) {
+            return Url::parse(&format("{origin}{text}"))
+        }
+        let query = match &self.query {
+            Some(q) => format("?{q}")
+            None => String::new()
+        }
+        if b.is_empty() {
+            return Url::parse(&format("{origin}{}{query}", self.path))
+        }
+        if b[0] == b'?' {
+            return Url::parse(&format("{origin}{}{text}", self.path))
+        }
+        if b[0] == b'#' {
+            return Url::parse(&format("{origin}{}{query}{text}", self.path))
+        }
+        let dir = match self.path.rfind('/') {
+            Some(at) => &self.path[..at + 1]
+            None => "/"
+        }
+        Url::parse(&format("{origin}{dir}{text}"))
+    }
+    /// `scheme://userinfo@host:port`.
+    fn origin_prefix(&self) -> String {
+        let mut out = format("{}://", self.scheme)
+        if !self.username.is_empty() || self.password.is_some() {
+            out.push_str(&self.username)
+            if let Some(p) = &self.password {
+                out.push(':')
+                out.push_str(p)
+            }
+            out.push('@')
+        }
+        out.push_str(&host_text(&self.host))
+        if let Some(p) = self.port {
+            out.push_str(&format(":{p}"))
+        }
+        out
+    }
+    /// `Url::as_str`.
+    pub fn serialize(&self) -> String {
+        let mut out = if self.opaque {
+            format("{}:", self.scheme)
+        } else {
+            self.origin_prefix()
+        }
+        out.push_str(&self.path)
+        if let Some(q) = &self.query {
+            out.push('?')
+            out.push_str(q)
+        }
+        if let Some(f) = &self.fragment {
+            out.push('#')
+            out.push_str(f)
+        }
+        out
+    }
+    /// reqwest's request URL: credentials taken out (`extract_authority`), fragment kept.
+    pub fn without_credentials(&self) -> String {
+        let mut bare = self.clone()
+        bare.username = String::new()
+        bare.password = None
+        bare.serialize()
+    }
+    /// The `http::Uri` form (what goes on the wire, `Response::url`, a redirect's URLs): no credentials, no fragment.
+    pub fn uri(&self) -> String {
+        let mut bare = self.clone()
+        bare.username = String::new()
+        bare.password = None
+        bare.fragment = None
+        bare.serialize()
+    }
+    /// `host_str`: a domain, dotted IPv4, or `[v6]`.
+    pub fn host_str(&self) -> Option<String> {
+        match &self.host {
+            Host::None => None
+            other => Some(host_text(other))
+        }
+    }
+    pub fn port_or_known_default(&self) -> Option<u16> {
+        match self.port {
+            Some(p) => Some(p)
+            None => default_port(&self.scheme)
+        }
+    }
+}
+
+fn host_text(host: &Host) -> String {
+    match host {
+        Host::None => String::new()
+        Host::Domain(d) => d.clone()
+        Host::V4(ip) => {
+            let o = ip.octets()
+            format("{}.{}.{}.{}", o[0], o[1], o[2], o[3])
+        }
+        Host::V6(ip) => format("[{}]", v6_text(ip.segments()))
+    }
+}
+
+/// WHATWG IPv6 serialiser: lowercase hex, the first longest run (>= 2) of zero pieces compressed, no dotted quad.
+fn v6_text(s: [u16; 8]) -> String {
+    let mut best_at = 8
+    let mut best_len = 1
+    let mut i = 0
+    while i < 8 {
+        if s[i] == 0 {
+            let mut j = i
+            while j < 8 && s[j] == 0 {
+                j += 1
+            }
+            if j - i > best_len {
+                best_at = i
+                best_len = j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let mut out = String::new()
+    let mut i = 0
+    while i < 8 {
+        if i == best_at {
+            out.push_str(
+                if i == 0 {
+                    "::"
+                } else {
+                    ":"
+                },
+            )
+            i += best_len
+            continue
+        }
+        out.push_str(&format("{:x}", s[i]))
+        if i < 7 {
+            out.push(':')
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_after_scheme(scheme: String, rest: &str) -> Result<Url, String> {
+    let special = is_special(&scheme)
+    let b = rest.as_bytes()
+    let slash = fn(c: u8) -> bool { c == b'/' || (special && c == b'\\') }
+    let mut at = 0
+    let mut no_authority = false
+    if scheme == "file" {
+        // url's file states: only `//` opens a host (`file:///p` has none).
+        if b.len() >= 2 && slash(b[0]) && slash(b[1]) {
+            at = 2
+        } else {
+            no_authority = true
+        }
+    } else if special {
+        while at < b.len() && slash(b[at]) {
+            at += 1
+        }
+    } else if b.len() >= 2 && b[0] == b'/' && b[1] == b'/' {
+        at = 2
+    } else {
+        // Opaque path: `scheme:rest`.
+        let q = find_any(rest, 0, b"?#")
+        let (query, fragment) = tail(rest, q, false)
+        return Ok(
+            Url {
+                scheme,
+                username: String::new(),
+                password: None,
+                host: Host::None,
+                port: None,
+                path: encode(&rest[..q], SET_C0),
+                query,
+                fragment,
+                opaque: true,
+            },
+        )
+    }
+    let stops: &[u8] = if special {
+        b"/\\?#"
+    } else {
+        b"/?#"
+    }
+    let auth_end = if no_authority {
+        0
+    } else {
+        find_any(rest, at, stops)
+    }
+    let authority = &rest[at..auth_end]
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(i) => (Some(&authority[..i]), &authority[i + 1..])
+        None => (None, authority)
+    }
+    let (mut username, mut password) = (String::new(), None)
+    if let Some(ui) = userinfo {
+        match ui.find(':') {
+            Some(i) => {
+                username = encode(&ui[..i], SET_USERINFO)
+                password = Some(encode(&ui[i + 1..], SET_USERINFO))
+            }
+            None => username = encode(ui, SET_USERINFO)
+        }
+    }
+    // The host ends at the first `:` outside brackets.
+    let hb = hostport.as_bytes()
+    let mut colon = hb.len()
+    let mut inside = false
+    for (i, &item) in hb.iter().enumerate() {
+        if item == b'[' {
+            inside = true
+        } else if item == b']' {
+            inside = false
+        } else if item == b':' && !inside {
+            colon = i
+            break
+        }
+    }
+    let host_raw = &hostport[..colon]
+    // Host before port.
+    let host = if host_raw.is_empty() {
+        if special && scheme != "file" {
+            return Err("empty host".to_string())
+        }
+        if colon < hb.len() || !username.is_empty() || password.is_some() {
+            return Err("empty host".to_string())
+        }
+        Host::None
+    } else {
+        parse_host(host_raw, special)?
+    }
+    let mut port: Option<u16> = None
+    if colon < hb.len() {
+        let digits = &hostport[colon + 1..]
+        if !digits.bytes().all(fn(c) { c.is_ascii_digit() }) {
+            return Err("invalid port number".to_string())
+        }
+        if !digits.is_empty() {
+            let mut n: u32 = 0
+            for c in digits.bytes() {
+                n = n.saturating_mul(10).saturating_add((c - b'0') as u32)
+            }
+            if n > 65535 {
+                return Err("invalid port number".to_string())
+            }
+            port = Some(u16::saturating_from(n))
+        }
+    }
+    if port.is_some() && port == default_port(&scheme) {
+        port = None
+    }
+    let path_end = find_any(rest, auth_end, b"?#")
+    let path = parse_path(&rest[auth_end..path_end], special)
+    let (query, fragment) = tail(rest, path_end, special)
+    Ok(
+        Url {
+            scheme,
+            username,
+            password,
+            host,
+            port,
+            path,
+            query,
+            fragment,
+            opaque: false,
+        },
+    )
+}
+
+/// `?query#fragment` starting at `from` (a `?`, `#` or the end).
+fn tail(rest: &str, from: usize, special: bool) -> (Option<String>, Option<String>) {
+    let b = rest.as_bytes()
+    let mut query: Option<String> = None
+    let mut at = from
+    if at < b.len() && b[at] == b'?' {
+        let end = find_any(rest, at + 1, b"#")
+        let set = if special {
+            SET_SPECIAL_QUERY
+        } else {
+            SET_QUERY
+        }
+        query = Some(encode(&rest[at + 1..end], set))
+        at = end
+    }
+    let fragment = if at < b.len() && b[at] == b'#' {
+        Some(encode(&rest[at + 1..], SET_FRAGMENT))
+    } else {
+        None
+    }
+    (query, fragment)
+}
+
+fn single_dot(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+fn double_dot(seg: &str) -> bool {
+    let s = seg.to_ascii_lowercase()
+    s == ".." || s == ".%2e" || s == "%2e." || s == "%2e%2e"
+}
+
+/// Path segments with dot segments resolved and the path set encoded; a special URL's empty path is `/`.
+fn parse_path(raw: &str, special: bool) -> String {
+    if raw.is_empty() {
+        return if special {
+            "/".to_string()
+        } else {
+            String::new()
+        }
+    }
+    let mut pieces: Vec<&str> = Vec::new()
+    let b = raw.as_bytes()
+    let mut start = 1
+    let mut i = 1
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' || (special && b[i] == b'\\') {
+            pieces.push(&raw[start..i])
+            start = i + 1
+        }
+        i += 1
+    }
+    let mut segs: Vec<String> = Vec::new()
+    let n = pieces.len()
+    for (k, piece) in pieces.iter().enumerate() {
+        let last = k + 1 == n
+        if double_dot(piece) {
+            let _ = segs.pop()
+            if last {
+                segs.push(String::new())
+            }
+        } else if single_dot(piece) {
+            if last {
+                segs.push(String::new())
+            }
+        } else {
+            segs.push(encode(piece, SET_PATH))
+        }
+    }
+    format("/{}", segs.join("/"))
+}
+
+fn parse_host(raw: &str, special: bool) -> Result<Host, String> {
+    if raw.starts_with('[') {
+        if !raw.ends_with(']') || raw.len() < 2 {
+            return Err("invalid IPv6 address".to_string())
+        }
+        return match Ipv6Addr::parse(&raw[1..raw.len() - 1]) {
+            Some(ip) => Ok(Host::V6(ip))
+            None => Err("invalid IPv6 address".to_string())
+        }
+    }
+    if !special {
+        for c in raw.bytes() {
+            if c == 0 || b" #/:<>?@[\\]^|".contains(&c) {
+                return Err("invalid domain character".to_string())
+            }
+        }
+        return Ok(Host::Domain(encode(raw, SET_C0)))
+    }
+    let Some(ascii) = pkg::base::idna::to_ascii_string(&percent_decode(raw)) else {
+        return Err("invalid international domain name".to_string())
+    }
+    if ascii.is_empty() {
+        return Err("empty host".to_string())
+    }
+    if ends_in_number(&ascii) {
+        return match parse_v4(&ascii) {
+            Some(ip) => Ok(Host::V4(ip))
+            None => Err("invalid IPv4 address".to_string())
+        }
+    }
+    Ok(Host::Domain(ascii))
+}
+
+fn v4_parts(host: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = host.split('.').collect()
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() {
+        let _ = parts.pop()
+    }
+    parts
+}
+
+/// WHATWG "ends in a number".
+fn ends_in_number(host: &str) -> bool {
+    let parts = v4_parts(host)
+    let last = parts[parts.len() - 1]
+    if !last.is_empty() && last.bytes().all(fn(c) { c.is_ascii_digit() }) {
+        return true
+    }
+    v4_number(last).is_some()
+}
+
+/// One IPv4 part: `0x` hex, leading-`0` octal, else decimal; saturates past `u32` (then out of range).
+fn v4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None
+    }
+    let b = part.as_bytes()
+    let (radix, digits) = if b.len() >= 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
+        (16u64, &part[2..])
+    } else if b.len() >= 2 && b[0] == b'0' {
+        (8u64, &part[1..])
+    } else {
+        (10u64, part)
+    }
+    let mut n: u64 = 0
+    for c in digits.bytes() {
+        let d = hex_val(c)? as u64
+        if d >= radix {
+            return None
+        }
+        n = n.saturating_mul(radix).saturating_add(d).min(1u64 << 40)
+    }
+    Some(n)
+}
+
+fn parse_v4(host: &str) -> Option<Ipv4Addr> {
+    let parts = v4_parts(host)
+    if parts.len() > 4 {
+        return None
+    }
+    let mut nums: Vec<u64> = Vec::new()
+    for p in parts.iter() {
+        nums.push(v4_number(p)?)
+    }
+    let last = nums.len() - 1
+    for k in 0..last {
+        if nums[k] > 255 {
+            return None
+        }
+    }
+    let mut limit: u64 = 1
+    for _ in 0..5 - nums.len() {
+        limit *= 256
+    }
+    if nums[last] >= limit {
+        return None
+    }
+    let mut v = nums[last]
+    for k in 0..last {
+        let mut shift: u64 = 1
+        for _ in 0..3 - k {
+            shift *= 256
+        }
+        v += nums[k] * shift
+    }
+    Some(
+        Ipv4Addr::new(
+            ((v >> 24) & 0xff) as u8,
+            ((v >> 16) & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            (v & 0xff) as u8,
+        ),
+    )
+}

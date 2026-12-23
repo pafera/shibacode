@@ -1,0 +1,908 @@
+//! Exec: spawn hardening (env scrub, process group, timeout + group kill, output capture).
+//! Rlimits in the child, pdeathsig on Linux, and a stream loop that parks on a channel
+//! instead of polling.
+use std::io::{ErrorKind, Read}
+use std::process::{Command, Rlimit, Stdio}
+use std::sync::{CancelToken, Select, Sender, mpsc}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{EXEC_CAPTURE_MAX_BYTES, EXEC_FSIZE_LIMIT_BYTES, EXEC_NOFILE_LIMIT, EXEC_PENDING_LINE_MAX_BYTES, EXEC_PS_LEAD_MS, EXEC_PS_WAIT_MS, EXEC_READ_BUF_BYTES, EXEC_REAP_GRACE_MS, EXEC_RLIMIT_AS_BYTES}
+use pkg::exec::env::scrub_env_toolchain
+pub use pkg::exec::env::{scrub_env, ENV_ALLOW}
+use pkg::exec::group_cpu
+use pkg::exec::group_cpu::IdleWatch
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::sandbox::wrap
+
+pub struct SpawnOutput {
+    /// None when killed by timeout/cancel.
+    pub exit_code: Option<i32>
+    /// The signal that ended the child (normal exit, timeout, cancel: None).
+    pub signal: Option<i32>
+    /// The same wait status, which std prints
+    /// (`signal: 11 (SIGSEGV) (core dumped)`).
+    pub status: Option<std::process::ExitStatus>
+    pub stdout: Vec<u8>
+    /// Every stdout byte the child wrote, kept or not.
+    pub stdout_total: usize
+    pub stderr: Vec<u8>
+    /// Timeout/cancel only: complete lines seen so far, `\n`-terminated.
+    pub partial_stdout: String
+    pub partial_stderr: String
+    pub timed_out: bool
+    pub cancelled: bool
+    pub pid: u32
+    pub elapsed: Duration
+}
+
+impl SpawnOutput {
+    /// std's `ExitStatus` Display, which carries the `(core dumped)` suffix.
+    pub fn status_text(&self) -> String {
+        match &self.status {
+            Some(st) => format("{st}")
+            None => format("signal: {SIGKILL} (SIGKILL)")
+        }
+    }
+}
+
+/// Builds the shell command (program, args, policy, cwd): the tools layer's devcontainer override
+/// around the sandbox wrap, which `exec` cannot import.
+pub type CommandBuilder = fn(&str, &Vec<String>, Option<&Policy>, &str) -> Command
+
+/// Extra spawn inputs (`bash_env` vars and prologue, build-cache env, test data dir).
+pub struct SpawnHooks {
+    pub env: Vec<(String, String)>
+    /// Prepended to the script on the same line (keeps shell diagnostics' line numbers).
+    pub prologue: String
+    /// `sh` unless the command needs bash (`<(`).
+    pub shell: String
+    /// The confinement to spawn under (S25); `None`: unconfined.
+    pub policy: Option<Policy>
+    /// Replaces `wrap::command_at` as the command builder (devcontainer override).
+    pub builder: Option<CommandBuilder>
+}
+
+impl SpawnHooks {
+    pub fn plain() -> SpawnHooks {
+        SpawnHooks {
+            env: Vec::new(),
+            prologue: String::new(),
+            shell: "sh".to_string(),
+            policy: None,
+            builder: None,
+        }
+    }
+}
+
+/// Chunks a reader may run ahead of the main loop before its `send` parks (the only back-pressure).
+const CHUNK_QUEUE: usize = 128
+
+const SIGKILL: i32 = 9
+
+/// First half of a stream, then a rolling last half; the middle count is reported in-band.
+pub struct Capture {
+    head: Vec<u8>
+    tail: Vec<u8>
+    dropped: usize
+    /// Hard cap on kept bytes with no elision marker (`usize::MAX` = the head/tail capture).
+    hard: usize
+    /// Bytes pushed, kept or dropped.
+    seen: usize
+}
+
+impl Capture {
+    pub fn new() -> Capture {
+        Capture {
+            head: Vec::new(),
+            tail: Vec::new(),
+            dropped: 0,
+            hard: usize::MAX,
+            seen: 0,
+        }
+    }
+    /// Keeps the first `n` bytes, drops the rest silently.
+    pub fn capped(n: usize) -> Capture {
+        let mut c = Capture::new()
+        c.hard = n
+        c
+    }
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.seen = self.seen.saturating_add(chunk.len())
+        if self.hard != usize::MAX {
+            let room = self.hard.saturating_sub(self.head.len()).min(chunk.len())
+            self.head.extend_from_slice(&chunk[..room])
+            return
+        }
+        let half = EXEC_CAPTURE_MAX_BYTES / 2
+        let mut room = if self.head.len() >= half {
+            0
+        } else {
+            half - self.head.len()
+        }
+        if room > chunk.len() {
+            room = chunk.len()
+        }
+        self.head.extend_from_slice(&chunk[..room])
+        self.tail.extend_from_slice(&chunk[room..])
+        if self.tail.len() > 2 * half {
+            let excess = self.tail.len() - half
+            self.tail.drain(..excess)
+            self.dropped += excess
+        }
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        let half = EXEC_CAPTURE_MAX_BYTES / 2
+        if self.tail.len() > half {
+            let excess = self.tail.len() - half
+            self.tail.drain(..excess)
+            self.dropped += excess
+        }
+        if self.dropped > 0 {
+            let marker = format(
+                "\n[output capture elided {} bytes from the middle of the stream]\n",
+                self.dropped,
+            )
+            self.head.extend_from_slice(marker.as_bytes())
+        }
+        self.head.extend_from_slice(&self.tail)
+        self.head
+    }
+}
+
+/// Complete lines of `bytes` (a trailing unterminated line only when `eof`), each lossy-decoded,
+/// one trailing `\r` dropped, `\n`-joined with a final `\n`.
+pub fn partial_lines(bytes: &[u8], eof: bool) -> String {
+    let mut out = String::new()
+    let mut start = 0
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == 10 {
+            push_line(&mut out, &bytes[start..i])
+            start = i + 1
+        }
+    }
+    if eof && start < bytes.len() {
+        push_line(&mut out, &bytes[start..])
+    }
+    out
+}
+
+fn push_line(out: &mut String, raw: &[u8]) {
+    let mut line = raw
+    if line.len() > 0 && line[line.len() - 1] == 13 {
+        line = &line[..line.len() - 1]
+    }
+    out.push_str(&String::from_utf8_lossy(line))
+    out.push('\n')
+}
+
+/// Splits a byte stream into lines for `on_line` (CRLF tolerated, overlong lines flushed).
+struct LineSplit { pending: Vec<u8> }
+
+impl LineSplit {
+    fn feed(&mut self, chunk: &[u8], is_err: bool, on_line: &dyn Fn(bool, &str)) {
+        let mut start = 0
+        for (i, &item) in chunk.iter().enumerate() {
+            if item == 10 {
+                self.pending.extend_from_slice(&chunk[start..i])
+                self.emit(is_err, on_line)
+                start = i + 1
+            }
+        }
+        self.pending.extend_from_slice(&chunk[start..])
+        if self.pending.len() >= EXEC_PENDING_LINE_MAX_BYTES {
+            self.emit(is_err, on_line)
+        }
+    }
+    fn emit(&mut self, is_err: bool, on_line: &dyn Fn(bool, &str)) {
+        let n = self.pending.len()
+        let end = if n > 0 && self.pending[n - 1] == 13 {
+            n - 1
+        } else {
+            n
+        }
+        on_line(is_err, &String::from_utf8_lossy(&self.pending[..end]))
+        self.pending.clear()
+    }
+    fn finish(&mut self, is_err: bool, on_line: &dyn Fn(bool, &str)) {
+        if !self.pending.is_empty() {
+            self.emit(is_err, on_line)
+        }
+    }
+}
+
+enum Chunk {
+    Data(bool, Vec<u8>)
+    Eof(bool)
+}
+
+/// The waiter thread's one message: the child's exit, or why `wait` itself failed.
+enum Wait {
+    Exited(std::process::ExitStatus)
+    Failed(String)
+}
+
+/// Read to EOF with a blocking `read`; back-pressure is the channel bound, not a tick.
+fn pump_out(mut pipe: std::process::ChildStdout, tx: Sender<Chunk>) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                if tx.send(Chunk::Data(false, buf[..n].to_vec())).is_err() {
+                    return
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let _ = tx.send(Chunk::Eof(false))
+}
+
+fn pump_err(mut pipe: std::process::ChildStderr, tx: Sender<Chunk>) {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                if tx.send(Chunk::Data(true, buf[..n].to_vec())).is_err() {
+                    return
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let _ = tx.send(Chunk::Eof(true))
+}
+
+/// Blocking `wait` on its own thread, so the main loop only ever parks on a channel.
+fn reap_waiter(mut child: std::process::Child, tx: Sender<Wait>) {
+    let w = match child.wait() {
+        Ok(st) => Wait::Exited(st)
+        Err(e) => Wait::Failed(e.message())
+    }
+    let _ = tx.send(w)
+}
+
+/// Linux: SIGKILL the child when the thread that forked it exits (`PR_SET_PDEATHSIG`). Foreground
+/// spawns only (background spawns have none), and macOS
+/// refuses the option outright (`-ENOTSUP`).
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal(cmd: &mut Command) {
+    let _ = cmd.parent_death_signal(SIGKILL)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_parent_death_signal(_cmd: &mut Command) {}
+
+/// Env scrub, cwd, nulled stdin, its own process group and the child's resource limits
+/// (`proc::spawn::harden`). Returns the shell prologue (`""`: limits are set on `cmd`).
+pub fn harden(cmd: &mut Command, cwd: &str, budget: Duration, shell: &str) -> String {
+    scrub_env(cmd)
+    cmd.current_dir(cwd)
+    cmd.stdin(Stdio::null())
+    cmd.process_group(0)
+    arm_parent_death_signal(cmd)
+    apply_limits(cmd, budget, shell)
+}
+
+/// The child's rlimits, soft only so the inherited hard limit
+/// stays: CPU 2x budget per core (0 s under 1 s), FSIZE 1 GiB, NOFILE 4096,
+/// AS on Linux. No shell prologue: returns `""`.
+fn apply_limits(cmd: &mut Command, budget: Duration, _shell: &str) -> String {
+    // Windows has no rlimits, and std refuses a spawn that asks for them
+    // (`Unsupported`, as Rust's `pre_exec` options do there). The timeout still
+    // ends the whole tree: the child's process group is a job object.
+    if cfg(target_os = "windows") {
+        return String::new()
+    }
+    let cpu_secs = cpu_limit_secs(budget)
+    let _ = cmd.rlimit_soft(Rlimit::Cpu, cpu_secs)
+    cmd.rlimit_soft(Rlimit::FileSize, EXEC_FSIZE_LIMIT_BYTES)
+    cmd.rlimit_soft(Rlimit::NoFile, EXEC_NOFILE_LIMIT)
+    limit_address_space(cmd)
+    String::new()
+}
+
+/// Per core: RLIMIT_CPU sums every thread, so a parallel
+/// build spends 2x budget long before its wall-clock timeout.
+pub fn cpu_limit_secs(budget: Duration) -> u64 {
+    let cores = std::thread::available_parallelism().max(1) as u64
+    budget.as_secs().saturating_mul(2).saturating_mul(cores)
+}
+
+/// macOS only accepts RLIM_INFINITY for RLIMIT_AS.
+#[cfg(target_os = "linux")]
+fn limit_address_space(cmd: &mut Command) {
+    let _ = cmd.rlimit_soft(Rlimit::AddressSpace, EXEC_RLIMIT_AS_BYTES)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_address_space(_cmd: &mut Command) {}
+
+/// Run `sh -c command` in `cwd` with a scrubbed env; kill the whole group on timeout/cancel.
+/// `on_line(is_stderr, line)` streams output for ToolProgress.
+pub fn run_sh(
+    command: &str,
+    cwd: &str,
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_line: &dyn Fn(bool, &str),
+) -> Result<SpawnOutput, String> {
+    run_sh_with(command, cwd, timeout, cancel, Some(on_line), &SpawnHooks::plain())
+}
+
+/// [`run_sh`] with spawn hooks and an optional line sink (no line splitting when `None`).
+pub fn run_sh_with(
+    command: &str,
+    cwd: &str,
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    hooks: &SpawnHooks,
+) -> Result<SpawnOutput, String> {
+    let (out, _) = run_streaming_cut(command, cwd, timeout, None, cancel, on_line, hooks)?
+    Ok(out)
+}
+
+/// The shell runner with an idle cut: with `idle_cut` set, a tree
+/// silent and CPU-flat that long is killed as hung, its leaves named; the second value is the idle span
+/// when it was. `None` runs exactly as [`run_sh_with`].
+pub fn run_streaming_cut(
+    command: &str,
+    cwd: &str,
+    timeout: Duration,
+    idle_cut: Option<Duration>,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    hooks: &SpawnHooks,
+) -> Result<(SpawnOutput, Option<Duration>), String> {
+    let started = Instant::now()
+    if cancel.is_cancelled() {
+        return Ok((not_started(started), None))
+    }
+    let args: Vec<String> = vec!["-c".to_string(), format("{}{command}", hooks.prologue)]
+    let mut cmd = match hooks.builder {
+        Some(b) => b(hooks.shell.as_str(), &args, hooks.policy.as_ref(), cwd)
+        None => wrap::command_at(&hooks.shell, &args, hooks.policy.as_ref(), cwd)
+    }
+    let _limits = harden(&mut cmd, cwd, timeout, &hooks.shell)
+    for (k, v) in &hooks.env {
+        cmd.env(k, v)
+    }
+    pump_command_cut(cmd, cwd, started, Some(timeout), idle_cut, cancel, on_line, None)
+}
+
+/// A program, its args, working directory and extra env as plain data (`exec` is below `lang`;
+/// `LangCommand` converts into it).
+#[derive(Clone)]
+pub struct ArgvSpec {
+    pub program: String
+    pub args: Vec<String>
+    pub cwd: String
+    pub env: Vec<(String, String)>
+}
+
+/// Run an argv under `policy`: toolchain env
+/// scrub, then `env`, nulled stdin, own process group; same pump/kill loop as [`run_sh_with`].
+pub fn run_argv(
+    spec: &ArgvSpec,
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    policy: Option<&Policy>,
+) -> Result<SpawnOutput, String> {
+    run_argv_capped(spec, timeout, cancel, on_line, policy, None)
+}
+
+/// As [`run_argv`]; `stdout_cap` keeps only the first N stdout bytes, with no elision marker.
+pub fn run_argv_capped(
+    spec: &ArgvSpec,
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    policy: Option<&Policy>,
+    stdout_cap: Option<usize>,
+) -> Result<SpawnOutput, String> {
+    let started = Instant::now()
+    if cancel.is_cancelled() {
+        return Ok(not_started(started))
+    }
+    let mut cmd = wrap::command(&spec.program, &spec.args, policy)
+    scrub_env_toolchain(&mut cmd)
+    cmd.current_dir(spec.cwd.as_str())
+    for (k, v) in &spec.env {
+        cmd.env(k, v)
+    }
+    cmd.stdin(Stdio::null())
+    cmd.process_group(0)
+    arm_parent_death_signal(&mut cmd)
+    pump_command(cmd, &spec.cwd, started, Some(timeout), cancel, on_line, stdout_cap)
+}
+
+/// Run an already hardened `cmd` (e.g. `gate_sh::hardened_gate_sh`) on the shared pump/kill loop.
+pub fn run_command(
+    cmd: Command,
+    cwd: &str,
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+) -> Result<SpawnOutput, String> {
+    let started = Instant::now()
+    if cancel.is_cancelled() {
+        return Ok(not_started(started))
+    }
+    pump_command(cmd, cwd, started, Some(timeout), cancel, on_line, None)
+}
+
+/// As [`run_command`] with no deadline of its own: only `cancel` (the dispatcher's timeout) stops it.
+pub fn run_command_untimed(cmd: Command, cwd: &str, cancel: &CancelToken) -> Result<
+    SpawnOutput,
+    String,
+> {
+    let started = Instant::now()
+    if cancel.is_cancelled() {
+        return Ok(not_started(started))
+    }
+    pump_command(cmd, cwd, started, None, cancel, None, None)
+}
+
+/// Spawn `cmd` piped and pump it to exit, timeout or cancel, killing the group on the latter two.
+fn pump_command(
+    cmd: Command,
+    cwd: &str,
+    started: Instant,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    stdout_cap: Option<usize>,
+) -> Result<SpawnOutput, String> {
+    let (out, _) = pump_command_cut(cmd, cwd, started, timeout, None, cancel, on_line, stdout_cap)?
+    Ok(out)
+}
+
+/// Pipe `cmd`'s output for the pump. It must NOT set `CREATE_NO_WINDOW` (`base::no_window`): this
+/// runs arbitrary user and agent commands, and a console grandchild (`powershell`, `cmd`, `git.exe`)
+/// of a console-less process gets a new visible console window.
+pub fn pipe_outputs(cmd: &mut Command) {
+    cmd.stdout(Stdio::piped())
+    let _ = cmd.stderr(Stdio::piped())
+}
+
+/// [`pump_command`] with the hang cut: with `idle_cut` set, a tree silent and CPU-flat that long is
+/// killed as hung; the second value is the idle span when it was.
+fn pump_command_cut(
+    mut cmd: Command,
+    cwd: &str,
+    started: Instant,
+    timeout: Option<Duration>,
+    idle_cut: Option<Duration>,
+    cancel: &CancelToken,
+    on_line: Option<&dyn Fn(bool, &str)>,
+    stdout_cap: Option<usize>,
+) -> Result<(SpawnOutput, Option<Duration>), String> {
+    pipe_outputs(&mut cmd)
+    let mut child = cmd.spawn().map_err(fn(e) { format("{e}") })?
+    let pid = child.id()
+    // Process-wide, so the signal/exit path can kill it.
+    let fg = pkg::exec::pgroups::Foreground::register(pid)
+    pkg::exec::pgroups::track_container(pid, &cmd)
+    let Some(stdout) = child.stdout.take() else {
+        let _ = pkg::exec::pgroups::kill_hard(pid)
+        return Err("stdout pipe missing".to_string())
+    }
+    let Some(stderr) = child.stderr.take() else {
+        let _ = pkg::exec::pgroups::kill_hard(pid)
+        return Err("stderr pipe missing".to_string())
+    }
+    let (tx, rx) = mpsc::sync_channel(CHUNK_QUEUE)
+    let tx2 = tx.clone()
+    let _r1 = std::thread::spawn(move fn() { pump_out(stdout, tx) })
+    let _r2 = std::thread::spawn(move fn() { pump_err(stderr, tx2) })
+    let (wtx, wrx) = mpsc::channel()
+    let _w = std::thread::spawn(move fn() { reap_waiter(child, wtx) })
+    let deadline = match timeout {
+        Some(t) => Some(started + t)
+        None => None
+    }
+    // The `ps` snapshot of the hung-leaves line is taken this much before the deadline, so it never
+    // delays the kill: a second deadline, not a second poll.
+    let ps_at = match deadline {
+        Some(d) => match d.checked_sub(Duration::from_millis(EXEC_PS_LEAD_MS)) {
+            Some(t) => Some(t)
+            None => Some(started)
+        }
+        None => None
+    }
+    let mut out_cap = match stdout_cap {
+        Some(n) => Capture::capped(n)
+        None => Capture::new()
+    }
+    let mut err_cap = Capture::new()
+    let mut out_split = LineSplit { pending: Vec::new() }
+    let mut err_split = LineSplit { pending: Vec::new() }
+    let mut out_eof = false
+    let mut err_eof = false
+    let mut timed_out = false
+    let mut cancelled = false
+    let mut exited: Option<Wait> = None
+    let mut snapshot: Option<mpsc::Receiver<String>> = None
+    // The hang cut: sampled on its own tick, never faster than a quarter of the cut.
+    let sample_ms = match idle_cut {
+        Some(c) => IdleWatch::sample_ms(c)
+        None => 0
+    }
+    let mut watch = IdleWatch::new(idle_cut.unwrap_or(Duration::ZERO), 0)
+    let mut next_sample: Option<Instant> = match idle_cut {
+        Some(_) => Some(started + Duration::from_millis(sample_ms))
+        None => None
+    }
+    let mut hung: Option<Duration> = None
+    let mut sel = Select::new()
+    let s_chunk = sel.recv(&rx)
+    let s_wait = sel.recv(&wrx)
+    let _s_cancel = sel.recv(cancel)
+    while !(out_eof && err_eof) {
+        let now = Instant::now()
+        if past(now, deadline) {
+            timed_out = true
+            break
+        }
+        if snapshot.is_none() && past(now, ps_at) {
+            snapshot = Some(start_snapshot())
+        }
+        if past(now, next_sample) {
+            let at = u64::saturating_from(now.duration_since(started).as_millis())
+            if let Some(idle) = watch.sample(
+                at,
+                group_cpu::tree_cpu_cs(u32::saturating_from(pid)),
+            ) {
+                hung = Some(idle)
+                timed_out = true
+                break
+            }
+            next_sample = Some(now + Duration::from_millis(sample_ms))
+        }
+        if let Some(i) = park(&mut sel, now, deadline, ps_at, next_sample) {
+            if i == s_chunk {
+                match rx.try_recv() {
+                    Ok(Chunk::Data(is_err, bytes)) => {
+                        watch.output(u64::saturating_from(now.duration_since(started).as_millis()))
+                        if is_err {
+                            err_cap.push(&bytes)
+                        } else {
+                            out_cap.push(&bytes)
+                        }
+                        if let Some(f) = on_line {
+                            if is_err {
+                                err_split.feed(&bytes, true, f)
+                            } else {
+                                out_split.feed(&bytes, false, f)
+                            }
+                        }
+                    }
+                    Ok(Chunk::Eof(is_err)) => {
+                        if is_err {
+                            err_eof = true
+                            if let Some(f) = on_line {
+                                err_split.finish(true, f)
+                            }
+                        } else {
+                            out_eof = true
+                            if let Some(f) = on_line {
+                                out_split.finish(false, f)
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if i == s_wait {
+                exited = Some(take_wait(&wrx))
+                // Its one message has arrived: stop arming it, or it stays ready forever.
+                sel.remove(s_wait)
+            } else {
+                cancelled = true
+                break
+            }
+        }
+    }
+    // EOF is not exit: a child that closed its pipes can run on, so the wait shares the deadline.
+    // A fresh `Select`, because `rx` is disconnected now and would be ready on every scan.
+    while exited.is_none() && !timed_out && !cancelled {
+        let now = Instant::now()
+        if past(now, deadline) {
+            timed_out = true
+            break
+        }
+        if snapshot.is_none() && past(now, ps_at) {
+            snapshot = Some(start_snapshot())
+        }
+        let mut wait_sel = Select::new()
+        let s_done = wait_sel.recv(&wrx)
+        let _s_cancel2 = wait_sel.recv(cancel)
+        if let Some(i) = park(&mut wait_sel, now, deadline, ps_at, None) {
+            if i == s_done {
+                exited = Some(take_wait(&wrx))
+            } else {
+                cancelled = true
+                break
+            }
+        }
+    }
+    if timed_out || cancelled {
+        let mut leaves: Option<String> = None
+        if timed_out {
+            // A cut lands before the pre-deadline `ps` snapshot: take one now.
+            if snapshot.is_none() && hung.is_some() {
+                snapshot = Some(start_snapshot())
+            }
+            if let Some(rx) = &snapshot {
+                if let Ok(ps) = rx.recv_timeout(Duration::from_millis(EXEC_PS_WAIT_MS)) {
+                    leaves = hung_leaves_line(&ps, i32::saturating_from(pid))
+                }
+            }
+        }
+        let _ = pkg::exec::pgroups::kill_hard(pid)
+        if exited.is_none() {
+            let _ = wrx.recv_timeout(Duration::from_millis(EXEC_REAP_GRACE_MS))
+        }
+        let stdout_total = out_cap.seen
+        let out_bytes = out_cap.finish()
+        let err_bytes = err_cap.finish()
+        let partial_stdout = partial_lines(&out_bytes, out_eof)
+        let mut partial_stderr = partial_lines(&err_bytes, err_eof)
+        if let Some(line) = leaves {
+            if let Some(f) = on_line {
+                f(true, &line)
+            }
+            partial_stderr.push_str(&line)
+            partial_stderr.push('\n')
+        }
+        return Ok(
+            (
+                SpawnOutput {
+                    exit_code: None,
+                    signal: None,
+                    status: None,
+                    stdout: out_bytes,
+                    stdout_total,
+                    stderr: err_bytes,
+                    partial_stdout,
+                    partial_stderr,
+                    timed_out,
+                    cancelled,
+                    pid,
+                    elapsed: started.elapsed(),
+                },
+                hung,
+            ),
+        )
+    }
+    let mut code: Option<i32> = None
+    let mut signal: Option<i32> = None
+    let mut status: Option<std::process::ExitStatus> = None
+    let mut wait_err: Option<String> = None
+    match exited {
+        Some(Wait::Exited(st)) => {
+            code = st.code()
+            signal = st.signal()
+            status = Some(st)
+        }
+        Some(Wait::Failed(m)) => wait_err = Some(m)
+        None => {}
+    }
+    std::mem::drop(fg)
+    if let Some(m) = wait_err {
+        let _ = pkg::exec::pgroups::kill_hard(pid)
+        return Err(m)
+    }
+    // The shell is reaped; anything it backgrounded is still in its group.
+    pkg::exec::pgroups::adopt(pid, cwd)
+    let stdout_total = out_cap.seen
+    Ok(
+        (
+            SpawnOutput {
+                exit_code: code,
+                signal,
+                status,
+                stdout: out_cap.finish(),
+                stdout_total,
+                stderr: err_cap.finish(),
+                partial_stdout: String::new(),
+                partial_stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
+                pid,
+                elapsed: started.elapsed(),
+            },
+            None,
+        ),
+    )
+}
+
+/// The waiter's message, or a failure when its sender is gone (`try_recv` only misses on a panic).
+fn take_wait(rx: &mpsc::Receiver<Wait>) -> Wait {
+    rx.try_recv().unwrap_or_else(fn(_) { Wait::Failed("child wait channel closed".to_string()) })
+}
+
+fn past(now: Instant, at: Option<Instant>) -> bool {
+    match at {
+        Some(t) => now >= t
+        None => false
+    }
+}
+
+/// Park on `sel` up to the next wake-up (deadline, `ps` snapshot, hang-cut sample); forever when
+/// there is none.
+fn park(
+    sel: &mut Select,
+    now: Instant,
+    deadline: Option<Instant>,
+    ps_at: Option<Instant>,
+    sample_at: Option<Instant>,
+) -> Option<usize> {
+    let mut next: Option<Instant> = deadline
+    if let Some(p) = ps_at {
+        if p > now && next.map_or(true, fn(n) { p < n }) {
+            next = Some(p)
+        }
+    }
+    if let Some(t) = sample_at {
+        if next.map_or(true, fn(n) { t < n }) {
+            next = Some(t)
+        }
+    }
+    match next {
+        Some(t) => sel.wait_timeout(wait_slice(now, t))
+        None => Some(sel.wait())
+    }
+}
+
+/// How long the loop may park until `at`, at least 1 ms.
+fn wait_slice(now: Instant, at: Instant) -> Duration {
+    let slice = if at > now {
+        at.duration_since(now)
+    } else {
+        Duration::ZERO
+    }
+    if slice.as_millis() == 0 {
+        return Duration::from_millis(1)
+    }
+    slice
+}
+
+fn not_started(started: Instant) -> SpawnOutput {
+    SpawnOutput {
+        exit_code: None,
+        signal: None,
+        status: None,
+        stdout: Vec::new(),
+        stdout_total: 0,
+        stderr: Vec::new(),
+        partial_stdout: String::new(),
+        partial_stderr: String::new(),
+        timed_out: false,
+        cancelled: true,
+        pid: 0,
+        elapsed: started.elapsed(),
+    }
+}
+
+/// Pipeline tails that wait on input and are never the hang itself.
+const WAITING_FILTERS: [&str; 8] = ["tail", "head", "tee", "grep", "cat", "sort", "uniq", "wc"]
+
+/// Raw `ps` listing, fetched on a helper thread (empty on failure).
+fn start_snapshot() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel()
+    let _w = std::thread::spawn(
+        move fn() {
+            let mut ps = Command::new("ps")
+            scrub_env(&mut ps)
+            ps.args(&["-A", "-o", "pid=,ppid=,pgid=,etime=,command="])
+            ps.stdin(Stdio::null())
+            ps.stdout(Stdio::piped())
+            ps.stderr(Stdio::null())
+            let text = match ps.output() {
+                Ok(o) => String::from_utf8_lossy(&o.stdout)
+                Err(_) => String::new()
+            }
+            let _ = tx.send(text)
+        },
+    )
+    rx
+}
+
+struct PsRow {
+    pid: i32
+    ppid: i32
+    etime: String
+    cmd: String
+}
+
+/// Next whitespace-delimited field and the rest.
+fn field(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start()
+    let mut at = 0
+    let mut found = false
+    for c in s.chars() {
+        if c.is_whitespace() {
+            found = true
+            break
+        }
+        at += c.len_utf8()
+    }
+    if !found {
+        return None
+    }
+    Some((&s[..at], &s[at..]))
+}
+
+/// `[still running when the timeout killed it: ...]` for up to 3 leaf processes of `pgid`.
+pub fn hung_leaves_line(ps: &str, pgid: i32) -> Option<String> {
+    let mut rows: Vec<PsRow> = Vec::new()
+    for l in ps.lines() {
+        let Some((pid, r)) = field(l) else {
+            continue
+        }
+        let Some((ppid, r)) = field(r) else {
+            continue
+        }
+        let Some((group, r)) = field(r) else {
+            continue
+        }
+        let Some((etime, cmd)) = field(r) else {
+            continue
+        }
+        let Ok(g) = group.parse::<i32>() else {
+            continue
+        }
+        if g != pgid {
+            continue
+        }
+        let (Ok(a), Ok(b)) = (pid.parse::<i32>(), ppid.parse::<i32>()) else {
+            continue
+        }
+        let (p, pp) = (a, b)
+        rows.push(
+            PsRow {
+                pid: p,
+                ppid: pp,
+                etime: etime.to_string(),
+                cmd: cmd.trim().to_string(),
+            },
+        )
+    }
+    let mut leaves: Vec<String> = Vec::new()
+    for row in &rows {
+        if rows.iter().any(fn(r) { r.ppid == row.pid }) {
+            continue
+        }
+        let prog = row.cmd.split_whitespace().next().unwrap_or("")
+        let base = match prog.rsplit_once('/') {
+            Some((_, b)) => b
+            None => prog
+        }
+        if WAITING_FILTERS.contains(&base) {
+            continue
+        }
+        if leaves.len() >= 3 {
+            break
+        }
+        let cmd: String = row.cmd.chars().take(200).collect()
+        leaves.push(format("`{cmd}` (pid {}, running {})", row.pid, row.etime))
+    }
+    if leaves.is_empty() {
+        None
+    } else {
+        Some(format("[still running when the timeout killed it: {}]", leaves.join("; ")))
+    }
+}

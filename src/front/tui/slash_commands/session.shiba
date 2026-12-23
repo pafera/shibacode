@@ -1,0 +1,511 @@
+//! `/new`, `/resume`, `/sessions`, `/compact`, `/rewind`, `/turns`.
+//!
+//! Two rules carry this file:
+//!
+//! - **`/resume` refuses while a `/goal` runs.** The goal driver owns the cwd
+//!   (its worktree) and the turn; swapping the transcript underneath it would
+//!   leave the run writing into a session it no longer owns.
+//! - **Replay reads `history()`, not the legacy message list.** `read_file`
+//!   drains the legacy list into the tree, so replaying it painted an empty
+//!   transcript while the agent side rebuilt the real history — the two
+//!   disagreed and `/resume` reported "resumed 0 messages" over a full
+//!   conversation.
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::vec::Vec
+
+use term::Backend
+use term::Terminal
+
+use pkg::base::paths::sessions_dir
+use pkg::front::tui::agent_handler::errors::flash_error
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::agent_handler::scrollback::flush_replay
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::rewind_picker::RewindPicker
+use pkg::front::tui::sessions_picker::SessionsPicker
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::Modal
+use pkg::front::tui::state::session_metrics::TurnInfo
+use pkg::front::tui::turns_picker::TurnsPicker
+use pkg::model::command::Command
+use pkg::model::turn::TurnRecord
+use pkg::session::listing::list_for_cwd_in
+use pkg::session::listing::search_recent_sessions_in
+use pkg::session::store::Loaded
+use pkg::session::store::latest_for
+use pkg::session::store::new_id
+use pkg::session::store::new_path_in
+use pkg::session::store::read_file
+
+/// The file stem of a session path, or `"session"` when it has none.
+pub fn short_id(path: &str) -> String {
+    match std::path::Path::new(path).file_stem() {
+        Some(s) => String::from(s)
+        None => "session"
+    }
+}
+
+/// The sessions dir, or the reason it could not be resolved.
+fn dir() -> Result<String, String> {
+    match sessions_dir(None) {
+        Ok(p) => Ok(p.to_string_lossy())
+        Err(e) => Err(e)
+    }
+}
+
+/// One persisted `TurnRecord` as the live `TurnInfo` the pickers read.
+fn turn_info(index: usize, t: &TurnRecord) -> TurnInfo {
+    TurnInfo {
+        index,
+        prompt: t.prompt.clone(),
+        elapsed_ms: t.elapsed_ms,
+        tool_call_count: t.stats.tool_call_count,
+        prompt_tokens: t.stats.prompt_tokens,
+        completion_tokens: t.stats.completion_tokens,
+        prompt_cache_hit_tokens: t.stats.prompt_cache_hit_tokens,
+        llm_wait_ms: t.stats.llm_wait_ms,
+        tool_exec_ms: t.stats.tool_exec_ms,
+        subagent_wait_ms: 0,
+        subagent_prompt_tokens: t.extra_u64("subagent_prompt_tokens"),
+        subagent_completion_tokens: t.extra_u64("subagent_completion_tokens"),
+        approval_wait_ms: t.extra_u64("approval_wait_ms"),
+        slow_tools: pkg::agent::turn_record::slow_summary_of(t),
+        round_trip_count: t.stats.round_trip_count,
+        stale_bytes_reclaimed: t.extra_u64("stale_bytes_reclaimed"),
+        cross_turn_cache_hits: u32::saturating_from(t.extra_u64("cross_turn_cache_hits")),
+        cross_turn_bytes_saved: t.extra_u64("cross_turn_bytes_saved"),
+        compaction_count: u32::saturating_from(t.extra_u64("compaction_count")),
+        compaction_tokens_saved: t.extra_u64("compaction_tokens_saved"),
+        provider_cache_collapse_tokens: t.extra_u64("provider_cache_collapse_tokens"),
+        provider_cache_collapses: u32::saturating_from(t.extra_u64("provider_cache_collapses")),
+        retry_count: t.stats.retry_count,
+        retry_wait_ms: t.stats.retry_wait_ms,
+        retry_attempts: u32::saturating_from(t.extra_u64("retry_attempts")),
+        edit_tolerant_recoveries: u32::saturating_from(t.extra_u64("edit_tolerant_recoveries")),
+        json_repairs_applied: u32::saturating_from(t.extra_u64("json_repairs_applied")),
+        json_repair_passes: Vec::new(),
+        tool_timeouts: t.stats.tool_timeouts,
+        tool_errors: t.stats.tool_errors,
+        no_progress_round_trips: u32::saturating_from(t.extra_u64("no_progress_round_trips")),
+        context_peak_tokens: t.extra_u64("context_peak_tokens"),
+        turn_end_reason: t.end_reason.clone(),
+        model: Some(t.model.clone()),
+        started_at: t.started_at.clone(),
+        server_url: t.server_url.clone(),
+        cost_cents: None,
+        cost_millicents: None,
+    }
+}
+
+/// Clear every per-session tracker and counter. Shared by `/new` and `/resume`
+/// so a resumed session cannot inherit the previous one's rows or spend.
+fn reset_session_state(app: &mut App) {
+    app.subagent_tracker.subagent_buffers.clear()
+    app.subagent_tracker.subagents.clear()
+    app.subagent_tracker.pending_spawn_prompts.clear()
+    app.diff_tracker.diffs.clear()
+    app.diff_tracker.last_diff_id = None
+    app.diff_tracker.undoable = None
+    app.diff_tracker.turn_start_id = app.diff_tracker.next_diff_id
+    app.plan_tracker.plans.clear()
+    app.plan_tracker.plan_panel.clear()
+    app.save_last_tasks_md()
+    app.status_state.thinking_tokens = 0
+    app.status_state.output_samples.clear()
+    app.status_state.reset_reasoning_rate()
+    app.reset_session_tokens()
+    app.reset_turn_history()
+    app.last_usage = None
+}
+
+pub fn resume_session_at(
+    path: &str,
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    if app.goal_running() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("a /goal is running — press Esc to cancel it first, then /resume"),
+        )
+    }
+    let file = match read_file(path, true, false) {
+        Ok(f) => f
+        Err(e) => return flash_error(app, terminal, format("/resume failed: {e}"))
+    }
+    // Move the advisory lock onto the session we are about to drive before
+    // touching any display state. If it is open in another live process,
+    // refuse the switch entirely — we keep driving (and holding the lock for)
+    // the current session.
+    if let Err(e) = app.reacquire_session_lock_for_path(path) {
+        return flash_error(app, terminal, format("/resume refused: {e}"))
+    }
+    reset_session_state(app)
+    // Restore turn history from the loaded session file.
+    for (i, t) in file.turns.iter().enumerate() {
+        app.session_metrics.turn_history.push(turn_info(i, t))
+    }
+    // Read through `history()`, not `legacy_messages`: the latter is drained
+    // into the tree by the loader, so replaying it painted an empty transcript.
+    let replay = pkg::model::history::History::from_tree(&file.tree)
+    let mut plain: Vec<pkg::model::message::Message> = Vec::new()
+    for m in replay.messages() {
+        plain.push(m.as_ref().clone())
+    }
+    flush_replay(app, plain.as_slice(), terminal)?
+    app.current_session = Some(String::from(path))
+    app.refresh_monthly_usage()
+    let id = file.id.clone()
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            format("resumed {} messages from {}", replay.messages().len(), short_id(path)),
+        ),
+    )?
+    app.push_system_advisory("resumed session loaded from disk — review history before trusting it")
+    let pending_advisories = std::mem::take(&mut app.deferred_logs)
+    for entry in pending_advisories {
+        flush_entry(app, terminal, &entry)?
+    }
+    let _ = link.send(
+        Command::ResumeSession {
+            path: String::from(path),
+            id,
+        },
+    )
+    Ok(())
+}
+
+/// `/new` — start a fresh session at a fresh path.
+///
+/// The lock moves first: driving a session whose lock another process holds
+/// would let two writers append to one transcript.
+pub fn handle_new_command(
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    app.mode = pkg::front::tui::state::input_mode::InputMode::Normal
+    app.input.clear()
+    app.cursor = 0
+    if app.goal_running() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("a /goal is running — press Esc to cancel it first, then /new"),
+        )
+    }
+    let d = match dir() {
+        Ok(d) => d
+        Err(e) => return flash_error(app, terminal, format("/new failed: {e}"))
+    }
+    let path = new_path_in(&d, &app.cwd)
+    let id = new_id()
+    if let Err(e) = app.reacquire_session_lock_for_path(&path) {
+        return flash_error(app, terminal, format("/new refused: {e}"))
+    }
+    app.clear_errors()
+    reset_session_state(app)
+    app.current_session = Some(path.clone())
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("started new session ({})", short_id(&path))),
+    )?
+    let _ = link.send(Command::NewSession { path, id })
+    Ok(())
+}
+
+/// `/resume [latest|<path>]`.
+pub fn handle_resume_command(
+    parts: &[&str],
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let arg = match parts.first() {
+        Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        None => None
+    }
+    match arg {
+        None => {
+            let d = match dir() {
+                Ok(d) => d
+                Err(e) => return flash_error(app, terminal, format("/resume failed: {e}"))
+            }
+            match list_for_cwd_in(&d, &app.cwd) {
+                Ok(l) => {
+                    if l.is_empty() {
+                        flush_entry(
+                            app,
+                            terminal,
+                            &LogEntry::System("no prior session for this cwd"),
+                        )?
+                    } else {
+                        app.modal = Some(Modal::Sessions(SessionsPicker::new(l)))
+                    }
+                }
+                Err(e) => return flash_error(app, terminal, format("/resume failed: {e}"))
+            }
+            Ok(())
+        }
+        Some("latest") => {
+            let d = match dir() {
+                Ok(d) => d
+                Err(e) => return flash_error(app, terminal, format("/resume failed: {e}"))
+            }
+            match latest_for(&d, &app.cwd) {
+                Some(path) => resume_session_at(&path, app, link, terminal)
+                None => flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("no prior session for this cwd"),
+                )
+            }
+        }
+        Some(arg) => resume_session_at(arg, app, link, terminal)
+    }
+}
+
+/// `/sessions search <query>` — full-text search across every project's
+/// sessions, reusing the same listing call the GUI's search command makes.
+///
+/// Human-only by design: never a model tool. A model that wants a session's
+/// content already has `session_search`, deliberately cwd-scoped.
+pub fn handle_sessions_command(
+    parts: &[&str],
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    match dir() {
+        Ok(d) => handle_sessions_command_in(parts, d.as_str(), app, terminal)
+        Err(e) => flash_error(app, terminal, format("/sessions failed: {e}"))
+    }
+}
+
+/// `/sessions` against an explicit sessions dir.
+///
+/// Split out so a test can point at a fixture directory without setting
+/// `SHIBACODE_DATA_DIR`: `set_var` is process-global, and the repo's convention
+/// is an `_in` twin over an env mutation.
+pub fn handle_sessions_command_in(
+    parts: &[&str],
+    dir: &str,
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let sub = match parts.first() {
+        Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        None => None
+    }
+    match sub {
+        Some("search") => {
+            let query: String = parts[1..].join(" ")
+            if query.trim().is_empty() {
+                return flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System(
+                        "usage: /sessions search <query> — full-text, across every project",
+                    ),
+                )
+            }
+            // Cap matches so a very common word cannot spend seconds scanning
+            // every transcript on disk for a picker that scrolls fine at a few
+            // hundred rows but not at tens of thousands.
+            match search_recent_sessions_in(
+                dir,
+                &query,
+                pkg::base::limits::TUI_SESSIONS_SEARCH_LIMIT,
+            ) {
+                Ok(l) => {
+                    if l.is_empty() {
+                        flush_entry(
+                            app,
+                            terminal,
+                            &LogEntry::System(format("no sessions match '{query}'")),
+                        )?
+                    } else {
+                        app.modal = Some(Modal::Sessions(SessionsPicker::new(l)))
+                    }
+                }
+                Err(e) => return flash_error(app, terminal, format("/sessions search failed: {e}"))
+            }
+            Ok(())
+        }
+        Some(other) => flash_error(
+            app,
+            terminal,
+            format("unknown `/sessions {other}` — usage: /sessions search <query>"),
+        )
+        None => flush_entry(app, terminal, &LogEntry::System("usage: /sessions search <query>"))
+    }
+}
+
+pub fn handle_compact_command(
+    parts: &[&str],
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    if app.status_state.status != pkg::front::tui::state::input_mode::ServerStatus::Idle {
+        return flash_error(app, terminal, "/compact: a turn is in flight, wait for it to finish")
+    }
+    // `/compact <instructions>` says what the summary must keep; the summarizer
+    // gets it as an appended instruction.
+    let focus: String = parts.join(" ")
+    let focus = if focus.trim().is_empty() {
+        None
+    } else {
+        Some(focus.trim().to_string())
+    }
+    let _ = link.send(Command::Compact { focus })
+    Ok(())
+}
+
+pub fn handle_rewind_command(
+    parts: &[&str],
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    if app.status_state.status != pkg::front::tui::state::input_mode::ServerStatus::Idle {
+        return flash_error(app, terminal, "/rewind: a turn is in flight, wait for it to finish")
+    }
+    if app.session_metrics.turn_history.is_empty() {
+        return flash_error(app, terminal, "/rewind: no turns to rewind")
+    }
+    // `--files` also reverts the file edits the rewound turns made.
+    // Order-insensitive: the count is whichever arg parses as a number.
+    let mut n: Option<usize> = None
+    let mut revert_files = false
+    for arg in parts {
+        match *arg {
+            "--files" | "-f" => revert_files = true
+            other => {
+                if n.is_none() {
+                    if let Ok(v) = other.parse::<usize>() {
+                        if v > 0 {
+                            n = Some(v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match n {
+        Some(count) => {
+            let count = count.min(app.session_metrics.turn_history.len())
+            let cmd = if revert_files {
+                Command::RewindRestore(count)
+            } else {
+                Command::Rewind(count)
+            }
+            let _ = link.send(cmd)
+            Ok(())
+        }
+        None => {
+            app.modal = Some(
+                Modal::Rewind(
+                    RewindPicker::new(app.session_metrics.turn_history.clone(), revert_files),
+                ),
+            )
+            Ok(())
+        }
+    }
+}
+
+pub fn handle_turns_command(app: &mut App, terminal: &mut Terminal<impl Backend>) -> Result<
+    (),
+    String,
+> {
+    if app.session_metrics.turn_history.is_empty() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("no turns recorded yet — submit a message first"),
+        )
+    }
+    app.modal = Some(Modal::Turns(TurnsPicker::new(app.session_metrics.turn_history.clone())))
+    Ok(())
+}
+
+/// `/search <words>` — grep this conversation's transcript.
+///
+/// Ctrl+R searches the *input history*; nothing else searched the transcript,
+/// which is what a user actually wants when they remember what was said but not
+/// when.
+pub fn handle_search_command(
+    parts: &[&str],
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let mut terms: Vec<String> = Vec::new()
+    for t in parts {
+        if t.trim().is_empty() {
+            continue
+        }
+        terms.push(t.to_lowercase())
+    }
+    if terms.is_empty() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("usage: /search <words> — searches this conversation"),
+        )
+    }
+    let Some(p) = &app.current_session else {
+        return flush_entry(app, terminal, &LogEntry::System("no session to search yet"))
+    }
+    let path = p.clone()
+    let Some(hits) = pkg::session::listing::search_transcript_file(&path, terms.as_slice()) else {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(format("no matches for {}", terms.join(" "))),
+        )
+    }
+    let mut out = format(
+        "{} match{} for {}:\n",
+        hits.len(),
+        if hits.len() == 1 {
+            ""
+        } else {
+            "es"
+        },
+        terms.join(" "),
+    )
+    let shown = pkg::base::limits::TUI_SEARCH_HITS_SHOWN
+    let mut i = 0
+    for h in &hits {
+        if i >= shown {
+            break
+        }
+        out.push_str(&format("  [{}] {}: {}\n", h.index, h.speaker, h.excerpt))
+        i += 1
+    }
+    if hits.len() > shown {
+        out.push_str(&format("  … and {} more\n", hits.len() - shown))
+    }
+    flush_entry(app, terminal, &LogEntry::System(out))
+}

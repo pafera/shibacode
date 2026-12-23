@@ -1,0 +1,706 @@
+//! The `costs` module (`cost_summary`).
+//!
+//! The pure row and group builders come first; then one test per range over a seeded ledger, the whole
+//! answer's shape on an empty data dir, the rejections the row's `rejects: "String"`
+//! implies, and one round trip over the real wire.
+use std::collections::Map
+use std::json::Object
+use std::json::Value
+
+use pkg::base::clock::Clock
+use pkg::config::budget::UsageRow
+use pkg::front::gui::cmd::costs::SessionFact
+use pkg::front::gui::cmd::costs::{dispatch, project_name, rows_from_aggregated, rows_with_month, session_groups}
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::testkit::TestHost
+use pkg::llm::ledger::{insert, open_at, Origin}
+use pkg::llm::ledger_costs::{Bucket, SessionFirstRoute, SessionHeader, SessionSpend, today_utc}
+use pkg::llm::pricing::{blend_recorded_cost, cost_label_for}
+use pkg::model::usage::Usage
+use pkg::session::meta::SessionMeta
+
+fn args_of(pairs: Vec<(&str, Value)>) -> Value {
+    let mut o = Object::new()
+    for (k, v) in pairs {
+        let _ = o.insert(k.to_string(), v)
+    }
+    Value::object(o)
+}
+
+fn row(
+    url: &str,
+    model: &str,
+    prompt: u64,
+    completion: u64,
+    requests: u64,
+    cached: u64,
+) -> UsageRow {
+    UsageRow {
+        server_url: url.to_string(),
+        model: model.to_string(),
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+        request_count: requests,
+        cached_prompt_tokens: cached,
+        rec_millicents: 0,
+        rec_prompt_tokens: 0,
+        rec_completion_tokens: 0,
+        rec_request_count: 0,
+        rec_cached_prompt_tokens: 0,
+    }
+}
+
+fn bucket(label: &str, usage: UsageRow) -> Bucket {
+    Bucket { label: label.to_string(), usage }
+}
+
+fn ym(row: &pkg::front::gui::cmd::costs::CostSummaryRow) -> String {
+    match &row.year_month {
+        Some(s) => s.clone()
+        None => String::new()
+    }
+}
+
+// ------------------------------------------------------- row and group builders
+/// A priced row + a NULL-priced row for one route. The priced
+/// row's stored 7 millicents stand; only the NULL row is estimated.
+#[test]
+fn rows_price_only_the_unrecorded_remainder() {
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    let mut priced = row(url, model, 1_000_000, 1_000_000, 1, 0)
+    priced.rec_millicents = 7
+    priced.rec_prompt_tokens = 1_000_000
+    priced.rec_completion_tokens = 1_000_000
+    priced.rec_request_count = 1
+    let legacy = row(url, model, 10_000, 2_000, 1, 0)
+    let estimate = cost_label_for(url, model, 10_000, 2_000, 1, 0, &Clock::real())
+    let Some(est_millicents) = estimate.millicents else {
+        panic("deepseek-chat prices tokens")
+    }
+    let want = blend_recorded_cost(7, estimate)
+    assert_eq(want.millicents, Some(7 + est_millicents))
+    let merged = rows_from_aggregated(
+        &vec![bucket("2026-09-01", priced.clone()), bucket("2026-09-02", legacy.clone())],
+    )
+    assert_eq(merged.len(), 1)
+    assert_eq(merged[0].cost_cents, want.cents.unwrap())
+    assert_eq(merged[0].cost_label, want.label)
+    let by_day = rows_with_month(
+        &vec![bucket("2026-09-01", priced), bucket("2026-09-02", legacy)],
+        &Map::new(),
+    )
+    let mut found = 0
+    for r in by_day.iter() {
+        if ym(r) == "2026-09-01" && !r.server_url.is_empty() {
+            found += 1
+            match (&r.cost_cents, &0) {
+                (left, right) => {
+                    assert(
+                        *left == *right,
+                        &format(
+                            "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                            format("stored 7 millicents, not a re-price of 2M tokens"),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    assert_eq(found, 1)
+}
+
+#[test]
+fn rows_with_month_preserves_and_sums_cached_prompt_tokens() {
+    // Two providers in the same month: each detail row keeps its own cache-hit
+    // total, and the per-period total row (empty server_url) sums them.
+    let rows = vec![
+        bucket("2026-08", row("a.example", "m1", 100, 50, 1, 40)),
+        bucket("2026-08", row("b.example", "m2", 200, 60, 1, 60)),
+    ]
+    let out = rows_with_month(&rows, &Map::new())
+    let mut detail: Vec<u64> = Vec::new()
+    let mut total = 0
+    for r in out.iter() {
+        if r.server_url.is_empty() {
+            total = r.cached_prompt_tokens
+        } else {
+            detail.push(r.cached_prompt_tokens)
+        }
+    }
+    assert_eq(detail.len(), 2)
+    assert_eq(detail[0], 40)
+    assert_eq(detail[1], 60)
+    assert_eq(total, 100)
+}
+
+#[test]
+fn rows_from_aggregated_sums_cached_prompt_tokens() {
+    // Two periods for the same (server_url, model) merge into one row with the
+    // cache-hit totals summed.
+    let out = rows_from_aggregated(
+        &vec![
+            bucket("2026-08", row("a.example", "m1", 100, 50, 1, 30)),
+            bucket("2026-09", row("a.example", "m1", 200, 60, 1, 70)),
+        ],
+    )
+    assert_eq(out.len(), 1)
+    assert_eq(out[0].cached_prompt_tokens, 100)
+}
+
+fn session_spend(
+    session_id: &str,
+    url: &str,
+    model: &str,
+    prompt: u64,
+    completion: u64,
+) -> SessionSpend {
+    SessionSpend {
+        session_id: session_id.to_string(),
+        delegated: false,
+        subagent_id: 0,
+        usage: row(url, model, prompt, completion, 1, 0),
+    }
+}
+
+fn subagent_spend(
+    session_id: &str,
+    subagent_id: u64,
+    url: &str,
+    model: &str,
+    prompt: u64,
+    completion: u64,
+) -> SessionSpend {
+    SessionSpend {
+        session_id: session_id.to_string(),
+        delegated: true,
+        subagent_id,
+        usage: row(url, model, prompt, completion, 1, 0),
+    }
+}
+
+fn first_route(session_id: &str, url: &str, model: &str) -> SessionFirstRoute {
+    SessionFirstRoute {
+        session_id: session_id.to_string(),
+        server_url: url.to_string(),
+        model: model.to_string(),
+    }
+}
+
+fn header(session_id: &str, started_at: &str) -> SessionHeader {
+    SessionHeader {
+        session_id: session_id.to_string(),
+        project_cwd: "/proj/one".to_string(),
+        first_at: started_at.to_string(),
+        last_at: started_at.to_string(),
+    }
+}
+
+/// The whole point of `subagent_session_id`: delegated spend lands under the
+/// session that spawned it, and two subagents that ran on the same model stay two
+/// rows.
+#[test]
+fn session_groups_attach_each_subagent_to_its_own_session() {
+    let facts: Map<String, SessionFact> = Map::new()
+    let groups = session_groups(
+        "s1",
+        &vec![header("s1", "2026-09-01T00:00:00Z"), header("s2", "2026-08-01T00:00:00Z")],
+        &vec![
+            session_spend("s1", "a.example", "m1", 100, 10),
+            subagent_spend("s1", 0, "a.example", "m1", 20, 2),
+            subagent_spend("s1", 1, "a.example", "m1", 30, 3),
+            subagent_spend("s2", 0, "b.example", "m2", 5, 1),
+        ],
+        &vec![first_route("s1", "first.example", "m0")],
+        &facts,
+    )
+    assert_eq(groups.len(), 2)
+    // Newest first, and the current session pinned ahead of both.
+    assert_eq(groups[0].session_id, "s1")
+    assert(groups[0].is_current, "the panel's own session leads")
+    assert_eq(groups[0].rows.len(), 1)
+    match (&groups[0].subagents.len(), &2) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("two runs on one model stay two rows"),
+                ),
+            )
+        }
+    }
+    assert_eq(groups[0].subagents[1].subagent_id, 1)
+    // The session's own line covers its own rows *and* its subagents.
+    assert_eq(groups[0].prompt_tokens, 150)
+    assert_eq(groups[0].completion_tokens, 15)
+    assert_eq(groups[1].session_id, "s2")
+    assert(!groups[1].is_current, "only one session is current")
+    assert_eq(groups[1].subagents.len(), 1)
+    assert_eq(groups[1].prompt_tokens, 5)
+    // The Provider and Model cells name the session's first turn, which the totals
+    // above cannot: a session runs on many routes.
+    assert_eq(groups[0].first_turn_server_url, "first.example")
+    assert_eq(groups[0].first_turn_model, "m0")
+    assert_eq(groups[1].first_turn_server_url, "")
+    assert_eq(groups[1].first_turn_model, "")
+}
+
+/// A session with no rows yet is still the one the reader is in, so it is listed
+/// rather than absent -- otherwise a fresh session's panel shows only others.
+#[test]
+fn session_groups_pin_the_current_session_before_it_has_rows() {
+    let facts: Map<String, SessionFact> = Map::new()
+    let groups = session_groups(
+        "s-new",
+        &vec![header("s-old", "2026-09-01T00:00:00Z")],
+        &vec![session_spend("s-old", "a.example", "m1", 10, 1)],
+        &vec![first_route("s-old", "first.example", "m0")],
+        &facts,
+    )
+    assert_eq(groups.len(), 2)
+    assert_eq(groups[0].session_id, "s-new")
+    assert(groups[0].is_current, "the pinned session leads")
+    assert(groups[0].rows.is_empty(), "it has no rows yet")
+    assert_eq(groups[0].total_cost_cents, 0)
+    assert_eq(groups[0].first_turn_server_url, "")
+    assert_eq(groups[1].session_id, "s-old")
+}
+
+#[test]
+fn project_name_is_the_last_path_component() {
+    assert_eq(project_name("/Users/x/projects/shibacode"), "shibacode")
+    assert_eq(project_name("/Users/x/projects/shibacode/"), "shibacode")
+    assert_eq(project_name(""), "")
+}
+
+// ------------------------------------------------------- one test per range
+/// A temp data dir the ledger and the sessions dir live under, and the guard that
+/// puts the environment back.
+fn isolated(name: &str) -> (std::fs::TempDir, std::env::ScopedVar, String) {
+    let dir = std::fs::TempDir::with_prefix(name).unwrap()
+    let data = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let g = std::env::scoped_var("SHIBACODE_DATA_DIR", data.as_str())
+    (dir, g, data)
+}
+
+fn origin(session: &str, turn: u32) -> Origin {
+    Origin {
+        session_id: session.to_string(),
+        turn_index: turn,
+        round_index: 0,
+        project_cwd: "/w/proj".to_string(),
+        subagent_session_id: String::new(),
+        subagent_id: 0,
+        upstream: String::new(),
+    }
+}
+
+fn usage(p: u64, c: u64) -> Usage {
+    let mut u = Usage::zero()
+    u.prompt_tokens = p
+    u.completion_tokens = c
+    u.total_tokens = p + c
+    u
+}
+
+fn invoke(ctx: &GuiCtx, range: &str, session_id: &str) -> Value {
+    let args = args_of(vec![("range", Value::text(range)), ("sessionId", Value::text(session_id))])
+    match dispatch(ctx, "cost_summary", &args) {
+        Some(Ok(v)) => v
+        Some(Err(e)) => panic(&format("cost_summary rejected: {}", e.message()))
+        None => panic("`costs` owns cost_summary")
+    }
+}
+
+fn invoke_month(ctx: &GuiCtx, range: &str, session_id: &str, month: &str) -> Value {
+    let args = args_of(
+        vec![
+            ("range", Value::text(range)),
+            ("sessionId", Value::text(session_id)),
+            ("month", Value::text(month)),
+        ],
+    )
+    match dispatch(ctx, "cost_summary", &args) {
+        Some(Ok(v)) => v
+        Some(Err(e)) => panic(&format("cost_summary rejected: {}", e.message()))
+        None => panic("`costs` owns cost_summary")
+    }
+}
+
+#[test]
+fn cost_summary_session_range_groups_the_seeded_ledger_by_session() {
+    let (_dir, _g, data) = isolated("costs-session")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let now = Clock::real().now_unix()
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    insert(&conn, url, model, &usage(100, 10), 0, Some(1000), &origin("s1", 0), now).unwrap()
+    insert(&conn, url, model, &usage(20, 2), 0, Some(2000), &origin("s2", 0), now - 60).unwrap()
+    let mut sub = origin("", 0)
+    sub.subagent_session_id = "s1".to_string()
+    sub.subagent_id = 7
+    insert(&conn, url, model, &usage(5, 1), 0, Some(1000), &sub, now).unwrap()
+    // A sidecar names the project the session actually ran in, and its prompt.
+    let sessions = format("{data}/sessions")
+    let _ = std::fs::create_dir_all(sessions.as_str())
+    let snapshot = format("{sessions}/s1.json")
+    let _ = std::fs::write(snapshot.as_str(), "{}")
+    pkg::session::meta::write(
+        &snapshot,
+        &SessionMeta {
+            version: 1,
+            id: "s1".to_string(),
+            cwd: "/w/from-sidecar".to_string(),
+            model: model.to_string(),
+            created_unix: 1000,
+            updated_unix: 2000,
+            messages_count: 2,
+            first_user_preview: Some("the first prompt".to_string()),
+            turns_count: 1,
+        },
+    ).unwrap()
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "session", "s1")
+    let groups = out.get_array("sessions").unwrap()
+    assert_eq(groups.len(), 2)
+    assert_eq(groups[0].get_str("session_id"), Some("s1"))
+    assert_eq(groups[0].get("is_current").unwrap().as_bool(), Some(true))
+    assert_eq(groups[0].get_str("project"), Some("from-sidecar"))
+    assert_eq(groups[0].get_str("initial_prompt"), Some("the first prompt"))
+    assert_eq(groups[0].get("started_unix").unwrap().as_u64(), Some(1000))
+    // The group's line covers its own rows and its subagent's.
+    assert_eq(groups[0].get("prompt_tokens").unwrap().as_u64(), Some(105))
+    assert_eq(groups[0].get("completion_tokens").unwrap().as_u64(), Some(11))
+    // The group's line covers its own row and its subagent's.
+    assert_eq(groups[0].get("total_cost_cents").unwrap().as_u64(), Some(2))
+    assert_eq(groups[0].get_array("rows").unwrap().len(), 1)
+    assert_eq(groups[0].get_array("subagents").unwrap().len(), 1)
+    assert_eq(
+        groups[0].get_array("subagents").unwrap()[0].get("subagent_id").unwrap().as_u64(),
+        Some(7),
+    )
+    assert_eq(groups[1].get_str("session_id"), Some("s2"))
+    assert_eq(groups[1].get("is_current").unwrap().as_bool(), Some(false))
+    // The tree is the answer: no flattened `rows` copy is sent for this range,
+    // and the header's total is the sum of the groups' own totals.
+    assert_eq(out.get_array("rows").unwrap().len(), 0)
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(4))
+}
+
+#[test]
+fn cost_summary_session_range_keeps_only_the_month_it_was_asked_for() {
+    let (_dir, _g, data) = isolated("costs-session-month")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let now = Clock::real().now_unix()
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    // `new` starts now (this month); `old` started 60 days ago, before the
+    // month the panel opens on.
+    insert(&conn, url, model, &usage(100, 10), 0, Some(1000), &origin("new", 0), now).unwrap()
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(20, 2),
+        0,
+        Some(2000),
+        &origin("old", 0),
+        now - 60 * 86_400,
+    ).unwrap()
+    let today = today_utc(&Clock::real())
+    let month: String = today.chars().take(7).collect()
+    let ctx = GuiCtx::new()
+    let out = invoke_month(&ctx, "session", "new", &month)
+    let groups = out.get_array("sessions").unwrap()
+    assert_eq(groups.len(), 1)
+    assert_eq(groups[0].get_str("session_id"), Some("new"))
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(1))
+    // A session exists before this month, so the Previous button is live.
+    assert_eq(out.get("has_older").unwrap().as_bool(), Some(true))
+    // The current month with no older session: nothing to page back to.
+    let (_dir2, _g2, data2) = isolated("costs-session-month2")
+    let path2 = format("{data2}/shibacode.db")
+    let conn2 = open_at(&path2).unwrap()
+    insert(&conn2, url, model, &usage(5, 1), 0, Some(100), &origin("only", 0), now).unwrap()
+    let out2 = invoke_month(&ctx, "session", "only", &month)
+    assert_eq(out2.get_array("sessions").unwrap().len(), 1)
+    assert_eq(out2.get("has_older").unwrap().as_bool(), Some(false))
+}
+
+#[test]
+fn cost_summary_month_range_totals_each_calendar_month() {
+    let (_dir, _g, data) = isolated("costs-month")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    // 2026-07-15T00:00:00Z and 2026-08-15T00:00:00Z.
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(1000, 100),
+        0,
+        Some(1000),
+        &origin("s1", 0),
+        1784505600,
+    ).unwrap()
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(2000, 200),
+        0,
+        Some(2000),
+        &origin("s1", 1),
+        1787184000,
+    ).unwrap()
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "month", "")
+    let rows = out.get_array("rows").unwrap()
+    // Two detail rows and one total row per month, newest month first.
+    assert_eq(rows.len(), 4)
+    assert_eq(rows[0].get_str("year_month"), Some("2026-08"))
+    assert_eq(rows[0].get_str("server_url"), Some(url))
+    assert_eq(rows[1].get_str("server_url"), Some(""))
+    assert_eq(rows[1].get("cost_cents").unwrap().as_u64(), Some(2))
+    assert_eq(rows[1].get_str("cost_label"), Some("$0.02"))
+    assert_eq(rows[2].get_str("year_month"), Some("2026-07"))
+    assert_eq(rows[3].get_str("server_url"), Some(""))
+    // A month total row is not a route, so it is not in the header's total.
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(3))
+    assert_eq(out.get_array("sessions").unwrap().len(), 0)
+}
+
+#[test]
+fn cost_summary_all_time_range_is_one_row_per_route() {
+    let (_dir, _g, data) = isolated("costs-all-time")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(1000, 100),
+        0,
+        Some(1000),
+        &origin("s1", 0),
+        1784505600,
+    ).unwrap()
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(2000, 200),
+        0,
+        Some(2000),
+        &origin("s1", 1),
+        1787184000,
+    ).unwrap()
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "all-time", "")
+    let rows = out.get_array("rows").unwrap()
+    assert_eq(rows.len(), 1)
+    assert(rows[0].get("year_month").unwrap().is_null(), "all-time has no bucket label")
+    assert_eq(rows[0].get("prompt_tokens").unwrap().as_u64(), Some(3000))
+    assert_eq(rows[0].get("cost_cents").unwrap().as_u64(), Some(3))
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(3))
+}
+
+#[test]
+fn cost_summary_daily_range_buckets_the_seeded_ledger_by_day() {
+    let (_dir, _g, data) = isolated("costs-daily")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let clock = Clock::real()
+    let now = clock.now_unix()
+    let today = today_utc(&clock)
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    insert(&conn, url, model, &usage(1000, 100), 0, Some(1000), &origin("s1", 0), now).unwrap()
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(500, 50),
+        0,
+        Some(500),
+        &origin("s1", 1),
+        now - 3 * 86_400,
+    ).unwrap()
+    // Outside the 30-day window: never listed.
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(9, 9),
+        0,
+        Some(9),
+        &origin("s1", 2),
+        now - 40 * 86_400,
+    ).unwrap()
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "daily", "")
+    let rows = out.get_array("rows").unwrap()
+    // One detail row and one total row for each of the two days in the window.
+    assert_eq(rows.len(), 4)
+    assert_eq(rows[0].get_str("year_month"), Some(today.as_str()))
+    assert_eq(rows[0].get("prompt_tokens").unwrap().as_u64(), Some(1000))
+    assert_eq(rows[2].get("prompt_tokens").unwrap().as_u64(), Some(500))
+}
+
+#[test]
+fn cost_summary_weekly_range_buckets_by_iso_week() {
+    let (_dir, _g, data) = isolated("costs-weekly")
+    let path = format("{data}/shibacode.db")
+    let conn = open_at(&path).unwrap()
+    let now = Clock::real().now_unix()
+    let url = "https://api.deepseek.com"
+    let model = "deepseek-chat"
+    insert(&conn, url, model, &usage(1000, 100), 0, Some(1000), &origin("s1", 0), now).unwrap()
+    // 100 days back is outside the 12-week window.
+    insert(
+        &conn,
+        url,
+        model,
+        &usage(9, 9),
+        0,
+        Some(9),
+        &origin("s1", 1),
+        now - 100 * 86_400,
+    ).unwrap()
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "weekly", "")
+    let rows = out.get_array("rows").unwrap()
+    assert_eq(rows.len(), 2)
+    let Some(s) = rows[0].get_str("year_month") else {
+        panic("a weekly row carries its ISO week label")
+    }
+    let label = s.to_string()
+    assert(label.contains("-W"), label.as_str())
+    assert_eq(rows[0].get("prompt_tokens").unwrap().as_u64(), Some(1000))
+}
+
+#[test]
+fn cost_summary_an_unknown_range_is_empty() {
+    let (_dir, _g, _data) = isolated("costs-unknown")
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "fortnight", "s1")
+    assert_eq(out.get_array("rows").unwrap().len(), 0)
+    assert_eq(out.get_array("sessions").unwrap().len(), 0)
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(0))
+}
+
+// ------------------------------------------------------------- the whole shape
+#[test]
+fn cost_summary_has_the_full_shape_on_an_empty_data_dir() {
+    let (_dir, _g, _data) = isolated("costs-shape")
+    let ctx = GuiCtx::new()
+    let out = invoke(&ctx, "all-time", "")
+    for key in ["rows", "total_cost_cents", "sessions", "collapse"].iter() {
+        assert(out.get(*key).is_some(), &format("the summary must carry {key}"))
+    }
+    assert_eq(out.get_array("rows").unwrap().len(), 0)
+    assert_eq(out.get_array("sessions").unwrap().len(), 0)
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(0))
+    // No collapse this run: `null`, not a zero-valued summary that trains the
+    // reader to skip the row.
+    assert(out.get("collapse").unwrap().is_null(), "nothing collapsed")
+}
+
+// ---------------------------------------------------------------- rejections
+#[test]
+fn cost_summary_missing_range_is_the_tauri_text() {
+    let ctx = GuiCtx::new()
+    let args = args_of(vec![("sessionId", Value::text(""))])
+    match dispatch(&ctx, "cost_summary", &args) {
+        Some(Err(CmdError::BadArguments(text))) => assert_eq(
+            text.as_str(),
+            "invalid args `range` for command `cost_summary`: command cost_summary missing required key range",
+        )
+        other => panic(&format("expected BadArguments, got {other:?}"))
+    }
+}
+
+#[test]
+fn cost_summary_wrong_typed_session_id_is_refused() {
+    let ctx = GuiCtx::new()
+    let args = args_of(vec![("range", Value::text("session")), ("sessionId", Value::uint(7))])
+    match dispatch(&ctx, "cost_summary", &args) {
+        Some(Err(CmdError::BadArguments(text))) => assert(
+            text.starts_with("invalid args `sessionId` for command `cost_summary`: "),
+            text.as_str(),
+        )
+        other => panic(&format("expected BadArguments, got {other:?}"))
+    }
+}
+
+#[test]
+fn a_foreign_name_is_not_mine() {
+    let ctx = GuiCtx::new()
+    assert(dispatch(&ctx, "status_snapshot", &json!({})).is_none(), "`status` owns that")
+}
+
+// ---------------------------------------------------------------- over the wire
+#[test]
+fn cost_summary_answers_over_the_wire() {
+    let mut h = TestHost::start()
+    let reply = h.invoke(
+        "cost_summary",
+        args_of(vec![("range", Value::text("all-time")), ("sessionId", Value::text(""))]),
+    )
+    let out = match reply {
+        Ok(v) => v
+        Err(e) => panic(&format("cost_summary rejected: {e:?}"))
+    }
+    assert_eq(out.get_array("rows").unwrap().len(), 0)
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(0))
+    h.close()
+}
+
+/// The full `CostSummaryResponse` over the socket: `rows`, `total_cost_cents`,
+/// `sessions` and the live `collapse`.
+#[test]
+fn the_wire_answers_cost_summary() {
+    let mut h = TestHost::start()
+    let reply = h.invoke(
+        "cost_summary",
+        args_of(vec![("range", Value::text("all-time")), ("sessionId", Value::text(""))]),
+    )
+    let out = match reply {
+        Ok(v) => v
+        Err(e) => panic(&format("cost_summary rejected: {e:?}"))
+    }
+    for key in ["rows", "total_cost_cents", "sessions", "collapse"].iter() {
+        assert(out.get(*key).is_some(), &format("the summary must carry {key}"))
+    }
+    assert_eq(out.get_array("rows").unwrap().len(), 0)
+    assert_eq(out.get_array("sessions").unwrap().len(), 0)
+    assert_eq(out.get("total_cost_cents").unwrap().as_u64(), Some(0))
+    assert(out.get("collapse").unwrap().is_null(), "no collapse this run")
+    h.close()
+}
+
+/// Tauri's missing-key text as it crosses the socket: `{"BadArguments": "..."}`.
+#[test]
+fn the_wire_missing_range_is_the_tauri_rejection() {
+    let mut h = TestHost::start()
+    let got = h.invoke("cost_summary", args_of(vec![("sessionId", Value::text(""))]))
+    match got {
+        Err(Value::Object(o)) => assert_eq(
+            o.get("BadArguments").and_then(fn(v) { v.as_str() }),
+            Some(
+                "invalid args `range` for command `cost_summary`: command cost_summary missing required key range",
+            ),
+        )
+        other => panic(&format("expected the BadArguments rejection, got {other:?}"))
+    }
+    h.close()
+}

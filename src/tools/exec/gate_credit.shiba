@@ -1,0 +1,630 @@
+//! Gate credit from `bash` (plus the ledger answer and the
+//! background credit closure): which declared gates a run earns, and whether a run
+//! that repeats work must still happen for the done-gate's sake.
+use std::sync::Arc
+
+use pkg::base::limits::BASH_SLOW_COMMAND_FLOOR_MS
+use pkg::config::policy::expand_tilde
+use pkg::git::tree_id::working_tree_id
+use pkg::shell::api
+use pkg::tools::check::gates::{blocking_env, command_dir, declared_gates_sync, gate_run, run_is_creditable}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::bash::cmd_snippet
+use pkg::tools::exec::fail_fast::strip_env_assignments
+use pkg::tools::exec::gate_status::{SegmentStatus, StatusFile}
+use pkg::tools::exec::pipefail::pipefail_script_forced
+use pkg::tools::exec::rewrite::Rewrite
+use pkg::tools::exec::subsumption::Expansion
+use pkg::tools::exec::{bash_words, gate_status, unsuited_commit}
+use pkg::tools::gate::check_gate::{COMMAND_ATTEMPT_THRESHOLD, CheckGate, CompletedRun, GatePass, environmental_class}
+use pkg::tools::gate::check_gate_credit::RedRun
+use pkg::tools::gate::check_gate_rerun::{note_narrowed, with_failures}
+use pkg::tools::subagent::jobs::{BuildCredit, ProbeHandle, WriteProbe}
+
+/// `cwd` canonicalized, or as given.
+pub fn canon_dir(cwd: &str) -> String {
+    // Slashed: every path shibacode compares or shows uses `C:/...` on Windows, and
+    // `canonicalize` returns the `\?\C:\...` verbatim spelling there.
+    match std::fs::canonicalize(cwd) {
+        Ok(c) => pkg::base::path_access::slashed(&c.to_string_lossy())
+        Err(_) => pkg::base::path_access::slashed(cwd)
+    }
+}
+
+/// The earlier run this one repeats over a byte-identical working tree.
+pub fn ledger_answer(gate: &CheckGate, cwd: &str, stages: &[Vec<String>]) -> Option<CompletedRun> {
+    let prior = gate.redundant_run(cwd, stages)?
+    if prior.tree.is_some() && working_tree_id(cwd) == prior.tree {
+        Some(prior)
+    } else {
+        None
+    }
+}
+
+/// `command` runs a declared gate with no current green pass, so skipping it would leave the
+/// done-gate unsatisfiable.
+pub fn has_uncredited_gate(ctx: &ToolCtx, command: &str) -> bool {
+    let Some(gate) = &ctx.check_gate else {
+        return false
+    }
+    let Some((dir, gates)) = gate_run(&ctx.cwd, command) else {
+        return false
+    }
+    let tree = working_tree_id(&dir)
+    gates.iter().any(fn(g) { !gate.gate_passed(g, &dir, tree.as_deref()) })
+}
+
+/// A backgrounded run of declared gates: what to credit on a zero exit.
+pub struct BackgroundGates {
+    pub gates: Vec<String>
+    pub dir: String
+    pub tree: Option<String>
+    /// `command`, under `pipefail` when piped.
+    pub script: String
+}
+
+/// What a backgrounded `command` would earn, or `None`.
+pub fn plan_background(ctx: &ToolCtx, command: &str) -> Option<BackgroundGates> {
+    if ctx.check_gate.is_none() {
+        return None
+    }
+    let (dir, gates) = gate_run(&ctx.cwd, command)?
+    let script = pipefail_script_forced(command, true)
+    // e.g. piped into `head`/`grep -q`: the status is not the gate's.
+    if !run_is_creditable(command, &script) {
+        return None
+    }
+    let tree = working_tree_id(&dir)
+    Some(BackgroundGates { gates, dir, tree, script })
+}
+
+/// One checking segment of a `;`-chained background run.
+pub struct SegmentCredit {
+    pub gates: Vec<String>
+    pub verifies: bool
+    pub suite: bool
+    status: StatusFile
+}
+
+impl SegmentCredit {
+    pub fn green(&self) -> bool {
+        gate_status::status_green(&self.status.path)
+    }
+    /// The segment recorded a nonzero exit.
+    pub fn red(&self) -> bool {
+        gate_status::status_red(&self.status.path)
+    }
+}
+
+/// Per-segment credit, from each segment's own status file.
+pub struct BackgroundSegments {
+    pub script: String
+    pub segments: Vec<SegmentCredit>
+    pub dir: String
+    pub tree: Option<String>
+}
+
+/// `None` unless some checking segment verifies or runs a declared gate. Others ride along
+/// uncredited. A gate pass is tree-keyed, so a writer anywhere voids it later; a clean build is not,
+/// so any writer drops `verifies`.
+pub fn plan_segments(ctx: &ToolCtx, command: &str) -> Option<BackgroundSegments> {
+    if ctx.check_gate.is_none() {
+        return None
+    }
+    let cwd0 = ctx.cwd.as_str()
+    let plan = SegmentStatus::plan(cwd0, command)?
+    // A piped segment's status is its filter's without `pipefail`.
+    let script = pipefail_script_forced(&plan.script, true)
+    let cwd = canon_dir(cwd0)
+    let mut segments: Vec<SegmentCredit> = Vec::new()
+    let mut writer = plan.opaque
+    // One credited dir per job: gated segments in different dirs credit none.
+    let mut gate_dir: Option<String> = None
+    for (bare, status, start) in plan.segments {
+        let creditable = run_is_creditable(&bare, &script)
+        let mut dir = String::new()
+        let mut gates: Vec<String> = Vec::new()
+        if let Some(here) = &start {
+            if creditable {
+                if let Some((d, g)) = gate_run(here, &bare) {
+                    dir = d
+                    gates = g
+                }
+            }
+        }
+        let at_cwd = start.as_ref() == Some(&cwd)
+        // `cd <cwd> && suite` verifies too.
+        let verifies = at_cwd && creditable && bash_words::chain_verifies(cwd0, &bare)
+        let links = gate_status::and_segments(&bare)
+        let base = match &start {
+            Some(s) => s.as_str()
+            None => cwd0
+        }
+        if gates.is_empty() && !verifies {
+            writer = writer || !bash_words::inert_links(base, &links[..links.len()])
+            segments.push(SegmentCredit { gates, verifies, suite: false, status })
+            continue
+        }
+        if !bash_words::inert_links(base, &links[..links.len() - 1]) {
+            return None
+        }
+        if !gates.is_empty() {
+            if let Some(d) = &gate_dir {
+                if *d != dir {
+                    return None
+                }
+            }
+            gate_dir = Some(dir)
+        }
+        let suite = verifies && unsuited_commit::background_whole_suite(cwd0, &bare)
+        segments.push(SegmentCredit { gates, verifies, suite, status })
+    }
+    if writer {
+        for s in segments.iter_mut() {
+            s.verifies = false
+            s.suite = false
+        }
+    }
+    let mut any = false
+    for s in &segments {
+        if !s.gates.is_empty() || s.verifies {
+            any = true
+        }
+    }
+    if !any {
+        return None
+    }
+    let dir = match gate_dir {
+        Some(d) => d
+        None => cwd
+    }
+    let tree = working_tree_id(&dir)
+    Some(BackgroundSegments { script, segments, dir, tree })
+}
+
+/// What a detached bash job earns at exit (the credit closure). Owns the
+/// status files: they live until the job is reaped.
+/// The tree's write counter as a job's probe.
+/// Only writes in `dir`, the tree the job ran in, race it.
+pub struct GateProbe {
+    pub gate: Arc<CheckGate>
+    pub at: u64
+    pub dir: String
+}
+
+impl WriteProbe for GateProbe {
+    fn writes(&self) -> u64 {
+        self.gate.writes_total_in(self.at, &self.dir)
+    }
+}
+
+pub fn gate_probe(gate: &Arc<CheckGate>, at: u64, dir: &str) -> ProbeHandle {
+    Arc::new(Box::new(GateProbe { gate: gate.clone(), at, dir: dir.to_string() }))
+}
+
+pub struct BashCredit {
+    pub gate: Arc<CheckGate>
+    pub verifies: bool
+    pub suite: bool
+    /// That suite is the project's test command at `suite_dir` (not a gate script): a red run is
+    /// judged against HEAD from its output.
+    pub suite_verifies: bool
+    /// The tree that suite started on, sampled before the spawn.
+    pub suite_start: Option<pkg::tools::suite::head_baseline::SuiteStart>
+    /// Where a red whole suite is recorded, and the tree it judged.
+    pub suite_dir: String
+    pub suite_tree: Option<String>
+    pub gates: Option<BackgroundGates>
+    pub segs: Option<BackgroundSegments>
+}
+
+impl BuildCredit for BashCredit {
+    fn credit(&self, writes_at_start: u64, code: Option<i32>) {
+        credit_background(self, writes_at_start, code)
+    }
+    fn credit_with_output(&self, writes_at_start: u64, code: Option<i32>, output: &str) {
+        credit_background_with_output(self, writes_at_start, code, Some(output))
+    }
+}
+
+fn record_red_suite(gate: &CheckGate, dir: &str, n: u64, tree: &Option<String>) {
+    gate.record_red_run(
+        RedRun {
+            label: "test".to_string(),
+            dir: dir.to_string(),
+            writes_at_end: n,
+            tree: tree.clone(),
+            failing: Vec::new(),
+            nextest: false,
+            rerun_refused: false,
+            known: false,
+            old: Vec::new(),
+        },
+    )
+}
+
+fn pass(gate: &CheckGate, g: &str, dir: &str, n: u64, tree: &Option<String>) {
+    gate.record_gate_pass(
+        GatePass {
+            gate: g.to_string(),
+            dir: dir.to_string(),
+            writes_at_end: n,
+            tree: tree.clone(),
+        },
+    )
+}
+
+/// Segments credit themselves whatever the job's exit; the rest only on exit 0. Every credit
+/// is refused when a write landed after `n` was sampled.
+pub fn credit_background(c: &BashCredit, n: u64, code: Option<i32>) {
+    credit_background_with_output(c, n, code, None)
+}
+
+/// [`credit_background`] with the job's output: a red whole suite (`shibac test`, not a gate script)
+/// whose failures all fail at HEAD earns the green's credit ([`unsuited_commit::judge_red_suite`]).
+pub fn credit_background_with_output(
+    c: &BashCredit,
+    n: u64,
+    code: Option<i32>,
+    output: Option<&str>,
+) {
+    let gate = &*c.gate
+    // A red whole-suite segment judges the tree.
+    if let Some(b) = &c.segs {
+        if gate.unraced_in(n, &b.dir) && b.segments.iter().any(fn(s) { s.suite && s.red() }) {
+            record_red_suite(gate, &b.dir, n, &b.tree)
+        }
+    }
+    if let Some(b) = &c.segs {
+        for s in b.segments.iter().filter(fn(s) { s.green() }) {
+            if s.verifies && gate.record_clean_build_if_unraced(n) && s.suite {
+                gate.record_background_suite_green(n, &b.dir)
+            }
+            if gate.unraced_in(n, &b.dir) {
+                for g in &s.gates {
+                    pass(gate, g, &b.dir, n, &b.tree)
+                }
+            }
+        }
+    }
+    if code != Some(0) {
+        // A red gate run no write raced.
+        if let Some(b) = &c.gates {
+            if let Some(g) = b.gates.first() {
+                if code.is_some() && gate.unraced_in(n, &b.dir) {
+                    gate.record_red_run(
+                        RedRun {
+                            label: g.clone(),
+                            dir: b.dir.clone(),
+                            writes_at_end: n,
+                            tree: b.tree.clone(),
+                            failing: Vec::new(),
+                            nextest: false,
+                            rerun_refused: false,
+                            known: false,
+                            old: Vec::new(),
+                        },
+                    )
+                }
+            }
+        }
+        if c.suite && (c.verifies || c.suite_verifies) && code.is_some() &&
+            gate.unraced_in(n, &c.suite_dir) {
+            let judged = c.suite_verifies &&
+                match output {
+                    Some(o) => unsuited_commit::judge_red_suite(
+                        gate,
+                        &c.suite_dir,
+                        o,
+                        n,
+                        c.suite_start.as_ref(),
+                    )
+                    None => false
+                }
+            if !judged {
+                record_red_suite(gate, &c.suite_dir, n, &c.suite_tree)
+            }
+        }
+        return
+    }
+    if c.verifies {
+        let _ = gate.record_clean_build_if_unraced(n)
+    }
+    // Both refuse a write after `n`.
+    if c.suite {
+        gate.record_background_suite_green(n, &c.suite_dir)
+    }
+    if let Some(b) = &c.gates {
+        if gate.unraced_in(n, &b.dir) {
+            for g in &b.gates {
+                pass(gate, g, &b.dir, n, &b.tree)
+            }
+        }
+    }
+}
+
+/// The script file `command` runs: `sh|bash|zsh|dash <file>` or `<path>.sh`.
+fn wrapper_script(cwd: &str, command: &str) -> Option<String> {
+    for argv in api::extract_commands(command) {
+        if argv.is_empty() {
+            continue
+        }
+        let prog = argv[0].rsplit('/').next().unwrap_or("")
+        let file = if prog == "sh" || prog == "bash" || prog == "zsh" || prog == "dash" {
+            let mut f: Option<String> = None
+            for a in &argv[1..] {
+                if !a.starts_with("-") {
+                    f = Some(a.clone())
+                    break
+                }
+            }
+            f?
+        } else if prog.ends_with(".sh") {
+            argv[0].clone()
+        } else {
+            continue
+        }
+        let path = pkg::base::path_access::resolve(cwd, &expand_tilde(&file))
+        if std::fs::metadata(path.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false) {
+            return Some(path)
+        }
+    }
+    None
+}
+
+/// Note for a wrapper script whose body runs a declared, uncredited gate: its exit is not the gate's,
+/// so it earns nothing.
+pub fn wrapped_gate_note(ctx: &ToolCtx, command: &str) -> String {
+    let Some(gate) = &ctx.check_gate else {
+        return String::new()
+    }
+    let Some(script) = wrapper_script(&ctx.cwd, command) else {
+        return String::new()
+    }
+    if gate_run(&ctx.cwd, command).is_some() {
+        return String::new()
+    }
+    let Ok(body) = std::fs::read_to_string(script.as_str()) else {
+        return String::new()
+    }
+    // The tree a leading `cd` moved into.
+    let dir = command_dir(&ctx.cwd, command).unwrap_or_else(fn() { canon_dir(&ctx.cwd) })
+    let tree = working_tree_id(&dir)
+    let mut wrapped: Vec<String> = Vec::new()
+    for g in declared_gates_sync(&dir) {
+        if body.lines().any(fn(l) { l.contains(g.as_str()) }) &&
+            !gate.gate_passed(&g, &dir, tree.as_deref()) {
+            wrapped.push(format("`{g}`"))
+        }
+    }
+    if wrapped.is_empty() {
+        return String::new()
+    }
+    format(
+        "[note] `{script}` runs declared gate {}, but a wrapper script's exit is not the gate's, so this run earns no gate credit and the done-gate still holds. Run the gate directly with `bash` in `{dir}` (`run_in_background: true` overlaps it with other work).\n",
+        wrapped.join(", "),
+    )
+}
+
+/// The wrapper note, else the uncredited-gate note (foreground and background spawn).
+pub fn gate_note(ctx: &ToolCtx, command: &str) -> String {
+    let w = wrapped_gate_note(ctx, command)
+    if w.is_empty() {
+        uncredited_gate_note(ctx, command)
+    } else {
+        w
+    }
+}
+
+fn gate_cmd(g: &str) -> String {
+    g.split('#').next().unwrap_or(g).trim().to_string()
+}
+
+/// Note for a gate run that earns no credit: a gate-named script that is not a declared gate, or a
+/// declared gate in a form that does not count.
+pub fn uncredited_gate_note(ctx: &ToolCtx, command: &str) -> String {
+    let Some(gate) = &ctx.check_gate else {
+        return String::new()
+    }
+    if gate.unverified_writes().is_empty() || gate_run(&ctx.cwd, command).is_some() {
+        return String::new()
+    }
+    // The tree a leading `cd` moved into.
+    let dir = command_dir(&ctx.cwd, command).unwrap_or_else(fn() { canon_dir(&ctx.cwd) })
+    let tree = working_tree_id(&dir)
+    let mut pending: Vec<String> = Vec::new()
+    for g in declared_gates_sync(&dir) {
+        if !gate.gate_passed(&g, &dir, tree.as_deref()) {
+            pending.push(g)
+        }
+    }
+    if pending.is_empty() {
+        return String::new()
+    }
+    let named: Vec<String> = pending.iter().map(fn(g) { format("`{}`", gate_cmd(g)) }).collect()
+    if let Some(g) = pending.iter().find(
+        fn(g) { command.contains(gate_cmd(g.as_str()).as_str()) },
+    ) {
+        let env = blocking_env(command, g)
+        let why = if env.is_empty() {
+            "redirected outside the tree, or chained with `;`/`||`".to_string()
+        } else {
+            format("it sets {}, which can change what the gate checks", env.join(", "))
+        }
+        return format(
+            "[note] this runs declared gate {} but in a form that earns no gate credit ({why}), so the done-gate still holds. Run it bare in `{dir}`, piped only into a filter: `{} 2>&1 | tail -15`.\n",
+            named.join(", "),
+            gate_cmd(&pending[0]),
+        )
+    }
+    let Some(script) = wrapper_script(&ctx.cwd, command) else {
+        return String::new()
+    }
+    let base = script.rsplit('/').next().unwrap_or("")
+    let stem = match base.rfind('.') {
+        Some(0) => base
+        Some(i) => &base[..i]
+        None => base
+    }
+    if !(stem.contains("gate") || stem == "ci") {
+        return String::new()
+    }
+    format(
+        "[note] `{script}` is not a declared gate here, so a green run earns no gate credit and the done-gate still holds. The declared gate is {}; run that.\n",
+        named.join(", "),
+    )
+}
+
+/// S40, after S37 recorded the run's own writes. ORDER LOAD-BEARING: clean build →
+/// whole-suite credit → lint stages → gate pass → completed run (reads `writes_total` once settled) →
+/// lesson attempts.
+pub fn credit_run(ctx: &ToolCtx, command: &str, rw: &Rewrite, run: &RunFacts) {
+    let Some(gate) = &ctx.check_gate else {
+        return
+    }
+    let cwd = ctx.cwd.as_str()
+    let exit = run.exit
+    // A green run of the project's own typecheck/test command verifies every write so far.
+    let piped_verification_green = rw.first_verifies &&
+        rw.stage_status.as_ref().map(fn(s) { s.first_stage_green() }).unwrap_or(false)
+    if piped_verification_green ||
+        (exit == 0 && bash_words::is_project_verification_command(cwd, command)) {
+        gate.record_clean_build()
+    }
+    let first_green = if piped_verification_green {
+        rw.first.as_deref()
+    } else {
+        None
+    }
+    // A real zero exit is the suite's own verdict; the spill's tally is the fallback (a forced-foreground
+    // `gate.sh | tail` prints none).
+    let spill = if exit == 0 && run.status_is_real {
+        None
+    } else {
+        rw.spill.as_ref()
+    }
+    let text = format("{}\n{}", run.stdout_stderr.0, run.stdout_stderr.1)
+    unsuited_commit::credit_whole_suite_with_output_at(
+        cwd,
+        command,
+        exit,
+        spill,
+        first_green,
+        Some(text.as_str()),
+        run.suite_start.as_ref(),
+        run.suite_writes_at_start,
+        Some(ctx),
+        gate,
+    )
+    // A narrowed test run's passes clear the red-run redirect.
+    if rw.gates_here.is_empty() && bash_words::looks_like_a_test_run(command) {
+        note_narrowed(&ctx.check_gate, &format("{}\n{}", run.stdout_stderr.0, run.stdout_stderr.1))
+    }
+    // Lint stages, so `test` can run them before the next whole suite.
+    for raw in api::extract_commands(&api::without_harmless_redirects(command)) {
+        let argv = strip_env_assignments(&raw)
+        if bash_words::is_project_lint(&argv) {
+            gate.record_lint_stage(argv)
+        }
+    }
+    let gdir = match &rw.gate_dir {
+        Some(d) => d.clone()
+        None => canon_dir(cwd)
+    }
+    let gate_red = match &rw.stage_status {
+        Some(st) => if rw.first_is_gate {
+            st.first_stage_red()
+        } else {
+            exit > 0 && run.status_is_real
+        }
+        None => exit > 0 && run.status_is_real
+    }
+    if gate_red {
+        if let Some(g) = rw.gates_here.first() {
+            gate.record_red_run(
+                with_failures(
+                    RedRun {
+                        label: g.clone(),
+                        dir: gdir.clone(),
+                        writes_at_end: gate.writes_total(),
+                        tree: working_tree_id(&gdir),
+                        failing: Vec::new(),
+                        nextest: false,
+                        rerun_refused: false,
+                        known: false,
+                        old: Vec::new(),
+                    },
+                    &format("{}\n{}", run.stdout_stderr.0, run.stdout_stderr.1),
+                ),
+            )
+        }
+    }
+    let gate_green = match &rw.stage_status {
+        Some(st) => if rw.first_is_gate {
+            st.first_stage_green()
+        } else {
+            exit == 0 && run.status_is_real
+        }
+        None => exit == 0 && run.status_is_real
+    }
+    if gate_green && !rw.gates_here.is_empty() {
+        let dir = gdir.clone()
+        let tree = working_tree_id(&dir)
+        for g in &rw.gates_here {
+            pass(gate, g, &dir, gate.writes_total(), &tree)
+        }
+        // A declared gate is the project's own full suite.
+        if let Some(s) = &ctx.signals {
+            s.add_gate_event("bash.gate_green")
+        }
+    }
+    // Only green, only expensive.
+    if exit == 0 && run.duration_ms >= BASH_SLOW_COMMAND_FLOOR_MS {
+        if let Some(e) = run.expansion {
+            gate.record_completed_run(
+                CompletedRun {
+                    command: command.to_string(),
+                    stages: e.stages.clone(),
+                    duration_ms: run.duration_ms,
+                    writes_at_end: gate.writes_total(),
+                    tree: working_tree_id(cwd),
+                },
+            )
+        }
+    }
+    // The same command failing twice on the same cause arms the lesson latch.
+    let signature = format("bash: {}", command.trim())
+    let label = format("bash: `{}`", cmd_snippet(command))
+    if exit == 0 {
+        gate.record_successful_attempt(&signature)
+    } else if let Some(class) = environmental_class(run.stdout_stderr.1).or_else(
+        fn() { environmental_class(run.stdout_stderr.0) },
+    ) {
+        // A wall a retry cannot move: not counted.
+        gate.record_environmental_failure(class, &label)
+    } else {
+        let keyed = match bash_words::failure_fingerprint(
+            &format("{}\n{}", run.stdout_stderr.0, run.stdout_stderr.1),
+        ) {
+            // NUL: a separator, never shown.
+            Some(c) => format("{signature}\u{0}{c}")
+            None => signature.clone()
+        }
+        let _ = gate.record_failed_attempt(&keyed, &label, COMMAND_ATTEMPT_THRESHOLD)
+    }
+}
+
+/// What S40 reads of a finished foreground run.
+pub struct RunFacts<'a> {
+    pub exit: i32
+    pub duration_ms: u64
+    /// `run_is_creditable(command, script)`: the exit is every stage's.
+    pub status_is_real: bool
+    pub expansion: Option<&'a Expansion>
+    /// The full (redacted) stdout and stderr.
+    pub stdout_stderr: (&'a str, &'a str)
+    /// The tree a whole suite started on ([`unsuited_commit::suite_start_for`], sampled before it ran).
+    pub suite_start: Option<pkg::tools::suite::head_baseline::SuiteStart>
+    /// `CheckGate::writes_total` sampled with `suite_start`, before the spawn.
+    pub suite_writes_at_start: Option<u64>
+}

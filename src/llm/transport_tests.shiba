@@ -1,0 +1,424 @@
+//! Tests: cleartext policy, proxy selection/routing, system-proxy parsing, credential warnings, error hints
+//! (ports of the `http_util` and `endpoint` tests; no process env is mutated).
+use std::io::{Read, Write}
+use std::net::SocketAddr
+use std::net::TcpListener
+use std::sync::{Arc, CancelToken, Mutex}
+use std::thread
+use std::time::Duration
+
+use http::v2::{Client, Connected}
+use http::{Connector, Dialer, Endpoint, ErrorKind, HttpError, Phase, Request, TimeoutKind}
+
+use pkg::llm::aux_http::{once, Call}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::transport::{cleartext_allowed, cleartext_refusal, insecure_credential_warning, parse_scutil_proxy, proxy_credential_warning, transport_error_hint, client_builder, ProxyConfig, ProxySource, Route, SystemProxy, ALLOW_INSECURE_ENV, PROXY_ENV_VARS}
+
+#[test]
+fn cleartext_to_a_local_host_is_allowed() {
+    for u in [
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080",
+        "http://192.168.1.5:8000",
+        "http://10.0.0.2",
+        "http://[::1]:9000",
+        "https://api.openai.com/v1",
+        "not a url",
+    ] {
+        assert(cleartext_allowed(u), u)
+        assert(cleartext_refusal(u).is_none(), u)
+    }
+}
+
+#[test]
+fn cleartext_to_a_public_host_is_refused_with_the_override_named() {
+    if std::env::var(ALLOW_INSECURE_ENV).is_ok() {
+        return
+    }
+    let u = "http://api.example.com/v1"
+    assert(!cleartext_allowed(u), "public cleartext")
+    let why = cleartext_refusal(u).unwrap()
+    assert(
+        why.starts_with(
+            "refusing to send requests to http://api.example.com/v1 over cleartext HTTP",
+        ),
+        why.as_str(),
+    )
+    assert(why.contains("SHIBACODE_ALLOW_INSECURE_HTTP=1"), "names the override")
+    assert_eq(ALLOW_INSECURE_ENV, "SHIBACODE_ALLOW_INSECURE_HTTP")
+    // A DNS name that merely starts like a private address is public.
+    assert(!cleartext_allowed("http://10.attacker.example/v1"), "lookalike")
+}
+
+#[test]
+fn the_insecure_key_warning_fires_only_for_a_keyed_public_cleartext_provider() {
+    let w = insecure_credential_warning("http://api.example.com/v1", true).unwrap()
+    assert(
+        w.starts_with(
+            "http://api.example.com/v1 is configured over cleartext HTTP and has an API key attached",
+        ),
+        w.as_str(),
+    )
+    assert(insecure_credential_warning("http://api.example.com/v1", false).is_none(), "no key")
+    assert(insecure_credential_warning("https://api.example.com/v1", true).is_none(), "tls")
+    assert(insecure_credential_warning("http://localhost:8080", true).is_none(), "local")
+}
+
+#[test]
+fn the_proxy_warning_names_the_variable_and_the_header() {
+    assert(proxy_credential_warning(None).is_none(), "hint")
+    let w = proxy_credential_warning(Some(("HTTPS_PROXY", "http://p:3128"))).unwrap()
+    assert_eq(
+        w,
+        "HTTPS_PROXY is set to http://p:3128 — every API request, including the Authorization header, is routed through that proxy. Unset it for this run if the proxy is not trusted with your credentials.".to_string(),
+    )
+    assert_eq(PROXY_ENV_VARS.len(), 6usize)
+    assert_eq(PROXY_ENV_VARS[0], "HTTPS_PROXY")
+}
+
+fn env_of(pairs: Vec<(&str, &str)>) -> Box<dyn Fn(&str) -> Option<String>> {
+    let owned: Vec<(String, String)> = pairs.iter().map(
+        fn(p) { (p.0.to_string(), p.1.to_string()) },
+    ).collect()
+    Box::new(
+        move fn(name: &str) -> Option<String> {
+            for (k, v) in owned.iter() {
+                if k.as_str() == name {
+                    return Some(v.clone())
+                }
+            }
+            None
+        },
+    )
+}
+
+fn read(pairs: Vec<(&str, &str)>) -> ProxyConfig {
+    let env = env_of(pairs)
+    ProxyConfig::read(&*env, None)
+}
+
+#[test]
+fn no_proxy_env_means_direct() {
+    let c = read(Vec::new())
+    assert(!c.is_active(), "inactive")
+    assert(c.route_for("https://api.x.com/v1") == Route::Direct, "direct")
+    assert(!ProxyConfig::none().is_active(), "none")
+}
+
+#[test]
+fn an_http_proxy_serves_its_scheme_and_all_proxy_fills_the_rest() {
+    let c = read(vec![("HTTPS_PROXY", "http://user:pw@p:3128"), ("ALL_PROXY", "http://a:80")])
+    assert(
+        c.route_for("https://api.x.com/v1") == Route::Via("p:3128".to_string()),
+        "https via specific",
+    )
+    assert(
+        c.route_for("http://api.x.com/v1") == Route::Via("a:80".to_string()),
+        "http via ALL_PROXY",
+    )
+    // A bare host:port is read as an http proxy; uppercase wins over lowercase.
+    let c2 = read(vec![("https_proxy", "low:1"), ("HTTPS_PROXY", "up:2")])
+    assert(c2.route_for("https://h/") == Route::Via("up:2".to_string()), "uppercase first")
+    assert(c2.route_for("https://h/") != Route::Direct, "proxied")
+}
+
+#[test]
+fn no_proxy_bypasses_hosts_suffixes_addresses_and_everything() {
+    let c = read(
+        vec![("HTTPS_PROXY", "http://p:3128"), ("NO_PROXY", "internal.corp, .lan,10.0.0.0/8")],
+    )
+    assert(c.route_for("https://internal.corp/x") == Route::Direct, "exact")
+    assert(c.route_for("https://svc.lan/x") == Route::Direct, "suffix")
+    assert(c.route_for("https://10.2.3.4/x") == Route::Direct, "cidr")
+    assert(
+        c.route_for("https://public.example/x") == Route::Via("p:3128".to_string()),
+        "else proxied",
+    )
+    let all = read(vec![("HTTPS_PROXY", "http://p:3128"), ("NO_PROXY", "*")])
+    assert(all.route_for("https://public.example/x") == Route::Direct, "star")
+}
+
+#[test]
+fn an_https_proxy_is_used_and_no_proxy_still_bypasses() {
+    let c = read(vec![("HTTPS_PROXY", "https://p:8443"), ("NO_PROXY", "localhost")])
+    assert(
+        c.route_for("https://api.x.com/v1") == Route::Via("p:8443".to_string()),
+        "TLS to the proxy",
+    )
+    assert(c.route_for("https://localhost/v1") == Route::Direct, "bypassed host is direct")
+    let tls = read(vec![("HTTPS_PROXY", "https://p:443")])
+    assert(tls.route_for("https://h/") == Route::Via("p:443".to_string()), "default port 443")
+    // SOCKS is spoken by the http package: used, never refused.
+    for (url, via) in [
+        ("socks5h://u:pw@p:1080", "p:1080"),
+        ("socks5://p", "p:1080"),
+        ("socks4a://p:9050", "p:9050"),
+    ] {
+        let socks = read(vec![("HTTPS_PROXY", url)])
+        assert(socks.route_for("https://h/") == Route::Via(via.to_string()), url)
+    }
+}
+
+#[test]
+fn cgi_disables_proxies() {
+    let c = read(vec![("REQUEST_METHOD", "GET"), ("HTTPS_PROXY", "http://p:1")])
+    assert(!c.is_active(), "cgi")
+}
+
+#[test]
+fn the_system_proxy_fills_only_a_scheme_env_left_empty_and_spares_loopback() {
+    let sys = SystemProxy {
+        http: Some("sys:8080".to_string()),
+        https: Some("sys:8443".to_string()),
+    }
+    let env = env_of(vec![("HTTPS_PROXY", "http://envp:1")])
+    let c = ProxyConfig::read(&*env, Some(&sys))
+    assert(c.route_for("https://h/") == Route::Via("envp:1".to_string()), "env wins")
+    assert(c.route_for("http://h/") == Route::Via("sys:8080".to_string()), "system fills http")
+    assert(c.route_for("http://127.0.0.1:9/") == Route::Direct, "loopback stays direct")
+    assert(c.route_for("http://localhost:9/") == Route::Direct, "localhost stays direct")
+}
+
+#[test]
+fn scutil_output_parses_enabled_proxies_only() {
+    let text = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  FTPPassive : 1\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : proxy.corp\n  HTTPSEnable : 0\n  HTTPSPort : 8443\n  HTTPSProxy : secure.corp\n}\n"
+    let p = parse_scutil_proxy(text)
+    assert_eq(p.http, Some("proxy.corp:8080".to_string()))
+    assert_eq(p.https, None)
+    let none = parse_scutil_proxy("<dictionary> {\n  HTTPEnable : 0\n}\n")
+    assert(none.http.is_none() && none.https.is_none(), "off")
+    // Enabled with a host and no port keeps the bare host; a port with no host is nothing.
+    let bare = parse_scutil_proxy(
+        "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : h\n  HTTPSEnable : 1\n  HTTPSPort : 1\n}\n",
+    )
+    assert_eq(bare.http, Some("h".to_string()))
+    assert_eq(bare.https, None)
+}
+
+fn err(kind: ErrorKind) -> HttpError {
+    HttpError::new(kind, "x")
+}
+
+#[test]
+fn hints_for_proxy_auth_unreachable_and_timeout() {
+    let base = "https://api.example.com/v1"
+    let auth = transport_error_hint(&err(ErrorKind::Proxy(407)), base).unwrap()
+    assert_eq(auth, pkg::llm::errtext::hint_proxy_auth(base))
+    let reach = pkg::llm::errtext::hint_cannot_reach(base)
+    for k in [
+        ErrorKind::Dns,
+        ErrorKind::Connect,
+        ErrorKind::Tls,
+        ErrorKind::Proxy(502),
+        ErrorKind::Timeout(TimeoutKind::Connect),
+    ] {
+        assert_eq(transport_error_hint(&err(k), base), Some(reach.clone()))
+    }
+    assert_eq(
+        transport_error_hint(&err(ErrorKind::Timeout(TimeoutKind::FirstByte)), base),
+        Some(pkg::llm::errtext::hint_timed_out(base)),
+    )
+    assert(transport_error_hint(&err(ErrorKind::Invalid), base).is_none(), "hint")
+}
+
+#[test]
+fn a_reset_is_unreachable_only_while_still_connecting() {
+    let base = "https://api.example.com/v1"
+    for ph in [Phase::Resolve, Phase::Connect, Phase::Tunnel, Phase::Tls] {
+        let mut e = err(ErrorKind::Reset)
+        e.phase = ph
+        assert(transport_error_hint(&e, base).is_some(), "hint")
+    }
+    let mut mid = err(ErrorKind::Reset)
+    mid.phase = Phase::ReadHead
+    assert(
+        transport_error_hint(&mid, base).is_none(),
+        "a reset mid-response says nothing about reachability",
+    )
+}
+
+/// A loopback "proxy" that records each request line and answers 200.
+fn fake_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let seen2 = seen.clone()
+    thread::spawn(
+        move fn() {
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let seen = seen2.clone()
+                thread::spawn(
+                    move fn() {
+                        let mut buf = [0u8; 8192]
+                        let Ok(k) = s.read(&mut buf) else {
+                            return
+                        }
+                        let t = String::from_utf8_lossy(&buf[..k])
+                        seen.lock().push(t.lines().next().unwrap_or("").to_string())
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                        )
+                    },
+                )
+            }
+        },
+    )
+    (port, seen)
+}
+
+#[test]
+fn a_configured_http_proxy_carries_the_request() {
+    let (port, seen) = fake_proxy()
+    let cfg = read(vec![("HTTP_PROXY", format("http://127.0.0.1:{port}").as_str())])
+    let ctx = LlmContext::with_proxy(&cfg)
+    let call = Call::get("http://svc.local/x", Vec::new(), Duration::from_secs(30), 1024)
+    let r = once(&ctx, &call, &CancelToken::new()).unwrap()
+    assert_eq(r.status, 200u16)
+    assert_eq(seen.lock()[0].clone(), "GET http://svc.local/x HTTP/1.1".to_string())
+}
+
+#[test]
+fn an_https_proxy_is_dialed_and_never_bypassed() {
+    let (port, seen) = fake_proxy()
+    // The origin is reachable directly, which is exactly what must not happen: the https proxy is
+    // dialed (port 1 refuses) rather than the request going around it.
+    let cfg = read(vec![("HTTP_PROXY", "https://127.0.0.1:1")])
+    let ctx = LlmContext::with_proxy(&cfg)
+    let url = format("http://127.0.0.1:{port}/x")
+    let call = Call::get("http://svc.local/x", Vec::new(), Duration::from_secs(30), 1024)
+    let e = once(&ctx, &call, &CancelToken::new()).unwrap_err()
+    assert(!e.message.contains("refusing"), e.message.as_str())
+    assert(seen.lock().is_empty(), url.as_str())
+}
+
+// ---- one client constructor, lazy and hardened OS proxy lookup ----
+fn src_root() -> String {
+    let mut p = std::env::current_dir().unwrap().to_string_lossy()
+    while !std::fs::exists(format("{p}/src/llm/transport.shiba")) {
+        match p.rfind('/') {
+            Some(i) if i > 0 => p = p[..i].to_string()
+            _ => panic("src/llm/transport.shiba not found")
+        }
+    }
+    format("{p}/src")
+}
+
+fn walk(dir: &str, out: &mut Vec<String>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = format("{dir}/{}", e.unwrap().file_name().to_string_lossy())
+        if std::fs::metadata(path.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+            walk(&path, out)
+        } else if path.ends_with(".shiba") {
+            out.push(path)
+        }
+    }
+}
+
+#[test]
+fn every_http_client_is_built_by_transport() {
+    // Split so this file does not match itself.
+    let pats = [
+        format("Client::{}(", "new"),
+        format("Client::{}(", "builder"),
+        format("ClientBuilder::{}(", "new"),
+        format("proxy_{}", "from_env"),
+        format("use http::{}", "Client"),
+    ]
+    let mut files: Vec<String> = Vec::new()
+    walk(&src_root(), &mut files)
+    let mut bad: Vec<String> = Vec::new()
+    for f in files.iter() {
+        if f.ends_with("/src/llm/transport.shiba") {
+            continue
+        }
+        let text = std::fs::read_to_string(f.as_str()).unwrap()
+        for (i, line) in text.lines().enumerate() {
+            if !line.trim_start().starts_with("//") &&
+                pats.iter().any(fn(p) { line.contains(p.as_str()) }) {
+                bad.push(format("{f}:{}: {}", i + 1, line.trim()))
+            }
+        }
+    }
+    assert(
+        bad.is_empty(),
+        format("HTTP client built outside transport::client_builder:\n{}", bad.join("\n")),
+    )
+}
+
+fn script(body: &str) -> (std::fs::TempDir, String) {
+    let t = std::fs::TempDir::new().unwrap()
+    let p = format("{}/scutil", t.path().to_string_lossy())
+    std::fs::write(p.as_str(), format("#!/bin/sh\n{body}\n")).unwrap()
+    std::fs::set_permissions(p.as_str(), std::fs::Permissions::from_mode(0o755)).unwrap()
+    (t, p)
+}
+
+#[test]
+fn scutil_is_absolute_runs_with_an_empty_env_and_is_killed_at_the_timeout() {
+    assert(pkg::llm::transport::SCUTIL_PATH.starts_with("/"), "absolute")
+    let (_t, slow) = script("sleep 60")
+    let t0 = std::time::Instant::now()
+    let r = pkg::llm::transport::run_scutil(&slow, Duration::from_millis(300))
+    assert(r.is_err(), "killed")
+    assert(t0.elapsed() < Duration::from_secs(30), "not waited out")
+    let (_t2, envp) = script(
+        "printf '<dictionary> {\\n  HTTPEnable : 1\\n  HTTPProxy : %s\\n  HTTPPort : 9\\n}\\n' \"${HOME:-none}\"",
+    )
+    let p = pkg::llm::transport::run_scutil(&envp, Duration::from_secs(30)).unwrap()
+    assert_eq(p.http, Some("none:9".to_string()))
+}
+
+#[test]
+fn a_loopback_dial_does_not_read_the_os_proxy() {
+    let f = pkg::llm::aux_http_tests::serve(vec![pkg::llm::aux_http_tests::route("", 200, "{}")])
+    let ctx = LlmContext::new()
+    let c = Call::get(&f.url(), Vec::new(), Duration::from_secs(30), 1024)
+    assert_eq(once(&ctx, &c, &CancelToken::new()).unwrap().status, 200)
+    assert_eq(pkg::llm::transport::system_lookups(), 0)
+    assert(pkg::llm::transport::is_loopback_host("[::1]"), "v6")
+    assert(pkg::llm::transport::is_loopback_host("127.8.0.1"), "v4")
+    assert(!pkg::llm::transport::is_loopback_host("localhost."), "trailing dot")
+}
+
+#[cfg(test)]
+struct Screening { cfg: ProxyConfig }
+
+#[cfg(test)]
+fn refuse_private(host: &str, _: &[SocketAddr]) -> Result<(), String> {
+    if host == "localhost" {
+        return Err("private address".to_string())
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl Connector for Screening {
+    fn connect(&self, endpoint: &Endpoint, dialer: &mut Dialer) -> Result<Connected, HttpError> {
+        self.cfg.connect_screened(endpoint, dialer, refuse_private)
+    }
+}
+
+// A socks5 (local DNS) target is resolved and screened by the connector before the proxy sees it.
+#[test]
+fn a_socks_local_dns_target_is_screened() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = listener.local_addr().unwrap().port()
+    let server = thread::spawn(
+        move fn() -> Vec<u8> {
+            let (mut socket, _) = listener.accept().unwrap()
+            let mut rest: Vec<u8> = Vec::new()
+            let _ = socket.read_to_end(&mut rest)
+            rest
+        },
+    )
+    let cfg = read(vec![("HTTP_PROXY", format("socks5://127.0.0.1:{port}").as_str())])
+    let client = client_builder(&ProxySource::Fixed(ProxyConfig::none())).connector(
+        Box::new(Screening { cfg }),
+    ).build()
+    let e = client.send(&Request::get("http://localhost/"), &CancelToken::new()).unwrap_err()
+    assert_eq(e.kind, ErrorKind::Dns)
+    assert(server.join().unwrap().is_empty(), "no request reached the proxy")
+}

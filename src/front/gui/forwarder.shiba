@@ -1,0 +1,436 @@
+//! One thread per session, turning the actor's `Event`s into `agent_event`
+//! frames for the window.
+//!
+//! The two jobs it exists for:
+//!
+//! * **Coalescing.** A fast stream emits a token per delta; one IPC round trip per
+//!   token floods the WebView. `Token` and `Thinking` are buffered for
+//!   `AGENT_FLUSH_WINDOW_MS`, or until `AGENT_FLUSH_CAP_BYTES`, and every other
+//!   event flushes both buffers first so ordering survives.
+//! * **Survival.** A fatal turn's text is written to `<sessions>/<id>.log` before
+//!   it is forwarded, so it outlives the live UI.
+//!
+//! The clock is a seam ([`Clock`]): the coalescing tests drive a manual clock, so
+//! a window is asserted rather than slept through.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError}
+use std::time::Duration
+
+use pkg::agent::actor::Msg
+use pkg::base::clock::Clock
+use pkg::base::log::ErrorLog
+use pkg::front::gui::emit::Emitter
+use pkg::front::gui::goal_drive
+use pkg::front::gui::limits::{AGENT_FLUSH_CAP_BYTES, AGENT_FLUSH_WINDOW_MS}
+use pkg::front::gui::modes
+use pkg::front::gui::notify
+use pkg::goal::state::GoalSession
+use pkg::model::event::Event
+use pkg::model::wire
+use pkg::model::wire::WireEvent
+use pkg::std::sync::CancelToken
+
+/// The name the window listens on.
+pub const AGENT_EVENT: &str = "agent_event"
+
+/// The name a desktop notification is emitted under.
+pub const DESKTOP_NOTIFICATION: &str = "show_desktop_notification"
+
+/// The `/cd` confirmation's prefix: the agent announces the new directory on a
+/// plain `System` line, so this is the only way to learn it.
+const CWD_PREFIX: &str = "working directory: "
+
+/// Buffers one streamed-text kind between coalesced emits.
+///
+/// The forwarder keeps one for `Token` and one for `Thinking`; switching kinds
+/// flushes the other first, so at most one buffer is ever non-empty.
+pub struct PendingText {
+    text: String
+    /// `Clock::mono_ms` at the last flush.
+    last_flush_ms: u64
+    /// Whether anything has been flushed yet. `mono_ms` is measured from a process-global origin, so in the first
+    /// 8 ms of a run `saturating_sub` clamps to the origin and the seed reads
+    /// as "just flushed", stalling the very first token by a whole window.
+    /// A flag states the intent the subtraction was trying to express.
+    flushed: bool
+    clock: Clock
+}
+
+impl PendingText {
+    /// An empty buffer, seeded in the past so the first token flushes at once
+    /// instead of eating a full window of latency.
+    pub fn new(clock: &Clock) -> PendingText {
+        PendingText {
+            text: String::new(),
+            last_flush_ms: clock.mono_ms().saturating_sub(AGENT_FLUSH_WINDOW_MS),
+            flushed: false,
+            clock: clock.clone(),
+        }
+    }
+    /// Whether nothing is buffered.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+    /// The bytes buffered so far.
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+    /// Add one delta.
+    pub fn append(&mut self, s: &str) {
+        self.text.push_str(s)
+    }
+    /// Take the buffered text if the coalescing rule fires -- the window has
+    /// elapsed since the last flush, or the size cap is reached. `None` while
+    /// empty or within the window under the cap.
+    pub fn take_if_due(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            return None
+        }
+        let waited = self.clock.mono_ms().saturating_sub(self.last_flush_ms)
+        if !self.flushed || waited >= AGENT_FLUSH_WINDOW_MS ||
+            self.text.len() >= AGENT_FLUSH_CAP_BYTES {
+            Some(self.take_now())
+        } else {
+            None
+        }
+    }
+    /// Unconditional drain -- the ordering barrier before a non-coalesced event,
+    /// on the trailing-flush timeout, and on channel close.
+    pub fn take_all(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            None
+        } else {
+            Some(self.take_now())
+        }
+    }
+    /// Drain unconditionally, restarting the window.
+    pub fn take_now(&mut self) -> String {
+        self.last_flush_ms = self.clock.mono_ms()
+        self.flushed = true
+        std::mem::replace(&mut self.text, String::new())
+    }
+}
+
+/// The directory a `/cd` moved the session to, from the agent's confirmation
+/// (test `cd_confirmation_yields_the_new_cwd`).
+///
+/// No structured event exists for it, so the plain `System` line is the only
+/// source. The helper lives here because the forwarder is
+/// its only caller.
+pub fn cwd_from_event(ev: &Event) -> Option<String> {
+    match ev {
+        Event::System(t) => t.strip_prefix(CWD_PREFIX).map(fn(rest) { String::from(rest) })
+        _ => None
+    }
+}
+
+/// The error log's line for an event, if it is one the user must be able to read
+/// after the fact.
+///
+/// A `Warning` is prefixed so a log of one fatal turn does not read as if every
+/// line were fatal; a tool overflow records a header and then the whole output.
+pub fn error_log_lines(ev: &Event) -> Vec<String> {
+    match ev {
+        Event::Error(msg) => vec![msg.clone()]
+        Event::Warning(msg) => vec![format("warning: {msg}")]
+        Event::TurnPanicked { message } => vec![format("panic: {message}")]
+        Event::LoopBroken { reason } => vec![format("loop broken: {reason}")]
+        Event::ToolOutputOverflow { name, full_output } => {
+            vec![format("[tool:{name} overflow — full output:]"), full_output.clone()]
+        }
+        _ => Vec::new()
+    }
+}
+
+/// Everything one forwarder thread owns.
+pub struct Forwarder {
+    pub events: Receiver<Event>
+    pub session_id: String
+    /// The session's main-repo cwd, as `open` was given it.
+    pub cwd: String
+    /// The live cwd: `cwd` until a `/cd` lands.
+    pub cur_cwd: Arc<Mutex<String>>
+    /// The active `/goal` loop, if any. The goal commands seed and step it; the forwarder
+    /// only reads whether it is `Some`.
+    pub goal: Arc<Mutex<Option<GoalSession>>>
+    pub goal_paused: Arc<AtomicBool>
+    /// The live goal's branch, escrowed outside the slot so the step that ends a
+    /// run still knows which registry row to drop.
+    pub goal_branch: Arc<Mutex<Option<String>>>
+    /// The session-lifetime token: a goal step's git work is cancellable, and
+    /// the actor's own token is the one `/goal` was started under.
+    pub cancel: CancelToken
+    /// The session's mode flags, so an agent-side `*ModeChanged` can correct the
+    /// host-side mirrors the palette toggles invert.
+    pub modes: Arc<pkg::config::settings::Modes>
+    /// The sandbox permission mirror, corrected from `SandboxModeChanged` so a
+    /// set the runtime applied is what the next chip read reports.
+    pub sandbox_permissions: Arc<Mutex<wire::SandboxPermissions>>
+    /// The session's own queue: a goal stage's prompt is injected onto it.
+    pub inbox: Sender<Msg>
+    /// The pending tool approval's id, so `approve_tool` can address it.
+    pub approval_id: Arc<Mutex<Option<String>>>
+    /// The pending approval's payload, kept for a page that attaches later.
+    pub approval_frame: Arc<Mutex<Option<std::json::Value>>>
+    pub emitter: Emitter
+    /// Whether the window has focus: a notification is suppressed while it does.
+    pub focused: Arc<AtomicBool>
+    /// `<sessions>/<id>.log`, or `None` when the sessions dir is unreachable.
+    pub log_path: Option<String>
+    /// Startup advisories, emitted as `System` before the first event.
+    pub startup: Vec<String>
+    pub clock: Clock
+}
+
+/// Build the `agent_event` envelope: the wire event's own members, with
+/// `session_id`, `goal_active` and `goal_paused` at the top level.
+pub fn envelope(
+    session_id: &str,
+    goal_active: bool,
+    goal_paused: bool,
+    event: &WireEvent,
+) -> std::json::Value {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("session_id".to_string(), std::json::Value::text(session_id))
+    let _ = o.insert("goal_active".to_string(), std::json::Value::boolean(goal_active))
+    let _ = o.insert("goal_paused".to_string(), std::json::Value::boolean(goal_paused))
+    if let std::json::Value::Object(members) = std::json::to_value(event) {
+        for (k, v) in members.iter() {
+            let _ = o.insert(k.clone(), v.clone())
+        }
+    }
+    std::json::Value::object(o)
+}
+
+/// A `System` line's envelope, for the goal-stage and advisory emissions.
+fn system_envelope(
+    session_id: &str,
+    goal_active: bool,
+    goal_paused: bool,
+    text: &str,
+) -> std::json::Value {
+    envelope(session_id, goal_active, goal_paused, &WireEvent::System { text: text.to_string() })
+}
+
+/// Run the forwarder until the event channel closes.
+pub fn run(f: Forwarder) {
+    let sid = f.session_id
+    let cwd = f.cwd
+    let cur_cwd = f.cur_cwd
+    let goal = f.goal
+    let goal_paused = f.goal_paused
+    let goal_branch = f.goal_branch
+    let cancel = f.cancel
+    let modes = f.modes
+    let sandbox_permissions = f.sandbox_permissions
+    let inbox = f.inbox
+    let approval_id = f.approval_id
+    let approval_frame = f.approval_frame
+    let emitter = f.emitter
+    let focused = f.focused
+    let clock = f.clock
+    let window = Duration::from_millis(AGENT_FLUSH_WINDOW_MS)
+    let mut error_log = match &f.log_path {
+        Some(p) => Some(ErrorLog::new(p))
+        None => None
+    }
+    // Advisories first, so they land ahead of anything the agent says.
+    for line in f.startup.iter() {
+        let env = system_envelope(&sid, goal.lock().is_some(), goal_paused.load(), line)
+        emitter.emit(AGENT_EVENT, env)
+    }
+    let mut pending_token = PendingText::new(&clock)
+    let mut pending_thinking = PendingText::new(&clock)
+    // Envelope-build + emit for a coalesced flush; reads the goal flags fresh,
+    // since a token never changes goal state.
+    let emit = fn(
+        emitter: &Emitter,
+        sid: &str,
+        goal: &Arc<Mutex<Option<GoalSession>>>,
+        goal_paused: &Arc<AtomicBool>,
+        event: WireEvent,
+    ) {
+        let env = envelope(sid, goal.lock().is_some(), goal_paused.load(), &event)
+        emitter.emit(AGENT_EVENT, env)
+    }
+    loop {
+        // Bound the wait while text is buffered, so a quiet stream still flushes
+        // its tail within one window; otherwise block normally.
+        let has_pending = !pending_token.is_empty() || !pending_thinking.is_empty()
+        let next: Option<Event> = if has_pending {
+            match f.events.recv_timeout(window) {
+                Ok(ev) => Some(ev)
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(text) = pending_token.take_all() {
+                        emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Token { text })
+                    }
+                    if let Some(text) = pending_thinking.take_all() {
+                        emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Thinking { text })
+                    }
+                    continue
+                }
+                Err(RecvTimeoutError::Disconnected) => None
+            }
+        } else {
+            match f.events.recv() {
+                Ok(ev) => Some(ev)
+                Err(_) => None
+            }
+        }
+        let Some(ev) = next else {
+            // Channel closed: flush any trailing streamed text so no final tokens
+            // are lost, then exit.
+            if let Some(text) = pending_token.take_all() {
+                emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Token { text })
+            }
+            if let Some(text) = pending_thinking.take_all() {
+                emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Thinking { text })
+            }
+            break
+        }
+        // Coalesce Token/Thinking; every other event force-flushes first, so the
+        // buffered text lands before this tool call / turn boundary / system line.
+        match &ev {
+            Event::Token(t) => {
+                if let Some(text) = pending_thinking.take_all() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Thinking { text })
+                }
+                pending_token.append(t)
+                if let Some(text) = pending_token.take_if_due() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Token { text })
+                }
+                continue
+            }
+            Event::Thinking(t) => {
+                if let Some(text) = pending_token.take_all() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Token { text })
+                }
+                pending_thinking.append(t)
+                if let Some(text) = pending_thinking.take_if_due() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Thinking { text })
+                }
+                continue
+            }
+            _ => {
+                if let Some(text) = pending_token.take_all() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Token { text })
+                }
+                if let Some(text) = pending_thinking.take_all() {
+                    emit(&emitter, &sid, &goal, &goal_paused, WireEvent::Thinking { text })
+                }
+            }
+        }
+        // Persist a fatal turn's text before forwarding it, so the whole message
+        // survives past the live UI.
+        if let Some(log) = error_log.as_mut() {
+            for line in error_log_lines(&ev).iter() {
+                log.record(line)
+            }
+        }
+        // Agent-side truth wins over the mirror the palette toggle wrote.
+        modes::sync_mode_mirror_flags(&modes, &ev)
+        modes::sync_sandbox_permissions(&sandbox_permissions, &ev)
+        if let Some(p) = cwd_from_event(&ev) {
+            *cur_cwd.lock() = p
+        }
+        if let Event::ToolApprovalRequested(req) = &ev {
+            *approval_id.lock() = Some(req.id.clone())
+        }
+        // The goal flags are read before the emit, so the envelope carries them
+        // for the front end's sound gating.
+        let goal_active = goal.lock().is_some()
+        let goal_paused_now = goal_paused.load()
+        let projected = wire::project(&ev)
+        // `Ignored` is the projection's "no wire form" answer: nothing to send.
+        if !match &projected {
+            WireEvent::Ignored => {
+                true
+            }
+            _ => {
+                false
+            }
+        } {
+            let env = envelope(&sid, goal_active, goal_paused_now, &projected)
+            // Same rules as the page's own `pendingApproval`.
+            match &ev {
+                Event::ToolApprovalRequested(_) => *approval_frame.lock() = Some(env.clone())
+                Event::Error(_) | Event::TurnPanicked { .. } | Event::TurnCancelled { .. } => {
+                    *approval_frame.lock() = None
+                }
+                Event::SubagentDone { subagent_id, .. } => {
+                    let mut slot = approval_frame.lock()
+                    let theirs = match slot.as_ref() {
+                        Some(v) => v.get_u64("subagent_id") == Some(*subagent_id)
+                        None => false
+                    }
+                    if theirs {
+                        *slot = None
+                    }
+                }
+                _ => {}
+            }
+            emitter.emit(AGENT_EVENT, env)
+        }
+        // Drive the goal loop. The agent is reached through the queue this
+        // thread already forwards from, so no host handle is needed here.
+        let effects = goal_drive::step_for_event(
+            &ev,
+            &goal,
+            &goal_branch,
+            &goal_paused,
+            None,
+            &sid,
+            &cwd,
+            &cancel,
+        )
+        for effect in effects.iter() {
+            match effect {
+                // A stage's own text is an `agent_event` like any other, with
+                // the flags read fresh so the window sees the paused bit.
+                goal_drive::GoalEffect::Emit(inner) => {
+                    let projected = wire::project(inner)
+                    let env = envelope(&sid, goal.lock().is_some(), goal_paused.load(), &projected)
+                    emitter.emit(AGENT_EVENT, env)
+                }
+                goal_drive::GoalEffect::Send(cmd) => {
+                    let _ = inbox.send(Msg::Command(cmd.clone()))
+                }
+            }
+        }
+        // If the app is unfocused when the turn ends, ask the front end to
+        // notify. Must run before the goal-step emissions, which are not
+        // notification-worthy.
+        if !focused.load() {
+            let goal_active_now = goal.lock().is_some()
+            let goal_just_ended = goal_active && !goal_active_now
+            if let Some((kind, tool)) = notify::notification_for(
+                &ev,
+                goal_active_now,
+                goal_just_ended,
+            ) {
+                let payload = notify::payload(&sid, &cwd, kind, &tool)
+                emitter.emit(DESKTOP_NOTIFICATION, payload)
+            }
+        }
+    }
+}
+
+/// Spawn the forwarder on its own thread; the handle is joined at close.
+pub fn spawn(f: Forwarder) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move fn() { run(f) })
+}
+
+/// Drain whatever is already queued, for a test that wants the events without a
+/// live socket.
+pub fn drain(events: &Receiver<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::new()
+    loop {
+        match events.try_recv() {
+            Ok(ev) => out.push(ev)
+            Err(TryRecvError::Empty) => return out
+            Err(TryRecvError::Disconnected) => return out
+        }
+    }
+}

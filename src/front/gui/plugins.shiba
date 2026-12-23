@@ -1,0 +1,575 @@
+//! The reserved `plugin:*` and `host:*` names.
+//!
+//! There are no native bindings for a picker, notifications or the pasteboard,
+//! so each effect is one OS helper: `osascript`, `zenity` /
+//! `kdialog`, `notify-send`, `pbcopy` / `wl-copy` / `xclip`.
+//!
+//! Every helper goes through [`GuiCtx::run_helper`], which a test replaces with a
+//! recorder, so the argv is asserted without `osascript` ever opening a window.
+//! Every helper runs with `scrub_env`, an absolute program path and no shell.
+use std::encoding::base64::Engine
+use std::io::Write
+use std::json::Object
+use std::json::Value
+use std::process::Command
+use std::process::Stdio
+use std::time::Duration
+
+use pkg::exec::env::scrub_env
+use pkg::front::gui::args
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::front::gui::limits::{GUI_HELPER_DIALOG_TIMEOUT_SECS, GUI_HELPER_TIMEOUT_SECS}
+
+/// The OS a helper belongs to. A parameter, not a `cfg!` in every function, so a
+/// test can assert the other platform's argv on this machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Macos
+    Linux
+    Windows
+    Other
+}
+
+/// This build's platform.
+pub fn platform() -> Platform {
+    if cfg(target_os = "macos") {
+        return Platform::Macos
+    }
+    if cfg(target_os = "linux") {
+        return Platform::Linux
+    }
+    if cfg(target_os = "windows") {
+        return Platform::Windows
+    }
+    Platform::Other
+}
+
+/// The `options` object `@tauri-apps/plugin-dialog`'s `open(options)` sends.
+///
+/// Lenient: an absent or mistyped key is that
+/// field's default, so `open()` with no argument reads as "pick one file".
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[json(lenient)]
+pub struct DialogOptions {
+    pub directory: bool
+    pub multiple: bool
+    pub title: Option<String>
+    #[json(rename = "defaultPath")]
+    pub default_path: Option<String>
+}
+
+impl DialogOptions {
+    /// `{"options": {...}}`; an absent or non-object `options` is the default.
+    pub fn from_args(args: &Value) -> DialogOptions {
+        match args.get("options") {
+            Some(given) => std::json::from_value::<DialogOptions>(given).unwrap_or_default()
+            None => DialogOptions::default()
+        }
+    }
+}
+
+/// The `options` object `sendNotification(options)` sends.
+#[derive(Default, Deserialize, Serialize)]
+#[json(lenient)]
+pub struct NotificationOptions {
+    pub title: Option<String>
+    pub body: Option<String>
+}
+
+impl NotificationOptions {
+    /// `{"options": {...}}`; absent or malformed reads as an empty notification.
+    pub fn from_args(args: &Value) -> NotificationOptions {
+        match args.get("options") {
+            Some(given) => std::json::from_value::<NotificationOptions>(given).unwrap_or_default()
+            None => NotificationOptions::default()
+        }
+    }
+}
+
+/// Answer a reserved name. An unknown one is a rejection, not a pass: the
+/// router sends every `plugin:`/`host:` name here.
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> CmdResult {
+    match cmd {
+        "plugin:dialog|open" => dialog_open(ctx, args)
+        // A loopback host always has its own notification permission.
+        "plugin:notification|is_permission_granted" => Ok(Value::boolean(true))
+        "plugin:notification|request_permission" => Ok(Value::text("granted"))
+        "plugin:notification|notify" => notify(ctx, args)
+        "plugin:clipboard-manager|write_text" => write_text(ctx, args)
+        // host:focus sets one process-wide bit per socket report (last report wins).
+        "host:focus" => focus(ctx, args)
+        "host:ready" => ready(ctx)
+        _ => Err(CmdError::Text(format("Command {cmd} not found")))
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+/// `name` on `PATH` as an absolute path, or `None` when it is not installed.
+///
+/// The same probe `base::clipboard_image` uses: a helper is run by absolute
+/// path, never by name, so a later `PATH` change cannot redirect it.
+pub fn helper_path(name: &str) -> Option<String> {
+    pkg::base::exe_lookup::find_on_path(name)
+}
+
+/// The last path segment of `program`: `kdialog` for `/usr/bin/kdialog`.
+fn basename(program: &str) -> &str {
+    program.rsplit(fn(c) { c == '/' || c == '\\' }).next().unwrap_or_else(fn() { program })
+}
+
+// ------------------------------------------------------- Windows PowerShell
+//
+// Windows has none of `osascript`/`zenity`/`notify-send`/`pbcopy`, but always
+// has Windows PowerShell 5.1 (.NET Framework with WinForms and WPF). All four
+// helpers are short scripts, passed with `-EncodedCommand` (UTF-16LE base64),
+// because `-Command` would re-parse the quotes, backticks and newlines in them.
+// User text never goes in the script or argv: it arrives on stdin.
+/// The base argv for a PowerShell script: no profile, the script as UTF-16LE
+/// base64. No `-WindowStyle Hidden`: that hides the console shibacode runs in
+/// (the helper shares it); `helper_command` starts the helper with
+/// `CREATE_NO_WINDOW` instead. `sta` adds `-STA` (needed by anything that shows
+/// a window: dialogs and notifications).
+pub fn ps_argv(program: &str, script: &str, sta: bool) -> Vec<String> {
+    let mut argv = vec![program.to_string(), "-NoProfile".to_string()]
+    if sta {
+        argv.push("-STA".to_string())
+    }
+    argv.push("-NonInteractive".to_string())
+    argv.push("-EncodedCommand".to_string())
+    argv.push(ps_encode(script))
+    argv
+}
+
+/// `script` as PowerShell's `-EncodedCommand` wants it: base64 of its UTF-16LE
+/// bytes.
+pub fn ps_encode(script: &str) -> String {
+    let mut bytes: Vec<u8> = Vec::with_capacity(script.len() * 2)
+    for ch in script.chars() {
+        let code = ch as u32
+        if code <= 0xffff {
+            bytes.push(u8::try_from(code & 0xff).unwrap())
+            bytes.push(u8::try_from(code >> 8).unwrap())
+        } else {
+            // A supplementary character: a surrogate pair.
+            let v = code - 0x10000
+            let high = 0xd800 + (v >> 10)
+            let low = 0xdc00 + (v & 0x3ff)
+            bytes.push(u8::try_from(high & 0xff).unwrap())
+            bytes.push(u8::try_from(high >> 8).unwrap())
+            bytes.push(u8::try_from(low & 0xff).unwrap())
+            bytes.push(u8::try_from(low >> 8).unwrap())
+        }
+    }
+    Engine::Standard.encode(bytes.as_slice())
+}
+
+/// The prelude every script starts with: UTF-8 on the raw streams, so the
+/// console's code page is never touched (the helper shares the host's console).
+const PS_PRELUDE: &str = "$utf8 = New-Object Text.UTF8Encoding($false)\n$stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()\nfunction Out-Utf8([string]$t) { $b = $utf8.GetBytes($t); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length); $s.Flush() }\n"
+
+/// The prelude, for a test that runs a probe script through PowerShell.
+pub fn ps_prelude() -> &'static str {
+    PS_PRELUDE
+}
+
+/// The file/folder picker: WinForms, owned by an invisible topmost form so it
+/// opens in front of the browser or window.
+pub const WINDOWS_DIALOG_SCRIPT: &str = "$utf8 = New-Object Text.UTF8Encoding($false)\n$stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()\nfunction Out-Utf8([string]$t) { $b = $utf8.GetBytes($t); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length); $s.Flush() }\n$o = $stdin | ConvertFrom-Json\nAdd-Type -AssemblyName System.Windows.Forms\n[Windows.Forms.Application]::EnableVisualStyles()\n$start = if ($o.defaultPath) { ([string]$o.defaultPath) -replace '/', '\\' } else { $null }\n$owner = New-Object Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Opacity = 0 }\n$owner.Show(); $owner.Activate()\nif ($o.directory) {\n  $d = New-Object Windows.Forms.FolderBrowserDialog\n  if ($o.title) { $d.Description = [string]$o.title }\n  if ($start) { $d.SelectedPath = $start }\n  if ($d.ShowDialog($owner) -eq 'OK') { Out-Utf8 $d.SelectedPath }\n} else {\n  $d = New-Object Windows.Forms.OpenFileDialog\n  $d.Multiselect = [bool]$o.multiple\n  if ($o.title) { $d.Title = [string]$o.title }\n  if ($start) {\n    if (Test-Path -LiteralPath $start -PathType Container) { $d.InitialDirectory = $start }\n    else { $d.FileName = $start }\n  }\n  if ($d.ShowDialog($owner) -eq 'OK') { Out-Utf8 ($d.FileNames -join \"`n\") }\n}\n$owner.Close()\n"
+
+/// The clipboard writer: `Set-Clipboard` (not `clip.exe`, which reads the OEM
+/// code page and mangles non-ASCII text). An empty value is an error in 5.1,
+/// so a blank copy puts one space on the clipboard.
+pub const WINDOWS_CLIPBOARD_SCRIPT: &str = "$utf8 = New-Object Text.UTF8Encoding($false)\n$stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()\nfunction Out-Utf8([string]$t) { $b = $utf8.GetBytes($t); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length); $s.Flush() }\nif ($stdin.Length -gt 0) { Set-Clipboard -Value $stdin } else { Set-Clipboard -Value ' ' }\n"
+
+/// The notifier: a tray balloon, which Windows 10/11 shows as a toast that
+/// stays in the Action Center after the icon is disposed.
+pub const WINDOWS_NOTIFY_SCRIPT: &str = "$utf8 = New-Object Text.UTF8Encoding($false)\n$stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()\nfunction Out-Utf8([string]$t) { $b = $utf8.GetBytes($t); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length); $s.Flush() }\n$o = $stdin | ConvertFrom-Json\nAdd-Type -AssemblyName System.Windows.Forms, System.Drawing\n$n = New-Object Windows.Forms.NotifyIcon\n$n.Icon = [Drawing.SystemIcons]::Information\n$n.Visible = $true\n$body = if ($o.body) { [string]$o.body } else { ' ' }\n$n.ShowBalloonTip(5000, [string]$o.title, $body, [Windows.Forms.ToolTipIcon]::None)\nStart-Sleep -Milliseconds 5000\n$n.Dispose()\n"
+
+/// The font list: one `Family<TAB>True|False` line per installed family, the
+/// flag true when `i` and `W` have the same advance width.
+pub const WINDOWS_FONTS_SCRIPT: &str = "$utf8 = New-Object Text.UTF8Encoding($false)\n$stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()\nfunction Out-Utf8([string]$t) { $b = $utf8.GetBytes($t); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length); $s.Flush() }\nAdd-Type -AssemblyName PresentationCore\n$sb = New-Object Text.StringBuilder\nforeach ($f in [Windows.Media.Fonts]::SystemFontFamilies) {\n  $name = $f.Source\n  if ($name -like 'Global *') { continue }\n  $mono = $false\n  $tf = New-Object Windows.Media.Typeface($f, [Windows.FontStyles]::Normal, [Windows.FontWeights]::Normal, [Windows.FontStretches]::Normal)\n  $g = $null\n  if ($tf.TryGetGlyphTypeface([ref]$g)) {\n    $m = $g.CharacterToGlyphMap\n    if ($m.ContainsKey(105) -and $m.ContainsKey(87)) {\n      $mono = $g.AdvanceWidths[$m[105]] -eq $g.AdvanceWidths[$m[87]]\n    }\n  }\n  [void]$sb.Append(\"$name`t$mono`n\")\n}\nOut-Utf8 $sb.ToString()\n"
+
+/// The options JSON a Windows dialog reads from stdin.
+pub fn dialog_stdin(plat: Platform, options: &DialogOptions) -> Option<String> {
+    if plat != Platform::Windows {
+        return None
+    }
+    Some(std::json::to_string(&std::json::to_value(options)))
+}
+
+/// The title/body JSON a Windows notification reads from stdin.
+pub fn notify_stdin(plat: Platform, title: &str, body: &str) -> Option<String> {
+    if plat != Platform::Windows {
+        return None
+    }
+    let mut o = Object::new()
+    let _ = o.insert("title".to_string(), Value::text(title))
+    let _ = o.insert("body".to_string(), Value::text(body))
+    Some(std::json::to_string(&Value::object(o)))
+}
+
+/// Each path in `v` in the host's one spelling (`C:/x/y`): a Windows picker
+/// answers `C:\x\y`.
+pub fn windows_paths(v: Value) -> Value {
+    match v {
+        Value::String(text) => Value::text(&pkg::base::path_access::slashed(&text))
+        Value::Array(items) => {
+            let mut out: Vec<Value> = Vec::new()
+            for item in items {
+                out.push(windows_paths(item))
+            }
+            Value::array(out)
+        }
+        other => other
+    }
+}
+
+/// The command `run_helper` starts: scrubbed environment, piped output, its own process group and,
+/// on Windows, no console window (`CREATE_NO_WINDOW`). `None` when `argv` is empty.
+pub fn helper_command(argv: &Vec<String>, piped_stdin: bool) -> Option<Command> {
+    let program = argv.first()?
+    let mut cmd = Command::new(program)
+    scrub_env(&mut cmd)
+    for a in argv.iter().skip(1) {
+        cmd.arg(a)
+    }
+    if piped_stdin {
+        cmd.stdin(Stdio::piped())
+    } else {
+        cmd.stdin(Stdio::null())
+    }
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    cmd.process_group(0)
+    pkg::base::no_window::apply(&mut cmd)
+    Some(cmd)
+}
+
+/// Run one OS helper and answer its stdout.
+///
+/// `argv` is absolute and never goes through a shell; `stdin` is the clipboard
+/// text, written from its own thread so a payload past the pipe buffer cannot
+/// deadlock against the child. `ceiling` bounds the wait, and the child's whole
+/// process group is killed when it expires.
+pub fn run_helper(argv: &Vec<String>, stdin: Option<&str>, ceiling: Duration) -> Result<
+    String,
+    String,
+> {
+    let Some(mut cmd) = helper_command(argv, stdin.is_some()) else {
+        return Err("no helper program".to_string())
+    }
+    let program = &argv[0]
+    let mut child = cmd.spawn().map_err(fn(e) { format("{program}: {}", e.message()) })?
+    let pid = child.id()
+    if let Some(text) = stdin {
+        if let Some(mut si) = child.stdin.take() {
+            let owned = text.to_string()
+            let _writer = std::thread::spawn(
+                move fn() {
+                    let _ = si.write_all(owned.as_bytes())
+                },
+            )
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel()
+    let _waiter = std::thread::spawn(
+        move fn() {
+            let _ = tx.send(child.wait_with_output())
+        },
+    )
+    let out = match rx.recv_timeout(ceiling) {
+        Ok(Ok(o)) => o
+        Ok(Err(e)) => return Err(format("{program}: {}", e.message()))
+        Err(_) => {
+            let _ = std::process::kill_group(pid, 9)
+            return Err(format("{program} did not finish within {} s", ceiling.as_secs()))
+        }
+    }
+    if !out.status.success() {
+        let complaint = String::from_utf8_lossy(out.stderr.as_slice()).trim().to_string()
+        if complaint.is_empty() {
+            return Err(format("{program} exited with status {}", out.status.code().unwrap_or(-1)))
+        }
+        return Err(complaint)
+    }
+    Ok(String::from_utf8_lossy(out.stdout.as_slice()))
+}
+
+// ------------------------------------------------------------------- dialog
+/// `plugin:dialog|open`: the picked path, the picked paths, or `null` when the
+/// user cancelled — the shim's `string | string[] | null` return.
+fn dialog_open(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let options = DialogOptions::from_args(args)
+    let plat = platform()
+    let Some(program) = dialog_program(plat) else {
+        return Err(CmdError::Text(missing_dialog_text(plat)))
+    }
+    let argv = dialog_argv(plat, &program, &options)
+    let stdin = dialog_stdin(plat, &options)
+    // A cancel and a helper that printed nothing are both "nothing was picked";
+    // neither is an error the panel can act on.
+    let Ok(stdout) = ctx.run_helper.as_ref()(
+        &argv,
+        stdin.as_deref(),
+        Duration::from_secs(GUI_HELPER_DIALOG_TIMEOUT_SECS),
+    ) else {
+        return Ok(Value::Null)
+    }
+    let answer = dialog_answer(&stdout, options.multiple)
+    if plat == Platform::Windows {
+        return Ok(windows_paths(answer))
+    }
+    Ok(answer)
+}
+
+/// The picker's stdout as the answer: one path, an array of paths, or `null`.
+pub fn dialog_answer(stdout: &str, multiple: bool) -> Value {
+    if !multiple {
+        let one = stdout.trim()
+        if one.is_empty() {
+            return Value::Null
+        }
+        return Value::text(one)
+    }
+    let mut picked: Vec<Value> = Vec::new()
+    for line in stdout.lines() {
+        let path = line.trim()
+        if !path.is_empty() {
+            picked.push(Value::text(path))
+        }
+    }
+    if picked.is_empty() {
+        return Value::Null
+    }
+    Value::array(picked)
+}
+
+/// The picker this platform has: `osascript` on macOS, `zenity` then `kdialog`
+/// on Linux, nothing elsewhere.
+fn dialog_program(plat: Platform) -> Option<String> {
+    match plat {
+        Platform::Macos => helper_path("osascript")
+        Platform::Linux => match helper_path("zenity") {
+            Some(p) => Some(p)
+            None => helper_path("kdialog")
+        }
+        Platform::Other => None
+        Platform::Windows => helper_path("powershell.exe")
+    }
+}
+
+/// Why a picker is unavailable on `plat`, naming what is missing.
+fn missing_dialog_text(plat: Platform) -> String {
+    match plat {
+        Platform::Windows => "no file dialog is available: powershell.exe was not found".to_string()
+        Platform::Macos => "no file dialog is available: osascript was not found".to_string()
+        _ => "no file dialog is available: install zenity".to_string()
+    }
+}
+
+/// The picker's argv: an absolute program, no shell, the dialog in the argv, and
+/// the title and default path passed as text rather than through a script.
+pub fn dialog_argv(plat: Platform, program: &str, options: &DialogOptions) -> Vec<String> {
+    if plat == Platform::Windows {
+        return ps_argv(program, WINDOWS_DIALOG_SCRIPT, true)
+    }
+    if plat == Platform::Macos {
+        return vec![program.to_string(), "-e".to_string(), applescript(options)]
+    }
+    if basename(program) == "kdialog" {
+        return kdialog_argv(program, options)
+    }
+    zenity_argv(program, options)
+}
+
+fn zenity_argv(program: &str, options: &DialogOptions) -> Vec<String> {
+    let mut argv = vec![program.to_string(), "--file-selection".to_string()]
+    if options.directory {
+        argv.push("--directory".to_string())
+    }
+    if options.multiple {
+        argv.push("--multiple".to_string())
+    }
+    if let Some(t) = &options.title {
+        argv.push(format("--title={t}"))
+    }
+    if let Some(p) = &options.default_path {
+        argv.push(format("--filename={p}"))
+    }
+    argv
+}
+
+/// kdialog's picker, which names the mode in the option rather than a flag.
+fn kdialog_argv(program: &str, options: &DialogOptions) -> Vec<String> {
+    let mut argv = Vec::new()
+    argv.push(program.to_string())
+    if options.directory {
+        argv.push("--getexistingdirectory".to_string())
+    } else {
+        argv.push("--getopenfilename".to_string())
+    }
+    if let Some(p) = &options.default_path {
+        argv.push(p.clone())
+    }
+    if let Some(t) = &options.title {
+        argv.push(format("--title={t}"))
+    }
+    argv
+}
+
+/// The AppleScript that shows the picker and prints its paths.
+fn applescript(options: &DialogOptions) -> String {
+    let mut picker = String::from(
+        if options.directory {
+            "choose folder"
+        } else {
+            "choose file"
+        },
+    )
+    if let Some(t) = &options.title {
+        picker.push_str(&format(" with prompt \"{}\"", applescript_text(t)))
+    }
+    if let Some(p) = &options.default_path {
+        picker.push_str(&format(" default location (POSIX file \"{}\")", applescript_text(p)))
+    }
+    if !options.multiple {
+        return format("POSIX path of ({picker})")
+    }
+    // A list: joined by the script itself, because `osascript` would otherwise
+    // print AppleScript's own `alias "…", alias "…"` rendering of it.
+    picker.push_str(" with multiple selections allowed")
+    format(
+        "set out to \"\"\nrepeat with f in ({picker})\nset out to out & (POSIX path of f) & \"\n\"\nend repeat\nreturn out",
+    )
+}
+
+/// `s` as an AppleScript string literal's body.
+fn applescript_text(s: &str) -> String {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+// ------------------------------------------------------------ notifications
+/// `plugin:notification|notify`: best-effort, so it always answers `null` — a
+/// notification that cannot be shown is not a failure the panel can handle.
+fn notify(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let options = NotificationOptions::from_args(args)
+    let title = options.title.unwrap_or(String::new())
+    let plat = platform()
+    let Some(program) = notify_program(plat) else {
+        return Ok(Value::Null)
+    }
+    let argv = notify_argv(plat, &program, &title, options.body.as_deref())
+    let stdin = notify_stdin(plat, &title, options.body.as_deref().unwrap_or(""))
+    // PowerShell start plus WinForms load takes 1-3 s, and a killed script
+    // leaves a ghost tray icon, so Windows gets a longer ceiling.
+    let ceiling = if plat == Platform::Windows {
+        // PowerShell start plus WinForms load takes 1-3 s, and the script
+        // holds the tray icon for the balloon's own 5 s life.
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS)
+    }
+    let _ = ctx.run_helper.as_ref()(&argv, stdin.as_deref(), ceiling)
+    Ok(Value::Null)
+}
+
+/// The notifier this platform has.
+fn notify_program(plat: Platform) -> Option<String> {
+    match plat {
+        Platform::Macos => helper_path("osascript")
+        Platform::Linux => helper_path("notify-send")
+        Platform::Other => None
+        Platform::Windows => helper_path("powershell.exe")
+    }
+}
+
+/// The notifier's argv: `notify-send <title> [body]` on Linux, one
+/// `display notification` script on macOS.
+pub fn notify_argv(plat: Platform, program: &str, title: &str, body: Option<&str>) -> Vec<String> {
+    if plat == Platform::Windows {
+        return ps_argv(program, WINDOWS_NOTIFY_SCRIPT, true)
+    }
+    if plat == Platform::Macos {
+        let text = match body {
+            Some(b) => applescript_text(b)
+            None => String::new()
+        }
+        let script = format(
+            "display notification \"{text}\" with title \"{}\"",
+            applescript_text(title),
+        )
+        return vec![program.to_string(), "-e".to_string(), script]
+    }
+    let mut argv = vec![program.to_string(), title.to_string()]
+    if let Some(b) = body {
+        argv.push(b.to_string())
+    }
+    argv
+}
+
+// ---------------------------------------------------------------- clipboard
+/// `plugin:clipboard-manager|write_text`: the text goes on the helper's stdin,
+/// because it is data, never an argv element.
+fn write_text(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let text = args::req_str(args, "plugin:clipboard-manager|write_text", "text")?
+    let plat = platform()
+    let Some(program) = clipboard_program(plat) else {
+        return Ok(Value::Null)
+    }
+    let argv = clipboard_argv(plat, &program)
+    let _ = ctx.run_helper.as_ref()(
+        &argv,
+        Some(text.as_str()),
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS),
+    )
+    Ok(Value::Null)
+}
+
+/// The clipboard writer this platform has: `pbcopy`, `wl-copy`, `xclip`.
+fn clipboard_program(plat: Platform) -> Option<String> {
+    match plat {
+        Platform::Macos => helper_path("pbcopy")
+        Platform::Linux => match helper_path("wl-copy") {
+            Some(p) => Some(p)
+            None => helper_path("xclip")
+        }
+        Platform::Other => None
+        Platform::Windows => helper_path("powershell.exe")
+    }
+}
+
+/// The writer's argv. `xclip` needs the selection named or it takes `primary`.
+pub fn clipboard_argv(plat: Platform, program: &str) -> Vec<String> {
+    if plat == Platform::Windows {
+        // Set-Clipboard needs an STA thread; the console host defaults to one,
+        // but `-STA` makes it explicit and costs nothing.
+        return ps_argv(program, WINDOWS_CLIPBOARD_SCRIPT, true)
+    }
+    if plat == Platform::Macos || basename(program) != "xclip" {
+        return vec![program.to_string()]
+    }
+    vec![program.to_string(), "-selection".to_string(), "clipboard".to_string()]
+}
+
+// --------------------------------------------------------------- host names
+/// `host:focus`: the shim reports `document.hasFocus()` on focus, blur and
+/// visibility change; the notifier reads the bit before it interrupts.
+///
+/// One process-wide bit: every socket of a launch
+/// is the same window, so "any socket focused" is the last report.
+fn focus(ctx: &GuiCtx, args: &Value) -> CmdResult {
+    let focused = args::opt_bool(args, "focused").unwrap_or(true)
+    ctx.focused.store(focused)
+    Ok(Value::Null)
+}
+
+/// `host:ready`: whether a native helper window is in front of the page, which
+/// is what decides how a dropped file delivers its paths.
+fn ready(ctx: &GuiCtx) -> CmdResult {
+    let attached = ctx.helper.lock().is_some()
+    let mut out = Object::new()
+    let _ = out.insert("native".to_string(), Value::boolean(attached))
+    Ok(Value::object(out))
+}

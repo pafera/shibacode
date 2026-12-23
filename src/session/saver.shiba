@@ -1,0 +1,248 @@
+//! Session: the per-session saver thread. The turn thread hands it
+//! `Plan`s; it owns the `Written` baseline and does every disk write, in order. `request`
+//! debounces (deadline armed by the first unwritten request, the last plan of a burst wins); `force` writes now;
+//! `flush` waits (bounded) for everything handed over so far. The session lock, once handed
+//! over, lives as long as the thread: it is released after the last write, never during one.
+use std::sync::mpsc::RecvTimeoutError
+use std::sync::{Arc, Mutex, Receiver, Sender}
+use std::time::{Duration, Instant}
+
+use pkg::session::io::Io
+use pkg::session::lock::SessionLock
+use pkg::session::persist
+use pkg::session::persist::{Ops, Plan, Written}
+
+enum Msg {
+    Request(Plan)
+    Force(Plan)
+    Flush(Sender<()>)
+    /// Next write is a full snapshot (tests).
+    Rebase
+    /// Replace the disk-step seam (tests).
+    SetIo(Io)
+    /// Release this lock (sessions dir) after the thread's last write.
+    Hold(SessionLock, String)
+}
+
+/// The thread is gone (it panicked): nothing handed over any more reaches disk.
+pub const STOPPED: &str = "session saver stopped"
+
+fn failure(path: &str, e: &str) -> String {
+    format("Session save failed — this conversation is NOT being written to {path}: {e}")
+}
+
+/// Baseline facts the turn thread may read (published after every write).
+#[derive(Clone)]
+pub struct Status {
+    pub snapshot_id: Option<String>
+    pub snapshot_bytes: u64
+    pub journal_bytes: u64
+    /// Some write has succeeded, or the session was loaded from disk.
+    pub on_disk: bool
+    pub ops: Ops
+}
+
+struct Shared {
+    status: Status
+    last_error: Option<String>
+}
+
+pub struct SessionSaver {
+    /// Session file, for the stopped-thread message.
+    path: String
+    tx: Option<Sender<Msg>>
+    shared: Arc<Mutex<Shared>>
+    thread: Option<std::thread::JoinHandle<()>>
+}
+
+fn publish(shared: &Arc<Mutex<Shared>>, w: &Written) {
+    let st = Status {
+        snapshot_id: w.snapshot_id.clone(),
+        snapshot_bytes: w.snapshot_bytes,
+        journal_bytes: w.journal_bytes,
+        on_disk: true,
+        ops: w.ops.clone(),
+    }
+    shared.with_mut(fn(s) { s.status = st })
+}
+
+/// Write `pending`; on failure keep it for a retry and record the error.
+fn write_pending(w: &mut Written, pending: &mut Option<Plan>, shared: &Arc<Mutex<Shared>>) {
+    let Some(p) = pending.take() else {
+        return
+    }
+    match persist::write(w, &p) {
+        Ok(_) => publish(shared, w)
+        Err(e) => {
+            let msg = failure(&p.path, &e)
+            let sid = w.snapshot_id.clone()
+            shared.with_mut(
+                fn(s) {
+                    s.last_error = Some(msg)
+                    s.status.snapshot_id = sid
+                },
+            )
+            *pending = Some(p)
+        }
+    }
+}
+
+fn run(rx: Receiver<Msg>, mut w: Written, shared: Arc<Mutex<Shared>>, debounce: Duration) {
+    let mut pending: Option<Plan> = None
+    let mut deadline: Option<Instant> = None
+    let mut held: Option<(SessionLock, String)> = None
+    loop {
+        let msg = match deadline {
+            Some(d) => {
+                let left = d.duration_since(Instant::now())
+                match rx.recv_timeout(left) {
+                    Ok(m) => m
+                    Err(RecvTimeoutError::Timeout) => {
+                        deadline = None
+                        write_pending(&mut w, &mut pending, &shared)
+                        continue
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break
+                }
+            }
+            None => match rx.recv() {
+                Ok(m) => m
+                Err(_) => break
+            }
+        }
+        match msg {
+            Msg::Request(p) => {
+                pending = Some(p)
+                // Not re-armed: a busy turn requests faster than the debounce and would never be written.
+                if deadline.is_none() {
+                    deadline = Instant::now().checked_add(debounce)
+                }
+            }
+            Msg::Force(p) => {
+                pending = Some(p)
+                deadline = None
+                write_pending(&mut w, &mut pending, &shared)
+            }
+            Msg::Flush(ack) => {
+                deadline = None
+                write_pending(&mut w, &mut pending, &shared)
+                let _ = ack.send(())
+            }
+            Msg::Rebase => w.snapshot_id = None
+            Msg::SetIo(io) => w.io = io
+            Msg::Hold(lk, dir) => held = Some((lk, dir))
+        }
+    }
+    // Every sender gone (session dropped): what is pending still reaches disk, then the lock goes.
+    write_pending(&mut w, &mut pending, &shared)
+    if let Some((lk, dir)) = held {
+        pkg::session::latest::restamp_around(dir.as_str(), move fn() { drop(lk) })
+    }
+}
+
+impl SessionSaver {
+    pub fn start(w: Written, debounce: Duration, path: &str) -> SessionSaver {
+        let on_disk = w.from_disk
+        let shared = Arc::new(
+            Mutex::new(
+                Shared {
+                    status: Status {
+                        snapshot_id: w.snapshot_id.clone(),
+                        snapshot_bytes: w.snapshot_bytes,
+                        journal_bytes: w.journal_bytes,
+                        on_disk,
+                        ops: w.ops.clone(),
+                    },
+                    last_error: None,
+                },
+            ),
+        )
+        let (tx, rx) = std::sync::channel::<Msg>()
+        let sh = shared.clone()
+        let thread = std::thread::spawn(move fn() { run(rx, w, sh, debounce) })
+        SessionSaver {
+            path: path.to_string(),
+            tx: Some(tx),
+            shared,
+            thread: Some(thread),
+        }
+    }
+    /// Hand `m` to the thread; false (and the stopped error recorded) when it is gone.
+    fn send(&self, m: Msg) -> bool {
+        let ok = match &self.tx {
+            Some(tx) => tx.send(m).is_ok()
+            None => false
+        }
+        if !ok {
+            self.stopped()
+        }
+        ok
+    }
+    fn stopped(&self) {
+        let msg = failure(&self.path, STOPPED)
+        self.shared.with_mut(fn(s) { s.last_error = Some(msg) })
+    }
+    /// Debounced: written at most one debounce window after the first unwritten request.
+    pub fn request(&self, p: Plan) {
+        let _ = self.send(Msg::Request(p))
+    }
+    /// Written next, ahead of any later plan, without waiting.
+    pub fn force(&self, p: Plan) {
+        let _ = self.send(Msg::Force(p))
+    }
+    pub fn rebase(&self) {
+        let _ = self.send(Msg::Rebase)
+    }
+    pub fn set_io(&self, io: Io) {
+        let _ = self.send(Msg::SetIo(io))
+    }
+    /// The thread releases `lock` after its last write (dropped at once if the thread is gone).
+    pub fn hold(&self, lock: SessionLock, dir: &str) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Hold(lock, dir.to_string()))
+        }
+    }
+    /// Wait until everything handed over so far is written (or failed); false on timeout or
+    /// when the thread is gone (then `take_error` reports it).
+    pub fn flush(&self, limit: Duration) -> bool {
+        let (tx, rx) = std::sync::channel::<()>()
+        if !self.send(Msg::Flush(tx)) {
+            return false
+        }
+        match rx.recv_timeout(limit) {
+            Ok(_) => true
+            Err(RecvTimeoutError::Disconnected) => {
+                self.stopped()
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false
+        }
+    }
+    /// The last failure since the previous call.
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.with_mut(fn(s) { s.last_error.take() })
+    }
+    pub fn status(&self) -> Status {
+        self.shared.with_mut(fn(s) { s.status.clone() })
+    }
+    /// Stop accepting work; wait up to `limit` for the thread to write what is pending.
+    pub fn close(&mut self, limit: Duration) -> bool {
+        if self.tx.is_none() {
+            return true
+        }
+        let ok = self.flush(limit)
+        self.tx = None
+        if ok {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join()
+            }
+        }
+        ok
+    }
+}
+
+impl Drop for SessionSaver {
+    fn drop(&mut self) {
+        let _ = self.close(Duration::from_millis(pkg::base::limits::SESSION_DROP_FLUSH_MS))
+    }
+}

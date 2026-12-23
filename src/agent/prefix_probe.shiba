@@ -1,0 +1,818 @@
+//! Agent: prefix-cache probe and the cost-driven gates that read it.
+//!
+//! Behaviour summary (probe, accounting, navigation, routing, reasoning strip):
+//!
+//! PROBE. Per request the probe fingerprints the exact wire view (system, history with the reasoning shaping
+//! applied, spliced notes) plus the tool array, and compares with the previous request: first differing
+//! index = `PrefixBreak::At{index, cause}`, else `None` (appends and truncations are clean; the session's first
+//! request is `None`). A tools change is `At(0, Tools)` and names `+x/-x/~x/order` (max 12). Cause from the two
+//! tags at the index: reasoning assistant -> plain = ReasoningStrip; either side the working-context note =
+//! WorkingContext; else HistoryRewrite. The trailing run of system messages (ephemeral trailers, keeping
+//! message 0) is excluded from the comparison. Bytes of the trailer run / body are kept for `shrink_source`.
+//! `history_shrank(prev_prompt, prompt)`: prompt + 2048 < prev. `provider_cache_collapse` (clean append only):
+//! hits < peak/2, or hits + 2048 < prev hits, or (open and hits + 2048 < prev prompt); misses = prompt - hits.
+//!
+//! ACCOUNTING (`round_accounting.shiba`, once per completed request, before dispatch): usage falls back to an
+//! estimate when total_tokens == 0; `last_usage_total` = total minus reasoning tokens when the route does not
+//! echo; carry: last prompt (overwrite), billed prompt/hits/completion (saturating sums), context peak,
+//! reported cost (+requests, +byok), reasoning tokens. Gateway: `observe_prefix_cache(!samples.empty &&
+//! !stalled, hits, epoch)` and `observe_throughput`. Stall = gap >= 480 s; a stall with zero hits and prompt
+//! >= 2048 emits one System notice per turn. A `round_trip_cache` row {p,h,ms,up,rc,gap,e,bi,bc,bt,rw}
+//! is pushed per round. A probe break prices `prompt - hits` into `prefix_break`, arms `break_recovery` and
+//! sets the peak to its prompt (so does a shrink); a clean append that SHRANK is a HistoryShrank break at
+//! index 0 plus `shrink_source`; a stall rebaselines
+//! (peak 0, latches cleared, zero-hit stall tokens/episode counted); a collapse is charged to the armed break
+//! (recovery) or to `provider_cache_collapse_tokens` (+1 collapse at the leader only); a clean append with
+//! hits back above the threshold clears the latches. A verdict whose request got no usage (failed) carries
+//! into the next one; a request on another (url, model) than the last reading charges its miss to
+//! `route_switch_miss_tokens` and rebaselines like a stall. Then peak = max(peak, hits); the reading is stored when
+//! prompt > 0.
+//!
+//! NAVIGATION (`navigation.shiba`). Off unless `navigation_reasoning` is set. A round is a lookup-chain round
+//! when the history ends in >= 2 assistant messages (scanning back over tool results and system trailers to
+//! the last user message) that each carry <= 800 bytes of prose and >= 1 call, all calls navigational
+//! (read_text_file, read_binary_file, grep, glob, find_relevant, symbols, document_symbols, or bash whose
+//! command the bash classifier vets as lookup-only). Refused when the session effort is Off, or the downshift
+//! is not strictly shallower than the session effort. Already engaged (previous round was downshifted)
+//! stays downshifted without re-pricing; else `navigation_downshift_pays(prefix, miss/hit, completion/hit,
+//! reasoning per round trip)` must hold, otherwise DeclinedOnPrice (counted). Counters:
+//! navigation_round_trips / navigation_declined_price; `navigation_engaged` = the decision was a downshift.
+//!
+//! ROUTING (`routing.shiba`). `cost_routing` && a routing client configured: the turn opens on the routed
+//! tier and escalates to Main, for the rest of the turn, once an assistant message since the last user message
+//! (synthetic included) has non-blank prose or a call outside READ_ONLY_TOOLS (13 names; bash is not one).
+//! Derived from history, never latched. Routing runs BEFORE navigation: navigation reads the chosen client's
+//! effort and URL kind (pricing is by the MAIN model name). No price arithmetic exists in the router;
+//! fallback models are an error-driven switch elsewhere.
+//!
+//! REASONING STRIP. `should_strip_completed_reasoning` = `should_prune_stale_now(last_usage_total, ctx,
+//! threshold, floor)` and (route does not echo, or `reasoning_strip_pays(usage, reasoning_bytes/4,
+//! last_round_trips, miss/hit)`). Evaluated twice: at turn start (`retain_completed_reasoning = !strip`) and
+//! in finalize (strip history reasoning when true). Wire: echo=false strips all reasoning+signature, echo=true
+//! and !retain strips everything before the last user message, retain keeps all; a stripped message changes
+//! tag, so the probe reports ReasoningStrip at that index.
+//!
+//! IMPLEMENTATION. Probe hashing is FNV-1a over the encoded view; only equality is observable.
+//! Fingerprints are memoised per message `Arc` so a round costs O(new bytes) plus pointer compares, tools are
+//! re-hashed only when the array `Arc` changes, tier/chain scans are bounded and memoised per turn.
+use std::sync::Arc
+
+use pkg::base::limits::{BYTES_PER_TOKEN, CACHE_BLOCK_SLACK_TOKENS, TOOLS_DIFF_MAX}
+use pkg::config::prompt::WORKING_CONTEXT_HEADING
+use pkg::llm::outbound::Note
+use pkg::model::message::{Content, ContentPart, Message, Role}
+
+/// Why the prefix moved, ordered by how much they cost.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BreakCause {
+    /// The tool array changed (serialized ahead of all messages).
+    Tools
+    /// An assistant message lost its reasoning between requests.
+    ReasoningStrip
+    /// The working-context note moved or changed at its own index.
+    WorkingContext
+    /// A message was rewritten, inserted or removed (prune, compaction, repair, rollback).
+    HistoryRewrite
+    /// The request was smaller than the previous one although the probe saw a clean append.
+    HistoryShrank
+}
+
+impl BreakCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BreakCause::Tools => "tools"
+            BreakCause::ReasoningStrip => "reasoning_strip"
+            BreakCause::WorkingContext => "working_context"
+            BreakCause::HistoryRewrite => "history_rewrite"
+            BreakCause::HistoryShrank => "history_shrank"
+        }
+    }
+    pub fn parse(s: &str) -> Option<BreakCause> {
+        match s {
+            "tools" => Some(BreakCause::Tools)
+            "reasoning_strip" => Some(BreakCause::ReasoningStrip)
+            "working_context" => Some(BreakCause::WorkingContext)
+            "history_rewrite" => Some(BreakCause::HistoryRewrite)
+            "history_shrank" => Some(BreakCause::HistoryShrank)
+            _ => None
+        }
+    }
+}
+
+/// Where this request diverged from the previous one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PrefixBreak {
+    /// Nothing before the previous request's tail changed (also the session's first request).
+    None
+    /// The prefix moved at `index` (a wire message index, 0 for a tools change).
+    At(usize, BreakCause)
+}
+
+impl PrefixBreak {
+    pub fn cause(&self) -> Option<BreakCause> {
+        match self {
+            PrefixBreak::None => None
+            PrefixBreak::At(_, c) => Some(*c)
+        }
+    }
+    /// The deeper of two verdicts (`self` on a tie).
+    pub fn deeper(self, other: PrefixBreak) -> PrefixBreak {
+        match (self, other) {
+            (PrefixBreak::At(i, _), PrefixBreak::At(j, _)) => if j < i {
+                other
+            } else {
+                self
+            }
+            (PrefixBreak::None, _) => other
+            _ => self
+        }
+    }
+}
+
+/// Whether this request was smaller than the previous one by more than the provider's block granularity.
+pub fn history_shrank(prev_prompt_tokens: u64, prompt_tokens: u64) -> bool {
+    prev_prompt_tokens > 0 &&
+        prompt_tokens.saturating_add(CACHE_BLOCK_SLACK_TOKENS) < prev_prompt_tokens
+}
+
+/// The previous round trip's reading: what "the cache is still there" looks like on this one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PrevReading {
+    pub hits: u64
+    pub prompt_tokens: u64
+    /// A collapse (or the recovery from a client-side break) is already open.
+    pub open: bool
+}
+
+impl PrevReading {
+    pub fn new() -> PrevReading {
+        PrevReading {
+            hits: 0,
+            prompt_tokens: 0,
+            open: false,
+        }
+    }
+}
+
+/// Prompt tokens a round trip re-billed because the PROVIDER dropped a prefix this client never moved.
+pub fn provider_cache_collapse(
+    prefix_break: PrefixBreak,
+    peak: u64,
+    prev: PrevReading,
+    hits: u64,
+    prompt_tokens: u64,
+) -> Option<u64> {
+    if prefix_break != PrefixBreak::None || peak == 0 || prompt_tokens == 0 {
+        return None
+    }
+    if history_shrank(prev.prompt_tokens, prompt_tokens) {
+        return None
+    }
+    let collapsed = hits < peak / 2 || hits.saturating_add(CACHE_BLOCK_SLACK_TOKENS) < prev.hits ||
+        (prev.open && hits.saturating_add(CACHE_BLOCK_SLACK_TOKENS) < prev.prompt_tokens)
+    if collapsed {
+        Some(prompt_tokens.saturating_sub(hits))
+    } else {
+        None
+    }
+}
+
+/// What a `HistoryShrank` contradiction is attributable to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ShrinkSource {
+    /// The truncated trailer run shrank by about what the request shrank by.
+    Trailers
+    /// The compared body shrank while every fingerprint it holds matched.
+    Body
+    /// Neither moved enough: the shrink is in bytes this process never fingerprinted.
+    Unaccounted
+}
+
+impl ShrinkSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ShrinkSource::Trailers => "trailers"
+            ShrinkSource::Body => "body"
+            ShrinkSource::Unaccounted => "unaccounted"
+        }
+    }
+}
+
+/// The turn-scoped fold of the round trips' breaks: deepest index, its cause, and the measured re-billing.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PrefixBreakDepth {
+    pub min_index: Option<u32>
+    pub cause: Option<BreakCause>
+    pub miss_tokens: u64
+    pub shrink_source: Option<ShrinkSource>
+}
+
+impl PrefixBreakDepth {
+    pub fn new() -> PrefixBreakDepth {
+        PrefixBreakDepth {
+            min_index: None,
+            cause: None,
+            miss_tokens: 0,
+            shrink_source: None,
+        }
+    }
+    /// Keep the deepest break and charge its miss.
+    pub fn observe(&mut self, index: u32, cause: BreakCause, miss_tokens: u64) {
+        self.miss_tokens = self.miss_tokens.saturating_add(miss_tokens)
+        let deeper = match self.min_index {
+            Some(prev) => index < prev
+            None => true
+        }
+        if deeper {
+            self.min_index = Some(index)
+            self.cause = Some(cause)
+        }
+    }
+    /// Charge a re-billed tail of an earlier break without bidding for the depth.
+    pub fn observe_recovery(&mut self, cause: BreakCause, miss_tokens: u64) {
+        self.miss_tokens = self.miss_tokens.saturating_add(miss_tokens)
+        if self.cause.is_none() {
+            self.cause = Some(cause)
+        }
+    }
+    /// First writer wins, like `min_index`.
+    pub fn observe_shrink_source(&mut self, source: ShrinkSource) {
+        if self.shrink_source.is_none() {
+            self.shrink_source = Some(source)
+        }
+    }
+}
+
+// ---- fingerprints ----
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MsgTag {
+    WorkingContext
+    System
+    User
+    AssistantWithReasoning
+    AssistantPlain
+    Tool
+}
+
+/// FNV-1a 64 over length-prefixed fields (only equality is observable).
+struct Fp { h: u64 }
+
+impl Fp {
+    fn new() -> Fp {
+        Fp { h: 0xcbf29ce484222325 }
+    }
+    fn byte(&mut self, b: u8) {
+        self.h = (self.h ^ b as u64).wrapping_mul(0x100000001b3)
+    }
+    fn num(&mut self, n: u64) {
+        for i in 0..8 {
+            self.byte(((n >> i * 8) & 0xff) as u8)
+        }
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.num(b.len() as u64)
+        let mut h = self.h
+        for &x in b {
+            h = (h ^ x as u64).wrapping_mul(0x100000001b3)
+        }
+        self.h = h
+    }
+    fn text(&mut self, s: &str) {
+        self.bytes(s.as_bytes())
+    }
+    fn opt(&mut self, s: &Option<String>) {
+        match s {
+            Some(t) => {
+                self.byte(1)
+                self.text(t)
+            }
+            None => self.byte(0)
+        }
+    }
+    fn flag(&mut self, b: bool) {
+        self.byte(
+            if b {
+                1
+            } else {
+                0
+            },
+        )
+    }
+}
+
+fn hash_content(h: &mut Fp, c: &Content) {
+    match c {
+        Content::Null => h.byte(0)
+        Content::Text(t) => {
+            h.byte(1)
+            h.text(t)
+        }
+        Content::Parts(parts) => {
+            h.byte(2)
+            h.num(parts.len() as u64)
+            for p in parts {
+                match p {
+                    // `cache_control` is serialized: its presence moving changes the body.
+                    ContentPart::Text { text, cache_control } => {
+                        h.byte(3)
+                        h.text(text)
+                        h.flag(cache_control.is_some())
+                    }
+                    ContentPart::ImageUrl { url, detail } => {
+                        h.byte(4)
+                        h.text(url)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn content_bytes(c: &Content) -> u64 {
+    match c {
+        Content::Null => 0
+        Content::Text(t) => t.len() as u64
+        Content::Parts(parts) => {
+            let mut n = 0u64
+            for p in parts {
+                match p {
+                    ContentPart::Text { text, cache_control } => n += text.len() as u64
+                    ContentPart::ImageUrl { url, detail } => n += url.len() as u64
+                }
+            }
+            n
+        }
+    }
+}
+
+/// Bytes this message contributes to the request body (structural JSON left out: same on both sides).
+fn message_bytes(m: &Message, stripped: bool) -> u64 {
+    match m.role {
+        Role::Assistant => {
+            let mut n = content_bytes(&m.content)
+            if !stripped {
+                if let Some(r) = &m.reasoning {
+                    n += r.len() as u64
+                }
+            }
+            for c in &m.tool_calls {
+                n += (c.name.len() + c.arguments.len()) as u64
+            }
+            n
+        }
+        _ => content_bytes(&m.content)
+    }
+}
+
+fn is_working_context(c: &Content) -> bool {
+    match c.as_text() {
+        Some(t) => t.starts_with(WORKING_CONTEXT_HEADING)
+        None => false
+    }
+}
+
+/// `(hash, tag)` of one message as the wire will carry it (`stripped`: reasoning and signature removed).
+fn fingerprint(m: &Message, stripped: bool) -> (u64, MsgTag) {
+    let mut h = Fp::new()
+    let tag = match m.role {
+        Role::System => {
+            hash_content(&mut h, &m.content)
+            // Identified by content, not position (Tail vs Splice).
+            if is_working_context(&m.content) {
+                MsgTag::WorkingContext
+            } else {
+                MsgTag::System
+            }
+        }
+        Role::User => {
+            hash_content(&mut h, &m.content)
+            MsgTag::User
+        }
+        Role::Assistant => {
+            hash_content(&mut h, &m.content)
+            let none: Option<String> = None
+            let reasoning = if stripped {
+                &none
+            } else {
+                &m.reasoning
+            }
+            let signature = if stripped {
+                &none
+            } else {
+                &m.reasoning_signature
+            }
+            h.opt(reasoning)
+            h.opt(signature)
+            h.num(m.tool_calls.len() as u64)
+            for c in &m.tool_calls {
+                h.text(&c.id)
+                h.text(&c.name)
+                h.text(&c.arguments)
+            }
+            if reasoning.is_some() {
+                MsgTag::AssistantWithReasoning
+            } else {
+                MsgTag::AssistantPlain
+            }
+        }
+        Role::Tool => {
+            h.opt(&m.tool_call_id)
+            hash_content(&mut h, &m.content)
+            MsgTag::Tool
+        }
+    }
+    (h.h, tag)
+}
+
+fn classify(before: MsgTag, after: MsgTag) -> BreakCause {
+    if before == MsgTag::AssistantWithReasoning && after == MsgTag::AssistantPlain {
+        return BreakCause::ReasoningStrip
+    }
+    if before == MsgTag::WorkingContext || after == MsgTag::WorkingContext {
+        return BreakCause::WorkingContext
+    }
+    BreakCause::HistoryRewrite
+}
+
+/// Index below which the wire drops reasoning: all of `body` when the route
+/// does not echo, everything before the last user message when it echoes and completed turns are not kept,
+/// nothing otherwise.
+pub fn strip_below(body: &[Arc<Message>], echo: bool, retain_completed: bool) -> usize {
+    if !echo {
+        return body.len()
+    }
+    if retain_completed {
+        return 0
+    }
+    let mut i = body.len()
+    while i > 0 {
+        i -= 1
+        if body[i].role == Role::User {
+            return i
+        }
+    }
+    0
+}
+
+// ---- tools ----
+/// FNV-1a 64 of raw bytes (tool array / element spans).
+fn hash_span(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    for &x in b {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+/// Byte spans of the top-level elements of a JSON array text (string/escape aware). Not an array: no spans.
+fn element_spans(s: &str) -> Vec<(usize, usize)> {
+    let b = s.as_bytes()
+    let mut out: Vec<(usize, usize)> = Vec::new()
+    let mut i = 0
+    while i < b.len() && b[i] != b'[' {
+        i += 1
+    }
+    i += 1
+    let mut depth = 0u32
+    let mut in_str = false
+    let mut esc = false
+    let mut start = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == b'\\' {
+                esc = true
+            } else if c == b'"' {
+                in_str = false
+            }
+        } else if c == b'"' {
+            if depth == 0 {
+                start = i
+            }
+            in_str = true
+        } else if c == b'{' || c == b'[' {
+            if depth == 0 {
+                start = i
+            }
+            depth += 1
+        } else if c == b'}' || c == b']' {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            if depth == 0 {
+                out.push((start, i + 1))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// `(function.name, hash of the element)` per tool of the encoded array, in wire order.
+fn per_tool_hashes(tools: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new()
+    for (a, z) in element_spans(tools) {
+        let span = &tools[a..z]
+        let name = match std::json::parse(span) {
+            Ok(v) => match v.get("function") {
+                Some(f) => f.get_str("name").unwrap_or("").to_string()
+                None => String::new()
+            }
+            Err(_) => String::new()
+        }
+        out.push((name, hash_span(span.as_bytes())))
+    }
+    out
+}
+
+fn find_hash(set: &[(String, u64)], n: &str) -> Option<u64> {
+    for (m, h) in set {
+        if m.as_str() == n {
+            return Some(*h)
+        }
+    }
+    None
+}
+
+/// `+name` added, `-name` removed, `~name` changed; `order` when only the order moved.
+fn diff_tools(before: &[(String, u64)], now: &[(String, u64)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for (n, h) in now {
+        match find_hash(before, n) {
+            None => out.push(format("+{n}"))
+            Some(old) => {
+                if old != *h {
+                    out.push(format("~{n}"))
+                }
+            }
+        }
+    }
+    for (n, _) in before {
+        if find_hash(now, n).is_none() {
+            out.push(format("-{n}"))
+        }
+    }
+    if out.is_empty() {
+        out.push("order")
+    }
+    out.truncate(TOOLS_DIFF_MAX)
+    out
+}
+
+// ---- the probe ----
+struct Slot {
+    /// History message this slot was computed from (memo key); `None` for the system prompt and notes.
+    src: Option<Arc<Message>>
+    stripped: bool
+    hash: u64
+    tag: MsgTag
+    size: u64
+    /// System prompt text this slot was computed from.
+    sys: Option<String>
+}
+
+/// Rolling fingerprint of the last request put on the wire. Session-scoped: the costliest break happens
+/// between turns.
+pub struct PrefixProbe {
+    tools_hash: Option<u64>
+    tools_arc: Option<Arc<String>>
+    tool_hashes: Vec<(String, u64)>
+    tools_diff: Vec<String>
+    /// Hash of a candidate array already measured by `tools_would_break` this round.
+    cand: Option<(Arc<String>, u64)>
+    slots: Vec<Slot>
+    /// Slots below this index take part in comparisons; the rest is the trailing trailer run.
+    keep: usize
+    trailer_bytes: u64
+    body_bytes: u64
+    prev_trailer_bytes: u64
+    prev_body_bytes: u64
+    /// `(trailer, body)` bytes of the last request that got a usage reading (`mark_read`).
+    read_bytes: Option<(u64, u64)>
+}
+
+impl PrefixProbe {
+    pub fn new() -> PrefixProbe {
+        PrefixProbe {
+            tools_hash: None,
+            tools_arc: None,
+            tool_hashes: Vec::new(),
+            tools_diff: Vec::new(),
+            cand: None,
+            slots: Vec::new(),
+            keep: 0,
+            trailer_bytes: 0,
+            body_bytes: 0,
+            prev_trailer_bytes: 0,
+            prev_body_bytes: 0,
+            read_bytes: None,
+        }
+    }
+    /// Hash of `tools`, measured once per distinct array.
+    fn hash_of(&mut self, tools: &Arc<String>) -> u64 {
+        if let Some(a) = &self.tools_arc {
+            if Arc::ptr_eq(a, tools) {
+                if let Some(h) = self.tools_hash {
+                    return h
+                }
+            }
+        }
+        if let Some(c) = &self.cand {
+            if Arc::ptr_eq(&c.0, tools) {
+                return c.1
+            }
+        }
+        let h = hash_span(tools.as_bytes())
+        self.cand = Some((tools.clone(), h))
+        h
+    }
+    /// Whether sending `tools` would break the prefix at index 0 (known before the request).
+    pub fn tools_would_break(&mut self, tools: &Arc<String>) -> bool {
+        match self.tools_hash {
+            Some(prev) => prev != self.hash_of(tools)
+            None => false
+        }
+    }
+    /// What the last tools break changed (`+`/`-`/`~name`, `order`); empty when the last observation was not one.
+    pub fn tools_diff(&self) -> &[String] {
+        self.tools_diff.as_slice()
+    }
+    fn put(&mut self, pos: usize, slot: Slot, diff: &mut Option<(usize, MsgTag, MsgTag)>) {
+        if pos < self.slots.len() {
+            let old = &self.slots[pos]
+            if diff.is_none() && (old.hash != slot.hash || old.tag != slot.tag) {
+                *diff = Some((pos, old.tag, slot.tag))
+            }
+            self.slots[pos] = slot
+        } else {
+            self.slots.push(slot)
+        }
+    }
+    fn put_message(
+        &mut self,
+        pos: usize,
+        m: &Message,
+        src: Option<&Arc<Message>>,
+        stripped: bool,
+        diff: &mut Option<(usize, MsgTag, MsgTag)>,
+    ) {
+        let (hash, tag) = fingerprint(m, stripped)
+        let slot = Slot {
+            src: match src {
+                Some(a) => Some(a.clone())
+                None => None
+            },
+            stripped,
+            hash,
+            tag,
+            size: message_bytes(m, stripped),
+            sys: None,
+        }
+        self.put(pos, slot, diff)
+    }
+    /// Fingerprint this request, compare it with the previous one, remember it. Call once per round with
+    /// exactly what goes on the wire: the system prompt, history `body` (messages below `strip_below` lose
+    /// their reasoning, see [`strip_below`]), the spliced `notes`, the tool array.
+    pub fn observe(
+        &mut self,
+        system: &Option<String>,
+        body: &[Arc<Message>],
+        notes: &[Note],
+        strip_below: usize,
+        tools: &Arc<String>,
+    ) -> PrefixBreak {
+        let tools_hash = self.hash_of(tools)
+        let had_prev = self.tools_hash
+        let same_tools = match had_prev {
+            Some(p) => p == tools_hash
+            None => false
+        }
+        if !same_tools {
+            let now = per_tool_hashes(tools.as_str())
+            self.tools_diff = if had_prev.is_some() {
+                diff_tools(self.tool_hashes.as_slice(), now.as_slice())
+            } else {
+                Vec::new()
+            }
+            self.tool_hashes = now
+        } else {
+            self.tools_diff = Vec::new()
+        }
+        self.tools_hash = Some(tools_hash)
+        self.tools_arc = Some(tools.clone())
+        self.cand = None
+        let prev_keep = self.keep
+        let mut diff: Option<(usize, MsgTag, MsgTag)> = None
+        let mut pos = 0usize
+        if let Some(s) = system {
+            let same = pos < self.slots.len() &&
+                match &self.slots[pos].sys {
+                    Some(old) => old == s
+                    None => false
+                }
+            if !same {
+                let m = Message::system(s)
+                let (hash, tag) = fingerprint(&m, false)
+                let slot = Slot {
+                    src: None,
+                    stripped: false,
+                    hash,
+                    tag,
+                    size: message_bytes(&m, false),
+                    sys: Some(s.clone()),
+                }
+                self.put(pos, slot, &mut diff)
+            }
+            pos += 1
+        }
+        let mut ni = 0usize
+        for (j, item) in body.iter().enumerate() {
+            while ni < notes.len() && notes[ni].at <= j {
+                self.put_message(pos, &notes[ni].message, None, false, &mut diff)
+                ni += 1
+                pos += 1
+            }
+            let m = item
+            let stripped = j < strip_below && m.role == Role::Assistant && m.reasoning.is_some()
+            let reuse = pos < self.slots.len() && self.slots[pos].stripped == stripped &&
+                match &self.slots[pos].src {
+                    Some(a) => Arc::ptr_eq(a, m)
+                    None => false
+                }
+            if !reuse {
+                self.put_message(pos, m, Some(m), stripped, &mut diff)
+            }
+            pos += 1
+        }
+        while ni < notes.len() {
+            self.put_message(pos, &notes[ni].message, None, false, &mut diff)
+            ni += 1
+            pos += 1
+        }
+        self.slots.truncate(pos)
+        // The trailing run of system messages is the trailer block: it moves by construction.
+        let n = self.slots.len()
+        let mut t = 0usize
+        while t + 1 < n &&
+            (self.slots[n - 1 - t].tag == MsgTag::WorkingContext ||
+                self.slots[n - 1 - t].tag == MsgTag::System) {
+            t += 1
+        }
+        let keep = n - t
+        self.keep = keep
+        let mut body_sum = 0u64
+        let mut trailer_sum = 0u64
+        for i in 0usize..n {
+            if i < keep {
+                body_sum = body_sum.saturating_add(self.slots[i].size)
+            } else {
+                trailer_sum = trailer_sum.saturating_add(self.slots[i].size)
+            }
+        }
+        self.prev_trailer_bytes = self.trailer_bytes
+        self.trailer_bytes = trailer_sum
+        self.prev_body_bytes = self.body_bytes
+        self.body_bytes = body_sum
+        let Some(previous_tools) = had_prev else {
+            return PrefixBreak::None
+        }
+        if previous_tools != tools_hash {
+            return PrefixBreak::At(0, BreakCause::Tools)
+        }
+        match diff {
+            Some((i, before, after)) => {
+                if i < keep.min(prev_keep) {
+                    PrefixBreak::At(i, classify(before, after))
+                } else {
+                    PrefixBreak::None
+                }
+            }
+            None => PrefixBreak::None
+        }
+    }
+    /// The last observed request got a usage reading: later shrinks are measured from it.
+    pub fn mark_read(&mut self) {
+        self.read_bytes = Some((self.trailer_bytes, self.body_bytes))
+    }
+    /// Which part of the last request accounts for it having shrunk by `shrank_tokens` (call only after
+    /// [`history_shrank`] said yes).
+    pub fn shrink_source(&self, shrank_tokens: u64) -> ShrinkSource {
+        // Against the request the shrink was measured from, not an unread one in between.
+        let (pt, pb) = self.read_bytes.unwrap_or((self.prev_trailer_bytes, self.prev_body_bytes))
+        let trailers = pt.saturating_sub(self.trailer_bytes) / BYTES_PER_TOKEN
+        let body = pb.saturating_sub(self.body_bytes) / BYTES_PER_TOKEN
+        // The larger region wins before the slack is applied.
+        let covers_t = trailers.saturating_add(CACHE_BLOCK_SLACK_TOKENS) >= shrank_tokens
+        let covers_b = body.saturating_add(CACHE_BLOCK_SLACK_TOKENS) >= shrank_tokens
+        if trailers >= body && covers_t {
+            ShrinkSource::Trailers
+        } else if covers_b {
+            ShrinkSource::Body
+        } else {
+            ShrinkSource::Unaccounted
+        }
+    }
+}

@@ -1,0 +1,381 @@
+//! External (`claude -p`) subagent runner tests: the pure NDJSON translator against
+//! recorded fixture lines, the real child runner against a fake executable (never the
+//! network, never a billed call), type parsing, and one end-to-end spawn through the host.
+use std::collections::Map
+use std::json::{Object, Value}
+use std::sync::{Arc, CancelToken, Sender}
+
+use pkg::agent::background::Background
+use pkg::agent::run::RunCtx
+use pkg::agent::subagent
+use pkg::agent::subagent_external::{argv_for, run_external, translate_line, usage_of, XLine}
+use pkg::agent::subagent_spawn
+use pkg::agent::subagent_spawn::HostParts
+use pkg::agent::subagent_transcript::Transcript
+use pkg::base::clock::Clock
+use pkg::config::settings::Settings
+use pkg::model::event::{Event, SubagentEvent}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::subagent::spawn_subagent as ss
+use pkg::tools::subagent::spawn_subagent::{ExternalSpec, SubagentArgs}
+
+const TEXT_DELTA: &str = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}}"
+
+const THINK_DELTA: &str = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}}"
+
+const INPUT_DELTA: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}}"#
+
+const TOOL_USE: &str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"dup\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"path\":\"x.rs\"}}]}}"
+
+const TOOL_RESULT: &str = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"file \"},{\"type\":\"text\",\"text\":\"body\"}],\"is_error\":false}]}}"
+
+const RESULT_OK: &str = "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"Done\",\"total_cost_usd\":0.25,\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":50,\"output_tokens\":7}}"
+
+#[cfg(test)]
+fn spec(program: &str) -> ExternalSpec {
+    ExternalSpec {
+        program: program.to_string(),
+        model: Some("claude-test".to_string()),
+        tools: vec!["Read".to_string(), "Grep".to_string()],
+        permission_mode: "plan".to_string(),
+        max_turns: 0,
+    }
+}
+
+#[cfg(test)]
+fn tokens_of(lines: &[XLine]) -> String {
+    let mut out = String::new()
+    for l in lines.iter() {
+        if let XLine::Progress(SubagentEvent::Token(t)) | XLine::Progress2(
+            SubagentEvent::Token(t),
+        ) = l {
+            out.push_str(t)
+        }
+    }
+    out
+}
+
+#[test]
+fn deltas_become_live_progress() {
+    let mut known: Map<String, String> = Map::new()
+    assert_eq(tokens_of(translate_line(TEXT_DELTA, &mut known).as_slice()), "Hello ")
+    let th = translate_line(THINK_DELTA, &mut known)
+    assert_eq(th.len(), 1)
+    match &th[0] {
+        XLine::Progress(SubagentEvent::Thinking(t)) => assert_eq(t.as_str(), "hmm")
+        _ => assert(false, "thinking delta")
+    }
+    // input_json_delta carries no live text; the complete tool_use lands later.
+    let inp = translate_line(INPUT_DELTA, &mut known)
+    assert(
+        inp.len() == 1 &&
+            match inp[0] {
+                XLine::Ignore => {
+                    true
+                }
+                _ => {
+                    false
+                }
+            },
+        "input delta ignored",
+    )
+}
+
+#[test]
+fn complete_messages_yield_tool_events_without_duplicate_text() {
+    let mut known: Map<String, String> = Map::new()
+    let calls = translate_line(TOOL_USE, &mut known)
+    assert_eq(calls.len(), 1, "complete text blocks are dropped (deltas streamed them)")
+    match &calls[0] {
+        XLine::Progress2(SubagentEvent::ToolCall { id, name, arguments }) => {
+            assert_eq(id.as_str(), "t1")
+            assert_eq(name.as_str(), "Read")
+            assert(arguments.contains("x.rs"), arguments.as_str())
+        }
+        _ => assert(false, "tool call")
+    }
+    let res = translate_line(TOOL_RESULT, &mut known)
+    assert_eq(res.len(), 1)
+    match &res[0] {
+        XLine::Progress2(SubagentEvent::ToolResult { id, name, ok, output, .. }) => {
+            assert_eq(id.as_str(), "t1")
+            assert_eq(name.as_str(), "Read", "name filled from the call it answers")
+            assert(*ok, "not an error")
+            assert_eq(output.as_str(), "file body")
+        }
+        _ => assert(false, "tool result")
+    }
+}
+
+#[test]
+fn result_line_sums_usage_including_cache() {
+    let mut known: Map<String, String> = Map::new()
+    let lines = translate_line(RESULT_OK, &mut known)
+    assert_eq(lines.len(), 1)
+    match &lines[0] {
+        XLine::Done { ok, text, usage, cost_usd } => {
+            assert(*ok, "success")
+            assert_eq(text.as_str(), "Done")
+            let u = usage.unwrap()
+            assert_eq(u.prompt_tokens, 160, "input + creation + read")
+            assert_eq(u.cached_prompt_tokens, 150)
+            assert_eq(u.completion_tokens, 7)
+            assert_eq(*cost_usd, Some(0.25))
+        }
+        _ => assert(false, "done")
+    }
+    let u = usage_of(&std::json::parse("{\"input_tokens\":2}").unwrap())
+    assert_eq(u.prompt_tokens, 2)
+    assert_eq(u.cached_prompt_tokens, 0)
+}
+
+#[test]
+fn junk_and_unknown_lines_are_ignored() {
+    let mut known: Map<String, String> = Map::new()
+    for line in [
+        "",
+        "not json at all",
+        "{\"type\":\"system\",\"subtype\":\"init\"}",
+        "{\"type\":\"system\",\"subtype\":\"hook_started\"}",
+        "{\"type\":\"rate_limit_event\"}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}",
+        "{\"nope\":true}",
+    ] {
+        let got = translate_line(line, &mut known)
+        assert(
+            got.len() == 1 &&
+                match got[0] {
+                    XLine::Ignore => {
+                        true
+                    }
+                    _ => {
+                        false
+                    }
+                },
+            line,
+        )
+    }
+}
+
+#[test]
+fn argv_carries_stream_json_and_never_the_prompt() {
+    let s = spec("claude")
+    let a = argv_for(&s, None)
+    let joined = a.join(" ")
+    for flag in [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
+        "--permission-mode",
+        "plan",
+        "--tools",
+        "Read,Grep",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--model",
+        "claude-test",
+    ] {
+        assert(joined.contains(flag), flag)
+    }
+    assert(!joined.contains("--max-turns"), "0 turns omits the flag")
+    let b = argv_for(&s, Some(3))
+    assert(b.join(" ").contains("--max-turns 3"), "override wins")
+    let mut s2 = spec("claude")
+    s2.max_turns = 9
+    assert(argv_for(&s2, None).join(" ").contains("--max-turns 9"), "configured turns")
+}
+
+#[test]
+fn external_block_defaults_to_read_only_review() {
+    let v = std::json::parse("{\"name\":\"ext\",\"external\":{}}").unwrap()
+    let t = ss::type_from_value(&v).unwrap()
+    let e = t.external.unwrap()
+    assert_eq(e.program, "claude")
+    assert_eq(e.permission_mode, "plan")
+    assert_eq(e.tools, vec!["Read".to_string(), "Grep".to_string(), "Glob".to_string()])
+    assert(e.model.is_none(), "no model")
+    assert_eq(e.max_turns, 0)
+}
+
+#[test]
+fn external_block_honours_explicit_fields() {
+    let v = std::json::parse(
+        "{\"name\":\"ext\",\"external\":{\"program\":\"/opt/cc\",\"model\":\"m1\",\"tools\":[],\"permission_mode\":\"default\",\"max_turns\":4}}",
+    ).unwrap()
+    let e = ss::type_from_value(&v).unwrap().external.unwrap()
+    assert_eq(e.program, "/opt/cc")
+    assert_eq(e.model, Some("m1".to_string()))
+    assert(e.tools.is_empty(), "explicit empty tools = no tools")
+    assert_eq(e.permission_mode, "default")
+    assert_eq(e.max_turns, 4)
+    let plain = ss::type_from_value(&std::json::parse("{\"name\":\"n\"}").unwrap()).unwrap()
+    assert(plain.external.is_none(), "native type unchanged")
+}
+
+#[cfg(test)]
+fn fake_claude(dir: &str) -> String {
+    let p = format("{dir}/fake-claude")
+    let script = format(
+        "#!/bin/sh\ncat >/dev/null\ncat <<'NDJSON'\n{TEXT_DELTA}\n{TOOL_USE}\n{TOOL_RESULT}\n{THINK_DELTA}\n{RESULT_OK}\nNDJSON\n",
+    )
+    std::fs::write(&p, script.as_str()).unwrap()
+    let st = std::process::Command::new("chmod").args(&["+x", p.as_str()]).status().unwrap()
+    assert(st.success(), "chmod fake")
+    p
+}
+
+#[test]
+fn the_runner_streams_a_fake_child_end_to_end() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let cwd = std::fs::canonicalize(dir.path()).unwrap()
+    let cwd = cwd.to_string_lossy()
+    let prog = fake_claude(&cwd)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let now = fn() -> u64 { 0 }
+    let run = run_external(
+        &spec(&prog),
+        &cwd,
+        "review it",
+        None,
+        &CancelToken::new(),
+        &tx,
+        42,
+        &Transcript::none(),
+        &now,
+    )
+    assert(run.spawn_error.is_none(), run.spawn_error.clone().unwrap_or_default().as_str())
+    assert_eq(run.exit_code, Some(0))
+    match &run.result {
+        Some((true, text)) => assert_eq(text.as_str(), "Done")
+        other => assert(false, format("result: {other:?}").as_str())
+    }
+    let u = run.usage.unwrap()
+    assert_eq(u.prompt_tokens, 160)
+    assert_eq(run.cost_usd, Some(0.25))
+    let mut tokens = String::new()
+    let mut calls = 0
+    let mut results = 0
+    let mut thinking = false
+    for e in run.events.iter() {
+        match e {
+            SubagentEvent::Token(t) => tokens.push_str(t)
+            SubagentEvent::ToolCall { .. } => calls += 1
+            SubagentEvent::ToolResult { name, .. } => {
+                results += 1
+                assert_eq(name.as_str(), "Read")
+            }
+            SubagentEvent::Thinking(_) => thinking = true
+            _ => {}
+        }
+    }
+    assert_eq(tokens.as_str(), "Hello ")
+    assert_eq(calls, 1)
+    assert_eq(results, 1)
+    assert(thinking, "thinking streamed")
+    // Live channel saw the same progress before the run returned.
+    let mut live = 0
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SubagentProgress { .. } = ev {
+            live += 1
+        }
+    }
+    assert_eq(live, 4, "token + call + result + thinking")
+}
+
+#[cfg(test)]
+fn parent_with_ext(cwd: &str, events: Sender<Event>, program: &str) -> RunCtx {
+    let mut s = Settings::defaults(cwd)
+    let types = std::json::to_string(
+        &Value::array(
+            vec![
+                {
+                    let mut t = Object::new()
+                    let _ = t.insert("name".to_string(), Value::text("ext-reviewer"))
+                    let mut ext = Object::new()
+                    let _ = ext.insert("program".to_string(), Value::text(program))
+                    let _ = t.insert("external".to_string(), Value::object(ext))
+                    Value::object(t)
+                },
+            ],
+        ),
+    )
+    let _ = s.values.insert("subagent_types".to_string(), std::json::parse(&types).unwrap())
+    let mut c = pkg::agent::run::test_ctx(s, events)
+    c.cwd = cwd.to_string()
+    c
+}
+
+#[cfg(test)]
+fn drain(rx: &std::sync::mpsc::Receiver<Event>) -> Vec<Event> {
+    let mut v: Vec<Event> = Vec::new()
+    while let Ok(e) = rx.try_recv() {
+        v.push(e)
+    }
+    v
+}
+
+#[test]
+fn an_external_type_spawns_through_the_host() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let cwd = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let prog = fake_claude(&cwd)
+    let (tx, rx) = std::sync::channel::<Event>()
+    let parent = parent_with_ext(&cwd, tx, &prog)
+    let bg = Background::shared(Clock::real(), 1)
+    let parts = HostParts {
+        bg: bg.clone(),
+        start: subagent::default_start(),
+        spend: None,
+        deadline: subagent_spawn::real_deadline(),
+        recent_pairs: Some(Arc::new(Vec::new())),
+    }
+    let host = subagent_spawn::host_for(&parent, parts)
+    let tctx = ToolCtx::for_test(&cwd)
+    let a = SubagentArgs {
+        prompt: "review it".to_string(),
+        working_directory: None,
+        subagent_type: Some("ext-reviewer".to_string()),
+        model: None,
+        budget_seconds: Some(600),
+        max_tool_calls: None,
+        sandbox: false,
+        no_bypass: false,
+        worktree: false,
+        background: false,
+        reasoning: None,
+    }
+    let out = host.spawn(&a, &tctx).unwrap()
+    assert(out.contains("Done"), out.as_str())
+    assert(out.contains("(external)"), out.as_str())
+    let ev = drain(&rx)
+    let mut done: Option<(u64, u64, u64, u64, usize)> = None
+    let mut saw_token = false
+    for e in ev.iter() {
+        match e {
+            Event::SubagentProgress { event: SubagentEvent::Token(_), .. } => saw_token = true
+            Event::SubagentDone { prompt_tokens, completion_tokens, tool_call_count, findings_count, .. } => {
+                done = Some(
+                    (*prompt_tokens, *completion_tokens, *tool_call_count, 0, *findings_count),
+                )
+            }
+            _ => {}
+        }
+    }
+    assert(saw_token, "live token reached the parent")
+    let d = done.unwrap()
+    assert_eq(d.0, 160)
+    assert_eq(d.1, 7)
+    assert_eq(d.2, 1)
+    // Sandbox refusal: the child is not confined, so the spawn must say so.
+    let mut sandboxed = a.clone()
+    sandboxed.sandbox = true
+    match host.spawn(&sandboxed, &tctx) {
+        Err(e) => {
+            let msg = subagent_spawn::tool_error_text(&e)
+            assert(msg.contains("cannot run sandboxed"), msg.as_str())
+        }
+        Ok(s) => assert(false, s.as_str())
+    }
+}

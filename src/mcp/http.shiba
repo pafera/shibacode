@@ -1,0 +1,485 @@
+//! Mcp: the Streamable-HTTP transport bridge.
+//! The transport's writer pushes frames into a `Sender` and its reader pops replies from a
+//! `Receiver`; one bridge thread owns the HTTP client and runs the loop below.
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::sync::{Arc, CancelToken, mpsc}
+
+use http::Request
+use http::v2::{Client, Response}
+
+use pkg::base::limits::{MAX_MCP_LINE_BYTES, MCP_HTTP_ERROR_SNIPPET_CHARS}
+use pkg::base::log
+use pkg::base::redact::redact_known_secrets
+use pkg::config::grants::Vault
+use pkg::config::grants::mcp::resolve_mcp_headers
+use pkg::config::project::Store
+use pkg::config::timeouts::ResolvedTimeouts
+use pkg::llm::data_policy::{is_local_endpoint, resolved_for_cwd}
+use pkg::llm::transport::builder_for_url
+use pkg::mcp::client::resolve_timeouts
+use pkg::mcp::config::McpServerConfig
+use pkg::mcp::transport::{HttpHandle, Kind, Line, LineReader, LineWriter, Transport}
+
+/// The stored access token for `url`, if any.
+/// Replaces the body; the seam exists so the bridge keeps its shape.
+pub type BearerFn = fn(&str) -> Option<String>
+
+/// A new access token for `url`.
+/// Replaces the body.
+pub type RefreshFn = fn(&str) -> Result<Option<String>, String>
+
+/// The two hooks the bridge calls: a stored token up front, a refresh on a 401.
+pub struct Oauth {
+    pub bearer: BearerFn
+    pub refresh: RefreshFn
+}
+
+/// The hooks this build installs: the real OAuth client, keyed by server URL.
+pub fn default_oauth() -> Oauth {
+    Oauth { bearer: pkg::mcp::oauth::bearer, refresh: pkg::mcp::oauth::refresh }
+}
+
+/// A remote endpoint needs the project's data policy to
+/// be unrestricted, or to exempt the URL, or to be local.
+pub fn check_egress(cwd: &str, server_name: &str, url: &str) -> Result<(), String> {
+    check_egress_with(&resolved_for_cwd(cwd), server_name, url)
+}
+
+/// [`check_egress`] against a policy the caller resolved, so a test does not need the global
+/// store to describe its project.
+pub fn check_egress_with(
+    policy: &pkg::llm::data_policy::DataPolicy,
+    server_name: &str,
+    url: &str,
+) -> Result<(), String> {
+    if policy.is_unrestricted() || policy.exempts(url) || is_local_endpoint(url) {
+        return Ok(())
+    }
+    Err(
+        format(
+            "MCP server {server_name}: refusing to reach remote endpoint {url} under this project's data policy — no zero-data-retention/sovereignty guarantee is known for it. Add it to `data_policy_exempt_urls` if you hold one.",
+        ),
+    )
+}
+
+/// Spawns the HTTP transport. The returned `Transport`'s halves are channels into the
+/// bridge thread.
+pub fn spawn_http(
+    store: &Store,
+    vault: &dyn Vault,
+    cwd: &str,
+    name: &str,
+    cfg: &McpServerConfig,
+    url: &str,
+) -> Result<Transport, String> {
+    spawn_http_with(store, vault, cwd, name, cfg, url, default_oauth())
+}
+
+/// [`spawn_http`] with the OAuth hooks named, so a test can drive the 401 path.
+pub fn spawn_http_with(
+    store: &Store,
+    vault: &dyn Vault,
+    cwd: &str,
+    name: &str,
+    cfg: &McpServerConfig,
+    url: &str,
+    oauth: Oauth,
+) -> Result<Transport, String> {
+    spawn_http_full(store, vault, cwd, name, cfg, url, oauth, resolve_timeouts(cwd))
+}
+
+/// [`spawn_http_with`] with the deadlines named, so a test can make a call outlast `mcp_init`.
+pub fn spawn_http_full(
+    store: &Store,
+    vault: &dyn Vault,
+    cwd: &str,
+    name: &str,
+    cfg: &McpServerConfig,
+    url: &str,
+    oauth: Oauth,
+    timeouts: ResolvedTimeouts,
+) -> Result<Transport, String> {
+    check_egress(cwd, name, url)?
+    let resolved = resolve_mcp_headers(store, vault, cwd, name, &cfg.headers)?
+    // No redirects: a cross-host redirect would carry the bearer header — possibly a resolved
+    // secret — to an ungranted host.
+    let client = builder_for_url(url)?.max_redirects(0).connect_timeout(
+        timeouts.mcp_init_timeout(),
+    ).build()
+    let mut headers: Vec<(String, String)> = Vec::new()
+    for (k, v) in resolved.iter() {
+        headers.push((k.clone(), v.clone()))
+    }
+    // UX-15: a token from `/mcp login` goes on the wire unless the config pinned its own
+    // `Authorization` header — an explicit header is what the user wrote.
+    if !has_authorization(&headers) {
+        if let Some(bearer) = (oauth.bearer)(url) {
+            headers.push(("authorization", bearer))
+        }
+    }
+    let (to_bridge, bridge_in) = mpsc::channel::<String>()
+    let (bridge_out, from_bridge) = mpsc::channel::<String>()
+    let stop = Arc::new(AtomicBool::new(false))
+    let shared = Arc::new(
+        Bridge {
+            client,
+            url: url.to_string(),
+            headers,
+            server: name.to_string(),
+            stop: stop.clone(),
+            request_timeout: timeouts.mcp_timeout(),
+            oauth,
+        },
+    )
+    let thread = std::thread::spawn(move fn() { bridge(shared, bridge_in, bridge_out) })
+    Ok(
+        Transport::from_channels(
+            LineWriter::from_channel(to_bridge),
+            LineReader::from_channel(from_bridge),
+            Kind::Http(HttpHandle { stop, thread: Some(thread) }),
+            name,
+        ),
+    )
+}
+
+fn has_authorization(headers: &[(String, String)]) -> bool {
+    headers.iter().any(fn(kv) { kv.0.eq_ignore_ascii_case("authorization") })
+}
+
+/// What the bridge thread owns.
+struct Bridge {
+    client: Client
+    url: String
+    headers: Vec<(String, String)>
+    server: String
+    stop: Arc<AtomicBool>
+    request_timeout: std::time::Duration
+    oauth: Oauth
+}
+
+/// The session state a Streamable-HTTP conversation carries between requests.
+struct Session {
+    id: Option<String>
+    init_line: Option<String>
+    initialized_line: Option<String>
+}
+
+impl Session {
+    fn new() -> Session {
+        Session { id: None, init_line: None, initialized_line: None }
+    }
+    /// Remember the two lines the 404 re-init path replays.
+    fn note(&mut self, body: &str) {
+        let Ok(v) = std::json::parse(body) else {
+            return
+        }
+        match v.get_str("method") {
+            Some("initialize") => self.init_line = Some(body.to_string())
+            Some("notifications/initialized") => self.initialized_line = Some(body.to_string())
+            _ => {}
+        }
+    }
+}
+
+/// One client line in, its replies out.
+fn bridge(b: Arc<Bridge>, incoming: mpsc::Receiver<String>, out: mpsc::Sender<String>) {
+    let mut session = Session::new()
+    let mut reader = LineReader::from_channel(incoming)
+    loop {
+        if b.stop.load() {
+            return
+        }
+        let body = match reader.next_line() {
+            Line::Line(s) => s
+            Line::Eof => return
+            // The client's own frames are already bounded; drop one and go on.
+            Line::Oversized => continue
+        }
+        let body = body.trim().to_string()
+        if body.is_empty() {
+            continue
+        }
+        session.note(&body)
+        let mut headers = b.headers.clone()
+        let Some(resp) = exchange(&b, &mut session, &mut headers, &body, &out) else {
+            continue
+        }
+        if !deliver(&b, &mut session, &body, resp, &out) {
+            return
+        }
+    }
+}
+
+/// POST `body`, applying at most two retries: one OAuth refresh on a 401, one session
+/// re-initialize on a 404 that carries a session id. `None` means a `-32000` reply was already
+/// written (or the channel closed) and the caller should move to the next line.
+fn exchange(
+    b: &Arc<Bridge>,
+    session: &mut Session,
+    headers: &mut Vec<(String, String)>,
+    body: &str,
+    out: &mpsc::Sender<String>,
+) -> Option<Response> {
+    let mut refreshed = false
+    let mut reinitialized = false
+    loop {
+        let resp = match post(b, headers, session.id.as_deref(), body) {
+            Ok(r) => r
+            Err(e) => {
+                // The error carries no header values; do not add any.
+                log::warn("mcp", &format("MCP HTTP request failed for {}: {e}", b.server))
+                write_rpc_error(out, body, &format("MCP HTTP request failed: {e}"))
+                return None
+            }
+        }
+        if resp.status == 401 && !refreshed {
+            refreshed = true
+            match (b.oauth.refresh)(&b.url) {
+                Ok(Some(access)) => {
+                    set_authorization(headers, &access)
+                    continue
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn("mcp", &format("MCP OAuth refresh failed for {}: {e}", b.server))
+                }
+            }
+        }
+        // Spec: a 404 on a request carrying `Mcp-Session-Id` means the session expired; start a
+        // new one and replay once.
+        if resp.status == 404 && session.id.is_some() && !reinitialized {
+            if let Some(init) = session.init_line.clone() {
+                if body != init {
+                    reinitialized = true
+                    session.id = None
+                    if let Ok(mut r) = post(b, headers, None, &init) {
+                        session.id = r.header("mcp-session-id").map(fn(s) { s.to_string() })
+                        let _ = r.body.read_all(MAX_MCP_LINE_BYTES)
+                        if let Some(n) = session.initialized_line.clone() {
+                            let _ = post(b, headers, session.id.as_deref(), &n)
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        return Some(resp)
+    }
+}
+
+/// One POST. Header values (which may hold a resolved secret) are never logged.
+fn post(
+    b: &Arc<Bridge>,
+    headers: &[(String, String)],
+    session_id: Option<&str>,
+    body: &str,
+) -> Result<Response, String> {
+    let mut req = Request::post(&b.url).header(
+        "accept",
+        "application/json, text/event-stream",
+    ).header("content-type", "application/json").total_timeout(b.request_timeout).body(
+        body.as_bytes().to_vec(),
+    )
+    for (k, v) in headers {
+        req = if k.eq_ignore_ascii_case("authorization") {
+            req.sensitive_header(k, v)
+        } else {
+            req.header(k, v)
+        }
+    }
+    if let Some(sid) = session_id {
+        req = req.header("mcp-session-id", sid)
+    }
+    b.client.send(&req, &CancelToken::new()).map_err(fn(e) { e.message })
+}
+
+/// Replace (or add) the `Authorization` header after a refresh.
+fn set_authorization(headers: &mut Vec<(String, String)>, access_token: &str) {
+    let value = format("Bearer {access_token}")
+    let mut found = false
+    for kv in headers.iter_mut() {
+        if kv.0.eq_ignore_ascii_case("authorization") {
+            kv.1 = value.clone()
+            found = true
+        }
+    }
+    if !found {
+        headers.push(("authorization", value))
+    }
+}
+
+/// Turn one response into the lines the client reads. False means the channel is closed.
+fn deliver(
+    b: &Arc<Bridge>,
+    session: &mut Session,
+    request_body: &str,
+    mut resp: Response,
+    out: &mpsc::Sender<String>,
+) -> bool {
+    if let Some(sid) = resp.header("mcp-session-id") {
+        session.id = Some(sid.to_string())
+    }
+    let status = resp.status
+    let is_sse = match resp.header("content-type") {
+        Some(v) => v.to_ascii_lowercase().contains("text/event-stream")
+        None => false
+    }
+    let bytes = match resp.body.read_all(MAX_MCP_LINE_BYTES) {
+        Ok(b) => b
+        Err(e) => {
+            log::warn(
+                "mcp",
+                &format("MCP HTTP response unreadable for {} ({status}): {}", b.server, e.message),
+            )
+            return write_rpc_error(
+                out,
+                request_body,
+                &format("MCP HTTP response unreadable: {}", e.message),
+            )
+        }
+    }
+    if status < 200 || status >= 300 {
+        let text = String::from_utf8_lossy(&bytes)
+        let snippet: String = text.chars().take(MCP_HTTP_ERROR_SNIPPET_CHARS).collect()
+        let remedy = if status == 401 {
+            format(
+                " — this server requires OAuth; run `/mcp login {}` in the TUI, then reconnect",
+                b.server,
+            )
+        } else {
+            String::new()
+        }
+        let msg = redact_known_secrets(
+            &format("HTTP {}: {}{remedy}", status_text(status), snippet.trim()),
+        )
+        return write_rpc_error(out, request_body, &msg)
+    }
+    let text = String::from_utf8_lossy(&bytes)
+    if is_sse {
+        return write_sse_lines(out, &text)
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    out.send(trimmed.to_string()).is_ok()
+}
+
+/// The code and its canonical reason, never the server's own phrase.
+pub fn status_text(status: u16) -> String {
+    format("{status} {}", canonical_reason(status).unwrap_or("<unknown status code>"))
+}
+
+/// The `http` crate's `StatusCode::canonical_reason` table.
+fn canonical_reason(status: u16) -> Option<&'static str> {
+    let r = match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        102 => "Processing"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        203 => "Non-Authoritative Information"
+        204 => "No Content"
+        205 => "Reset Content"
+        206 => "Partial Content"
+        207 => "Multi-Status"
+        208 => "Already Reported"
+        226 => "IM Used"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        _ => return None
+    }
+    Some(r)
+}
+
+/// One event = consecutive `data:` lines joined by `\n`, then flattened to spaces.
+pub fn write_sse_lines(out: &mpsc::Sender<String>, text: &str) -> bool {
+    let mut data = String::new()
+    for l in text.lines() {
+        if l.is_empty() {
+            let payload = data.trim().replace('\n', " ")
+            if !payload.is_empty() && out.send(payload).is_err() {
+                return false
+            }
+            data.clear()
+            continue
+        }
+        if let Some(d) = l.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n')
+            }
+            data.push_str(d.strip_prefix(' ').unwrap_or(d))
+        }
+    }
+    // A final event with no trailing blank line still counts.
+    let payload = data.trim().replace('\n', " ")
+    if !payload.is_empty() && out.send(payload).is_err() {
+        return false
+    }
+    true
+}
+
+/// Reply to `request_line` with a JSON-RPC error; a no-op for id-less messages.
+fn write_rpc_error(out: &mpsc::Sender<String>, request_line: &str, message: &str) -> bool {
+    let Ok(v) = std::json::parse(request_line) else {
+        return true
+    }
+    let Some(id) = v.get("id") else {
+        return true
+    }
+    let mut err = std::json::Object::new()
+    let _ = err.insert("code", std::json::Value::int(-32000))
+    let _ = err.insert("message", std::json::Value::text(message))
+    let mut root = std::json::Object::new()
+    let _ = root.insert("jsonrpc", std::json::Value::text("2.0"))
+    let _ = root.insert("id", id.clone())
+    let _ = root.insert("error", std::json::Value::object(err))
+    out.send(std::json::Value::object(root).to_string()).is_ok()
+}

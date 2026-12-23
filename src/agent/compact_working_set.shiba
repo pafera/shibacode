@@ -1,0 +1,453 @@
+//! Compaction working set: current text of the read windows the in-progress edits need,
+//! carried past a compaction while the tree is dirty or a plan task is in progress.
+use std::collections::{Map, Set}
+use std::json::{Object, Value}
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::agent::dispatch_seams::GateCall
+use pkg::agent::prune::pair_tool_results
+use pkg::agent::prune_keys::{READ_TOOLS, WRITE_TOOLS, arg_paths}
+use pkg::agent::rewind::STEER_MARKER
+use pkg::agent::run::RunCtx
+use pkg::base::limits
+use pkg::base::redact::redact_known_secrets
+use pkg::model::message::{Content, Message, Role, ToolCall}
+use pkg::tools::ctx::resolve_path
+use pkg::tools::fs::guard
+use pkg::tools::fs::read_text_file::split_packed
+use pkg::tools::plan::state::{St, names_word}
+
+pub const WORKING_SET_MARKER: &str = include_str(
+    "../../data/prompts/compaction/working_set_marker.txt",
+)
+
+/// What the working set carried; `bytes` = `text.len()` (marker and separators included).
+#[derive(Clone, PartialEq)]
+pub struct WorkingSet {
+    pub text: String
+    pub bytes: usize
+}
+
+/// A requested read range: 1-based inclusive lines, `end` None = to EOF; `at` = call's message index.
+#[derive(Clone)]
+struct Win {
+    path: String
+    start: usize
+    end: Option<usize>
+    at: usize
+}
+
+/// Due when a plan task is in progress or the worktree has uncommitted changes.
+pub fn due(ctx: &RunCtx) -> bool {
+    let active = ctx.plan.plan.with(
+        fn(p) {
+            p.as_ref().map_or(
+                false,
+                fn(p) { p.tasks.iter().any(fn(t) { t.status == St::InProgress }) },
+            )
+        },
+    )
+    active || worktree_dirty(&ctx.cwd)
+}
+
+/// Tracked changes only, no optional locks, short timeout; a timeout or error reads as clean.
+fn worktree_dirty(cwd: &str) -> bool {
+    match pkg::git::hardened::run_with_timeout(
+        cwd,
+        &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+        Duration::from_millis(limits::WORKING_SET_GIT_TIMEOUT_MS),
+    ) {
+        Ok(o) => o.status == 0 && !o.stdout.trim().is_empty()
+        Err(_) => false
+    }
+}
+
+/// Working-set share of the retain budget (it goes first; retained reads get the rest).
+pub fn budget(context_length: Option<u64>) -> usize {
+    limits::WORKING_SET_MAX_BYTES.min(pkg::agent::retain::retain_budget(context_length))
+}
+
+/// Text of cwd-relative `rel` as the read tool would serve it: in the project or an allowed
+/// read root, not credential material, not denied (`denied`), symlink/TOCTOU-checked, a regular file; else None.
+pub fn guarded_read(cwd: &str, rel: &str, denied: &dyn Fn(&str) -> bool) -> Option<String> {
+    let path = resolve_path(cwd, rel)
+    // Regular files only, decided before anything opens it (a FIFO would block).
+    if !std::fs::metadata(path.as_str()).map_or(false, fn(m) { m.is_file() }) {
+        return None
+    }
+    if guard::outside_path_reason(cwd, &path).is_some() ||
+        guard::sensitive_path_reason(cwd, &path).is_some() ||
+        denied(rel) {
+        return None
+    }
+    if guard::check_toctou(&path, cwd, "read").is_err() {
+        return None
+    }
+    let bytes = guard::read_regular_beneath(&path, cwd, limits::READ_TEXT_FILE_MAX_BYTES).ok()?
+    String::from_utf8(bytes).ok()
+}
+
+/// The dispatch deny seam for a `read_text_file` of `rel`.
+pub fn read_denied(ctx: &RunCtx, rel: &str) -> bool {
+    let mut o = Object::new()
+    let _ = o.insert("path".to_string(), Value::text(rel))
+    let v = Value::object(o)
+    let call = ToolCall {
+        id: "working-set".to_string(),
+        name: "read_text_file".to_string(),
+        arguments: v.to_string(),
+    }
+    let gc = GateCall {
+        call: &call,
+        spec: pkg::tools::registry::lookup("read_text_file"),
+        value: Some(&v),
+        cwd: &ctx.cwd,
+    }
+    pkg::agent::approval_glue::deny(&gc, ctx).is_some()
+}
+
+/// The summary's GOAL and OPEN-onward sections plus the live request: what "the pending task" names.
+pub fn pending_text(summary: &str, request: Option<&str>) -> String {
+    let mut out = String::new()
+    if let (Some(g), Some(d)) = (summary.find("GOAL:"), summary.find("DECISIONS:")) && g < d {
+        out.push_str(&summary[g..d])
+    }
+    match summary.find("OPEN:") {
+        Some(o) => out.push_str(&summary[o..])
+        None => {
+            if out.is_empty() {
+                out.push_str(summary)
+            }
+        }
+    }
+    if let Some(r) = request {
+        out.push('\n')
+        out.push_str(r)
+    }
+    out
+}
+
+/// `path` occurs in `text` starting on a path-segment boundary and ending at its own end.
+fn names_path(text: &str, path: &str) -> bool {
+    let seg = fn(c: char) -> bool { c.is_alphanumeric() || c == '_' || c == '-' || c == '.' }
+    for (i, _) in text.match_indices(path) {
+        let before_ok = text[..i].chars().next_back().map_or(true, fn(c) { !seg(c) })
+        let rest = &text[i + path.len()..]
+        let mut it = rest.chars()
+        let after_ok = match it.next() {
+            None => true
+            Some('.') => !it.next().map_or(false, fn(c) { c.is_alphanumeric() })
+            Some(c) => !seg(c) && c != '/'
+        }
+        if before_ok && after_ok {
+            return true
+        }
+    }
+    false
+}
+
+/// `Some(true)`: `text` holds `name` inside a longer path that is `path`; `Some(false)`: only inside
+/// paths of other files; `None`: in no path.
+fn names_qualified(text: &str, path: &str, name: &str) -> Option<bool> {
+    let mut other = false
+    for w in text.split(fn(c: char) -> bool { !(c.is_alphanumeric() || "_-./".contains(c)) }) {
+        let w = w.trim_end_matches('.').trim_start_matches("./")
+        if !w.contains('/') || w.rsplit('/').next() != Some(name) {
+            continue
+        }
+        if path.ends_with(&format("/{w}")) || w.ends_with(&format("/{path}")) {
+            return Some(true)
+        }
+        other = true
+    }
+    if other {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `pending` names `path`: whole path, file name (unless only as another file's path), or a stem of
+/// 5+ chars as a word.
+pub fn referenced(pending: &str, path: &str) -> bool {
+    if names_path(pending, path) {
+        return true
+    }
+    let name = path.rsplit('/').next().unwrap_or(path)
+    if let Some(hit) = names_qualified(pending, path, name) {
+        return hit
+    }
+    if names_path(pending, name) {
+        return true
+    }
+    let stem = match name.rfind('.') {
+        Some(i) if i > 0 => &name[..i]
+        _ => name
+    }
+    stem.len() >= 5 && names_word(pending, stem)
+}
+
+fn num(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(fn(b) { b.is_ascii_digit() }) {
+        return None
+    }
+    s.parse::<usize>().ok()
+}
+
+/// Words that move a command's cwd or host: a later `sed` path would not be cwd-relative.
+const RELOCATING: [&str; 13] = [
+    "cd",
+    "pushd",
+    "popd",
+    "ssh",
+    "chroot",
+    "nsenter",
+    "docker",
+    "podman",
+    "kubectl",
+    "-C",
+    "--chdir",
+    "--git-dir",
+    "--work-tree",
+]
+
+/// cwd-relative form of a path argument.
+fn rel_path(cwd: &str, p: &str) -> String {
+    let base = format("{}/", cwd.trim_end_matches('/'))
+    let r = p.strip_prefix(base.as_str()).unwrap_or(p)
+    r.strip_prefix("./").unwrap_or(r).to_string()
+}
+
+/// `sed -n 'A,Bp' path` (or `Ap`) windows in a shell command, none after a cwd/host change.
+fn sed_windows(cmd: &str, cwd: &str, at: usize, out: &mut Vec<Win>) {
+    for (i, _) in cmd.match_indices("sed -n ") {
+        if RELOCATING.iter().any(fn(w) { names_word(&cmd[..i], w) }) {
+            return
+        }
+        let rest = cmd[i + 7..].trim_start()
+        let q = rest.chars().next().filter(fn(c) { *c == '\'' || *c == '"' })
+        let body = match q {
+            Some(c) => &rest[1..]
+            None => rest
+        }
+        let Some(p) = body.find('p') else {
+            continue
+        }
+        let spec = &body[..p]
+        let (a, b) = match spec.split_once(',') {
+            Some((a, b)) => (num(a), num(b))
+            None => (num(spec), num(spec))
+        }
+        let (Some(a), Some(b)) = (a, b) else {
+            continue
+        }
+        let mut after = &body[p + 1..]
+        if let Some(c) = q {
+            if !after.starts_with(c) {
+                continue
+            }
+            after = &after[1..]
+        }
+        let path: String = after.trim_start().chars().take_while(
+            fn(c) { !c.is_whitespace() && !";|&)<>'\"".contains(*c) },
+        ).collect()
+        if path.is_empty() || path.starts_with('-') || a == 0 || b < a {
+            continue
+        }
+        out.push(Win { path: rel_path(cwd, &path), start: a, end: Some(b), at })
+    }
+}
+
+/// One read entry: `raw` path (packed `path","offset":N` split, its own fields winning).
+fn read_window(
+    raw: &str,
+    o: Option<u64>,
+    l: Option<u64>,
+    cwd: &str,
+    at: usize,
+    out: &mut Vec<Win>,
+) {
+    let (path, po, pl) = match split_packed(raw) {
+        Some((p, po, pl)) => (p, po.map(fn(x) { x as u64 }), pl.map(fn(x) { x as u64 }))
+        None => (raw.to_string(), None, None)
+    }
+    let start = usize::saturating_from(o.or(po).unwrap_or(1).max(1))
+    let end = l.or(pl).map(
+        fn(l) { start.saturating_add(usize::saturating_from(l)).saturating_sub(1) },
+    )
+    out.push(Win { path: rel_path(cwd, &path), start, end, at })
+}
+
+/// Read windows a call asked for.
+fn call_windows(name: &str, args: &str, cwd: &str, at: usize, out: &mut Vec<Win>) {
+    if READ_TOOLS.contains(&name) {
+        let Ok(v) = std::json::parse(args) else {
+            return
+        }
+        if let Some(p) = v.get_str("path") {
+            read_window(p, v.get_u64("offset"), v.get_u64("limit"), cwd, at, out)
+        }
+        if let Some(items) = v.get_array("paths") {
+            for it in items {
+                match it.as_str() {
+                    Some(p) => read_window(p, None, None, cwd, at, out)
+                    None => {
+                        if let Some(p) = it.get_str("path") {
+                            read_window(p, it.get_u64("offset"), it.get_u64("limit"), cwd, at, out)
+                        }
+                    }
+                }
+            }
+        }
+    } else if name == "bash" {
+        if let Ok(v) = std::json::parse(args) {
+            if let Some(c) = v.get_str("command") {
+                sed_windows(c, cwd, at, out)
+            }
+        }
+    }
+}
+
+/// Bounded working set from `msgs[..cut]`: windows read in the last `WORKING_SET_RECENT_ROUNDS`
+/// round trips of files edited this turn or named in `pending`, minus windows a later write
+/// invalidated, read now through `read` (cwd-relative path -> text), merged per file, oldest
+/// dropped first (anything over `budget` alone first), known secrets redacted.
+pub fn working_set(
+    msgs: &[Arc<Message>],
+    cut: usize,
+    cwd: &str,
+    pending: &str,
+    budget: usize,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<WorkingSet> {
+    let end = cut.min(msgs.len())
+    let live = msgs.iter().rposition(
+        fn(m) {
+            m.role == Role::User && !m.is_synthetic_turn() &&
+                !m.content_text().map_or(false, fn(t) { t.starts_with(STEER_MARKER) })
+        },
+    ).unwrap_or(0)
+    // path -> index of its latest write; `edited` = written this turn.
+    let mut last_write: Map<String, usize> = Map::new()
+    let mut edited: Set<String> = Set::new()
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role != Role::Assistant {
+            continue
+        }
+        for tc in &m.tool_calls {
+            if WRITE_TOOLS.contains(&tc.name.as_str()) {
+                for p in arg_paths(&tc.arguments, cwd) {
+                    if i > live {
+                        let _ = edited.insert(p.clone())
+                    }
+                    last_write.insert(p, i)
+                }
+            }
+        }
+    }
+    let span = &msgs[..end]
+    let mut floor = 0
+    let mut rounds = 0
+    for i in (0..end).rev() {
+        if span[i].role == Role::Assistant {
+            rounds += 1
+            if rounds >= limits::WORKING_SET_RECENT_ROUNDS {
+                floor = i
+                break
+            }
+        }
+    }
+    let paired = pair_tool_results(span)
+    let mut wins: Vec<Win> = Vec::new()
+    let mut seq = 0
+    for (i, m) in span.iter().enumerate() {
+        if m.role != Role::Assistant {
+            continue
+        }
+        for tc in &m.tool_calls {
+            let res = paired.get(seq).copied().flatten()
+            seq += 1
+            if i < floor {
+                continue
+            }
+            let Some(ri) = res else {
+                continue
+            }
+            let failed = match &span[ri].content {
+                Content::Text(s) => s.starts_with("error")
+                _ => false
+            }
+            if !failed {
+                call_windows(&tc.name, &tc.arguments, cwd, i, &mut wins)
+            }
+        }
+    }
+    wins.retain(
+        fn(w) {
+            last_write.get(&w.path).map_or(true, fn(x) { *x < w.at }) &&
+                (edited.contains(&w.path) || referenced(pending, &w.path))
+        },
+    )
+    // Per file: resolve against current text, merge overlapping ranges (newest `at` wins).
+    let mut texts: Map<String, Option<Vec<String>>> = Map::new()
+    let mut merged: Vec<Win> = Vec::new()
+    for w in wins {
+        if !texts.contains_key(&w.path) {
+            texts.insert(
+                w.path.clone(),
+                read(&w.path).map(fn(t) { t.lines().map(fn(l) { l.to_string() }).collect() }),
+            )
+        }
+        let Some(Some(lines)) = texts.get(&w.path) else {
+            continue
+        }
+        let e = w.end.unwrap_or(lines.len()).min(lines.len())
+        if w.start > e {
+            continue
+        }
+        let mut cur = Win { path: w.path.clone(), start: w.start, end: Some(e), at: w.at }
+        let mut k = 0
+        while k < merged.len() {
+            let m = &merged[k]
+            if m.path == cur.path && m.start <= cur.end.unwrap() + 1 &&
+                cur.start <= m.end.unwrap() + 1 {
+                cur.start = cur.start.min(m.start)
+                cur.end = Some(cur.end.unwrap().max(m.end.unwrap()))
+                cur.at = cur.at.max(m.at)
+                merged.remove(k)
+            } else {
+                k += 1
+            }
+        }
+        merged.push(cur)
+    }
+    let head = WORKING_SET_MARKER.len()
+    let mut blocks: Vec<(usize, String)> = Vec::new()
+    for w in &merged {
+        let Some(Some(lines)) = texts.get(&w.path) else {
+            continue
+        }
+        let e = w.end.unwrap()
+        let body = lines[w.start - 1..e].join("\n")
+        let block = redact_known_secrets(&format("file:{} lines {}-{e}\n{body}", w.path, w.start))
+        if head + block.len() + 2 <= budget {
+            blocks.push((w.at, block))
+        }
+    }
+    blocks.sort_by_key(fn(b) { b.0 })
+    // Each block costs its text plus a `\n\n` separator.
+    let mut used: usize = head + blocks.iter().map(fn(b) { b.1.len() + 2 }).sum::<usize>()
+    let mut drop = 0
+    while used > budget && drop < blocks.len() {
+        used -= blocks[drop].1.len() + 2
+        drop += 1
+    }
+    let kept: Vec<String> = blocks[drop..].iter().map(fn(b) { b.1.clone() }).collect()
+    if kept.is_empty() {
+        return None
+    }
+    let text = format("{WORKING_SET_MARKER}\n\n{}", kept.join("\n\n"))
+    let bytes = text.len()
+    Some(WorkingSet { text, bytes })
+}

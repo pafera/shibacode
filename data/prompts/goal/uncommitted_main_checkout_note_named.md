@@ -1,0 +1,1 @@
+ Your goal refers to {}, which is one of them — the copy in your worktree is STALE. Before you plan anything, read that file from the main checkout at `{}` and work from THAT content. Do not plan against your worktree's copy; it is a different version and planning from it would produce a confident fix to the wrong problem.

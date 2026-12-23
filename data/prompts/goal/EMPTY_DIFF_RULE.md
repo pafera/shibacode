@@ -1,0 +1,1 @@
+If the diff comes back empty, do NOT search for something else to review and do NOT fall back to unrelated changes already present in the tree. An empty diff means the range is wrong, and reviewing the wrong code while reporting an empty findings array would let the run reach commit having been reviewed for nothing. Report the empty diff itself as your single finding instead.

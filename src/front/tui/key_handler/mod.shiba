@@ -1,0 +1,1210 @@
+//! The TUI's key dispatcher.
+//!
+//! The order of checks is the contract, not a style choice:
+//!
+//! 1. **Ctrl-C** is answered before anything else, because it must work even
+//!    mid-modal and mid-paste. A second press inside the window returns
+//!    `Ok(false)`, the same path as `/exit`, so the caller runs the session
+//!    save and the settings flush.
+//! 2. **An open modal owns the keyboard.** The only thing that escapes it is the
+//!    same hotkey that opened it, which dismisses.
+//! 3. **The keybindings** are consulted in declaration order, each gated on
+//!    `InputMode::Normal` so a chord cannot fire while an API key is being typed.
+//! 4. **The editor keys** come last, so a chord never types its own letter.
+//!
+//! The voice arms (Alt+A push-to-talk, Alt+S hands-free, the two Esc rungs and
+//! the two Enter submit paths) live in `voice_setup` and `deactivate_hands_free`
+//! below; the Esc ladder keeps its place in the order because a voice capture is
+//! the most local thing a single Esc can cancel.
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+
+use term::ALT
+use term::Backend
+use term::CONTROL
+use term::KeyCode
+use term::KeyEvent
+use term::RealEditorLauncher
+use term::SHIFT
+use term::Terminal
+use term::edit_in_external_editor
+
+use pkg::base::limits::TUI_CTRL_C_EXIT_WINDOW_MS
+use pkg::base::limits::TUI_DOUBLE_ESC_MS
+use pkg::base::limits::TUI_SCROLL_PAGE_ROWS
+use pkg::base::paths::sessions_dir
+use pkg::config::service::context_length_for
+use pkg::config::service::process_save_api_key
+use pkg::front::audio::player::SoundId
+use pkg::front::audio::player::TurnPhase
+use pkg::front::tui::agent_handler::errors::flash_error
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::completions::Completions
+use pkg::front::tui::input::cursor_position
+use pkg::front::tui::key_handler::modals::handle_modal_key
+use pkg::front::tui::key_handler::voice_setup
+use pkg::front::tui::keybindings::KeyAction
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::render::pickers::picker_page_size
+use pkg::front::tui::render::session_log::SessionLogView
+use pkg::front::tui::slash_commands::handle_slash
+use pkg::front::tui::slash_commands::models::list_models_action
+use pkg::front::tui::slash_commands::provider::global_dir
+use pkg::front::tui::slash_commands::provider::voice::spawn_list_voice_models_for_picker
+use pkg::front::tui::slash_commands::session::short_id
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::AwaitingKeyReason
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::input_mode::ServerStatus
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::BackgroundJobsView
+use pkg::front::tui::state::modal::Modal
+use pkg::front::tui::state::modal::PlanTasksView
+use pkg::front::tui::state::modal::SubagentsView
+use pkg::goal::driver::HaltReason
+use pkg::llm::ctx::LlmContext
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+use pkg::session::store::new_id
+use pkg::session::store::new_path_in
+
+/// Refusal while a `/goal` step runs off-loop.
+pub const GOAL_STEP_BUSY: &str = "a /goal step is running — send when it finishes, or Esc to cancel"
+
+/// The rows a PageUp/PageDown jumps in the tool-stream modal.
+const TOOL_STREAM_PAGE: usize = TUI_SCROLL_PAGE_ROWS
+
+/// Reset all hands-free voice state. Idempotent.
+///
+/// Does NOT play the EndTransmission sound — the session's exit path owns that,
+/// so it fires exactly once whatever ended the loop.
+pub fn deactivate_hands_free(app: &mut App) {
+    if let Some(tx) = app.voice_stop_tx.take() {
+        let _ = tx.send(())
+    }
+    app.hands_free_active = false
+    app.mode = InputMode::Normal
+    app.voice_interim_text = None
+    app.clear_voice_level_history()
+}
+
+/// Whether a key is a plain typed character (no Ctrl/Alt), the guard every
+/// filter-box arm needs so `Ctrl+u` does not insert `u`.
+fn plain_char(key: KeyEvent) -> Option<char> {
+    if (key.modifiers & (CONTROL | ALT)) != 0 {
+        return None
+    }
+    match key.code {
+        KeyCode::Char(c) => Some(c)
+        _ => None
+    }
+}
+
+/// Milliseconds since `at`, or `u64::MAX` when the clock went backwards.
+fn ms_since(at: std::time::Instant) -> u64 {
+    at.elapsed().as_millis_u64()
+}
+
+/// The TUI's key handler. `Ok(false)` means "quit"; every other path is
+/// `Ok(true)`.
+pub fn handle_key(
+    key: KeyEvent,
+    app: &mut App,
+    link: &AgentLink,
+    cwd: &str,
+    client: &mut LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<bool, String> {
+    if (key.modifiers & CONTROL) != 0 && key.code == KeyCode::Char('c') {
+        if let Some(t) = app.last_ctrl_c {
+            if ms_since(t) < TUI_CTRL_C_EXIT_WINDOW_MS {
+                return Ok(false)
+            }
+        }
+        app.last_ctrl_c = Some(std::time::Instant::now())
+        app.input.clear()
+        app.cursor = 0
+        app.dismiss_completions()
+        flush_entry(
+            app,
+            terminal,
+            &LogEntry::System(
+                format("press Ctrl-C again within {}s to exit", TUI_CTRL_C_EXIT_WINDOW_MS / 1000),
+            ),
+        )?
+        return Ok(true)
+    }
+    app.last_ctrl_c = None
+    // Windows: the classic console in VT input mode hands Ctrl+V to the app as a key rather
+    // than pasting, so paste the clipboard here (composer and API-key entry alike). Where
+    // the console pastes itself, this key never arrives.
+    if cfg(target_os = "windows") && app.modal.is_none() &&
+        (key.modifiers & (CONTROL | SHIFT)) == CONTROL &&
+        key.code == KeyCode::Char('v') {
+        match pkg::base::clipboard_text::read_clipboard_text() {
+            Some(text) => app.input_paste(&text)
+            None => {
+                flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("nothing to paste: the clipboard has no text"),
+                )?
+            }
+        }
+        return Ok(true)
+    }
+    if app.modal.is_some() {
+        // Dismiss the modal when the same hotkey that opened it is pressed
+        // again — otherwise a second Ctrl+R would move the picker's cursor
+        // instead of closing it.
+        if modal_dismisses_on(app, &key) {
+            app.modal = None
+            return Ok(true)
+        }
+        handle_modal_key(key, app, client, link, terminal)?
+        return Ok(true)
+    }
+    let normal = app.mode.is_normal()
+    if normal {
+        if app.keys.matches(KeyAction::HistoryPicker, &key) {
+            app.open_history_picker()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::DiffViewer, &key) {
+            app.open_latest_diff()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::ExpandedOutput, &key) && app.open_expanded_output() {
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::ToolStream, &key) && app.open_tool_stream() {
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::PlanTasks, &key) {
+            app.modal = Some(Modal::PlanTasks(PlanTasksView::default()))
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::Subagents, &key) {
+            app.modal = Some(Modal::Subagents(SubagentsView::default()))
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::BackgroundJobs, &key) {
+            app.modal = Some(Modal::BackgroundJobs(BackgroundJobsView::default()))
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::RecentModels, &key) {
+            app.open_recent_models_picker()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::CommandPalette, &key) {
+            app.open_command_palette()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::ExternalEditor, &key) {
+            // The text goes back into the composer, not out as a message, so
+            // the user can review what they wrote before sending it.
+            let edited = edit_in_external_editor(&app.input, &RealEditorLauncher {})
+            match edited {
+                Ok(text) => {
+                    let trimmed: &str = text.trim_end()
+                    app.input = String::from(trimmed)
+                    app.cursor = app.input.len()
+                    app.dismiss_completions()
+                }
+                Err(e) => flash_error(app, terminal, format("editor: {e}"))?
+            }
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::SessionLog, &key) {
+            // Snapshot the per-session error log into a scrollable modal. A
+            // missing log (tests only) still opens with a placeholder path, so
+            // the key never silently does nothing.
+            let path = match app.error_tracker.error_log.as_ref() {
+                Some(el) => String::from(el.lock().path())
+                None => "<no error log bound>"
+            }
+            let mut lines: Vec<String> = Vec::new()
+            if let Ok(text) = std::fs::read_to_string(path.as_str()) {
+                for l in text.lines() {
+                    lines.push(String::from(l))
+                }
+            }
+            app.modal = Some(
+                Modal::SessionLog(
+                    SessionLogView {
+                        path,
+                        lines,
+                        scroll: 0,
+                        last_wrapped_rows: std::cell::Cell::new(0),
+                    },
+                ),
+            )
+            return Ok(true)
+        }
+        // Recall-last: only when the composer is empty, so a draft is never
+        // clobbered by a stray chord.
+        if app.keys.matches(KeyAction::RecallLast, &key) && app.input.is_empty() {
+            if let Some(prev) = app.last_user_message.clone() {
+                app.input = prev
+                app.cursor = app.input.len()
+                app.dismiss_completions()
+            }
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::ToggleModel, &key) {
+            if let Err(e) = toggle_model(app, client, link, terminal) {
+                flash_error(app, terminal, format("model toggle failed: {e}"))?
+            }
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::InsertNewline, &key) {
+            app.input_newline()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::DeleteLine, &key) {
+            app.input_delete_line()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::UndoInput, &key) {
+            app.input_undo()
+            return Ok(true)
+        }
+        if app.keys.matches(KeyAction::QueuePrompt, &key) {
+            return queue_prompt(app, link, terminal).map(fn(_) { true })
+        }
+        if app.keys.matches(KeyAction::InterruptSend, &key) {
+            return interrupt_send(app, link, terminal).map(fn(_) { true })
+        }
+    }
+    match key.code {
+        KeyCode::Tab => match app.mode {
+            InputMode::AwaitingApiKey { .. } => app.show_api_key = !app.show_api_key
+            _ => {
+                let _ = app.accept_completion()
+            }
+        }
+        KeyCode::Up => {
+            if app.completions.is_some() {
+                app.completion_prev()
+            } else {
+                let (row, _) = cursor_position(&app.input, app.cursor)
+                if row == 0 {
+                    app.history_prev()
+                } else {
+                    app.input_up()
+                }
+            }
+        }
+        KeyCode::Down => {
+            if app.completions.is_some() {
+                app.completion_next()
+            } else {
+                let (row, _) = cursor_position(&app.input, app.cursor)
+                let last_row = app.input.matches("\n").count()
+                if row >= last_row {
+                    app.history_next()
+                } else {
+                    app.input_down()
+                }
+            }
+        }
+        KeyCode::Backspace => app.input_backspace()
+        KeyCode::Left => {
+            if (key.modifiers & ALT) != 0 {
+                app.input_word_left()
+            } else {
+                app.input_left()
+            }
+        }
+        KeyCode::Right => {
+            if (key.modifiers & ALT) != 0 {
+                app.input_word_right()
+            } else {
+                app.input_right()
+            }
+        }
+        // Alt+'f' / Alt+'b' are the readline motions: a terminal with "Option
+        // as Meta" delivers Option+Right as `ESC f`, i.e. Alt+'f'.
+        KeyCode::Char('f') if (key.modifiers & ALT) != 0 => app.input_word_right()
+        KeyCode::Char('b') if (key.modifiers & ALT) != 0 => app.input_word_left()
+        KeyCode::Home => app.input_line_home()
+        KeyCode::End => app.input_line_end()
+        KeyCode::Esc => esc_ladder(app, link, terminal)?
+        // macOS terminals without the Kitty protocol send Option+A as `å`.
+        KeyCode::Char('å') if (key.modifiers & ALT) == 0 && app.mode.is_normal() => {
+            voice_setup::start_voice_capture(app, client, terminal)?
+        }
+        KeyCode::Char('a') if (key.modifiers & ALT) != 0 && (key.modifiers & SHIFT) == 0 &&
+            app.mode.is_normal() => {
+            voice_setup::start_voice_capture(app, client, terminal)?
+        }
+        // Option+S arrives as `ß` for the same reason.
+        KeyCode::Char('ß') if (key.modifiers & ALT) == 0 && app.mode.is_normal() => {
+            voice_setup::start_hands_free_capture(app, client, link, terminal)?
+        }
+        KeyCode::Char('s') if (key.modifiers & ALT) != 0 && (key.modifiers & SHIFT) == 0 &&
+            app.mode.is_normal() => {
+            voice_setup::start_hands_free_capture(app, client, link, terminal)?
+        }
+        // Ctrl+Shift+V: paste an image from the system clipboard. Only the
+        // kitty protocol delivers the modifiers; elsewhere the key is a plain
+        // `V` and this arm does not match.
+        KeyCode::Char('V') if (key.modifiers & (CONTROL | SHIFT)) == (CONTROL | SHIFT) &&
+            app.mode.is_normal() => {
+            match pkg::base::clipboard_image::read_clipboard_image_data_url() {
+                Some(url) => {
+                    app.attached_image = Some(url)
+                    flush_entry(
+                        app,
+                        terminal,
+                        &LogEntry::System("📷 image attached from clipboard"),
+                    )?
+                }
+                None => {
+                    flush_entry(
+                        app,
+                        terminal,
+                        &LogEntry::System(
+                            "clipboard contains no image data — copy an image first (Cmd+Ctrl+Shift+4 on macOS)",
+                        ),
+                    )?
+                }
+            }
+        }
+        KeyCode::Enter if (key.modifiers & ALT) != 0 && app.mode.is_normal() => app.input_newline()
+        KeyCode::Enter if (key.modifiers & SHIFT) != 0 && app.mode.is_normal() => {
+            app.input_newline()
+        }
+        KeyCode::Enter => return submit(app, link, cwd, client, terminal)
+        // An unbound Ctrl/Alt chord used to type its own letter,
+        // because the arm matched on `KeyCode` alone — `Ctrl+u` inserted `u`.
+        // Every chord above binds its own combination, so reaching here with a
+        // modifier set means nothing claimed it, and an unbound chord must do
+        // nothing at all.
+        KeyCode::Char(c) => if let Some(ch) = plain_char(key) {
+            app.input_char(ch)
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// `true` when the key is the hotkey that opened the open modal, so pressing it
+/// again closes rather than navigates.
+fn modal_dismisses_on(app: &App, key: &KeyEvent) -> bool {
+    match &app.modal {
+        Some(Modal::History(_)) => app.keys.matches(KeyAction::HistoryPicker, key)
+        Some(Modal::Diff(_)) => app.keys.matches(KeyAction::DiffViewer, key)
+        Some(Modal::ExpandedOutput(_)) => app.keys.matches(KeyAction::ExpandedOutput, key)
+        Some(Modal::PlanTasks(_)) => app.keys.matches(KeyAction::PlanTasks, key)
+        Some(Modal::Subagents(_)) => app.keys.matches(KeyAction::Subagents, key)
+        Some(Modal::BackgroundJobs(_)) => app.keys.matches(KeyAction::BackgroundJobs, key)
+        Some(Modal::SessionLog(_)) => app.keys.matches(KeyAction::SessionLog, key)
+        Some(Modal::ToolStream) => app.keys.matches(KeyAction::ToolStream, key)
+        Some(Modal::RecentModels(_)) => app.keys.matches(KeyAction::RecentModels, key)
+        Some(Modal::CommandPalette(_)) => app.keys.matches(KeyAction::CommandPalette, key)
+        _ => false
+    }
+}
+
+/// The Esc ladder.
+///
+/// The order is the contract: each rung is a narrower thing to cancel than the
+/// one below it, so a single Esc never does more than the most local thing that
+/// can be cancelled.
+pub fn esc_ladder(app: &mut App, link: &AgentLink, terminal: &mut Terminal<impl Backend>) -> Result<
+    (),
+    String,
+> {
+    match app.mode.clone() {
+        InputMode::AwaitingApiKey { .. } => {
+            app.show_api_key = false
+            app.mode = InputMode::Normal
+            app.input.clear()
+            app.cursor = 0
+            return flush_entry(app, terminal, &LogEntry::System("api key entry cancelled"))
+        }
+        InputMode::Voice => {
+            // Esc discards the take: `voice_submit_pending` stays false, so the
+            // session emits nothing and the composer keeps its draft.
+            if let Some(tx) = app.voice_stop_tx.take() {
+                let _ = tx.send(())
+            }
+            app.mode = InputMode::Normal
+            app.voice_interim_text = None
+            app.clear_voice_level_history()
+            app.play_sound(SoundId::EndTransmission)
+            return Ok(())
+        }
+        InputMode::HandsFree => {
+            deactivate_hands_free(app)
+            return flush_entry(app, terminal, &LogEntry::System("listening mode deactivated"))
+        }
+        InputMode::AwaitingCustomProviderUrl => {
+            return cancel_custom_url(app, terminal, "custom provider URL entry cancelled")
+        }
+        InputMode::AwaitingCustomVoiceProviderUrl => {
+            return cancel_custom_url(app, terminal, "custom voice provider URL entry cancelled")
+        }
+        InputMode::AwaitingCustomSubagentProviderUrl => {
+            return cancel_custom_url(app, terminal, "custom subagent provider URL entry cancelled")
+        }
+        InputMode::AwaitingCustomVisionProxyProviderUrl => {
+            return cancel_custom_url(
+                app,
+                terminal,
+                "custom vision proxy provider URL entry cancelled",
+            )
+        }
+        InputMode::AwaitingCustomFallbackProviderUrl => {
+            return cancel_custom_url(app, terminal, "custom fallback provider URL entry cancelled")
+        }
+        InputMode::AwaitingCustomSecondaryFallbackProviderUrl => {
+            return cancel_custom_url(
+                app,
+                terminal,
+                "custom secondary fallback provider URL entry cancelled",
+            )
+        }
+        InputMode::CopilotLogin { .. } => {
+            // Cooperative cancel: resetting the mode drops the polling task. It
+            // still runs to its next tick, landing a now-stale
+            // `CopilotLoginDone` that the `mode == Normal` check discards.
+            app.mode = InputMode::Normal
+            return flush_entry(app, terminal, &LogEntry::System("Copilot login cancelled."))
+        }
+        _ => {}
+    }
+    // Esc in Normal mode stops speech-back before it clears anything wider.
+    if app.mode.is_normal() && app.tts_handle.is_some() {
+        if let Some(prior) = app.tts_handle.take() {
+            prior.cancel()
+        }
+        return Ok(())
+    }
+    if app.attached_image.is_some() {
+        app.attached_image = None
+        return flush_entry(app, terminal, &LogEntry::System("📷 image attachment cleared"))
+    }
+    if app.completions.is_some() {
+        app.dismiss_completions()
+        return Ok(())
+    }
+    // Stop the off-loop goal step (e.g. its acceptance script).
+    let mut cancelled_step = false
+    if let Some(step) = app.goal_step.as_mut() {
+        if step.cancel(HaltReason::Cancelled) {
+            cancelled_step = true
+        }
+    }
+    if cancelled_step {
+        return flush_entry(app, terminal, &LogEntry::System("cancelling the goal…"))
+    }
+    if app.status_state.status == ServerStatus::Thinking {
+        link.cancel_turn()
+        return esc_stop_background(app, link, terminal)
+    }
+    // Stop the remote run; its commits are still salvaged.
+    let mut remote_cancelled = false
+    if let Some(h) = app.remote_goal.as_mut() {
+        if h.cancel() {
+            remote_cancelled = true
+        }
+    }
+    if remote_cancelled {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("cancelling the remote goal (salvaging its commits)…"),
+        )
+    }
+    esc_stop_background(app, link, terminal)
+}
+
+fn cancel_custom_url(app: &mut App, terminal: &mut Terminal<impl Backend>, line: &str) -> Result<
+    (),
+    String,
+> {
+    app.mode = InputMode::Normal
+    app.input.clear()
+    app.cursor = 0
+    flush_entry(app, terminal, &LogEntry::System(String::from(line)))
+}
+
+/// Second Esc within [`TUI_DOUBLE_ESC_MS`] stops background subagents; a single
+/// Esc only cancels the turn, so background work keeps running.
+pub fn esc_stop_background(
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let now = std::time::Instant::now()
+    let double = match app.last_esc {
+        Some(t) => ms_since(t) < TUI_DOUBLE_ESC_MS
+        None => false
+    }
+    if !double {
+        app.last_esc = Some(now)
+        return Ok(())
+    }
+    app.last_esc = None
+    app.subagent_tracker.subagent_buffers.clear()
+    app.subagent_tracker.subagents.clear()
+    app.subagent_tracker.pending_spawn_prompts.clear()
+    app.background_subagents.clear()
+    if !link.send(Command::StopBackgroundAgents) {
+        flash_error(app, terminal, "agent is not running")?
+    }
+    Ok(())
+}
+
+/// A `/command` or `!shell` line; a dropped file's absolute path is prompt text.
+fn is_command(text: &str) -> bool {
+    text.starts_with('!') || (text.starts_with('/') && !pkg::slash::starts_with_path(text))
+}
+
+/// Ctrl+Q — queue the typed prompt to run as its own turn once the current one
+/// ends.
+///
+/// While idle it sends immediately rather than parking, because a prompt that
+/// vanishes into a queue nothing will drain looks dropped. Slash and `!`
+/// commands are refused: most are settings changes meant for *now*, and
+/// replaying `handle_slash` at drain time would run against stale `app` state.
+pub fn queue_prompt(
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let text = app.input.trim().to_string()
+    if text.is_empty() {
+        return Ok(())
+    }
+    if is_command(&text) {
+        return flash_error(
+            app,
+            terminal,
+            "slash commands and !shell commands cannot be queued — press Enter to run it now",
+        )
+    }
+    if app.goal_step.is_some() {
+        return flash_error(app, terminal, String::from(GOAL_STEP_BUSY))
+    }
+    if app.status() != ServerStatus::Thinking {
+        let _ = app.take_input()
+        app.last_user_message = Some(text.clone())
+        app.start_pending_user(text.clone())
+        app.set_status(ServerStatus::Thinking)
+        app.play_sound(SoundId::Submit)
+        app.turn_phase = TurnPhase::Idle
+        let _ = link.send(Command::Message(text))
+        return Ok(())
+    }
+    let _ = app.take_input()
+    app.prompt_queue.push_back(text)
+    let n = app.prompt_queue.len()
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            format("queued ({n} waiting) — runs as its own turn when this one finishes"),
+        ),
+    )
+}
+
+/// Ctrl+G — stop the running turn and send the typed prompt as the next one.
+///
+/// Unlike Esc, the prompt queue survives: the prompt goes to the queue *front*
+/// and the turn's cancellation drains it. Without the redirect flag this falls
+/// back to `queue_prompt`.
+pub fn interrupt_send(
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let text = app.input.trim().to_string()
+    if text.is_empty() || app.redirecting {
+        return Ok(())
+    }
+    if app.status() != ServerStatus::Thinking || text.starts_with('/') || text.starts_with('!') {
+        return queue_prompt(app, link, terminal)
+    }
+    if app.goal_step.is_some() || app.goal_running() {
+        return flash_error(app, terminal, String::from(GOAL_STEP_BUSY))
+    }
+    // The flag goes down before the cancel, so the agent spares background work
+    // and holds steering for the prompt that is about to arrive.
+    link.modes.redirect.store(true)
+    let _ = app.take_input()
+    app.prompt_queue.push_front(text)
+    app.redirecting = true
+    link.cancel_turn()
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System("interrupting — your prompt runs next; background work keeps running"),
+    )
+}
+
+/// Shift+Tab — swap the active `(provider, model)` pair with the previous one.
+///
+/// The swap is symmetric: the pair being left becomes "previous", so a second
+/// press toggles back.
+pub fn toggle_model(
+    app: &mut App,
+    _client: &mut LlmContext,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let Some((prev_url, prev_model)) = app.previous_model_pair.clone() else {
+        return flush_entry(app, terminal, &LogEntry::System("no previous model to toggle to"))
+    }
+    app.previous_model_pair = Some((app.server_url.clone(), app.model.clone()))
+    app.server_url = prev_url.clone()
+    app.model = prev_model.clone()
+    // Persists both directions, so a crash before clean exit loses neither.
+    let report = app.persist_previous_model_pair()
+    app.last_usage = None
+    app.reset_session_tokens()
+    app.reset_turn_history()
+    app.refresh_monthly_usage()
+    // Restore the saved context length for the pair being entered; project
+    // settings win over the global cache.
+    let g = global_dir()
+    app.context_length = context_length_for(&g, &prev_url, &prev_model)
+    if let Some(msg) = report.message() {
+        flash_error(app, terminal, msg)?
+    }
+    let _ = link.send(
+        Command::Settings(
+            SettingsPatch {
+                server_url: Some(prev_url.clone()),
+                model: Some(prev_model.clone()),
+                ..SettingsPatch::empty()
+            },
+        ),
+    )
+    flush_entry(app, terminal, &LogEntry::System(format("toggled to {prev_url} / {prev_model}")))
+}
+
+/// The Enter key: either submit the composer, or resolve whatever the current
+/// `InputMode` is waiting for.
+fn submit(
+    app: &mut App,
+    link: &AgentLink,
+    cwd: &str,
+    client: &mut LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<bool, String> {
+    // A `/`-completion popup means Enter picks the command rather than sending.
+    if let Some(Completions::Slash { .. }) = app.completions {
+        let _ = app.accept_completion()
+    }
+    let text = app.take_input()
+    match app.mode.clone() {
+        InputMode::AwaitingApiKey { server_url, reason } => {
+            app.clear_errors()
+            // A copied key often carries a trailing newline or space; a key never has one.
+            let key = text.trim().to_string()
+            handle_api_key_submit(app, &server_url, reason, key, client, terminal)?
+        }
+        InputMode::AwaitingCustomProviderUrl => {
+            app.mode = InputMode::Normal
+            app.clear_errors()
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("custom provider URL entry cancelled"),
+                )?
+            } else {
+                pkg::front::tui::slash_commands::provider::apply_provider(
+                    trimmed,
+                    app,
+                    link,
+                    client,
+                    terminal,
+                )?
+            }
+        }
+        InputMode::CopilotLogin { .. } => {
+            // Nothing useful to type while waiting for OAuth.
+        }
+        InputMode::Normal => {
+            if text.is_empty() {
+                return Ok(true)
+            }
+            app.clear_errors()
+            // The name every peer tool accepts. Goes through the
+            // same `Ok(false)` path as the second Ctrl-C, so the session save
+            // and the settings flush still run.
+            let trimmed = text.trim()
+            if trimmed == "/exit" || trimmed == "/quit" {
+                return Ok(false)
+            }
+            if is_command(&text) {
+                handle_slash(&text, app, link, cwd, client, terminal)?
+            } else if app.goal_step.is_some() {
+                // Sending now would race the goal's next prompt; keep the text.
+                app.input = text
+                app.cursor = app.input.len()
+                flash_error(app, terminal, String::from(GOAL_STEP_BUSY))?
+            } else {
+                // Read the status before overwriting it. `Thinking`
+                // already set means a turn is in flight, and the core reports
+                // whether the message lands this turn or the next via a
+                // `steering:` System event, so this notice only confirms
+                // receipt.
+                let sent_during_a_turn = app.status() == ServerStatus::Thinking
+                app.last_user_message = Some(text.clone())
+                app.start_pending_user(text.clone())
+                app.set_status(ServerStatus::Thinking)
+                app.play_sound(SoundId::Submit)
+                app.turn_phase = TurnPhase::Idle
+                if sent_during_a_turn {
+                    flush_entry(
+                        app,
+                        terminal,
+                        &LogEntry::System("sent — the running turn picks it up at its next round"),
+                    )?
+                }
+                match app.attached_image.take() {
+                    Some(data_url) => {
+                        let _ = link.send(
+                            Command::MessageWithImage {
+                                text,
+                                data_url,
+                            },
+                        )
+                    }
+                    None => {
+                        let _ = link.send(Command::Message(text))
+                    }
+                }
+            }
+        }
+        InputMode::AwaitingCustomVoiceProviderUrl => {
+            custom_provider_submit(app, link, client, terminal, text, AuxProvider::Voice)?
+        }
+        InputMode::AwaitingCustomSubagentProviderUrl => {
+            custom_provider_submit(app, link, client, terminal, text, AuxProvider::Subagent)?
+        }
+        InputMode::AwaitingCustomVisionProxyProviderUrl => {
+            custom_provider_submit(app, link, client, terminal, text, AuxProvider::VisionProxy)?
+        }
+        InputMode::AwaitingCustomFallbackProviderUrl => {
+            custom_provider_submit(app, link, client, terminal, text, AuxProvider::Fallback)?
+        }
+        InputMode::AwaitingCustomSecondaryFallbackProviderUrl => {
+            custom_provider_submit(
+                app,
+                link,
+                client,
+                terminal,
+                text,
+                AuxProvider::SecondaryFallback,
+            )?
+        }
+        InputMode::Voice => {
+            // Enter means "stop and send": the flag tells the session to bypass
+            // the keyword check. Esc omits it, so Esc still discards.
+            app.last_submit_was_voice = true
+            app.play_sound(SoundId::Engage)
+            app.voice_submit_pending.store(true)
+            if let Some(tx) = app.voice_stop_tx.take() {
+                let _ = tx.send(())
+            }
+        }
+        InputMode::HandsFree => {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() {
+                app.last_submit_was_voice = true
+                app.clear_errors()
+                app.last_user_message = Some(String::from(trimmed))
+                app.start_pending_user(String::from(trimmed))
+                app.set_status(ServerStatus::Thinking)
+                app.play_sound(SoundId::Engage)
+                app.turn_phase = TurnPhase::Idle
+                let _ = link.send(Command::Message(String::from(trimmed)))
+            }
+            deactivate_hands_free(app)
+            flush_entry(app, terminal, &LogEntry::System("listening mode deactivated"))?
+        }
+    }
+    Ok(true)
+}
+
+/// Which auxiliary provider a `Custom URL...` submission is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AuxProvider {
+    Voice
+    Subagent
+    VisionProxy
+    Fallback
+    SecondaryFallback
+}
+
+impl AuxProvider {
+    fn cancelled_line(self) -> &'static str {
+        match self {
+            AuxProvider::Voice => "custom voice provider URL entry cancelled"
+            AuxProvider::Subagent => "custom subagent provider URL entry cancelled"
+            AuxProvider::VisionProxy => "custom vision proxy provider URL entry cancelled"
+            AuxProvider::Fallback => "custom fallback provider URL entry cancelled"
+            AuxProvider::SecondaryFallback => {
+                "custom secondary fallback provider URL entry cancelled"
+            }
+        }
+    }
+}
+
+/// Apply a `Custom URL...` entry for one auxiliary role, then open its model
+/// picker unless an API key is now awaited.
+fn custom_provider_submit(
+    app: &mut App,
+    link: &AgentLink,
+    client: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+    text: String,
+    role: AuxProvider,
+) -> Result<(), String> {
+    app.mode = InputMode::Normal
+    app.clear_errors()
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return flush_entry(app, terminal, &LogEntry::System(String::from(role.cancelled_line())))
+    }
+    let cwd = app.cwd.clone()
+    match role {
+        AuxProvider::Voice => {
+            pkg::front::tui::slash_commands::provider::voice::apply_voice_provider(
+                trimmed,
+                app,
+                &cwd,
+                terminal,
+            )?
+            if awaiting_key(app) {
+                return Ok(())
+            }
+            let url = match app.voice_server_url.clone() {
+                Some(u) => u
+                None => app.server_url.clone()
+            }
+            spawn_list_voice_models_for_picker(app, client, url)
+        }
+        AuxProvider::Subagent => {
+            pkg::front::tui::slash_commands::provider::subagent::apply_subagent_provider(
+                trimmed,
+                app,
+                &cwd,
+                terminal,
+            )?
+            let _ = link.send(
+                Command::Settings(
+                    SettingsPatch {
+                        subagent_provider: Some(
+                            (app.subagent_server_url.clone(), app.subagent_model.clone()),
+                        ),
+                        ..SettingsPatch::empty()
+                    },
+                ),
+            )
+            if awaiting_key(app) {
+                return Ok(())
+            }
+            let url = match app.subagent_server_url.clone() {
+                Some(u) => u
+                None => app.server_url.clone()
+            }
+            pkg::front::tui::slash_commands::provider::subagent::spawn_list_subagent_models_for_picker(
+                app,
+                client,
+                url,
+            )
+        }
+        AuxProvider::VisionProxy => {
+            pkg::front::tui::slash_commands::provider::vision_proxy::apply_vision_proxy_provider(
+                trimmed,
+                app,
+                &cwd,
+                terminal,
+            )?
+            let _ = link.send(
+                Command::Settings(
+                    SettingsPatch {
+                        vision_proxy_provider: Some(
+                            (app.vision_proxy_server_url.clone(), app.vision_proxy_model.clone()),
+                        ),
+                        ..SettingsPatch::empty()
+                    },
+                ),
+            )
+            if awaiting_key(app) {
+                return Ok(())
+            }
+            let url = match app.vision_proxy_server_url.clone() {
+                Some(u) => u
+                None => app.server_url.clone()
+            }
+            pkg::front::tui::slash_commands::provider::vision_proxy::spawn_list_vision_proxy_models_for_picker(
+                app,
+                client,
+                url,
+            )
+        }
+        AuxProvider::Fallback => {
+            pkg::front::tui::slash_commands::provider::fallback::apply_fallback_provider(
+                trimmed,
+                app,
+                &cwd,
+                terminal,
+            )?
+            let _ = link.send(
+                Command::Settings(
+                    SettingsPatch {
+                        fallback_provider: Some(
+                            (app.fallback_server_url.clone(), app.fallback_model.clone()),
+                        ),
+                        ..SettingsPatch::empty()
+                    },
+                ),
+            )
+            if awaiting_key(app) {
+                return Ok(())
+            }
+            let url = match app.fallback_server_url.clone() {
+                Some(u) => u
+                None => app.server_url.clone()
+            }
+            pkg::front::tui::slash_commands::provider::fallback::spawn_list_fallback_models_for_picker(
+                app,
+                client,
+                url,
+            )
+        }
+        AuxProvider::SecondaryFallback => {
+            pkg::front::tui::slash_commands::provider::fallback::apply_secondary_fallback_provider(
+                trimmed,
+                app,
+                &cwd,
+                terminal,
+            )?
+            let _ = link.send(
+                Command::Settings(
+                    SettingsPatch {
+                        secondary_fallback_provider: Some(
+                            (
+                                app.secondary_fallback_server_url.clone(),
+                                app.secondary_fallback_model.clone(),
+                            ),
+                        ),
+                        ..SettingsPatch::empty()
+                    },
+                ),
+            )
+            // No picker for this role: a secondary fallback is
+            // chosen by id, not browsed.
+            Ok(())
+        }
+    }
+}
+
+fn awaiting_key(app: &App) -> bool {
+    match app.mode {
+        InputMode::AwaitingApiKey { .. } => true
+        _ => false
+    }
+}
+
+/// Save the API key the composer was asked for, then do whatever the reason
+/// needed it for.
+pub fn handle_api_key_submit(
+    app: &mut App,
+    server_url: &str,
+    reason: AwaitingKeyReason,
+    key: String,
+    client: &mut LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    app.show_api_key = false
+    app.mode = InputMode::Normal
+    if key.is_empty() {
+        return flush_entry(app, terminal, &LogEntry::System("api key entry cancelled"))
+    }
+    if let Err(e) = process_save_api_key(server_url, &key) {
+        return flash_error(app, terminal, format("saving api key failed: {e}"))
+    }
+    flush_entry(app, terminal, &LogEntry::System(format("api key saved for {server_url}")))?
+    match reason {
+        AwaitingKeyReason::Models => list_models_action(app, client, terminal)
+        AwaitingKeyReason::Provider => {
+            // No model chosen for this provider yet: open the picker the
+            // first-run banner promises.
+            let g = global_dir()
+            if app.model == pkg::agent::doctor::DEFAULT_MODEL_PLACEHOLDER ||
+                pkg::config::service::model_for_provider(&g, server_url).is_none() {
+                return list_models_action(app, client, terminal)
+            }
+            Ok(())
+        }
+        AwaitingKeyReason::VoiceProvider => {
+            let url = app.voice_server_url.clone().unwrap_or_else(fn() { String::from(server_url) })
+            spawn_list_voice_models_for_picker(app, client, url)
+        }
+        AwaitingKeyReason::Subagent => Ok(())
+        AwaitingKeyReason::VisionProxy => Ok(())
+        AwaitingKeyReason::Fallback => Ok(())
+        AwaitingKeyReason::SecondaryFallback => Ok(())
+        AwaitingKeyReason::Chat { last_message } => {
+            if !last_message.is_empty() {
+                app.input = last_message
+                app.cursor = app.input.len()
+                return flush_entry(
+                    app,
+                    terminal,
+                    &LogEntry::System("press Enter to resend your message"),
+                )
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Keys for the Ctrl+O tool-stream modal.
+///
+/// `follow` is the tail-follow flag: scrolling up breaks it, and scrolling back
+/// to the bottom restores it, so the modal keeps up with new output until the
+/// user deliberately looks away.
+pub fn handle_tool_stream_key(key: KeyEvent, app: &mut App) -> Result<(), String> {
+    // `Modal` carries pickers with no `PartialEq`, so match rather than compare.
+    match &app.modal {
+        Some(Modal::ToolStream) => {}
+        _ => return Ok(())
+    }
+    if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
+        app.modal = None
+        return Ok(())
+    }
+    let Some(s) = app.tool_stream.as_mut() else {
+        return Ok(())
+    }
+    // Visual-row count from the renderer; the source-line count covers the
+    // one-frame window before the first paint.
+    let painted = s.last_wrapped_rows.get()
+    let total = if painted > s.lines.len() {
+        painted
+    } else {
+        s.lines.len()
+    }
+    let max_scroll = total.saturating_sub(1)
+    // Current effective position: the bottom while following.
+    let cur = if s.follow {
+        max_scroll
+    } else if s.scroll < max_scroll {
+        s.scroll
+    } else {
+        max_scroll
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            s.follow = false
+            s.scroll = cur.saturating_sub(1)
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let n = if cur + 1 < max_scroll {
+                cur + 1
+            } else {
+                max_scroll
+            }
+            s.scroll = n
+            s.follow = n >= max_scroll
+        }
+        KeyCode::PageUp => {
+            s.follow = false
+            s.scroll = cur.saturating_sub(TOOL_STREAM_PAGE)
+        }
+        KeyCode::PageDown => {
+            let n = if cur + TOOL_STREAM_PAGE < max_scroll {
+                cur + TOOL_STREAM_PAGE
+            } else {
+                max_scroll
+            }
+            s.scroll = n
+            s.follow = n >= max_scroll
+        }
+        KeyCode::Home => {
+            s.follow = false
+            s.scroll = 0
+        }
+        KeyCode::End => s.follow = true
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `/new`'s confirmation step.
+///
+pub fn finish_new_session_confirmation(
+    app: &mut App,
+    confirmed: bool,
+    cwd: &str,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    app.mode = InputMode::Normal
+    app.input.clear()
+    app.cursor = 0
+    if confirmed && app.goal_running() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("a /goal is running — press Esc to cancel it first, then /new"),
+        )
+    }
+    if !confirmed {
+        return flush_entry(app, terminal, &LogEntry::System("new session cancelled"))
+    }
+    app.clear_errors()
+    let dir = match sessions_dir(None) {
+        Ok(d) => d.to_string_lossy()
+        Err(e) => return flash_error(app, terminal, format("/new failed: {e}"))
+    }
+    let path = new_path_in(&dir, cwd)
+    // Move the advisory lock onto the fresh session first; abort rather than
+    // drive an unlocked session if the name somehow collides.
+    let id = new_id()
+    if let Err(e) = app.reacquire_session_lock_for_path(&path) {
+        return flash_error(app, terminal, format("/new refused: {e}"))
+    }
+    app.subagent_tracker.subagent_buffers.clear()
+    app.subagent_tracker.subagents.clear()
+    app.subagent_tracker.pending_spawn_prompts.clear()
+    app.diff_tracker.diffs.clear()
+    app.diff_tracker.last_diff_id = None
+    app.diff_tracker.undoable = None
+    app.diff_tracker.turn_start_id = app.diff_tracker.next_diff_id
+    app.plan_tracker.plans.clear()
+    app.plan_tracker.plan_panel.clear()
+    app.save_last_tasks_md()
+    app.status_state.thinking_tokens = 0
+    app.status_state.output_samples.clear()
+    app.status_state.reset_reasoning_rate()
+    app.reset_session_tokens()
+    app.reset_turn_history()
+    app.last_usage = None
+    app.current_session = Some(path.clone())
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("started new session ({})", short_id(&path))),
+    )?
+    let _ = link.send(Command::NewSession { path, id })
+    Ok(())
+}
+
+/// The page size a picker's PageUp/PageDown uses, from the space the modal
+/// actually has.
+pub fn modal_page_size(terminal: &Terminal<impl Backend>, app: &App) -> usize {
+    picker_page_size(pkg::front::tui::agent_handler::scrollback::pending_area_height(terminal, app))
+}

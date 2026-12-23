@@ -1,0 +1,250 @@
+//! Tools: the `run_goal` argument surface and the small pure decisions its driver makes.
+//!
+//! The driver itself lives in `agent::run_goal`, because it runs nested `run_loop(RunRole::Subagent)`
+//! turns; everything here is testable without a model.
+use std::time::Duration
+
+use pkg::base::limits::{RUN_GOAL_ACCEPTANCE_BUDGET_SECS, RUN_GOAL_ASSUMPTIONS_MAX_BYTES, RUN_GOAL_STAGE_BUDGET_SECS, RUN_GOAL_TAIL_MAX_BYTES, RUN_GOAL_TOTAL_BUDGET_SECS}
+use pkg::base::text::{head, tail}
+use pkg::exec::gate_sh::hardened_gate_sh
+use pkg::exec::spawn::run_command
+use pkg::tools::args::Args
+use pkg::tools::fs::guard::Approval
+use pkg::tools::registry::ToolError
+
+/// One `run_goal` call's arguments. Every field defaults, so `{}` parses
+/// and the refusals are the driver's (they need the filesystem to decide).
+pub struct RunGoalArgs {
+    /// The goal brief; required for a fresh run, ignored when `resume_branch` is set.
+    pub goal: Option<String>
+    /// Cap on the verify and review loops.
+    pub max_iter: Option<u32>
+    /// Continue an earlier incomplete goal, by the `goal-…` branch it reported.
+    pub resume_branch: Option<String>
+    /// A shell command the DRIVER runs inside the worktree after commit, as a mechanical done-gate.
+    pub acceptance: Option<String>
+}
+
+/// Parse `run_goal`'s arguments.
+pub fn parse_args(a: &Args) -> Result<RunGoalArgs, ToolError> {
+    a.validate("run_goal")?
+    Ok(
+        RunGoalArgs {
+            goal: a.str("goal").map(fn(s) { s.to_string() }),
+            max_iter: a.u64("max_iter").map(fn(n) { u32::try_from(n).unwrap_or(u32::MAX) }),
+            resume_branch: a.str("resume_branch").map(fn(s) { s.to_string() }),
+            acceptance: a.str("acceptance").map(fn(s) { s.to_string() }),
+        },
+    )
+}
+
+/// Why `branch` is unusable as a goal branch name, or `None`.
+///
+/// `resume_branch` is model-supplied and is joined onto the worktrees root, so a traversal there
+/// resolves and probes paths outside it entirely. Unicode whitespace and control classes, not ASCII.
+pub fn unusable_branch_name(branch: &str) -> Option<&'static str> {
+    if branch.trim().is_empty() {
+        return Some("it is empty")
+    }
+    if branch.contains('/') || branch.contains('\\') {
+        return Some("it contains a path separator")
+    }
+    if branch.contains("..") {
+        return Some("it contains `..`")
+    }
+    if branch.starts_with('-') {
+        return Some("it starts with `-`")
+    }
+    for c in branch.chars() {
+        if c.is_control() || c.is_whitespace() {
+            return Some("it contains whitespace or a control character")
+        }
+    }
+    None
+}
+
+/// Starting or resuming the unattended loop always requires approval, naming the goal
+/// or the resumed branch, and never offers a cacheable "always allow".
+pub fn approval(a: &RunGoalArgs) -> Approval {
+    let reason = match (&a.resume_branch, &a.goal) {
+        (Some(branch), _) => {
+            format(
+                "run_goal will RESUME the autonomous goal loop on branch `{branch}` — it keeps editing, verifying and committing to that branch's worktree unattended until it finishes or hits its budget.",
+            )
+        }
+        (None, Some(goal)) => {
+            format(
+                "run_goal will START a new autonomous goal loop for:\n\n{goal}\n\nIt creates its own git worktree and branch, then edits, verifies, and commits there unattended until it finishes or hits its budget. Nothing lands on your current branch until merge_goal is separately approved.",
+            )
+        }
+        (None, None) => {
+            "run_goal will start a new autonomous goal loop with no `goal` argument — `call` refuses this, but the attempt itself still needs approval."
+        }
+    }
+    Approval { reason, scope_key: None }
+}
+
+/// The dispatcher deadline: the aggregate budget plus a whole stage-turn plus the acceptance command
+/// plus headroom, so the internal budget check always wins and the resume sidecar is always written.
+pub fn timeout() -> Option<Duration> {
+    Some(
+        Duration::from_secs(
+            RUN_GOAL_TOTAL_BUDGET_SECS +
+                RUN_GOAL_STAGE_BUDGET_SECS +
+                RUN_GOAL_ACCEPTANCE_BUDGET_SECS +
+                60,
+        ),
+    )
+}
+
+/// The per-stage worker budget.
+pub fn stage_budget() -> Duration {
+    Duration::from_secs(RUN_GOAL_STAGE_BUDGET_SECS)
+}
+
+/// The aggregate budget.
+pub fn total_budget() -> Duration {
+    Duration::from_secs(RUN_GOAL_TOTAL_BUDGET_SECS)
+}
+
+/// Whether a trimmed line begins a markdown numbered list item (`12. ...`).
+pub fn is_numbered_item(trimmed: &str) -> bool {
+    let mut n = 0usize
+    for c in trimmed.chars() {
+        if c.is_ascii_digit() {
+            n += 1
+        } else {
+            break
+        }
+    }
+    if n == 0 {
+        return false
+    }
+    trimmed[n..].starts_with('.')
+}
+
+/// The plan's `## Assumptions` section, formatted for the caller.
+///
+/// The section ends at the next heading OR the first numbered task item — the plan prompt allows the
+/// task list to follow the Assumptions bullets directly, so without the numeric guard this would
+/// swallow the whole plan.
+pub fn read_plan_assumptions(worktree: &str, plan_rel: &str) -> String {
+    let Ok(plan) = std::fs::read_to_string(format("{worktree}/{plan_rel}").as_str()) else {
+        return String::new()
+    }
+    let mut body: Vec<&str> = Vec::new()
+    let mut in_section = false
+    for line in plan.lines() {
+        let t = line.trim_start()
+        if in_section {
+            if t.starts_with('#') || is_numbered_item(t) {
+                break
+            }
+            body.push(line)
+        } else {
+            if t.starts_with('#') &&
+                t.trim_start_matches('#').trim().to_lowercase().starts_with("assumptions") {
+                in_section = true
+            }
+        }
+    }
+    let text = body.join("\n")
+    let text = text.trim()
+    if text.is_empty() {
+        return String::new()
+    }
+    let shown = if text.len() > RUN_GOAL_ASSUMPTIONS_MAX_BYTES {
+        format("{}… (truncated)", head(text, RUN_GOAL_ASSUMPTIONS_MAX_BYTES))
+    } else {
+        text.to_string()
+    }
+    format("\n\nAssumptions the worker recorded (verify these match your intent):\n{shown}")
+}
+
+/// What the caller still has to do to get the goal's work into their tree, probed from git rather
+/// than assumed.
+///
+/// The loop auto-merges a run whose acceptance gate passed, so "the work is on a branch, NOT merged"
+/// is only sometimes true. Stating it unconditionally would send the model to re-merge a branch
+/// already in HEAD.
+pub fn integration_note(cwd: &str, branch: &str) -> String {
+    match pkg::goal::merge::is_merged_into_head(cwd, branch) {
+        Ok(true) => {
+            format(
+                " Branch `{branch}` is already merged into your working tree. Reclaim its worktree with `merge_goal` mode \"cleanup\".",
+            )
+        }
+        _ => {
+            format(
+                " The work is committed on branch `{branch}`, NOT merged into your working tree. To integrate it, call `merge_goal` with branch `{branch}` — mode \"diff\" to preview, \"merge\" to integrate, or \"squash\" to stage without committing — then `merge_goal` mode \"cleanup\" to reclaim the worktree.",
+            )
+        }
+    }
+}
+
+/// Run the caller-supplied acceptance command inside the goal worktree as a mechanical done-gate.
+///
+/// `cmd` is model-supplied and runs with no approval prompt beyond the tool's own, so it goes through
+/// the same hardened gate shell as the plan's acceptance script and the bash tool: scrubbed
+/// environment, own process group, rlimits, isolated data dir, null stdin.
+pub fn run_acceptance(worktree: &str, cmd: &str, cancel: &pkg::std::sync::CancelToken) -> Result<
+    (),
+    String,
+> {
+    let budget = Duration::from_secs(RUN_GOAL_ACCEPTANCE_BUDGET_SECS)
+    let (command, _data_dir) = hardened_gate_sh(cmd, worktree, budget)
+    // `_data_dir` must outlive the run: both live to the end of this function.
+    let out = {
+        // Queue time is not this call's timeout: the budget bounds the child, so waiting for a
+        // concurrent build's permit must not count against it. Scoped to this one child.
+        let _permit = pkg::exec::build::build_permit()
+        run_command(command, worktree, budget, cancel, None).map_err(
+            fn(e) { format("could not run the acceptance command: {e}") },
+        )?
+    }
+    if out.timed_out {
+        return Err(
+            format(
+                "the acceptance command exceeded its {RUN_GOAL_ACCEPTANCE_BUDGET_SECS}s budget and was killed",
+            ),
+        )
+    }
+    if out.cancelled {
+        return Err("could not run the acceptance command: cancelled")
+    }
+    if out.exit_code == Some(0) {
+        return Ok(())
+    }
+    let code = match out.exit_code {
+        Some(c) => c.to_string()
+        None => "terminated by signal"
+    }
+    let mut detail = format("exit status: {code}")
+    let out_tail = tail_of(out.stdout.as_slice())
+    let err_tail = tail_of(out.stderr.as_slice())
+    if !out_tail.is_empty() {
+        detail.push_str(&format("\nstdout tail:\n{out_tail}"))
+    }
+    if !err_tail.is_empty() {
+        detail.push_str(&format("\nstderr tail:\n{err_tail}"))
+    }
+    Err(detail)
+}
+
+/// Keep the *tail* of a stream — a failure's signal lands at the end of the output.
+fn tail_of(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes)
+    let s = s.trim()
+    if s.len() > RUN_GOAL_TAIL_MAX_BYTES {
+        format("…{}", tail(s, RUN_GOAL_TAIL_MAX_BYTES))
+    } else {
+        s.to_string()
+    }
+}
+
+/// The schema bytes (`data/tools/run_goal.json`).
+pub fn schema() -> &'static str {
+    SCHEMA
+}
+
+const SCHEMA: &str = include_str("../../../data/tools/run_goal.json")

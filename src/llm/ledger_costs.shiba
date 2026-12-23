@@ -1,0 +1,458 @@
+//! `/costs` reads of the `token_usage` ledger.
+//! Buckets are UTC, as the GUI's SQL; `today` is passed in (`YYYY-MM-DD`) so tests do not read the clock.
+use sqlite::Value
+
+use pkg::base::clock::Clock
+use pkg::base::limits::LEDGER_BUSY_TIMEOUT_MS
+use pkg::config::budget::UsageRow
+use pkg::llm::ledger::{db_path, err, flush, u64_at, with_read_conn, REC}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PeriodKind {
+    Daily
+    Weekly
+    Monthly
+    AllTime
+}
+
+/// One `(bucket, route)` row.
+#[derive(Clone)]
+pub struct Bucket {
+    pub label: String
+    pub usage: UsageRow
+}
+
+/// One session with spend in one bucket.
+#[derive(Clone)]
+pub struct PeriodSession {
+    pub label: String
+    pub session_id: String
+}
+
+#[derive(Clone)]
+pub struct SessionHeader {
+    pub session_id: String
+    pub project_cwd: String
+    pub first_at: String
+    pub last_at: String
+}
+
+/// The route a session's **first turn** ran on.
+#[derive(Clone)]
+pub struct SessionFirstRoute {
+    pub session_id: String
+    pub server_url: String
+    pub model: String
+}
+
+/// A session's own route row, or (`delegated`) one subagent's route row under it.
+#[derive(Clone)]
+pub struct SessionSpend {
+    pub session_id: String
+    pub delegated: bool
+    pub subagent_id: u64
+    pub usage: UsageRow
+}
+
+fn sums() -> String {
+    format(
+        "SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(request_count), SUM(cached_prompt_tokens), COALESCE(SUM(cost_millicents), 0), SUM({REC} prompt_tokens END), SUM({REC} completion_tokens END), SUM({REC} request_count END), SUM({REC} cached_prompt_tokens END)",
+    )
+}
+
+/// The route and its sums: `server_url`, `model` at `at`, `at + 1`, the ten sums from `at + 2`.
+fn usage_at(r: &sqlite::Row, at: i64) -> UsageRow {
+    UsageRow {
+        server_url: r.text_lossy(at),
+        model: r.text_lossy(at + 1),
+        prompt_tokens: u64_at(r, at + 2),
+        completion_tokens: u64_at(r, at + 3),
+        total_tokens: u64_at(r, at + 4),
+        request_count: u64_at(r, at + 5),
+        cached_prompt_tokens: u64_at(r, at + 6),
+        rec_millicents: u64_at(r, at + 7),
+        rec_prompt_tokens: u64_at(r, at + 8),
+        rec_completion_tokens: u64_at(r, at + 9),
+        rec_request_count: u64_at(r, at + 10),
+        rec_cached_prompt_tokens: u64_at(r, at + 11),
+    }
+}
+
+/// `(label expression, bucket condition without WHERE, date argument, grouped)`
+/// shared by the period reads, so the rows and their sessions bucket alike.
+fn period_parts(kind: PeriodKind, days: u32, weeks: u32) -> (String, String, Option<String>, bool) {
+    match kind {
+        PeriodKind::Daily => (
+            "DATE(created_at)".to_string(),
+            "created_at >= DATE(?1, ?2) || 'T00:00:00Z'".to_string(),
+            Some(format("-{} days", days.saturating_sub(1))),
+            true,
+        )
+        PeriodKind::Weekly => (
+            "strftime('%Y-W%W', created_at)".to_string(),
+            "created_at >= DATE(?1, ?2) || 'T00:00:00Z'".to_string(),
+            Some(format("-{} days", weeks.saturating_mul(7))),
+            true,
+        )
+        PeriodKind::Monthly => (
+            "strftime('%Y-%m', created_at)".to_string(),
+            String::new(),
+            None,
+            true,
+        )
+        PeriodKind::AllTime => ("'all-time'".to_string(), String::new(), None, false)
+    }
+}
+
+/// `(lower, upper)` UTC bounds for a `YYYY-MM` month label, or `None` when malformed.
+/// Both bounds are ISO-8601 timestamps comparable with `created_at`.
+pub fn month_bounds(month: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = month.split('-').collect()
+    if parts.len() != 2 || parts[0].len() != 4 || parts[1].len() != 2 {
+        return None
+    }
+    if !parts[0].chars().all(fn(c) { c.is_ascii_digit() }) ||
+        !parts[1].chars().all(fn(c) { c.is_ascii_digit() }) {
+        return None
+    }
+    let Ok(year) = parts[0].parse::<u32>() else {
+        return None
+    }
+    let Ok(mon) = parts[1].parse::<u32>() else {
+        return None
+    }
+    if mon < 1 || mon > 12 {
+        return None
+    }
+    let next = if mon == 12 {
+        format("{:04}-01", year + 1)
+    } else {
+        format("{year:04}-{:02}", mon + 1)
+    }
+    Some((format("{month}-01T00:00:00Z"), format("{next}-01T00:00:00Z")))
+}
+
+/// Padded UTC bounds for a `YYYY-MM` month: one day either side, so a session
+/// started locally in the month but stamped in UTC on the other side of the
+/// boundary still reaches the caller's own local-time filter.
+fn month_window(month: &str) -> Result<(String, String), String> {
+    let Some((lo, hi)) = month_bounds(month) else {
+        return Err(format("invalid month `{month}`: expected YYYY-MM"))
+    }
+    let shift = fn(iso: &str, delta: i64) -> String {
+        match std::time::DateTime::parse_rfc3339(iso) {
+            Ok(t) => std::time::DateTime::from_unix(t.unix_seconds() + delta, 0).to_rfc3339()
+            Err(_) => iso.to_string()
+        }
+    }
+    Ok((shift(&lo, -86_400), shift(&hi, 86_400)))
+}
+
+/// The `WITH` clause scoping to sessions whose first recorded usage falls in UTC
+/// month `?1..?2` (ISO bounds). `candidates` uses the `created_at` index to find
+/// sessions with any row in the month; `scoped` keeps those whose *minimum*
+/// `created_at` is inside it, which is what "started in the month" means.
+fn month_scope_cte() -> &'static str {
+    "WITH candidates AS (SELECT DISTINCT session_id FROM token_usage WHERE created_at >= ?1 AND created_at < ?2 AND session_id <> ''), scoped AS (SELECT session_id FROM token_usage WHERE session_id IN (SELECT session_id FROM candidates) GROUP BY session_id HAVING MIN(created_at) >= ?1 AND MIN(created_at) < ?2)"
+}
+
+fn where_clause(cond: &str) -> String {
+    if cond.is_empty() {
+        String::new()
+    } else {
+        format("WHERE {cond}")
+    }
+}
+
+fn and_cond(base: &str, cond: &str) -> String {
+    if cond.is_empty() {
+        base.to_string()
+    } else {
+        format("{base} AND {cond}")
+    }
+}
+
+/// Per-route totals per bucket at `path`, newest bucket first.
+/// Daily covers `days` ending `today`, Weekly the last `weeks * 7` days, Monthly every month, AllTime one row per route.
+pub fn period_rows_at(path: &str, kind: PeriodKind, today: &str, days: u32, weeks: u32) -> Result<
+    Vec<Bucket>,
+    String,
+> {
+    let (label, cond, arg, grouped) = period_parts(kind, days, weeks)
+    let filter = where_clause(&cond)
+    let (group, order) = if grouped {
+        (", label", "label DESC, server_url, model")
+    } else {
+        ("", "server_url, model")
+    }
+    let sql = format(
+        "SELECT {label} AS label, server_url, model, {} FROM token_usage {filter} GROUP BY server_url, model{group} ORDER BY {order}",
+        sums(),
+    )
+    let mut params: Vec<Value> = Vec::new()
+    if let Some(a) = arg {
+        params.push(today.into())
+        params.push(a.into())
+    }
+    with_read_conn(
+        path,
+        move fn(conn) {
+            pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    sql.as_str(),
+                    params.as_slice(),
+                    fn(r) { Ok(Bucket { label: r.text_lossy(0), usage: usage_at(r, 1) }) },
+                ),
+                "reading token_usage periods",
+            )
+        },
+    )
+}
+
+/// Every session with spend in each bucket at `path`, newest bucket first: the
+/// owning session of an own row, and the parent a delegated row names in
+/// `subagent_session_id`. Rows with neither belong to no session and never
+/// appear, so a bucket whose spend is all unattributed has no entry here.
+pub fn period_sessions_at(
+    path: &str,
+    kind: PeriodKind,
+    today: &str,
+    days: u32,
+    weeks: u32,
+) -> Result<Vec<PeriodSession>, String> {
+    let (label, cond, arg, _) = period_parts(kind, days, weeks)
+    let own_cond = and_cond("session_id <> ''", &cond)
+    let sub_cond = and_cond("subagent_session_id <> ''", &cond)
+    let sql = format(
+        "SELECT label, session_id FROM (SELECT {label} AS label, session_id FROM token_usage WHERE {own_cond} UNION SELECT {label} AS label, subagent_session_id AS session_id FROM token_usage WHERE {sub_cond}) GROUP BY label, session_id ORDER BY label DESC, session_id",
+    )
+    let mut params: Vec<Value> = Vec::new()
+    if let Some(a) = arg {
+        params.push(today.into())
+        params.push(a.into())
+    }
+    let mut rows = with_read_conn(
+        path,
+        move fn(conn) {
+            pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    sql.as_str(),
+                    params.as_slice(),
+                    fn(r) {
+                        Ok(PeriodSession { label: r.text_lossy(0), session_id: r.text_lossy(1) })
+                    },
+                ),
+                "reading token_usage period sessions",
+            )
+        },
+    )?
+    rows.sort_by(fn(a, b) { b.label.cmp(&a.label).then(a.session_id.cmp(&b.session_id)) })
+    Ok(rows)
+}
+
+/// Session headers (newest-started first) and every session's own and delegated route rows at `path`
+/// (all projects), optionally restricted to sessions whose first recorded usage falls in UTC month `month`.
+pub fn session_data_at_month(path: &str, month: Option<&str>) -> Result<
+    (Vec<SessionHeader>, Vec<SessionSpend>),
+    String,
+> {
+    let heads_sql: String
+    let own_sql: String
+    let sub_sql: String
+    let params: Vec<Value> = match month {
+        None => {
+            heads_sql = "SELECT session_id, MAX(project_cwd), MIN(created_at), MAX(created_at) FROM token_usage WHERE session_id <> '' GROUP BY session_id ORDER BY MIN(created_at) DESC, session_id".to_string()
+            own_sql = format(
+                "SELECT session_id, server_url, model, {} FROM token_usage WHERE session_id <> '' GROUP BY session_id, server_url, model ORDER BY session_id, server_url, model",
+                sums(),
+            )
+            sub_sql = format(
+                "SELECT subagent_session_id, subagent_id, server_url, model, {} FROM token_usage WHERE subagent_session_id <> '' GROUP BY subagent_session_id, subagent_id, server_url, model ORDER BY subagent_session_id, subagent_id, server_url, model",
+                sums(),
+            )
+            Vec::new()
+        }
+        Some(m) => {
+            let (lo, hi) = month_window(m)?
+            let cte = month_scope_cte()
+            heads_sql = format(
+                "{cte} SELECT session_id, MAX(project_cwd), MIN(created_at), MAX(created_at) FROM token_usage WHERE session_id IN (SELECT session_id FROM scoped) GROUP BY session_id ORDER BY MIN(created_at) DESC, session_id",
+            )
+            own_sql = format(
+                "{cte} SELECT session_id, server_url, model, {} FROM token_usage WHERE session_id IN (SELECT session_id FROM scoped) GROUP BY session_id, server_url, model ORDER BY session_id, server_url, model",
+                sums(),
+            )
+            sub_sql = format(
+                "{cte} SELECT subagent_session_id, subagent_id, server_url, model, {} FROM token_usage WHERE subagent_session_id IN (SELECT session_id FROM scoped) GROUP BY subagent_session_id, subagent_id, server_url, model ORDER BY subagent_session_id, subagent_id, server_url, model",
+                sums(),
+            )
+            vec![lo.into(), hi.into()]
+        }
+    }
+    with_read_conn(
+        path,
+        move fn(conn) {
+            let heads = pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    heads_sql.as_str(),
+                    params.as_slice(),
+                    fn(r) {
+                        Ok(
+                            SessionHeader {
+                                session_id: r.text_lossy(0),
+                                project_cwd: r.text_lossy(1),
+                                first_at: r.text_lossy(2),
+                                last_at: r.text_lossy(3),
+                            },
+                        )
+                    },
+                ),
+                "reading token_usage sessions",
+            )?
+            let mut spend = pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    own_sql.as_str(),
+                    params.as_slice(),
+                    fn(r) {
+                        Ok(
+                            SessionSpend {
+                                session_id: r.text_lossy(0),
+                                delegated: false,
+                                subagent_id: 0,
+                                usage: usage_at(r, 1),
+                            },
+                        )
+                    },
+                ),
+                "reading token_usage session rows",
+            )?
+            let subs = pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    sub_sql.as_str(),
+                    params.as_slice(),
+                    fn(r) {
+                        Ok(
+                            SessionSpend {
+                                session_id: r.text_lossy(0),
+                                delegated: true,
+                                subagent_id: u64_at(r, 1),
+                                usage: usage_at(r, 2),
+                            },
+                        )
+                    },
+                ),
+                "reading token_usage subagent rows",
+            )?
+            spend.extend(subs)
+            Ok((heads, spend))
+        },
+    )
+}
+
+/// Session headers (newest-started first) and every session's own and delegated route rows at `path`
+/// (all projects).
+pub fn session_data_at(path: &str) -> Result<(Vec<SessionHeader>, Vec<SessionSpend>), String> {
+    session_data_at_month(path, None)
+}
+
+/// Today's UTC date, `YYYY-MM-DD`.
+pub fn today_utc(clock: &Clock) -> String {
+    let secs = i64::saturating_from(clock.now_unix())
+    std::time::DateTime::from_unix(secs, 0).to_rfc3339().chars().take(10).collect::<String>()
+}
+
+/// `period_rows_at` on the ledger after the writer drained (a just-finished turn counts).
+pub fn period_rows(kind: PeriodKind, days: u32, weeks: u32, clock: &Clock) -> Result<
+    Vec<Bucket>,
+    String,
+> {
+    let _ = flush(std::time::Duration::from_millis(LEDGER_BUSY_TIMEOUT_MS))
+    period_rows_at(&db_path()?, kind, &today_utc(clock), days, weeks)
+}
+
+/// `session_data_at` on the ledger after the writer drained.
+pub fn session_data() -> Result<(Vec<SessionHeader>, Vec<SessionSpend>), String> {
+    let _ = flush(std::time::Duration::from_millis(LEDGER_BUSY_TIMEOUT_MS))
+    session_data_at(&db_path()?)
+}
+
+/// Each session's first turn's route at `path`, one row per session, optionally
+/// restricted to sessions whose first recorded usage falls in UTC month `month`.
+///
+/// "First turn" is the session's lowest `turn_index`, and within that turn the route
+/// that served the most round trips -- a turn that fell over to a second provider
+/// mid-way still names the one it mostly ran on. Delegated spend is excluded twice
+/// over: it carries a blank `session_id`, and its turn index is the default zero.
+pub fn session_first_routes_in(path: &str, month: Option<&str>) -> Result<
+    Vec<SessionFirstRoute>,
+    String,
+> {
+    let sql: String
+    let params: Vec<Value> = match month {
+        None => {
+            sql = "WITH firsts AS (SELECT session_id, MIN(turn_index) AS t FROM token_usage WHERE session_id <> '' GROUP BY session_id) SELECT u.session_id, u.server_url, u.model, SUM(u.request_count) AS trips FROM token_usage u JOIN firsts f ON u.session_id = f.session_id AND u.turn_index = f.t GROUP BY u.session_id, u.server_url, u.model ORDER BY u.session_id, trips DESC, u.server_url, u.model".to_string()
+            Vec::new()
+        }
+        Some(m) => {
+            let (lo, hi) = month_window(m)?
+            let cte = month_scope_cte()
+            sql = format(
+                "{cte}, firsts AS (SELECT session_id, MIN(turn_index) AS t FROM token_usage WHERE session_id IN (SELECT session_id FROM scoped) GROUP BY session_id) SELECT u.session_id, u.server_url, u.model, SUM(u.request_count) AS trips FROM token_usage u JOIN firsts f ON u.session_id = f.session_id AND u.turn_index = f.t GROUP BY u.session_id, u.server_url, u.model ORDER BY u.session_id, trips DESC, u.server_url, u.model",
+            )
+            vec![lo.into(), hi.into()]
+        }
+    }
+    let rows = with_read_conn(
+        path,
+        move fn(conn) {
+            pkg::base::sqlite_rows::or_err(
+                conn.query_map_rows(
+                    sql.as_str(),
+                    params.as_slice(),
+                    fn(r) {
+                        Ok(
+                            SessionFirstRoute {
+                                session_id: r.text_lossy(0),
+                                server_url: r.text_lossy(1),
+                                model: r.text_lossy(2),
+                            },
+                        )
+                    },
+                ),
+                "reading token_usage first routes",
+            )
+        },
+    )?
+    // One row per session: the ORDER BY already put the busiest route of its first
+    // turn first, so every later row for that session is a loser.
+    let mut out: Vec<SessionFirstRoute> = Vec::new()
+    for r in rows {
+        let n = out.len()
+        if n > 0 && out[n - 1].session_id == r.session_id {
+            continue
+        }
+        out.push(r)
+    }
+    Ok(out)
+}
+
+/// `session_first_routes_in` with no month filter.
+pub fn session_first_routes_at(path: &str) -> Result<Vec<SessionFirstRoute>, String> {
+    session_first_routes_in(path, None)
+}
+
+/// Whether any session has spend before the first second of UTC month `month`.
+pub fn has_sessions_before_at(path: &str, month: &str) -> Result<bool, String> {
+    let (lo, _) = month_window(month)?
+    let params: Vec<Value> = vec![lo.into()]
+    with_read_conn(
+        path,
+        move fn(conn) {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM token_usage WHERE session_id <> '' AND created_at < ?1)",
+                params.as_slice(),
+                fn(r) { Ok(r.i64(0) != 0) },
+            ).map_err(fn(e) { err(e, "checking older sessions") })
+        },
+    )
+}

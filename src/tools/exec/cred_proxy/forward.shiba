@@ -1,0 +1,192 @@
+//! cred_proxy forward: token gate, destination from the grant only, inbound credentials dropped, injection
+//! applied, upstream response scrubbed.
+use std::encoding::base64::Engine
+use std::io::Read
+use std::sync::CancelToken
+use std::sync::atomic::AtomicUsize
+
+use http::Request
+use http::v2::Body
+use http::v2::Client
+
+use pkg::base::sensitive_paths::is_sensitive_header
+use pkg::config::grants::types::Injection
+use pkg::tools::exec::cred_proxy::scrub::ScrubbingBody
+use pkg::tools::exec::cred_proxy::scrub::append_pair
+use pkg::tools::exec::cred_proxy::scrub::form_parse
+use pkg::tools::exec::cred_proxy::scrub::scrub_headers
+use pkg::tools::exec::cred_proxy::server::ReqHead
+use pkg::tools::exec::cred_proxy::server::tchar
+use pkg::tools::web::net_guard::Url
+
+/// One binding with its credential; lives only in the server's route table (no `Debug`).
+pub struct RouteCtx {
+    pub token: String
+    pub upstream: String
+    pub inject: Injection
+    pub value: String
+}
+
+/// What the connection writes back.
+pub enum Reply {
+    /// A proxy-made response: status and whole body (404, 502).
+    Status(u16, Vec<u8>)
+    /// The upstream's status, scrubbed headers (no `Content-Length`), and its body to stream through `scrub`.
+    Upstream(u16, Vec<(String, String)>, Body, ScrubbingBody)
+}
+
+/// `PROXY_DROPPED_HEADERS`.
+const PROXY_DROPPED_HEADERS: [&str; 2] = ["accept-encoding", "te"]
+
+/// `is_dropped_header`.
+pub fn is_dropped_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase()
+    is_sensitive_header(&lower) || PROXY_DROPPED_HEADERS.iter().any(fn(h) { *h == lower })
+}
+
+/// `ct_eq`: leaks length only; every byte compared.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut diff = 0u8
+    for (i, &item) in a.iter().enumerate() {
+        diff |= item ^ b[i]
+    }
+    diff == 0
+}
+
+pub fn encoding_refusal(enc: &str) -> String {
+    format(
+        "credential proxy: upstream returned unsupported Content-Encoding `{enc}`; refusing to relay a body the scrubber cannot inspect",
+    )
+}
+
+fn not_found() -> Reply {
+    Reply::Status(404, Vec::new())
+}
+
+fn bad_gateway() -> Reply {
+    Reply::Status(502, Vec::new())
+}
+
+/// The route whose token is the first path segment, and the rest of the path.
+pub fn route_for(routes: &[RouteCtx], path: &str) -> Option<(usize, String)> {
+    let rest = path.strip_prefix("/")?
+    let (token, remaining) = match rest.split_once("/") {
+        Some((token, tail)) => (token, format("/{tail}"))
+        None => (rest, "/".to_string())
+    }
+    for (i, route) in routes.iter().enumerate() {
+        if ct_eq(route.token.as_bytes(), token.as_bytes()) {
+            return Some((i, remaining))
+        }
+    }
+    None
+}
+
+/// The grant's origin plus the request's path and re-serialised query, the query injection last.
+pub fn upstream_url(route: &RouteCtx, remaining: &str, query: Option<&str>) -> String {
+    let mut url = format("{}{remaining}", route.upstream.trim_end_matches('/'))
+    let mut q = String::new()
+    if let Some(qs) = query {
+        for (k, v) in form_parse(qs.as_bytes()) {
+            append_pair(&mut q, &k, &v)
+        }
+    }
+    if let Injection::Query(name) = &route.inject {
+        append_pair(&mut q, name, &route.value)
+    }
+    if !q.is_empty() {
+        url.push('?')
+        url.push_str(&q)
+    }
+    url
+}
+
+/// Inbound headers minus the dropped ones, `Accept-Encoding: identity`, then the injection;
+/// `None` when a `header:` injection names an invalid header.
+pub fn outbound_headers(inbound: &[(String, String)], route: &RouteCtx) -> Option<Vec<(
+    String,
+    String,
+)>> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(inbound.len() + 2)
+    for (n, v) in inbound {
+        if !is_dropped_header(n) {
+            out.push((n.clone(), v.clone()))
+        }
+    }
+    out.push(("accept-encoding".to_string(), "identity".to_string()))
+    match &route.inject {
+        Injection::Bearer => out.push(
+            ("authorization".to_string(), format("Bearer {}", route.value)),
+        )
+        Injection::BasicToken => {
+            let encoded = Engine::Standard.encode(format("{}:", route.value).as_bytes())
+            out.push(("authorization".to_string(), format("Basic {encoded}")))
+        }
+        Injection::Header(name) => {
+            // `HeaderName::from_bytes`: a non-empty token.
+            if name.is_empty() || !name.bytes().all(tchar) {
+                return None
+            }
+            out.push((name.to_ascii_lowercase(), route.value.clone()))
+        }
+        Injection::Query(_) => {}
+    }
+    Some(out)
+}
+
+/// `forward`. `body` is the request body reader and its length (`None` = chunked).
+pub fn forward(
+    head: &ReqHead,
+    body: Option<(Box<dyn Read + Send>, Option<u64>)>,
+    routes: &[RouteCtx],
+    client: &Client,
+    hits: &AtomicUsize,
+) -> Reply {
+    // 1. token gate
+    let (path, query) = head.path_and_query()
+    let Some((index, remaining)) = route_for(routes, &path) else {
+        return not_found()
+    }
+    let route = &routes[index]
+    // 2. destination from the grant only
+    let raw = upstream_url(route, &remaining, query.as_deref())
+    // 3. headers and injection
+    let Some(headers) = outbound_headers(&head.headers, route) else {
+        return bad_gateway()
+    }
+    // reqwest parses the URL (`IntoUrl`); a parse failure is a send error.
+    let Ok(url) = Url::parse(&raw) else {
+        return bad_gateway()
+    }
+    let mut req = Request::new(&head.method, &url.uri())
+    for (n, v) in &headers {
+        req = req.header(n, v)
+    }
+    if let Some((reader, length)) = body {
+        req = req.body_reader(reader, length)
+    }
+    // 4. send, count, refuse a compressed body, scrub
+    let Ok(resp) = client.send(&req, &CancelToken::new()) else {
+        return bad_gateway()
+    }
+    let _ = hits.fetch_add(1)
+    // Every Content-Encoding header is checked, not only the first.
+    for (name, enc) in resp.headers.entries() {
+        if !name.eq_ignore_ascii_case("content-encoding") {
+            continue
+        }
+        // `HeaderValue::to_str` fails (no refusal) unless visible ASCII or tab.
+        let ascii = enc.bytes().all(fn(b) { b == b'\t' || (b >= 0x20 && b < 0x7f) })
+        if ascii && !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+            // The echoed value is scrubbed like any header.
+            let shown = scrub_headers(vec![(name.clone(), enc.clone())], &route.value)
+            return Reply::Status(502, encoding_refusal(&shown[0].1).into_bytes())
+        }
+    }
+    let mut scrubbed = scrub_headers(resp.headers.entries(), &route.value)
+    scrubbed.retain(fn(h) { !h.0.eq_ignore_ascii_case("content-length") })
+    Reply::Upstream(resp.status, scrubbed, resp.body, ScrubbingBody::new(&route.value))
+}

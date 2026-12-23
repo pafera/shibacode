@@ -1,0 +1,796 @@
+//! What a bash command *is*: which build ran, whether it is a test run.
+//! The done-gate halves (`is_project_verification_command`, `verification_masked_by_pipe`, scope gaps)
+//! read the project's backend through `lang::detect`.
+use std::sync::LazyLock
+
+use regex::Regex
+
+use pkg::shell::api
+use pkg::tools::exec::fail_fast::strip_env_assignments
+use pkg::tools::exec::gate_status
+
+/// Words of `argv` that identify which build command ran: the program and its non-flag arguments.
+pub fn significant_words(argv: &Vec<String>) -> Vec<String> {
+    argv.iter().filter(fn(t) { !t.starts_with('-') }).map(fn(t) { t.clone() }).collect()
+}
+
+/// Whether any stage runs a cargo subcommand that compiles.
+pub fn runs_cargo_build(command: &str) -> bool {
+    let compiles = ["build", "test", "nextest", "check", "clippy", "run", "bench", "doc", "install"]
+    for argv in api::extract_commands(command) {
+        let mut w: Vec<String> = Vec::new()
+        let mut skipping = true
+        for t in significant_words(&argv) {
+            if skipping && t.contains('=') {
+                continue
+            }
+            skipping = false
+            w.push(t)
+        }
+        let prog = match w.first() {
+            Some(p) => p.rsplit('/').next() == Some("cargo")
+            None => false
+        }
+        if prog && w.len() > 1 && compiles.contains(&w[1].as_str()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Tokens that make a build command compile nothing while exiting 0.
+pub const NON_BUILDING_FLAGS: [&str; 5] = ["--help", "-h", "--version", "-V", "--list"]
+
+/// Leading words that identify a test run, for data-dir isolation.
+const TEST_RUN_PREFIXES: [[&str; 2]; 2] = [["cargo", "test"], ["cargo", "nextest"]]
+
+/// Whether `command` runs a test suite somewhere along a pipeline.
+pub fn looks_like_a_test_run(command: &str) -> bool {
+    for argv in api::extract_commands(command) {
+        let w = significant_words(&argv)
+        if w.len() < 2 {
+            continue
+        }
+        for p in TEST_RUN_PREFIXES {
+            if w[0] == p[0] && w[1] == p[1] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A whole-project lint `test` may replay without approval: an allow-list.
+pub fn is_project_lint(argv: &Vec<String>) -> bool {
+    let w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+    if w.len() >= 2 && w[0] == "cargo" && w[1] == "clippy" {
+        let rest = &w[2..]
+        let mut split = rest.len()
+        for (k, &item) in rest.iter().enumerate() {
+            if item == "--" {
+                split = k
+                break
+            }
+        }
+        let flags = &rest[..split]
+        let ok_flags = [
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--locked",
+            "--offline",
+            "-q",
+            "--quiet",
+            "--tests",
+            "--lib",
+        ]
+        if !flags.contains(&"--workspace") {
+            return false
+        }
+        for f in flags {
+            if !ok_flags.contains(f) {
+                return false
+            }
+        }
+        return split == rest.len() || lint_tail_ok(&argv[2 + split + 1..])
+    }
+    if w.len() >= 2 && w[0] == "cargo" && w[1] == "fmt" {
+        let rest = &w[2..]
+        if !rest.contains(&"--check") {
+            return false
+        }
+        for t in rest {
+            if *t != "--all" && *t != "--check" {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn lint_name(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(fn(c) { c.is_ascii_alphanumeric() || "_:-".contains(c) })
+}
+
+fn lint_tail_ok(tail: &[String]) -> bool {
+    let mut i = 0usize
+    while i < tail.len() {
+        let flag = tail[i].as_str()
+        i += 1
+        if flag == "-D" || flag == "-W" || flag == "-A" {
+            if i >= tail.len() || !lint_name(&tail[i]) {
+                return false
+            }
+            i += 1
+        } else {
+            let mut ok = false
+            for p in ["-D", "-W", "-A"] {
+                if let Some(r) = flag.strip_prefix(p) {
+                    if lint_name(r) {
+                        ok = true
+                    }
+                }
+            }
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// A failed run's cause: its distinct compiler errors and failing tests.
+pub fn failure_fingerprint(output: &str) -> Option<String> {
+    let summary = ["could not compile", "previous error", "test failed", "target failed"]
+    let mut lines: Vec<&str> = Vec::new()
+    for raw in output.lines() {
+        let l = raw.trim()
+        let err = (l.starts_with("error[") || l.starts_with("error:")) &&
+            !l.starts_with("error: aborting") &&
+            !summary.iter().any(fn(s) { l.contains(*s) }) &&
+            !l.contains("targets failed")
+        let failed_test = l.starts_with("test ") && l.ends_with("... FAILED")
+        if err || failed_test {
+            lines.push(l)
+        }
+    }
+    lines.sort()
+    lines.dedup()
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// This project's own typecheck or test command, run in a form whose exit status is that command's:
+/// one stage after harmless redirects, no substitution, no non-building flag.
+pub fn is_project_verification_command(cwd: &str, command: &str) -> bool {
+    if has_substitution(command) {
+        return false
+    }
+    // A file-writing redirect left over refuses outright.
+    let Some(command) = api::only_harmless_redirects(command) else {
+        return false
+    }
+    let stages = api::extract_commands(&command)
+    stages.len() == 1 && argv_is_verification(cwd, &stages[0])
+}
+
+fn is_assign(t: &str) -> bool {
+    match t.split_once('=') {
+        Some((n, _)) => !n.is_empty() && !n.chars().next().unwrap().is_ascii_digit() &&
+            n.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '_' })
+        None => false
+    }
+}
+
+/// `t` is a `timeout` DURATION: digits and dots, one optional `s|m|h|d` suffix.
+fn is_duration(t: &str) -> bool {
+    let n = match t.chars().last() {
+        Some(c) => if c == 's' || c == 'm' || c == 'h' || c == 'd' {
+            &t[..t.len() - 1]
+        } else {
+            t
+        }
+        None => t
+    }
+    !n.is_empty() && n.chars().all(fn(c) { c.is_ascii_digit() || c == '.' })
+}
+
+/// `argv` past leading `NAME=V` words and the wrappers that leave the exit status the wrapped
+/// command's: an `env` that only unsets or assigns (`env -u GIT_CONFIG_COUNT … shibac test`),
+/// `timeout DUR`, `nice`, `time`, `nohup` (`timeout 1800 shibac test` earned no
+/// suite credit). Any other flag stops the strip, so it never matches.
+pub fn strip_env_prefix(argv: &Vec<String>) -> Vec<String> {
+    let mut i = 0usize
+    while i < argv.len() && is_assign(&argv[i]) {
+        i += 1
+    }
+    loop {
+        if i >= argv.len() {
+            break
+        }
+        let w = match argv[i].rsplit_once('/') {
+            Some((_, b)) => b.to_string()
+            None => argv[i].clone()
+        }
+        let at = fn(k: usize) -> &str {
+            if k < argv.len() {
+                argv[k].as_str()
+            } else {
+                ""
+            }
+        }
+        let has = fn(k: usize) -> bool { k < argv.len() }
+        let mut j = i + 1
+        let mut stop = false
+        if w == "env" {
+            loop {
+                let t = at(j)
+                if (t == "-u" || t == "--unset") && has(j + 1) {
+                    j += 2
+                } else if has(j) &&
+                    ((t.starts_with("-u") && t.len() > 2) || t.starts_with("--unset=") ||
+                        is_assign(t)) {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+        } else if w == "timeout" {
+            loop {
+                let t = at(j)
+                if (t == "-s" || t == "--signal" || t == "-k" || t == "--kill-after") &&
+                    has(j + 1) {
+                    j += 2
+                } else if t == "--preserve-status" || t == "--foreground" || t == "-v" ||
+                    t == "--verbose" ||
+                    t.starts_with("--signal=") ||
+                    t.starts_with("--kill-after=") {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if has(j) && is_duration(at(j)) {
+                j += 1
+            } else {
+                stop = true
+            }
+        } else if w == "nice" {
+            let t = at(j)
+            if (t == "-n" || t == "--adjustment") && has(j + 1) {
+                j += 2
+            } else if has(j) &&
+                (t.starts_with("--adjustment=") ||
+                    (t.starts_with("-") && t[1..].parse::<i32>().is_ok())) {
+                j += 1
+            }
+        } else if w == "time" {
+            if has(j) && at(j) == "-p" {
+                j += 1
+            }
+        } else if w != "nohup" {
+            stop = true
+        }
+        if stop {
+            break
+        }
+        i = j
+    }
+    argv[i..].to_vec()
+}
+
+/// `$(`, a backtick or `<(`: the stage list is fiction.
+pub fn has_substitution(command: &str) -> bool {
+    command.contains("$(") || command.contains("`") || command.contains("<(")
+}
+
+/// An `a && … && <verification>` chain whose earlier links are inert.
+pub fn chain_verifies(cwd: &str, chain: &str) -> bool {
+    let links = gate_status::and_segments(chain)
+    let Some(last) = links.last() else {
+        return false
+    }
+    is_project_verification_command(cwd, last) && inert_links(cwd, &links[..links.len() - 1])
+}
+
+/// Every link may precede a gate: an echo, a verification, a lint or inert.
+pub fn inert_links(cwd: &str, before: &[&str]) -> bool {
+    before.iter().all(
+        fn(s) {
+            if gate_status::is_literal_echo(s) || is_project_verification_command(cwd, s) {
+                return true
+            }
+            let lint = match api::only_harmless_redirects(s) {
+                Some(c) => {
+                    let argvs = api::effective_argvs(&c)
+                    argvs.len() == 1 && is_project_lint(&argvs[0])
+                }
+                None => false
+            }
+            lint || inert_link(cwd, s)
+        },
+    )
+}
+
+/// A link that neither writes nor leaves `cwd`.
+fn inert_link(cwd: &str, link: &str) -> bool {
+    let s = api::without_harmless_redirects(link)
+    let stages = api::extract_commands(&s)
+    !s.contains(">") && !stages.is_empty() &&
+        stages.iter().all(
+            fn(argv) {
+                if argv.iter().any(fn(t) { t == api::UNPARSED_SENTINEL }) {
+                    return false
+                }
+                match argv.first().map(fn(p) { p.as_str() }) {
+                    Some("echo") | Some("printf") | Some("true") => true
+                    Some("cd") => api::cd_stays_in(cwd, argv)
+                    // `export PATH=…` locates the tools; other variables can change what runs.
+                    Some("export") => argv.len() > 1 &&
+                        argv[1..].iter().all(fn(a) { inert_path_assignment(cwd, a) })
+                    Some("pushd") | Some("popd") | None => false
+                    Some(_) => is_project_lint(argv) || api::command_is_read_only(&argv.join(" "))
+                }
+            },
+        )
+}
+
+/// `PATH=…` whose new entries are all absolute and outside the project; `$PATH` keeps the old ones.
+/// The session can still write dirs like `/tmp` or `~/bin`, so this only matches, never exceeds, the
+/// trust already given to a suite program found by basename after env prefixes are stripped.
+pub fn inert_path_assignment(cwd: &str, assignment: &str) -> bool {
+    let Some(value) = assignment.strip_prefix("PATH=") else {
+        return false
+    }
+    let home = std::env::var("HOME").unwrap_or_default()
+    let root = project_root(cwd)
+    if pkg::base::dir_grant::is_filesystem_root(&root) {
+        return false
+    }
+    value.split(':').all(
+        fn(e) {
+            if e == "$PATH" || e == "${PATH}" {
+                return true
+            }
+            let expanded = if let Some(r) = e.strip_prefix("$HOME/").or_else(
+                fn() { e.strip_prefix("${HOME}/") },
+            ).or_else(fn() { e.strip_prefix("~/") }) {
+                if home.is_empty() {
+                    return false
+                }
+                format("{}/{r}", home.trim_end_matches('/'))
+            } else {
+                e.to_string()
+            }
+            if !expanded.starts_with('/') || expanded.contains('$') || expanded.contains('`') {
+                return false
+            }
+            let normal = pkg::base::path_access::lexical_normalize(&expanded)
+            let real = std::fs::canonicalize(normal.as_str()).map(
+                fn(c) { c.to_string_lossy() },
+            ).unwrap_or(normal.clone())
+            !pkg::base::dir_grant::within_root(&normal, &root) &&
+                !pkg::base::dir_grant::within_root(&real, &root)
+        },
+    )
+}
+
+/// The enclosing git work tree of `cwd` (canonical), else `cwd`.
+fn project_root(cwd: &str) -> String {
+    let start = std::fs::canonicalize(cwd).map(fn(c) { c.to_string_lossy() }).unwrap_or(
+        cwd.to_string(),
+    )
+    let mut at = std::path::PathBuf::from(&start)
+    loop {
+        if at.join(".git").exists() {
+            return at.to_string_lossy()
+        }
+        if !at.pop() {
+            return start
+        }
+    }
+}
+
+/// Whether ANY stage is a whole-project verification or `cargo clippy`: it only
+/// suppresses the backgrounding advice, so no single-stage/substitution/scope screen.
+pub fn contains_project_verification(cwd: &str, command: &str) -> bool {
+    let unredirected = api::without_harmless_redirects(command)
+    for raw in api::extract_commands(&unredirected) {
+        let argv = strip_env_assignments(&raw)
+        if argv_matches_verification_spec(cwd, &argv) {
+            return true
+        }
+        let w = significant_words(&argv)
+        if w.len() >= 2 && w[0] == "cargo" && w[1] == "clippy" {
+            return true
+        }
+    }
+    false
+}
+
+/// One stage matches a backend verification command and compiles the whole tree.
+pub fn argv_is_verification(cwd: &str, argv: &Vec<String>) -> bool {
+    argv_matches_verification_spec(cwd, argv) && verification_scope_gap(cwd, argv).is_none()
+}
+
+/// This stage's leading non-flag words match the backend's check or test command.
+fn argv_matches_verification_spec(cwd: &str, argv: &Vec<String>) -> bool {
+    if argv.iter().any(fn(t) { t == api::UNPARSED_SENTINEL }) {
+        return false
+    }
+    if argv.iter().any(fn(t) { NON_BUILDING_FLAGS.contains(&t.as_str()) }) {
+        return false
+    }
+    let Some(backend) = pkg::lang::detect(cwd) else {
+        return false
+    }
+    let words = significant_words(&strip_env_prefix(argv))
+    let mut specs: Vec<Vec<String>> = Vec::new()
+    for c in [backend.check_command(), backend.test_command(None)] {
+        let mut v = vec![c.program.clone()]
+        v.extend(c.args.iter().map(fn(a) { a.clone() }))
+        specs.push(v)
+    }
+    // A person types either runner, whichever `test_command` prefers.
+    if backend.name() == "rust" {
+        specs.push(vec!["cargo".to_string(), "test".to_string()])
+        specs.push(pkg::lang::rust::NEXTEST_COMMAND.iter().map(fn(s) { s.to_string() }).collect())
+    }
+    specs.iter().any(
+        fn(spec) {
+            let sw = significant_words(spec)
+            // `>= 2`: a bare program never matches.
+            sw.len() >= 2 && words.len() >= sw.len() && same_program(&words[0], &sw[0]) &&
+                words[1..].iter().zip(sw[1..].iter()).all(fn(p) { p.0 == p.1 })
+        },
+    )
+}
+
+/// The same runner: compared by basename after `~` expansion, so `~/bin/shibac` is `shibac`
+/// (session 1796580848 ran the suite by absolute path and earned nothing).
+pub fn same_program(a: &str, b: &str) -> bool {
+    let base = fn(p: &str) -> String {
+        let p = pkg::config::policy::expand_tilde(p)
+        match p.rfind('/') {
+            Some(i) => p[i + 1..].to_string()
+            None => p
+        }
+    }
+    base(a) == base(b)
+}
+
+/// Cargo flags that build only part of the workspace.
+const CARGO_NARROWING_FLAGS: [&str; 7] = [
+    "-p",
+    "--package",
+    "--exclude",
+    "--bin",
+    "--lib",
+    "--example",
+    "--bench",
+]
+
+/// Cargo flags that widen a run back to the whole workspace.
+const CARGO_WORKSPACE_FLAGS: [&str; 2] = ["--workspace", "--all"]
+
+fn flag_matches(t: &str, set: &[&str]) -> bool {
+    set.iter().any(
+        fn(f) {
+            t == *f ||
+                match t.strip_prefix(*f) {
+                    Some(v) => v.starts_with('=')
+                    None => false
+                }
+        },
+    )
+}
+
+/// Why a spec-matching command still must not clear the whole done-gate. Cargo only.
+pub fn verification_scope_gap(cwd: &str, argv: &Vec<String>) -> Option<&'static str> {
+    let backend = pkg::lang::detect(cwd)?
+    if backend.name() != "rust" {
+        return None
+    }
+    if argv.iter().any(fn(t) { flag_matches(t, &CARGO_NARROWING_FLAGS) }) {
+        return Some("it names specific packages or targets, so it compiled part of the workspace")
+    }
+    let root = backend.workspace_root()
+    if pkg::lang::rust::is_cargo_workspace_root(root) &&
+        !pkg::lang::rust::is_virtual_workspace_all_members(root) &&
+        !argv.iter().any(fn(t) { flag_matches(t, &CARGO_WORKSPACE_FLAGS) }) {
+        // 14 spaces, kept verbatim.
+        return Some(
+            "this is a Cargo workspace root, where cargo builds only the root package              unless `--workspace` is given",
+        )
+    }
+    None
+}
+
+/// The scope gap of the first spec-matching stage of a whole command.
+pub fn narrowed_verification_reason(cwd: &str, command: &str) -> Option<&'static str> {
+    if has_substitution(command) {
+        return None
+    }
+    let unredirected = api::without_harmless_redirects(command)
+    for raw in api::extract_commands(&unredirected) {
+        let argv = strip_env_assignments(&raw)
+        if argv_matches_verification_spec(cwd, &argv) {
+            return verification_scope_gap(cwd, &argv)
+        }
+    }
+    None
+}
+
+/// A pipeline or sequence whose FIRST stage would have verified on its own: its significant words.
+pub fn verification_masked_by_pipe(cwd: &str, command: &str) -> Option<String> {
+    if has_substitution(command) {
+        return None
+    }
+    let stages = api::extract_commands(&api::without_harmless_redirects(command))
+    if stages.len() < 2 {
+        return None
+    }
+    if argv_is_verification(cwd, &stages[0]) {
+        Some(significant_words(&stages[0]).join(" "))
+    } else {
+        None
+    }
+}
+
+/// Why `command` would run git around the hardening shim on `PATH`: git named by path, or `PATH`
+/// reassigned in front of it. `None` when every git resolves to the shim.
+pub fn git_shim_bypass(command: &str) -> Option<String> {
+    let argvs = api::effective_argvs(command)
+    let runs_git = fn(a: &Vec<String>) -> bool {
+        match a.first() {
+            Some(p) => p.rsplit("/").next() == Some("git")
+            None => false
+        }
+    }
+    if argvs.iter().any(fn(a) { runs_git(a) && a[0].contains("/") }) {
+        return Some("git called by path")
+    }
+    if !argvs.iter().any(fn(a) { runs_git(a) }) {
+        return None
+    }
+    // `PATH=… cargo …` moves only that program's lookups; any
+    // other form may reach a later git. Read off the raw text: a redirect or quote between the
+    // assignment and the program fails to match. A function or alias can make `cargo` mean git.
+    let path_words = command.matches("PATH=").count()
+    let scoped: usize = if SHIM_REDEFINED.is_match(command) {
+        0
+    } else {
+        SHIM_SCOPED.find_iter(command).iter().map(
+            fn(m) { command[m.start..m.end].matches("PATH=").count() },
+        ).sum()
+    }
+    if path_words > scoped && !path_only_extended(command, path_words) {
+        match absolute_path_rewrite(command) {
+            Some(r) => Some(
+                format("PATH reassigned before git (rewrite with absolute paths instead: `{r}`)"),
+            )
+            None => Some("PATH reassigned before git".to_string())
+        }
+    } else {
+        None
+    }
+}
+
+/// Every `PATH=` only appends absolute git-free dirs after `$PATH`, with no redefinition. Prepending
+/// is refused: the dir can gain a git between this check and the run.
+fn path_only_extended(command: &str, path_words: usize) -> bool {
+    if SHIM_REDEFINED.is_match(command) {
+        return false
+    }
+    let vals: Vec<String> = PATH_ASSIGN.find_iter(command).iter().map(
+        fn(m) { command[m.start..m.end].to_string() },
+    ).collect()
+    // A `PATH=` the pattern missed (`$(PATH=…)`, `env PATH=…`, a quote inside) stays refused.
+    if vals.len() != path_words {
+        return false
+    }
+    vals.iter().all(
+        fn(v) {
+            let i = v.find("PATH=").unwrap_or(0)
+            path_value_safe(v[i + 5..].trim_end_matches(fn(c: char) { " \t;&|\n".contains(c) }))
+        },
+    )
+}
+
+fn path_value_safe(raw: &str) -> bool {
+    let v = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].to_string()
+    } else {
+        raw.to_string()
+    }
+    let home = match std::env::home_dir() {
+        Some(h) => h.to_string_lossy().trim_end_matches('/').to_string()
+        None => String::new()
+    }
+    let mut first = true
+    for part in v.split(':') {
+        if first {
+            first = false
+            if part != "$PATH" && part != "${PATH}" {
+                return false
+            }
+            continue
+        }
+        let dir = if let Some(r) = part.strip_prefix("$HOME/").or(part.strip_prefix("${HOME}/")).or(
+            part.strip_prefix("~/"),
+        ) {
+            if home.is_empty() {
+                return false
+            }
+            format("{home}/{r}")
+        } else {
+            part.to_string()
+        }
+        let plain = dir.chars().all(fn(c) { c.is_alphanumeric() || "/._-+@,".contains(c) })
+        if !plain || !dir.starts_with('/') {
+            return false
+        }
+        // No `.`/`..`/empty components: `..` can walk out of a dir that does not exist yet.
+        if dir.trim_end_matches('/').split('/').skip(1).any(
+            fn(c) { c.is_empty() || c == "." || c == ".." },
+        ) {
+            return false
+        }
+        if std::path::Path::new(format("{}/git", dir.trim_end_matches('/')).as_str()).exists() {
+            return false
+        }
+    }
+    true
+}
+
+/// Advisory only: `command` minus its prepending `PATH=` stage, with bare programs found in those
+/// dirs spelled by absolute path. `None` unless the command is simple and the rewrite unambiguous.
+fn absolute_path_rewrite(command: &str) -> Option<String> {
+    if command.chars().any(fn(c) { "'\"`()|<>\\".contains(c) }) {
+        return None
+    }
+    let mut segs: Vec<String> = Vec::new()
+    let mut seps: Vec<String> = Vec::new()
+    let mut cur = String::new()
+    let cs: Vec<char> = command.chars().collect()
+    let mut i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == ';' || c == '\n' || (c == '&' && i + 1 < cs.len() && cs[i + 1] == '&') {
+            segs.push(cur.clone())
+            cur = String::new()
+            if c == '&' {
+                seps.push("&&".to_string())
+                i += 1
+            } else {
+                seps.push(c.to_string())
+            }
+        } else if c == '&' {
+            return None
+        } else {
+            cur.push(c)
+        }
+        i += 1
+    }
+    segs.push(cur)
+    let home = match std::env::home_dir() {
+        Some(h) => h.to_string_lossy().trim_end_matches('/').to_string()
+        None => String::new()
+    }
+    let mut dirs: Vec<String> = Vec::new()
+    let mut at: Option<usize> = None
+    for (k, s) in segs.iter().enumerate() {
+        let t = s.trim()
+        let Some(v) = t.strip_prefix("export ").map(fn(x) { x.trim_start() }).unwrap_or(
+            t,
+        ).strip_prefix("PATH=") else {
+            if t.contains("PATH=") {
+                return None
+            }
+            continue
+        }
+        if at.is_some() {
+            return None
+        }
+        at = Some(k)
+        let parts: Vec<&str> = v.split(':').collect()
+        let n = parts.iter().position(fn(p) { *p == "$PATH" || *p == "${PATH}" })?
+        if n == 0 || n + 1 != parts.len() {
+            return None
+        }
+        for part in parts[..n].iter() {
+            let dir = if let Some(r) = part.strip_prefix("$HOME/").or(
+                part.strip_prefix("${HOME}/"),
+            ).or(part.strip_prefix("~/")) {
+                if home.is_empty() {
+                    return None
+                }
+                format("{home}/{r}")
+            } else {
+                part.to_string()
+            }
+            if dir.contains('$') || !dir.starts_with('/') ||
+                dir.chars().any(fn(c) { c.is_whitespace() || c == '*' || c == '?' || c == '[' }) {
+                return None
+            }
+            let d = dir.trim_end_matches('/').to_string()
+            if d.split('/').skip(1).any(fn(c) { c.is_empty() || c == "." || c == ".." }) {
+                return None
+            }
+            dirs.push(d)
+        }
+    }
+    let at = at?
+    // A git in a prepended dir is exactly what the refusal guards against.
+    if dirs.iter().any(fn(d) { std::path::Path::new(format("{d}/git").as_str()).exists() }) {
+        return None
+    }
+    let mut out = String::new()
+    let mut first = true
+    for (k, s) in segs.iter().enumerate() {
+        if k == at {
+            continue
+        }
+        let t = s.trim()
+        let mut w = t.splitn(2, fn(c: char) { c.is_whitespace() })
+        let prog = w.next().unwrap_or("")
+        let rest = w.next().unwrap_or("")
+        let mut stage = t.to_string()
+        if !prog.is_empty() && !prog.contains('/') && !prog.contains('=') && !prog.contains('$') {
+            for d in dirs.iter() {
+                let p = format("{d}/{prog}")
+                if std::path::Path::new(p.as_str()).is_file() {
+                    stage = if rest.is_empty() {
+                        p
+                    } else {
+                        format("{p} {rest}")
+                    }
+                    break
+                }
+            }
+        }
+        if !first {
+            let sep = seps[k - 1].as_str()
+            out.push_str(
+                if sep == "&&" {
+                    " && "
+                } else if sep == "\n" {
+                    "\n"
+                } else {
+                    "; "
+                },
+            )
+        }
+        first = false
+        out.push_str(&stage)
+    }
+    if first {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+static PATH_ASSIGN: LazyLock<Regex> = LazyLock::new(
+    fn() {
+        Regex::new(
+            r#"(?:^|[;&|\n]|[ \t])(?:export[ \t]+)?PATH=(?:"[^"]*"|[^\s;&|"']*)(?:$|[\s;&|])"#,
+        ).unwrap()
+    },
+)
+
+static SHIM_SCOPED: LazyLock<Regex> = LazyLock::new(
+    fn() {
+        Regex::new(
+            r"(?:^|[;&|\n])[ \t]*(?:[A-Z][A-Z0-9_]*=[\w$/.:{}~,-]*[ \t]+)*(?:cargo|rustc|npm|npx|node|go|make|python3|pytest|shibac)(?:\s|$)",
+        ).unwrap()
+    },
+)
+
+static SHIM_REDEFINED: LazyLock<Regex> = LazyLock::new(
+    fn() { Regex::new(r"\(\s*\)|\\\r?\n|\b(?:alias|function|eval|source)\s").unwrap() },
+)

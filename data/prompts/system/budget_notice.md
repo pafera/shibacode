@@ -1,0 +1,2 @@
+# Project context budget
+Omitted here to fit the {budget}-token project-context budget: {what}. Nothing was cut mid-file. Read a named file with `read_text_file`, or search the note logs with `search_notes`.

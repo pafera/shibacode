@@ -1,0 +1,309 @@
+//! The companion TypeScript typecheck for nested sub-projects.
+use std::time::{Duration, Instant}
+
+// Max TS sub-projects typechecked per `check` call.
+pub use pkg::base::limits::CHECK_MAX_NESTED_TS_PROJECTS
+// Max and min per-companion budget; draws from the remaining primary budget.
+pub use pkg::base::limits::{CHECK_TS_COMPANION_MAX_SECS, CHECK_TS_COMPANION_MIN_SECS}
+use pkg::base::path_access::{join, lexical_normalize, under}
+use pkg::git::hardened::run_with_timeout
+use pkg::lang::{Backend, Diagnostic, Severity}
+use pkg::model::event::Event
+use pkg::tools::check::confine::{build_check_command, confine_build, emit_progress, run_build}
+use pkg::tools::check::render::{CHECK_MAX_OUTPUT_LINES, dedupe_diagnostics, render_diagnostics}
+use pkg::tools::ctx::ToolCtx
+
+/// Result of the companion typecheck: note block + whether the change touched an error file.
+#[derive(Default)]
+pub struct CompanionReport {
+    /// Rendered block; empty if the companion did not run.
+    pub note: String
+    /// At least one error in a touched file; gate-blocking.
+    pub has_attributable_errors: bool
+}
+
+/// Primary output joined with a note; empty sides skipped.
+pub fn join_notes(primary: &str, note: &str) -> String {
+    let p = primary.trim_end()
+    let n = note.trim()
+    if n.is_empty() {
+        return p.to_string()
+    }
+    if p.is_empty() {
+        return n.to_string()
+    }
+    format("{p}\n\n{n}")
+}
+
+/// Files tsc typechecks for attribution.
+pub fn is_ts_source(p: &str) -> bool {
+    let e = std::path::Path::new(p).extension()
+    match e {
+        Some(x) => x == "ts" || x == "tsx"
+        None => false
+    }
+}
+
+/// Changed TS sources exist under `sub`; gates spawning `tsc`.
+pub fn changed_ts_files_under(sub: &str, changed: &[String]) -> bool {
+    let sub = lexical_normalize(sub)
+    // not a gate: attribution of a changed file to a sub-project; a miss only skips the companion.
+    changed.iter().any(fn(c) { is_ts_source(c) && under(&sub, &lexical_normalize(c)) })
+}
+
+/// `Path::join`: an absolute `part` replaces `base`.
+fn path_join(base: &str, part: &str) -> String {
+    if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(part)) {
+        part.to_string()
+    } else {
+        join(base, part)
+    }
+}
+
+/// Split by whether each file is in `changed` (diagnostic paths are relative to
+/// `sub`). `None` = git failed: fail safe, all pre-existing.
+pub fn partition_diagnostics(diags: Vec<Diagnostic>, sub: &str, changed: Option<&[String]>) -> (
+    Vec<Diagnostic>,
+    Vec<Diagnostic>,
+) {
+    let Some(changed) = changed else {
+        return (Vec::new(), diags)
+    }
+    let changed: Vec<String> = changed.iter().map(
+        fn(c) -> String { lexical_normalize(c) },
+    ).collect()
+    let mut attributable: Vec<Diagnostic> = Vec::new()
+    let mut pre_existing: Vec<Diagnostic> = Vec::new()
+    for d in diags {
+        let abs = lexical_normalize(&path_join(sub, &d.path))
+        if changed.contains(&abs) {
+            attributable.push(d)
+        } else {
+            pre_existing.push(d)
+        }
+    }
+    (attributable, pre_existing)
+}
+
+/// Remaining budget for the companion; `None` below the minimum.
+pub fn companion_budget_s(timeout_s: u64, elapsed_s: u64) -> Option<u64> {
+    let remaining = timeout_s.saturating_sub(elapsed_s).min(CHECK_TS_COMPANION_MAX_SECS)
+    if remaining >= CHECK_TS_COMPANION_MIN_SECS {
+        Some(remaining)
+    } else {
+        None
+    }
+}
+
+/// `target` itself if it owns a `tsconfig.json`, then immediate subdirs with
+/// one (skipping dot dirs, `node_modules`, `target`), at most `CHECK_MAX_NESTED_TS_PROJECTS`.
+pub fn nested_ts_projects(target: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(rd) = std::fs::read_dir(target) else {
+        return out
+    }
+    for e in rd {
+        let Ok(e) = e else {
+            continue
+        }
+        let name = e.file_name().to_string_lossy()
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue
+        }
+        let dir = join(target, &name)
+        let is_dir = match std::fs::metadata(dir.as_str()) {
+            Ok(m) => m.is_dir()
+            Err(_) => false
+        }
+        if is_dir && std::path::Path::new(join(&dir, "tsconfig.json").as_str()).is_file() {
+            out.push(dir)
+        }
+    }
+    out.sort()
+    out.truncate(CHECK_MAX_NESTED_TS_PROJECTS)
+    if std::path::Path::new(join(target, "tsconfig.json").as_str()).is_file() {
+        out.insert(0, target.to_string())
+    }
+    out
+}
+
+/// A git probe's stdout lines; `None` on any failure ("changed set unknown").
+fn git_lines(target: &str, args: &[&str]) -> Option<Vec<String>> {
+    let out = run_with_timeout(
+        target,
+        args,
+        Duration::from_secs(pkg::base::limits::DEFAULT_GIT_PROBE_TIMEOUT_SECS),
+    ).ok()?
+    if out.status != 0 {
+        return None
+    }
+    Some(out.stdout.lines().map(fn(l) -> String { l.to_string() }).collect())
+}
+
+/// Absolute paths of changed + untracked files relative to HEAD.
+pub fn changed_files(target: &str) -> Option<Vec<String>> {
+    let tracked = git_lines(
+        target,
+        &["diff", "--no-ext-diff", "--name-only", "--relative", "HEAD"],
+    )?
+    let untracked = git_lines(target, &["ls-files", "--others", "--exclude-standard"])?
+    let mut out: Vec<String> = Vec::new()
+    for l in tracked.iter().chain(untracked.iter()) {
+        if l.trim().is_empty() {
+            continue
+        }
+        out.push(lexical_normalize(&join(target, l.trim())))
+    }
+    Some(out)
+}
+
+/// A sub-project labelled by its directory name, `typescript (gui)`.
+pub fn companion_label(sub: &str) -> String {
+    let trimmed = sub.trim_end_matches('/')
+    let name = match trimmed.rsplit('/').next() {
+        Some(n) => if n.is_empty() {
+            sub.to_string()
+        } else {
+            n.to_string()
+        }
+        None => sub.to_string()
+    }
+    format("typescript ({name})")
+}
+
+/// Whether [`run_ts_companion`] would typecheck anything for this target
+/// (the same three conditions, without running a compiler). A detached `check` must not credit
+/// the done-gate when this says yes.
+pub fn companion_would_run(target: &str, primary: &Backend) -> bool {
+    if primary.name() == "typescript" {
+        return false
+    }
+    let subs = nested_ts_projects(target)
+    if subs.is_empty() {
+        return false
+    }
+    let Some(changed) = changed_files(target) else {
+        // No changed-file list: the companion typechecks every sub-project.
+        return true
+    }
+    subs.iter().any(fn(sub) { changed_ts_files_under(sub, changed.as_slice()) })
+}
+
+/// Typecheck TS sub-projects changed by this turn. Skipped if the primary
+/// is TS, no sub-project exists, or no changed `.ts`/`.tsx` file lives under one.
+pub fn run_ts_companion(
+    target: &str,
+    primary: &Backend,
+    timeout_s: u64,
+    started: Instant,
+    ctx: &ToolCtx,
+) -> CompanionReport {
+    let mut report = CompanionReport::default()
+    if primary.name() == "typescript" {
+        return report
+    }
+    let subs = nested_ts_projects(target)
+    if subs.is_empty() {
+        return report
+    }
+    let changed = changed_files(target)
+    let mut blocks: Vec<String> = Vec::new()
+    for sub in subs {
+        if let Some(ch) = &changed {
+            if !changed_ts_files_under(&sub, ch.as_slice()) {
+                continue
+            }
+        }
+        let label = companion_label(&sub)
+        let Some(budget_s) = companion_budget_s(timeout_s, started.elapsed().as_secs()) else {
+            blocks.push(
+                format(
+                    "{label}: skipped — the primary check used the whole time budget. Re-run `check` with a higher `timeout_seconds` to typecheck it.",
+                ),
+            )
+            break
+        }
+        let backend = if sub == target {
+            pkg::lang::typescript_at(&sub)
+        } else {
+            let Some(b) = pkg::lang::detect(&sub) else {
+                continue
+            }
+            b
+        }
+        if backend.name() != "typescript" {
+            continue
+        }
+        let cmd = confine_build(&build_check_command(&backend), ctx)
+        let on_line = fn(is_stderr: bool, line: &str) { emit_progress(ctx, is_stderr, line) }
+        let sink: Option<&dyn Fn(bool, &str)> = Some(&on_line)
+        let out = match run_build(cmd, &sub, Duration::from_secs(budget_s), ctx, sink) {
+            Ok(o) => o
+            Err(e) => {
+                blocks.push(format("{label}: typecheck could not be run ({e})."))
+                continue
+            }
+        }
+        if out.timed_out {
+            ctx.note_self_timeout()
+            blocks.push(
+                format(
+                    "{label}: typecheck timed out after {budget_s}s and was killed — this is not a failure of your change.",
+                ),
+            )
+            continue
+        }
+        let diags = dedupe_diagnostics(backend.parse_check_output(&out.stdout, &out.stderr))
+        if diags.is_empty() {
+            blocks.push(format("{label}: no errors"))
+            continue
+        }
+        let ch: Option<&[String]> = match &changed {
+            Some(c) => Some(c.as_slice())
+            None => None
+        }
+        let (mine, inherited) = partition_diagnostics(diags, &sub, ch)
+        if !mine.is_empty() {
+            if mine.iter().any(fn(d) { d.severity == Severity::Error }) {
+                report.has_attributable_errors = true
+            }
+            blocks.push(
+                format(
+                    "{label}: {} error(s) in files your changes touched — fix these:\n{}",
+                    mine.len(),
+                    render_companion(mine.as_slice(), ctx),
+                ),
+            )
+        }
+        if !inherited.is_empty() {
+            let why = if changed.is_some() {
+                "in files your changes did not touch — not caused by this change"
+            } else {
+                "— the changed-file set could not be determined (git unavailable), so none of these are attributed to this change"
+            }
+            blocks.push(
+                format(
+                    "{label}: {} pre-existing error(s) {why}:\n{}",
+                    inherited.len(),
+                    render_companion(inherited.as_slice(), ctx),
+                ),
+            )
+        }
+    }
+    report.note = blocks.join("\n\n")
+    report
+}
+
+/// Render under the shared line cap; `ToolOutputOverflow` on truncation.
+pub fn render_companion(diags: &[Diagnostic], ctx: &ToolCtx) -> String {
+    let full = render_diagnostics(diags, usize::MAX)
+    let truncated = render_diagnostics(diags, CHECK_MAX_OUTPUT_LINES)
+    if full.len() != truncated.len() {
+        if let Some(tx) = &ctx.events {
+            let _ = tx.try_send(
+                Event::ToolOutputOverflow { name: "check".to_string(), full_output: full },
+            )
+        }
+    }
+    truncated
+}

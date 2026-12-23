@@ -1,0 +1,366 @@
+//! The forwarder's coalescing rule, its ordering barrier, and the
+//! envelope the window reads.
+//!
+//! The clock is manual, so a window is *asserted* rather than slept through:
+//! a test that waited 8 ms per token would be slow and still flaky on a loaded
+//! machine.
+use std::json::Value
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::front::gui::emit::{Emitter, WsSink}
+use pkg::front::gui::forwarder
+use pkg::front::gui::forwarder::Forwarder
+use pkg::goal::state::GoalSession
+use pkg::model::event::Event
+use pkg::model::wire::WireEvent
+
+/// Records every frame the forwarder broadcasts, so a test can assert the
+/// sequence rather than infer it.
+struct Recorder { frames: Mutex<Vec<Value>> }
+
+impl Recorder {
+    fn new() -> Recorder {
+        Recorder { frames: Mutex::new(Vec::new()) }
+    }
+    fn take(&self) -> Vec<Value> {
+        let held = self.frames.lock()
+        held.clone()
+    }
+}
+
+impl WsSink for Recorder {
+    fn send_text(&self, text: &str) -> bool {
+        if let Ok(v) = std::json::from_str(text) {
+            self.frames.lock().push(v)
+        }
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+/// The sandbox permission mirror the forwarder corrects from `SandboxModeChanged`.
+fn test_permissions() -> Arc<Mutex<pkg::model::wire::SandboxPermissions>> {
+    Arc::new(Mutex::new(pkg::model::wire::SandboxPermissions::default_policy()))
+}
+
+/// The session's mode cells, off by default.
+fn test_modes() -> Arc<pkg::config::settings::Modes> {
+    Arc::new(
+        pkg::config::settings::Modes {
+            plan: AtomicBool::new(false),
+            agent: AtomicBool::new(false),
+            auto_approve: AtomicBool::new(false),
+            sandbox: AtomicBool::new(false),
+            redirect: AtomicBool::new(false),
+            hold_background: AtomicBool::new(false),
+        },
+    )
+}
+
+/// Run a forwarder over `events`, returning the frames it broadcast.
+///
+/// The channel closes when the returned sender drops, which is also the
+/// forwarder's own shutdown path -- so the join below also asserts that a
+/// closed channel flushes its trailing text instead of dropping it.
+fn drive(events: Vec<Event>) -> Vec<Value> {
+    let clock = Clock::manual(1_000_000)
+    let (tx, rx) = std::sync::mpsc::channel::<Event>()
+    let (agent_tx, _agent_rx) = std::sync::sync_channel::<pkg::agent::actor::Msg>(4)
+    let recorder = Arc::new(Recorder::new())
+    let emitter = Emitter::new()
+    emitter.attach(recorder.clone())
+    let handle = forwarder::spawn(
+        Forwarder {
+            events: rx,
+            session_id: "s1".to_string(),
+            cwd: "/repo".to_string(),
+            cur_cwd: Arc::new(Mutex::new("/repo".to_string())),
+            goal: Arc::new(Mutex::new(None)),
+            goal_paused: Arc::new(AtomicBool::new(false)),
+            goal_branch: Arc::new(Mutex::new(None)),
+            cancel: std::sync::CancelToken::new(),
+            modes: test_modes(),
+            sandbox_permissions: test_permissions(),
+            inbox: agent_tx,
+            approval_id: Arc::new(Mutex::new(None)),
+            approval_frame: Arc::new(Mutex::new(None)),
+            emitter,
+            // Focused: a notification would otherwise be emitted and is
+            // `notify_tests`' business, not this file's.
+            focused: Arc::new(AtomicBool::new(true)),
+            log_path: None,
+            startup: Vec::new(),
+            clock,
+        },
+    )
+    for ev in events {
+        let _ = tx.send(ev)
+    }
+    drop(tx)
+    let _ = handle.join()
+    recorder.take()
+}
+
+/// The `event` name of each frame, in order.
+fn names(frames: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for f in frames.iter() {
+        out.push(f.get_str("event").unwrap_or("").to_string())
+    }
+    out
+}
+
+/// The streamed text of each `token` frame, in order.
+fn tokens(frames: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for f in frames.iter() {
+        if f.get_str("event") != Some("agent_event") {
+            continue
+        }
+        let Some(p) = f.get("payload") else {
+            continue
+        }
+        if p.get_str("kind") != Some("token") {
+            continue
+        }
+        out.push(p.get_str("text").unwrap_or("").to_string())
+    }
+    out
+}
+
+#[test]
+fn two_tokens_inside_one_window_reach_the_window_as_one_frame() {
+    // The first token flushes at once (the buffer is seeded due); the next two
+    // land inside the same window and must leave as a single frame.
+    let frames = drive(
+        vec![
+            Event::Token("a".to_string()),
+            Event::Token("b".to_string()),
+            Event::Token("c".to_string()),
+            Event::TurnDone,
+        ],
+    )
+    assert_eq(tokens(&frames), vec!["a".to_string(), "bc".to_string()])
+}
+
+#[test]
+fn a_tool_call_between_tokens_splits_them() {
+    // The barrier: buffered text lands *before* the tool call, so the window
+    // never shows a tool result ahead of the text that introduced it.
+    let frames = drive(
+        vec![
+            Event::Token("a".to_string()),
+            Event::Token("b".to_string()),
+            Event::ToolCall {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                arguments: "{}".to_string(),
+            },
+            Event::TurnDone,
+        ],
+    )
+    assert_eq(tokens(&frames), vec!["a".to_string(), "b".to_string()])
+    let order = names(&frames)
+    let token_at = order.iter().position(fn(n) { n == "agent_event" }).unwrap_or(0)
+    let call_at = order.iter().position(fn(n) { n == "agent_event" }).unwrap_or(0)
+    assert(token_at <= call_at, &format("the buffered text must precede the tool call"))
+}
+
+#[test]
+fn a_closed_channel_flushes_its_trailing_text() {
+    // Nothing follows the last token to trigger the barrier, so only the
+    // channel-close flush can deliver it.
+    let frames = drive(vec![Event::Token("tail".to_string())])
+    assert_eq(tokens(&frames), vec!["tail".to_string()])
+}
+
+#[test]
+fn an_empty_stream_broadcasts_nothing() {
+    assert_eq(names(&drive(Vec::new())).len(), 0)
+}
+
+#[test]
+fn the_envelope_carries_the_session_and_goal_flags_alongside_the_event() {
+    let env = forwarder::envelope(
+        "s1",
+        true,
+        false,
+        &WireEvent::TurnCancelled { message: "stopped".to_string() },
+    )
+    assert_eq(env.get_str("session_id"), Some("s1"))
+    assert_eq(env.get_bool("goal_active"), Some(true))
+    assert_eq(env.get_bool("goal_paused"), Some(false))
+    // Flattened, not nested: the event's own members sit at the top level.
+    assert_eq(env.get_str("kind"), Some("turn_cancelled"))
+}
+
+#[test]
+fn cd_confirmation_yields_the_new_cwd() {
+    // The confirmation yields
+    // the path, an `unchanged` line yields none (it is a different sentence),
+    // and an `Error` carrying the same text is not a confirmation.
+    assert_eq(
+        forwarder::cwd_from_event(&Event::System("working directory: /elsewhere".to_string())),
+        Some("/elsewhere".to_string()),
+    )
+    assert_eq(
+        forwarder::cwd_from_event(&Event::System("working directory unchanged: /a".to_string())),
+        None,
+        "`unchanged` is not a confirmation",
+    )
+    assert_eq(
+        forwarder::cwd_from_event(&Event::Error("working directory: /a".to_string())),
+        None,
+        "only a System line confirms",
+    )
+    // An unrelated system line must not move the session.
+    assert_eq(forwarder::cwd_from_event(&Event::System("compacting".to_string())), None)
+    assert_eq(forwarder::cwd_from_event(&Event::TurnDone), None)
+}
+
+#[test]
+fn a_fatal_turns_text_is_what_the_error_log_records() {
+    assert_eq(
+        forwarder::error_log_lines(&Event::Error("boom".to_string())),
+        vec!["boom".to_string()],
+    )
+    // Prefixed, so a log of one fatal turn does not read as if every line were
+    // fatal.
+    assert_eq(
+        forwarder::error_log_lines(&Event::Warning("careful".to_string())),
+        vec!["warning: careful".to_string()],
+    )
+    assert_eq(
+        forwarder::error_log_lines(&Event::TurnPanicked { message: "bad".to_string() }),
+        vec!["panic: bad".to_string()],
+    )
+    assert_eq(
+        forwarder::error_log_lines(&Event::LoopBroken { reason: "same output".to_string() }),
+        vec!["loop broken: same output".to_string()],
+    )
+    assert_eq(forwarder::error_log_lines(&Event::Token("hi".to_string())).len(), 0)
+}
+
+#[test]
+fn a_tool_overflow_records_a_header_and_the_whole_output() {
+    let lines = forwarder::error_log_lines(
+        &Event::ToolOutputOverflow {
+            name: "bash".to_string(),
+            full_output: "all of it".to_string(),
+        },
+    )
+    match (&lines.len(), &2) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("a header and then the output"),
+                ),
+            )
+        }
+    }
+    assert_eq(lines[1], "all of it")
+}
+
+#[test]
+fn an_approval_request_records_the_pending_id_for_approve_tool() {
+    // The id the approval answers is not in the wire event the window sees, so
+    // the forwarder is the only thing that can remember it.
+    let clock = Clock::manual(1_000_000)
+    let (tx, rx) = std::sync::mpsc::channel::<Event>()
+    let (agent_tx, _agent_rx) = std::sync::sync_channel::<pkg::agent::actor::Msg>(4)
+    let recorder = Arc::new(Recorder::new())
+    let emitter = Emitter::new()
+    emitter.attach(recorder.clone())
+    let approval_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None))
+    let handle = forwarder::spawn(
+        Forwarder {
+            events: rx,
+            session_id: "s1".to_string(),
+            cwd: "/repo".to_string(),
+            cur_cwd: Arc::new(Mutex::new("/repo".to_string())),
+            goal: Arc::new(Mutex::new(None::<GoalSession>)),
+            goal_paused: Arc::new(AtomicBool::new(false)),
+            goal_branch: Arc::new(Mutex::new(None)),
+            cancel: std::sync::CancelToken::new(),
+            modes: test_modes(),
+            sandbox_permissions: test_permissions(),
+            inbox: agent_tx,
+            approval_id: approval_id.clone(),
+            approval_frame: Arc::new(Mutex::new(None)),
+            emitter,
+            focused: Arc::new(AtomicBool::new(true)),
+            log_path: None,
+            startup: Vec::new(),
+            clock,
+        },
+    )
+    let _ = tx.send(
+        Event::ToolApprovalRequested(
+            pkg::model::event::ToolApprovalRequest {
+                id: "req-7".to_string(),
+                tool_name: "bash".to_string(),
+                arguments: "{}".to_string(),
+                reason: "why".to_string(),
+                subagent_id: None,
+                cacheable: false,
+                directory_cacheable: false,
+                file_cacheable: false,
+                parent_dir_cacheable: false,
+                binary_candidate: None,
+                glob_candidate: None,
+            },
+        ),
+    )
+    let _ = tx.send(Event::TurnDone)
+    drop(tx)
+    let _ = handle.join()
+    assert_eq(approval_id.lock().clone(), Some("req-7".to_string()))
+}
+
+#[test]
+fn startup_advisories_land_before_anything_the_agent_says() {
+    let clock = Clock::manual(1_000_000)
+    let (tx, rx) = std::sync::mpsc::channel::<Event>()
+    let (agent_tx, _agent_rx) = std::sync::sync_channel::<pkg::agent::actor::Msg>(4)
+    let recorder = Arc::new(Recorder::new())
+    let emitter = Emitter::new()
+    emitter.attach(recorder.clone())
+    let handle = forwarder::spawn(
+        Forwarder {
+            events: rx,
+            session_id: "s1".to_string(),
+            cwd: "/repo".to_string(),
+            cur_cwd: Arc::new(Mutex::new("/repo".to_string())),
+            goal: Arc::new(Mutex::new(None::<GoalSession>)),
+            goal_paused: Arc::new(AtomicBool::new(false)),
+            goal_branch: Arc::new(Mutex::new(None)),
+            cancel: std::sync::CancelToken::new(),
+            modes: test_modes(),
+            sandbox_permissions: test_permissions(),
+            inbox: agent_tx,
+            approval_id: Arc::new(Mutex::new(None)),
+            approval_frame: Arc::new(Mutex::new(None)),
+            emitter,
+            focused: Arc::new(AtomicBool::new(true)),
+            log_path: None,
+            startup: vec!["first advisory".to_string()],
+            clock,
+        },
+    )
+    let _ = tx.send(Event::Token("hello".to_string()))
+    drop(tx)
+    let _ = handle.join()
+    let frames = recorder.take()
+    assert(frames.len() >= 2, &format("the advisory and then the token"))
+    let first = frames[0].get("payload").unwrap()
+    assert_eq(first.get_str("text"), Some("first advisory"))
+    assert_eq(first.get_str("kind"), Some("system"))
+}

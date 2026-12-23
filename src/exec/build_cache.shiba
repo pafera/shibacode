@@ -1,0 +1,579 @@
+//! Exec: per-worktree cargo target dirs, the per-repo build seed, and external target-dir
+//! admission.
+//!
+//! Two jobs, both about where cargo writes. A build inside a goal worktree uses
+//! `<worktree>/target` with incremental off, the main checkout is never redirected, and a removed
+//! worktree's target becomes the repo's seed so the next worktree starts from a copy-on-write
+//! clone. A `.cargo/config.toml` `build.target-dir` widens the sandbox's writable set only
+//! when the path plausibly is a cargo target dir, decided once per root.
+use std::collections::Map
+use std::path::PathBuf
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{LazyLock, Mutex}
+
+use pkg::base::paths::{data_dir, worktrees_scan_roots}
+use pkg::exec::env::scrub_env_std
+
+/// `(repo-key, worktree root)` for a `cwd` under `<root>/<repo-key>/<branch>`, else `None`.
+/// Pure, so the two-root loop is testable without touching process globals.
+///
+/// A non-matching root is skipped past, not returned from: a cwd under the legacy root must still
+/// be found when the resolved root comes first. `<root>/<repo-key>` alone is not a worktree.
+pub fn worktree_under(roots: &Vec<PathBuf>, cwd: &str) -> Option<(String, String)> {
+    for root in roots {
+        let r = root.as_str().trim_end_matches('/')
+        if r.is_empty() {
+            continue
+        }
+        let Some(rest) = cwd.strip_prefix(r) else {
+            continue
+        }
+        let rest = rest.trim_start_matches('/')
+        if rest.is_empty() || rest == cwd {
+            continue
+        }
+        let mut parts = rest.split('/')
+        let Some(k) = parts.next() else {
+            continue
+        }
+        if k.is_empty() {
+            continue
+        }
+        let key = k
+        // `<root>/<repo-key>` alone is not a worktree.
+        let Some(b) = parts.next() else {
+            continue
+        }
+        if b.is_empty() {
+            continue
+        }
+        let branch = b
+        return Some((key.to_string(), format("{r}/{key}/{branch}")))
+    }
+    None
+}
+
+/// `worktree_of` over the real worktrees roots.
+pub fn worktree_of(cwd: &str) -> Option<(String, String)> {
+    worktree_under(&worktrees_scan_roots(), cwd)
+}
+
+/// `<worktree>/target` when `cwd` sits inside a goal worktree, else `None` (`:98`). Never the main
+/// checkout.
+pub fn worktree_target_dir(cwd: &str) -> Option<String> {
+    match worktree_of(cwd) {
+        Some(w) => Some(format("{}/target", w.1))
+        None => None
+    }
+}
+
+/// The repo's seed cache, `<data_dir>/build-cache/<repo-key>` (`:103`).
+pub fn seed_dir(key: &str) -> Option<PathBuf> {
+    Some(data_dir()?.join("build-cache").join(key))
+}
+
+/// A unique scratch path beside the seeds, on the seed's filesystem (`:108`).
+pub fn scratch(data: &PathBuf, tag: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0)
+    let n = N.fetch_add(1)
+    data.join("build-cache").join(format(".{tag}-{}-{n}", std::process::id()))
+}
+
+/// Copy-on-write clone of a directory tree (`:117`). `false` when the filesystem cannot clone —
+/// **never** falls back to a byte copy (macOS `cp -c` silently would, and a byte copy of a 60 GB
+/// target dir is not a seed, it is an outage).
+pub fn clone_tree(src: &str, dst: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // `clonefile` with CLONE_NOFOLLOW. `Ok(false)` (the filesystem cannot
+        // clone) and `Err` both read as `false`.
+        let Ok(true) = std::fs::clone_tree(src, dst) else {
+            return false
+        }
+        return true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("cp")
+        scrub_env_std(&mut cmd)
+        let st = cmd.args(&["-R", "--reflink=always", "--"]).arg(src).arg(dst).stdout(
+            std::process::Stdio::null(),
+        ).stderr(std::process::Stdio::null()).status()
+        return match st {
+            Ok(s) => s.success()
+            Err(_) => false
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst)
+        false
+    }
+}
+
+/// Step 1 of seeding, run BEFORE the checkout of `worktree`: clone the repo's seed into a scratch
+/// dir (`:154`). `None` (cold start) when there is no seed or the filesystem cannot clone.
+pub fn clone_seed(worktree: &str) -> Option<PathBuf> {
+    let (key, _) = worktree_of(worktree)?
+    let seed = seed_dir(&key)?
+    if !seed.join(".rustc_info.json").exists() {
+        return None
+    }
+    let tmp = scratch(&data_dir()?, "seeding")
+    if clone_tree(seed.as_str(), tmp.as_str()) {
+        return Some(tmp)
+    }
+    let _ = std::fs::remove_dir_all(tmp.as_str())
+    None
+}
+
+/// Step 2: move the clone into `<worktree>/target` (`:170`). Discarded when that exists or the
+/// rename crosses filesystems.
+pub fn install_seed(tmp: &str, worktree: &str) {
+    let dst = format("{worktree}/target")
+    if std::fs::exists(dst.as_str()) || std::fs::rename(tmp, dst.as_str()).is_err() {
+        let _ = std::fs::remove_dir_all(tmp)
+        return
+    }
+    // Sibling worktrees live under the repo-key dir; the new one never built.
+    if let Some(parent) = std::path::Path::new(worktree).parent() {
+        let needle = format("{}/", parent.to_string_lossy().trim_end_matches('/'))
+        let _ = scrub_foreign_build_outputs(&dst, &needle)
+    }
+    ignore_all(&dst)
+}
+
+/// Deletes every build-script run unit under `target` whose `output` names `needle`, with its
+/// fingerprint, so cargo reruns it (`:197`). Returns the count.
+///
+/// A seed is a previous worktree's target, and build-script outputs record absolute paths
+/// (`cargo:rustc-env`, tauri's permission dirs). Cargo reuses them on a fingerprint match, so
+/// `tauri_build` read files under the removed worktree and `check` died before compiling.
+pub fn scrub_foreign_build_outputs(target: &str, needle: &str) -> usize {
+    // `<target>/<profile>` and `<target>/<triple>/<profile>`.
+    let mut profiles: Vec<String> = Vec::new()
+    for d in subdirs(target) {
+        if std::path::Path::new(format("{d}/build").as_str()).is_dir() {
+            profiles.push(d)
+        } else {
+            for p in subdirs(&d) {
+                if std::path::Path::new(format("{p}/build").as_str()).is_dir() {
+                    profiles.push(p)
+                }
+            }
+        }
+    }
+    let mut n: usize = 0
+    for profile in profiles {
+        let build = format("{profile}/build")
+        for unit in subdirs(&build) {
+            let stale = match std::fs::read(format("{unit}/output").as_str()) {
+                Ok(b) => String::from_utf8_lossy(b.as_slice()).contains(needle)
+                Err(_) => false
+            }
+            if !stale {
+                continue
+            }
+            if let Some(name) = std::path::Path::new(unit.as_str()).file_name() {
+                let _ = std::fs::remove_dir_all(format("{profile}/.fingerprint/{name}").as_str())
+            }
+            let _ = std::fs::remove_dir_all(unit.as_str())
+            n = n.saturating_add(1)
+        }
+    }
+    n
+}
+
+/// The subdirectories of `p`, in directory order.
+fn subdirs(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return out
+    }
+    for e in rd {
+        if let Ok(entry) = e {
+            let path = entry.path()
+            if path.is_dir() {
+                out.push(path.to_string_lossy())
+            }
+        }
+    }
+    out
+}
+
+/// `*` in `<target>/.gitignore`, so a repo that does not ignore `target/` still sees a clean
+/// worktree (janitor/dirty probes, `git add -A`).
+pub fn ignore_all(target: &str) {
+    let gi = format("{target}/.gitignore")
+    if !std::fs::exists(gi.as_str()) {
+        let _ = std::fs::write(gi.as_str(), "*\n")
+    }
+}
+
+/// Before `worktree` is removed, make its target the repo's new seed (a rename, newest wins).
+/// Best-effort: any failure leaves the seed as it was and the target is
+/// deleted with the worktree.
+pub fn promote_to_seed(worktree: &str) {
+    let Some((key, wt)) = worktree_of(worktree) else {
+        return
+    }
+    if wt.trim_end_matches('/') != worktree.trim_end_matches('/') {
+        return
+    }
+    let target = format("{wt}/target")
+    let Some(data) = data_dir() else {
+        return
+    }
+    let Some(seed) = seed_dir(&key) else {
+        return
+    }
+    // Only a target this module made; a repo-tracked `target/` is source.
+    if !std::fs::exists(format("{target}/.rustc_info.json").as_str()) ||
+        !std::fs::exists(format("{target}/.gitignore").as_str()) {
+        return
+    }
+    let _ = std::fs::create_dir_all(data.join("build-cache").as_str())
+    let incoming = scratch(&data, "incoming")
+    if std::fs::rename(target.as_str(), incoming.as_str()).is_err() {
+        return
+    }
+    let _ = std::fs::remove_file(incoming.join(".gitignore").as_str())
+    let old = scratch(&data, "old")
+    let _ = std::fs::rename(seed.as_str(), old.as_str())
+    if std::fs::rename(incoming.as_str(), seed.as_str()).is_err() {
+        let _ = std::fs::remove_dir_all(incoming.as_str())
+    }
+    let _ = std::fs::remove_dir_all(old.as_str())
+}
+
+/// The external target dirs decided for one root: those admitted into the sandbox's writable set,
+/// and the first one refused.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TargetDirs {
+    pub accepted: Vec<PathBuf>
+    pub rejected: Option<(PathBuf, String)>
+}
+
+/// Per-root memo of [`compute_target_dirs`], keyed by the canonicalized root
+/// rather than being one global: a session spawns under several roots (the checkout, each goal
+/// worktree) and they redirect differently.
+static TARGET_DIRS: LazyLock<Mutex<Vec<(String, TargetDirs)>>> = LazyLock::new(new_target_dirs)
+
+fn new_target_dirs() -> Mutex<Vec<(String, TargetDirs)>> {
+    Mutex::new(Vec::new())
+}
+
+/// Every directory cargo might write build artifacts to for a build rooted at `cwd`, other than the
+/// `<cwd>/target` default.
+pub fn external_cargo_target_dirs(cwd: &str) -> Vec<PathBuf> {
+    resolve_target_dirs(cwd).accepted
+}
+
+/// The redirect that was declined for `cwd`, and why — `None` when nothing was declined (`:317`).
+///
+/// A rejected redirect makes every `cargo` command under the sandbox die on
+/// `.cargo-lock: Operation not permitted`, an error whose text names a path with no visible
+/// connection to the sandbox, so the refusal has to leave a trace the model can act on.
+pub fn rejected_target_dir(cwd: &str) -> Option<(PathBuf, String)> {
+    resolve_target_dirs(cwd).rejected
+}
+
+/// The decision for `root`, computed once and reused for the life of the process.
+///
+/// The second half. The policy is re-derived per spawn and never cached, so a
+/// `.cargo/config.toml` written by spawn N would otherwise widen the writable set spawn N+1 runs
+/// under — same session, no approval. Freezing the answer at first use means a config the session
+/// did not start with cannot change what it is confined by.
+fn resolve_target_dirs(root: &str) -> TargetDirs {
+    let key = match std::fs::canonicalize(root) {
+        Ok(c) => c.to_string_lossy()
+        Err(_) => root.to_string()
+    }
+    let mut cache = TARGET_DIRS.lock()
+    for e in cache.iter() {
+        if e.0 == key {
+            return e.1.clone()
+        }
+    }
+    let computed = compute_target_dirs(root)
+    cache.push((key, computed.clone()))
+    computed
+}
+
+/// Both redirect sources, each screened by [`target_dir_admissible`].
+fn compute_target_dirs(cwd: &str) -> TargetDirs {
+    compute_target_dirs_with(cwd, env_target_dir().as_deref(), home_dir().as_deref())
+}
+
+/// [`compute_target_dirs`] with both process-env inputs supplied (tests must not
+/// set env, so the pure core takes them as parameters).
+pub fn compute_target_dirs_with(
+    cwd: &str,
+    env_target: Option<&str>,
+    home: Option<&str>,
+) -> TargetDirs {
+    let mut candidates: Vec<PathBuf> = Vec::new()
+    if let Some(env) = env_target {
+        let p = PathBuf::from(env)
+        candidates.push(
+            if p.is_absolute() {
+                p
+            } else {
+                PathBuf::from(cwd).join(p)
+            },
+        )
+    }
+    if let Some(p) = configured_target_dir(cwd) {
+        candidates.push(p)
+    }
+    let mut dirs = TargetDirs::default()
+    for p in candidates {
+        if p.as_str().is_empty() || dirs.accepted.iter().any(fn(a) { a.as_str() == p.as_str() }) {
+            continue
+        }
+        match target_dir_admissible_with(p.as_str(), home) {
+            Ok(_) => dirs.accepted.push(p)
+            // First refusal only: it is the one whose failure the model will see.
+            Err(why) => {
+                if dirs.rejected.is_none() {
+                    dirs.rejected = Some((p, why))
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// `CARGO_TARGET_DIR` from the process env.
+fn env_target_dir() -> Option<String> {
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(v) => {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        Err(_) => None
+    }
+}
+
+/// `HOME` from the process env.
+fn home_dir() -> Option<String> {
+    match std::env::var("HOME") {
+        Ok(v) => {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        Err(_) => None
+    }
+}
+
+/// The first line cargo writes into the `CACHEDIR.TAG` of every target directory it creates (the
+/// cache-directory-tagging spec's fixed signature).
+const CACHEDIR_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+/// Whether `dir` may widen the sandbox's writable set — `Err(reason)` when it may not.
+///
+/// `build.target-dir` is a bare string in a file the project tree already lets a spawn
+/// write, so it is attacker-controlled input to the writable set. It may only widen the policy when
+/// the path plausibly *is* a cargo target dir:
+///
+/// * **Absent.** Granting a path nothing has created yet grants exactly the subtree cargo is about
+///   to make; it cannot reach anything that exists.
+/// * **An empty directory.** Same reasoning — there is nothing under it to reach.
+/// * **Tagged.** A non-empty directory is only accepted with cargo's own `CACHEDIR.TAG` signature in
+///   it, which cargo writes into every target dir it creates and nothing else has a reason to forge
+///   into `~/.ssh`.
+/// * Or cargo's `.rustc_info.json` — its root-level fingerprint file, rewritten on every build, for
+///   a target dir that predates cargo's first run there (so it was never tagged) but is still
+///   unmistakably cargo's.
+///
+/// `/`, `$HOME` and any ancestor of `$HOME` are refused before those arms: none can ever be a
+/// legitimate target dir, and each would hand over the whole home tree the writable set is narrowed
+/// to keep out. A path that cannot be `stat`ed is refused too — "unverifiable" is not "absent".
+pub fn target_dir_admissible(dir: &str) -> Result<(), String> {
+    target_dir_admissible_with(dir, home_dir().as_deref())
+}
+
+/// [`target_dir_admissible`] with `HOME` supplied rather than read.
+pub fn target_dir_admissible_with(dir: &str, home: Option<&str>) -> Result<(), String> {
+    let p = std::path::Path::new(dir)
+    if p.parent().is_none() {
+        return Err(format("`{dir}` is a filesystem root"))
+    }
+    if let Some(h) = home {
+        let home_c = match std::fs::canonicalize(h) {
+            Ok(c) => c.to_string_lossy()
+            Err(_) => h.to_string()
+        }
+        let here = match std::fs::canonicalize(dir) {
+            Ok(c) => c.to_string_lossy()
+            Err(_) => dir.to_string()
+        }
+        let hb = home_c.trim_end_matches('/')
+        let here_t = here.trim_end_matches('/')
+        let hb_slash = format("{hb}/")
+        let here_slash = format("{here_t}/")
+        if hb == here_t || hb_slash.starts_with(here_slash.as_str()) ||
+            hb.starts_with(here_slash.as_str()) {
+            return Err(format("`{dir}` is $HOME or an ancestor of it, never a build directory"))
+        }
+    }
+    let meta = match std::fs::metadata(dir) {
+        Ok(m) => m
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(())
+            }
+            return Err(format("`{dir}` cannot be inspected: {e}"))
+        }
+    }
+    if !meta.is_dir() {
+        return Err(format("`{dir}` is not a directory"))
+    }
+    let tagged = match std::fs::read_to_string(format("{dir}/CACHEDIR.TAG").as_str()) {
+        Ok(t) => {
+            let mut first = ""
+            for l in t.lines() {
+                first = l
+                break
+            }
+            first.trim_end() == CACHEDIR_TAG_SIGNATURE
+        }
+        Err(_) => false
+    }
+    let empty = match std::fs::read_dir(dir) {
+        Ok(mut d) => match d.next() {
+            Some(_) => false
+            None => true
+        }
+        Err(_) => false
+    }
+    let rustc_info = match std::fs::read_to_string(format("{dir}/.rustc_info.json").as_str()) {
+        Ok(t) => match std::json::parse(&t) {
+            Ok(v) => v.get("rustc_fingerprint").is_some()
+            Err(_) => false
+        }
+        Err(_) => false
+    }
+    if tagged || empty || rustc_info {
+        Ok(())
+    } else {
+        Err(
+            format(
+                "`{dir}` is a non-empty directory with no cargo CACHEDIR.TAG or `.rustc_info.json`, so it is not a build directory",
+            ),
+        )
+    }
+}
+
+/// Forget every memoized decision. Test-only: the memo is process-wide, so a
+/// test that needs a second, different answer for a root it already asked about must clear it first.
+pub fn clear_target_dir_cache() {
+    let mut cache = TARGET_DIRS.lock()
+    cache.clear()
+}
+
+/// Take the process-wide serialization lock and clear the memo. Hold the
+/// guard for the whole test — the memo outlives any one of them, and two tests clearing it
+/// concurrently would each see the other's answer.
+static TEST_LOCK: Mutex<()> = Mutex::new(())
+
+pub fn target_dir_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    let g = TEST_LOCK.lock()
+    clear_target_dir_cache()
+    g
+}
+
+/// `build.target-dir` from the nearest `.cargo/config.toml` above `cwd` that sets it, resolved to an
+/// absolute path.
+///
+/// A nearer config that does not set the key falls through to a farther one, which is cargo's own
+/// merge rule — reading only the first config FOUND would report no redirect for any repo that has
+/// a `.cargo/config.toml` of its own for unrelated keys (a linker flag, a registry).
+pub fn configured_target_dir(cwd: &str) -> Option<PathBuf> {
+    let mut dir = cwd.trim_end_matches('/').to_string()
+    loop {
+        for name in ["config.toml", "config"] {
+            let path = format("{dir}/.cargo/{name}")
+            let Ok(text) = std::fs::read_to_string(path.as_str()) else {
+                continue
+            }
+            let Some(value) = parse_target_dir(&text) else {
+                continue
+            }
+            let p = PathBuf::from(&value)
+            if p.is_absolute() {
+                return Some(p)
+            }
+            return Some(PathBuf::from(&dir).join(p))
+        }
+        let Some(parent) = std::path::Path::new(dir.as_str()).parent() else {
+            return None
+        }
+        let next = parent.to_string_lossy()
+        if next.is_empty() || next.as_str() == dir.as_str() {
+            return None
+        }
+        dir = next
+    }
+}
+
+/// `build.target-dir` out of one config file's text, or `None` when the file does not set it (or
+/// does not parse — a malformed config is cargo's error to report, and guessing a path from it would
+/// widen the sandbox on a file nothing can build with anyway).
+pub fn parse_target_dir(text: &str) -> Option<String> {
+    let doc = toml::parse(text).ok()?
+    let build = doc.get("build")?
+    let v = build.get("target-dir")?
+    v.as_str().map(fn(s) { s.to_string() })
+}
+
+/// Point a build at `<worktree>/target` when `cwd` is inside a goal worktree.
+///
+/// Best-effort and silent: a cwd outside any worktree (the main checkout included) leaves the
+/// command exactly as it was. Never overrides an explicit `CARGO_TARGET_DIR` already set on the
+/// command — the child env at every call site was just scrubbed, so the only way one can exist is
+/// an explicit set, and that set wins.
+pub fn apply_worktree_target_dir(env: &mut Vec<(String, String)>, cwd: &str) {
+    apply_target_dir(env, worktree_target_dir(cwd))
+}
+
+/// [`apply_worktree_target_dir`] over a resolved dir.
+pub fn apply_target_dir(env: &mut Vec<(String, String)>, dir: Option<String>) {
+    let Some(dir) = dir else {
+        return
+    }
+    if has_env(env, "CARGO_TARGET_DIR") {
+        return
+    }
+    if std::fs::create_dir_all(dir.as_str()).is_err() {
+        return
+    }
+    ignore_all(&dir)
+    env.push(("CARGO_TARGET_DIR".to_string(), dir))
+    disable_incremental(env)
+}
+
+/// Turn off incremental compilation for a worktree build.
+///
+/// Incremental state is keyed to one tree's compilation fingerprints, and a goal worktree is by
+/// construction a *different* tree from the one that wrote the last cache entry, so every worktree
+/// build writes an incremental directory no later build reads — and cargo never bounds it.
+/// Measured at 54% of a real shared cache (36 of 67 GB), all write-only.
+///
+/// An explicit `CARGO_INCREMENTAL` on the command wins, same rule as `CARGO_TARGET_DIR` above.
+fn disable_incremental(env: &mut Vec<(String, String)>) {
+    if has_env(env, "CARGO_INCREMENTAL") {
+        return
+    }
+    env.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()))
+}
+
+fn has_env(env: &Vec<(String, String)>, key: &str) -> bool {
+    env.iter().any(fn(kv) { kv.0 == key })
+}

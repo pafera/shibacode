@@ -1,0 +1,338 @@
+//! Web fetch_http: the web_fetch client on http v2 with `max_redirects(0)`: the hop loop runs the redirect
+//! policy itself and every connection goes through the screening resolver, never a second lookup.
+use std::encoding::base64::Engine
+use std::net::SocketAddr
+use std::sync::CancelToken
+use std::time::Duration
+use std::time::Instant
+
+use http::Connector
+use http::Dialer
+use http::Endpoint
+use http::Headers
+use http::HttpError
+use http::Request
+use http::v2::Body
+use http::v2::Client
+use http::v2::Connected
+use http::v2::Screened
+
+use pkg::base::limits
+use pkg::llm::transport::ProxyConfig
+use pkg::llm::transport::ProxySource
+use pkg::llm::transport::Route
+use pkg::llm::transport::client_builder
+use pkg::llm::transport::is_loopback_host
+use pkg::llm::transport::process_proxy
+use pkg::tools::web::errtext::ReqKind
+use pkg::tools::web::errtext::ReqwestErr
+use pkg::tools::web::errtext::body_error
+use pkg::tools::web::errtext::from_http_error
+use pkg::tools::web::net_guard
+use pkg::tools::web::net_guard::BlockedFn
+use pkg::tools::web::net_guard::Url
+use pkg::tools::web::net_guard::decode_component
+use pkg::tools::web::net_guard::redirect_target_blocked_with
+use pkg::tools::web::net_guard::same_site
+
+pub const USER_AGENT: &str = "shibacode/1.0 (+https://shibacode.dev)"
+
+/// Screens one connection's resolved addresses (production: `net_guard::screen`).
+pub type ScreenFn = fn(&str, &[SocketAddr]) -> Result<(), String>
+
+/// Direct connections through the screen; a proxied host goes to the proxy (which resolves it: the pre-flight and
+/// per-hop checks are its screen).
+struct WebConnector {
+    screen: ScreenFn
+    proxy: ProxySource
+    /// Resolve, screen every address, dial the screened list.
+    screened: Screened
+}
+
+impl WebConnector {
+    fn new(screen: ScreenFn, proxy: ProxySource) -> WebConnector {
+        let screened = Screened::new(
+            move fn(e, addrs) {
+                screen(e.host.as_str(), &addrs)?
+                Ok(addrs)
+            },
+        )
+        WebConnector { screen, proxy, screened }
+    }
+    fn direct(&self, endpoint: &Endpoint, dialer: &mut Dialer) -> Result<Connected, HttpError> {
+        self.screened.connect(endpoint, dialer)
+    }
+}
+
+impl Connector for WebConnector {
+    fn connect(&self, endpoint: &Endpoint, dialer: &mut Dialer) -> Result<Connected, HttpError> {
+        let host = endpoint.host.as_str()
+        let cfg = match &self.proxy {
+            ProxySource::Fixed(c) => c.clone()
+            // `system_proxy_for`: loopback skips the OS lookup.
+            ProxySource::Process => if is_loopback_host(host) {
+                ProxyConfig::from_env()
+            } else {
+                process_proxy().clone()
+            }
+        }
+        let target = if host.contains(':') {
+            format("{}://[{host}]/", endpoint.scheme)
+        } else {
+            format("{}://{host}/", endpoint.scheme)
+        }
+        let route = cfg.route_for(&target)
+        if let Route::Direct = route {
+            return self.direct(endpoint, dialer)
+        }
+        if let Route::Via(_) = &route {
+            // The proxy name is resolved and screened once, and the screened address dialled (`transport`).
+            return cfg.connect_screened(endpoint, dialer, self.screen)
+        }
+        match cfg.connector() {
+            Some(guard) => guard.connect(endpoint, dialer)
+            None => self.direct(endpoint, dialer)
+        }
+    }
+}
+
+/// The web_fetch client: user agent, 10 s connect, no redirects of its own, no body decoding (reqwest without the
+/// `gzip` feature), the screen on every connection. Clones share the connection pool.
+#[derive(Clone)]
+pub struct Fetcher {
+    client: Client
+    blocked: BlockedFn
+}
+
+/// A response whose head is in; `final_url` is reqwest's `Response::url` (the last hop, no fragment).
+pub struct Fetched {
+    pub final_url: String
+    pub status: u16
+    /// The reason phrase as the server sent it (http v2 keeps it; `Response::reason`).
+    pub reason: Option<String>
+    pub headers: Headers
+    pub body: Body
+}
+
+impl Fetched {
+    /// `Response::error_for_status`.
+    pub fn error_for_status(&self) -> Option<ReqwestErr> {
+        ReqwestErr::for_status(self.status, self.reason.as_deref(), &self.final_url)
+    }
+}
+
+impl Fetcher {
+    /// The production client: `ip_is_blocked` per hop and per connection, the process proxy settings.
+    pub fn new() -> Fetcher {
+        Fetcher::build(net_guard::ip_is_blocked, net_guard::screen, ProxySource::Process)
+    }
+    /// Connections opened / requests sent on a pooled connection (pool counters).
+    pub fn connections_opened(&self) -> u64 {
+        self.client.connections_opened()
+    }
+    pub fn connections_reused(&self) -> u64 {
+        self.client.connections_reused()
+    }
+    fn build(blocked: BlockedFn, screen: ScreenFn, proxy: ProxySource) -> Fetcher {
+        let client = client_builder(&ProxySource::Fixed(ProxyConfig::none())).connect_timeout(
+            Duration::from_secs(limits::WEB_CONNECT_TIMEOUT_SECS),
+        ).max_redirects(0).no_first_byte_timeout().no_idle_timeout().decode(false).header(
+            "user-agent",
+            USER_AGENT,
+        ).header("accept", "*/*").connector(Box::new(WebConnector::new(screen, proxy))).build()
+        Fetcher { client, blocked }
+    }
+    /// GET `url` with the model's `headers` (already `parse_headers`d), following redirects hop by hop. `timeout`
+    /// bounds the whole chain and the body read (reqwest `RequestBuilder::timeout`).
+    pub fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> Result<Fetched, ReqwestErr> {
+        let start = Url::parse(url).map_err(fn(e) { ReqwestErr::new(ReqKind::Builder, None, &e) })?
+        // reqwest's `Pending.url`: credentials taken out (`extract_authority`), fragment kept.
+        let err_url = start.without_credentials()
+        if start.scheme != "http" && start.scheme != "https" {
+            // `url_bad_scheme`
+            return Err(
+                ReqwestErr::new(ReqKind::Builder, Some(&err_url), "URL scheme is not allowed"),
+            )
+        }
+        let mut auth = basic_auth(&start)
+        let mut referer: Option<String> = None
+        let deadline = match timeout {
+            Some(t) => Instant::now().checked_add(t)
+            None => None
+        }
+        let mut chain: Vec<Url> = Vec::new()
+        let mut current = start
+        loop {
+            let mut req = Request::get(&current.uri())
+            if let Some(at) = deadline {
+                let left = at.saturating_duration_since(Instant::now())
+                if left.is_zero() {
+                    let mut e = ReqwestErr::new(
+                        ReqKind::Request,
+                        Some(&err_url),
+                        "operation timed out",
+                    )
+                    e.timeout = true
+                    return Err(e)
+                }
+                req = req.total_timeout(left)
+            }
+            for (k, v) in headers.iter() {
+                req = req.header(k, v)
+            }
+            if let Some(a) = &auth {
+                req = req.sensitive_header("authorization", a)
+            }
+            if let Some(r) = &referer {
+                req = req.header("referer", r)
+            }
+            let mut resp = match self.client.send(&req, cancel) {
+                Ok(r) => r
+                Err(e) => return Err(from_http_error(&e, &err_url))
+            }
+            let status = resp.status
+            let moved = status == 301 || status == 302 || status == 303 || status == 307 ||
+                status == 308
+            let next = if moved {
+                match resp.header("location") {
+                    Some(loc) => follow_target(&current, loc)
+                    None => None
+                }
+            } else {
+                None
+            }
+            let Some(next) = next else {
+                return Ok(
+                    Fetched {
+                        final_url: current.uri(),
+                        status,
+                        reason: resp.reason().map(fn(r) { r.to_string() }),
+                        headers: resp.headers,
+                        body: resp.body,
+                    },
+                )
+            }
+            chain.push(current.clone())
+            self.policy(&chain, &next, cancel)?
+            resp.body.discard()
+            // `remove_sensitive_headers`: another host or port drops the credential.
+            // not a gate: reqwest's host+port compare for dropping the credential, not a path or same-site check.
+            if next.host_str() != current.host_str() ||
+                next.port_or_known_default() != current.port_or_known_default() {
+                auth = None
+            }
+            referer = make_referer(&next, &current)
+            current = next
+        }
+    }
+    /// The custom policy, then the scheme check; `chain` ends with the 3xx's URL.
+    fn policy(&self, chain: &[Url], next: &Url, cancel: &CancelToken) -> Result<(), ReqwestErr> {
+        // The error names the URL that answered 3xx.
+        let from = chain[chain.len() - 1].uri()
+        if chain.len() >= limits::WEB_FETCH_MAX_REDIRECTS {
+            return Err(
+                ReqwestErr::new(ReqKind::Redirect, Some(&from), "web_fetch: too many redirects"),
+            )
+        }
+        if redirect_target_blocked_with(next, self.blocked, cancel) {
+            return Err(
+                ReqwestErr::new(
+                    ReqKind::Redirect,
+                    Some(&from),
+                    "web_fetch: redirect to a private/loopback/link-local host blocked",
+                ),
+            )
+        }
+        let target = next.host_str().unwrap_or("<no host>".to_string())
+        let pinned = match chain[0].host_str() {
+            Some(approved) => same_site(&approved, &target)
+            None => false
+        }
+        if !pinned {
+            return Err(
+                ReqwestErr::new(
+                    ReqKind::Redirect,
+                    Some(&from),
+                    &format(
+                        "web_fetch: redirect to `{target}` leaves the approved host — request that URL directly if you want it",
+                    ),
+                ),
+            )
+        }
+        if next.scheme != "http" && next.scheme != "https" {
+            // `url_bad_scheme(next_url)`
+            return Err(
+                ReqwestErr::new(ReqKind::Builder, Some(&next.uri()), "URL scheme is not allowed"),
+            )
+        }
+        Ok(())
+    }
+}
+
+/// Tests: an injected hop check and screen (loopback allowed), no proxy.
+#[cfg(test)]
+pub fn test_fetcher(blocked: BlockedFn, screen: ScreenFn) -> Fetcher {
+    Fetcher::build(blocked, screen, ProxySource::Fixed(ProxyConfig::none()))
+}
+
+/// Tests: as `test_fetcher`, through `proxy`.
+#[cfg(test)]
+pub fn test_fetcher_proxied(blocked: BlockedFn, screen: ScreenFn, proxy: ProxyConfig) -> Fetcher {
+    Fetcher::build(blocked, screen, ProxySource::Fixed(proxy))
+}
+
+/// tower-http `resolve_uri`: `Location` joined onto the current URL; `None` (the 3xx is the answer) when it does not
+/// join or makes no `http::Uri` (`file:///x`). `mailto:a@b` and `javascript:f(1)` parse as an authority, so the
+/// policy refuses them (no host).
+fn follow_target(current: &Url, location: &str) -> Option<Url> {
+    let next = current.join(location).ok()?
+    if !net_guard::http_uri_parses(&next.serialize()) {
+        return None
+    }
+    Some(next)
+}
+
+/// `make_referer`: none from https to http.
+fn make_referer(next: &Url, previous: &Url) -> Option<String> {
+    if next.scheme == "http" && previous.scheme == "https" {
+        return None
+    }
+    Some(previous.uri())
+}
+
+/// URL credentials as reqwest sends them (`extract_authority` + `util::basic_auth`).
+fn basic_auth(url: &Url) -> Option<String> {
+    if url.username.is_empty() && url.password.is_none() {
+        return None
+    }
+    let mut pair = decode_component(&url.username)
+    pair.push(':')
+    if let Some(p) = &url.password {
+        pair.push_str(&decode_component(p))
+    }
+    Some(format("Basic {}", Engine::Standard.encode(pair.as_bytes())))
+}
+
+/// The body, or `None` once it passes `cap` bytes (more than `cap` aborts, exactly `cap` is
+/// kept). A read failure is `error decoding response body`.
+pub fn read_capped(body: &mut Body, cap: usize) -> Result<Option<Vec<u8>>, ReqwestErr> {
+    let mut out: Vec<u8> = Vec::new()
+    let mut buf = vec![0u8; 65536]
+    loop {
+        let n = body.read_some(&mut buf).map_err(fn(e) { body_error(&e) })?
+        if n == 0 {
+            return Ok(Some(out))
+        }
+        if out.len().saturating_add(n) > cap {
+            body.close()
+            return Ok(None)
+        }
+        out.extend_from_slice(&buf[..n])
+    }
+}

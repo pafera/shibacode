@@ -1,0 +1,1363 @@
+//! One browser pane, the table of them, and a session's view of that table.
+//!
+//! The pane lives in another process behind a [`PaneBackend`], so every call is a round trip —
+//! which is why `wait_for_load` uses a condvar over a generation pair rather than awaiting a
+//! `Notify`: a lost wakeup here stalls a tool call for the whole load deadline.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::Weak
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::sync::atomic::Ordering
+use std::time::Duration
+
+use pkg::base::limits
+use pkg::base::text::head
+use pkg::config::persist
+use pkg::config::service
+use pkg::front::gui::browser::backend::{Backend, EvalOutcome, LoadPhase, PaneEvent, PaneSink, DATA_STORE_ID}
+use pkg::front::gui::browser::eval::{parse_envelope, poll_script, unquote_once, wrap, Envelope, Inject}
+use pkg::front::gui::emit::Emitter
+use pkg::tools::browser::host::{approval_scope_of, BrowserHost, BrowserPermissions, BrowserResult, ConsoleMessage, PageInfo, ScopeDrift, Shot, CONSOLE_PATCH}
+
+/// Label prefix of every child webview.
+///
+/// One webview per **pane**, and one pane per tab: two tabs browsing at once are two pages, and a
+/// tab that never opened the browser must not have the other tab's page composited over it. The
+/// suffix is a process-local counter rather than the pane key, because a tab id contains characters
+/// a webview label may not.
+pub const LABEL_PREFIX: &str = "shiba-browser"
+
+/// Where the frontend says the pane is, in the window's logical (CSS) pixels (`:118-124`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PaneBounds {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+impl PaneBounds {
+    /// A pane narrower than this is being animated closed or is mid-drag; applying it would make the
+    /// webview a sliver and, at zero, an invalid size on some platforms (`:130-137`).
+    pub fn is_usable(&self) -> bool {
+        self.width >= limits::BROWSER_PANE_MIN_BOUNDS_PX &&
+            self.height >= limits::BROWSER_PANE_MIN_BOUNDS_PX
+    }
+    /// The size a pane of these bounds lays out at, rounded (`:428-430`).
+    pub fn size(&self) -> (u32, u32) {
+        (round_u32(self.width), round_u32(self.height))
+    }
+}
+
+/// `f64::round` as a `u32`, saturating, never below zero.
+fn round_u32(v: f64) -> u32 {
+    if !(v > 0.0) {
+        return 0
+    }
+    let r = v.round()
+    if r >= 4_294_967_295.0 {
+        return u32::MAX
+    }
+    r as u32
+}
+
+/// Clamp a requested viewport into the range a webview can actually take (`:1210-1216`).
+pub fn clamp_viewport(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(limits::BROWSER_MIN_VIEWPORT_PX, limits::BROWSER_MAX_VIEWPORT_PX),
+        height.clamp(limits::BROWSER_MIN_VIEWPORT_PX, limits::BROWSER_MAX_VIEWPORT_PX),
+    )
+}
+
+/// Whether the pane has left the scope that was approved for it (`:1300-1314`).
+///
+/// Free function so this is unit-testable without a live webview.
+pub fn scope_drift_between(approved_scope: &str, current_url: &str) -> Option<ScopeDrift> {
+    if approval_scope_of(current_url) == approved_scope {
+        return None
+    }
+    // Scopes decide *whether* it drifted; the report names the whole URL, because "it is now on some
+    // other origin" does not tell the reader which page they are being shown.
+    Some(ScopeDrift { approved: approved_scope.to_string(), current: current_url.to_string() })
+}
+
+/// A deadline as a reader would say it: seconds when whole, milliseconds below one.
+///
+/// The test seam shortens the load budget to milliseconds, and `0s` in a message the model reads is
+/// a wrong answer rather than a terse one.
+pub fn human_duration(d: Duration) -> String {
+    let secs = d.as_secs()
+    if secs > 0 {
+        format("{secs}s")
+    } else {
+        format("{}ms", d.as_millis())
+    }
+}
+
+/// The first `n` bytes of a file, or the whole file when it is shorter.
+///
+/// A short read is not an error here: `png_dimensions` answers `None` and the `Shot` reports `0x0`,
+/// which is what an unreadable capture deserves.
+fn read_head(path: &str, n: usize) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?
+    let mut buf: Vec<u8> = vec![0u8; n]
+    let got = file.read_at(&mut buf, 0)?
+    Ok(buf[..got].to_vec())
+}
+
+/// `scheme:rest` with a WHATWG scheme and no `//`: an opaque URL (`data:`, `about:`) that `tauri::Url`
+/// accepts and `base::url::parse` (which wants `://`) refuses.
+pub fn is_opaque_url(url: &str) -> bool {
+    let t = url.trim()
+    let Some(i) = t.find(':') else {
+        return false
+    }
+    if i == 0 || i + 1 >= t.len() || t.contains("://") {
+        return false
+    }
+    let head = &t[..i]
+    head.chars().next().is_some_and(fn(c) { c.is_ascii_alphabetic() }) &&
+        head.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.' })
+}
+
+/// An opaque URL the webview reports percent-encoded (`data:text/html,%3Ctitle%3E`) is the one asked
+/// for (`<title>`): compare decoded.
+pub fn same_opaque(cur: &str, target: &str) -> bool {
+    if !is_opaque_url(target) {
+        return false
+    }
+    let dec = fn(u: &str) {
+        pkg::front::gui::static_files::percent_decode(u).unwrap_or_else(fn() { u.to_string() })
+    }
+    dec(cur) == dec(target)
+}
+
+/// `cur` and `target` differ at most by `#fragment`: same document (`:1316-1320`).
+pub fn same_document(cur: &str, target: &str) -> bool {
+    let base = fn(u: &str) {
+        match u.find('#') {
+            Some(i) => &u[..i]
+            None => u
+        }
+    }
+    cur != "about:blank" && base(cur) == base(target)
+}
+
+/// Tauri plugin init scripts (notification) run in the pane too and their IPC is denied there by
+/// design; not the page's error (`:1322-1325`).
+pub fn is_plugin_acl_noise(text: &str) -> bool {
+    text.contains("Command plugin:") && text.contains("not allowed by ACL")
+}
+
+/// PNG width/height straight from the IHDR chunk (`:1327-1338`).
+///
+/// Cheaper and more honest than decoding: the capture is already a valid PNG because we just encoded
+/// it, and pulling in a decoder to learn two numbers would allocate the whole bitmap again.
+pub fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || png[..8] != PNG_MAGIC[..] {
+        return None
+    }
+    Some((be_u32(png, 16)?, be_u32(png, 20)?))
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+fn be_u32(b: &[u8], at: usize) -> Option<u32> {
+    if at + 4 > b.len() {
+        return None
+    }
+    let a = u32::from(b[at]) << 24
+    let c = u32::from(b[at + 1]) << 16
+    let d = u32::from(b[at + 2]) << 8
+    Some(a | c | d | u32::from(b[at + 3]))
+}
+
+/// `browser_ephemeral` from the global config, default `false` (`:1352-1356`).
+///
+/// Persistent by default: a login performed in the pane should still be there tomorrow.
+pub fn load_browser_ephemeral() -> bool {
+    let Some(path) = persist::global_path().ok() else {
+        return false
+    }
+    let Some(m) = service::load_global_at(&path) else {
+        return false
+    }
+    match m.get("browser_ephemeral") {
+        Some(v) => v.as_bool().unwrap_or(false)
+        None => false
+    }
+}
+
+/// The pane's own state, under one lock (`:182-204`).
+#[derive(Default)]
+pub struct Inner {
+    /// Last bounds the frontend published. `None` until the pane has been laid out once.
+    pub bounds: Option<PaneBounds>
+    /// Whether the frontend currently wants the webview drawn. Distinct from "exists": a hidden
+    /// webview keeps its page, cookies and console.
+    pub visible: bool
+    /// Explicit viewport size in CSS pixels, set through the `browser` tool. While `Some`, the
+    /// frontend's pane bounds still drive position and visibility, but not size.
+    pub viewport: Option<(u32, u32)>
+    /// Approval scope of the last `navigate` call, for `scope_drift` to compare against.
+    pub approved_scope: Option<String>
+    /// What the pane's toolbar currently allows.
+    pub permissions: BrowserPermissions
+    /// Approval scope the scripting switch was turned on for.
+    ///
+    /// Permission to script `localhost:5173` is not permission to script wherever that page
+    /// redirects to, so the grant travels with the origin rather than with the pane. `None` while
+    /// scripting is off.
+    pub script_scope: Option<String>
+}
+
+/// One browser pane: a child webview, the bounds the frontend publishes for it, and the `BrowserHost`
+/// implementation the `browser` tool drives (`:206-250`).
+///
+/// Owned by [`BrowserPanels`], keyed by the frontend's tab id. The tool never names a pane — it
+/// reaches the one bound to its own session, so a tool call in one tab can never drive another tab's
+/// page.
+pub struct BrowserPanel {
+    /// The frontend tab this pane belongs to, echoed back on every event so the right `BrowserPane`
+    /// component reacts to it.
+    key: String
+    /// Label of this pane's child webview.
+    label: String
+    backend: Mutex<Option<Backend>>
+    events: Mutex<Option<Emitter>>
+    inner: Mutex<Inner>
+    /// `(started, finished)` load generations, with the condvar `Finished` signals (`:452-469`).
+    ///
+    /// `started` is bumped on every `Started`; `finished` is set to `started` on every `Finished`.
+    /// `navigate` snapshots `started` before acting and only accepts a `finished` past that — so a
+    /// `Finished` for the page being navigated *away from* cannot satisfy its wait. Redirect-safe by
+    /// construction, since a redirect fires its own `Started`; a URL comparison would not survive it.
+    load: Mutex<(u64, u64)>
+    loaded: std::sync::Condvar
+    /// Set once this page has been caught refusing `eval` (`:236-241`). Cleared on every load start,
+    /// because it is a property of the document, not of the pane.
+    eval_refused: AtomicBool
+    /// Whether the pane's webview exists (`:250-256`).
+    created: AtomicBool
+    /// Whether the helper could not embed the pane and opened a detached window instead.
+    detached: AtomicBool
+    /// How long a navigation waits for `Finished`.
+    ///
+    /// A field rather than the constant so a test can drive the timeout path in milliseconds; the
+    /// real 20 s is the right product value and an unbearable test value.
+    load_timeout: Mutex<Duration>
+    /// How long `request_permission` waits for the user to light the switch.
+    ///
+    /// Same reasoning as `load_timeout`: 120 s is right in a window and impossible in a test.
+    permission_wait: Mutex<Duration>
+    /// Signalled whenever the toolbar writes the switches.
+    ///
+    /// `request_permission` waits on this rather than re-reading `permissions()` on a timer: the
+    /// state it is waiting for is in this process, so a poll would add up to one interval of latency
+    /// to every granted `eval` for no reason.
+    permissions_cv: std::sync::Condvar
+    /// The lock `permissions_cv` waits on and `set_permissions` writes under.
+    ///
+    /// A separate lock from `inner` on purpose: `permissions()` is called from the toolbar on every
+    /// render, and holding `inner` across a 120 s wait would stall it.
+    perm_lock: Mutex<()>
+    /// The awaited-script poll's own wait, which nothing notifies.
+    poll_cv: std::sync::Condvar
+    /// Serializes webview creation, so two racing tool calls cannot create two panes for one label.
+    create_lock: Mutex<()>
+}
+
+impl BrowserPanel {
+    pub fn new(
+        key: String,
+        label: String,
+        backend: Option<Backend>,
+        events: Option<Emitter>,
+    ) -> BrowserPanel {
+        BrowserPanel {
+            key,
+            label,
+            backend: Mutex::new(backend),
+            events: Mutex::new(events),
+            inner: Mutex::new(Inner::default()),
+            load: Mutex::new((0, 0)),
+            loaded: std::sync::Condvar::new(),
+            eval_refused: AtomicBool::new(false),
+            created: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            load_timeout: Mutex::new(Duration::from_secs(limits::BROWSER_LOAD_TIMEOUT_SECS)),
+            permission_wait: Mutex::new(Duration::from_secs(limits::BROWSER_PERMISSION_WAIT_SECS)),
+            permissions_cv: std::sync::Condvar::new(),
+            perm_lock: Mutex::new(()),
+            poll_cv: std::sync::Condvar::new(),
+            create_lock: Mutex::new(()),
+        }
+    }
+    /// Shorten the load deadline (a test seam; see the field's note).
+    pub fn with_load_timeout(self, d: Duration) -> BrowserPanel {
+        self.load_timeout.with_mut(fn(v) { *v = d })
+        self
+    }
+    /// Shorten the permission deadline (a test seam; see the field's note).
+    pub fn with_permission_wait(self, d: Duration) -> BrowserPanel {
+        self.permission_wait.with_mut(fn(v) { *v = d })
+        self
+    }
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    /// Whether this pane's webview exists.
+    pub fn is_created(&self) -> bool {
+        self.created.load()
+    }
+    /// Whether this pane is a detached window rather than an embedded child view.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load()
+    }
+    /// Whether this page has been caught refusing `eval` (a test seam).
+    #[cfg(test)]
+    pub fn eval_refused_for_test(&self) -> bool {
+        self.eval_refused.load()
+    }
+    /// Create the webview, for a test that drives the panel without a frontend.
+    #[cfg(test)]
+    pub fn ensure_webview_for_test(&self) -> Result<(), String> {
+        self.ensure_webview().map(fn(_) { () })
+    }
+    /// The backend, when one is attached.
+    fn require_backend(&self) -> Result<Backend, String> {
+        self.backend.with(fn(b) { b.clone() }).ok_or_else(
+            fn() { "browser pane is not attached to a window yet".to_string() },
+        )
+    }
+    /// The backend, if any — for the calls that answer `Option`/`Vec` rather than failing.
+    fn maybe_backend(&self) -> Option<Backend> {
+        self.backend.with(fn(b) { b.clone() })
+    }
+    /// Install the backend after construction (the table hands it out at `attach`).
+    pub fn set_backend(&self, backend: Backend) {
+        self.backend.with_mut(fn(b) { *b = Some(backend) })
+    }
+    fn emit(&self, name: &str, payload: std::json::Value) {
+        let held = self.events.with(fn(e) { e.clone() })
+        if let Some(e) = held {
+            e.emit(name, payload)
+        }
+    }
+    /// Right half of the window, used only when the tool opens a page before the pane has ever
+    /// reported bounds.
+    fn fallback_bounds(backend: Option<&Backend>) -> PaneBounds {
+        match backend.and_then(fn(b) { b.window_size() }) {
+            Some((width, height)) => {
+                PaneBounds { x: width / 2.0, y: 0.0, width: width / 2.0, height }
+            }
+            None => PaneBounds { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+        }
+    }
+    /// The bounds to create or place at: the frontend's when usable, else the fallback (`:315-320`).
+    fn bounds_or_fallback(&self, backend: &Backend) -> PaneBounds {
+        let stored = self.inner.with(fn(i) { i.bounds })
+        match stored {
+            Some(b) if b.is_usable() => b
+            _ => BrowserPanel::fallback_bounds(Some(backend))
+        }
+    }
+    /// Create the child webview if it does not exist (`:300-400`).
+    ///
+    /// Bounds are already real by the time a tool gets here: a pane exists only because the frontend
+    /// published bounds for it, and [`SessionBrowser::panel`] has already waited for that. The
+    /// fallback covers only the pane it had to invent because the frontend never answered.
+    fn ensure_webview(&self) -> Result<Backend, String> {
+        if self.is_created() {
+            return self.require_backend()
+        }
+        // Serialized: the socket allows several commands in flight, so two tool calls could both see
+        // `created == false` and both send `pane.create` for one label. The helper's `PaneTable::insert`
+        // would then silently drop the first `ChildView` — freeing a webview whose `on_load` may
+        // already have fired — and the second `create` would answer a `detached` nobody read.
+        let _guard = self.create_lock.lock()
+        // Re-checked under the lock, so the loser of a race returns the winner's backend.
+        if self.is_created() {
+            return self.require_backend()
+        }
+        let backend = self.require_backend()?
+        let b = self.bounds_or_fallback(&backend)
+        let (w, h) = b.size()
+        // Start blank and let `navigate` follow: building straight to the target URL would race the
+        // console patch on the first page, which is the page whose load errors matter most.
+        let detached = backend.create(
+            &self.label,
+            b.x,
+            b.y,
+            w as f64,
+            h as f64,
+            CONSOLE_PATCH,
+            load_browser_ephemeral(),
+        )?
+        self.created.store(true)
+        self.detached.store(detached)
+        self.inner.with_mut(fn(i) { i.visible = true })
+        Ok(backend)
+    }
+    /// Apply the frontend's bounds. Also the signal that the pane is laid out (`:402-441`).
+    pub fn set_bounds(&self, bounds: PaneBounds, visible: bool) -> Result<(), String> {
+        let (viewport, changed) = self.inner.with_mut(
+            fn(inner) {
+                let changed = match inner.bounds {
+                    Some(b) => {
+                        (b.x, b.y, b.width, b.height) != (
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                        )
+                    }
+                    None => true
+                }
+                inner.bounds = Some(bounds)
+                inner.visible = visible
+                (inner.viewport, changed)
+            },
+        )
+        let _ = changed
+        let Some(backend) = self.maybe_backend() else {
+            // No webview yet is the normal case on the pane's first layout — `ensure_webview` reads
+            // the bounds we just stored.
+            return Ok(())
+        }
+        if !self.is_created() {
+            return Ok(())
+        }
+        if visible && bounds.is_usable() {
+            // A tool-set viewport wins over the pane's rectangle: laying the page out at a size the
+            // pane is not is the whole point.
+            let (pw, ph) = match viewport {
+                Some(v) => v
+                None => bounds.size()
+            }
+            backend.set_frame(&self.label, bounds.x, bounds.y, pw as f64, ph as f64)?
+            backend.set_visible(&self.label, true)
+        } else {
+            backend.set_visible(&self.label, false)
+        }
+    }
+    /// One load started or finished (`:335-348`).
+    pub fn on_load(&self, phase: LoadPhase) {
+        match phase {
+            LoadPhase::Started => {
+                // A new document brings its own CSP.
+                self.eval_refused.store(false)
+                let mut guard = self.load.lock()
+                let (started, _) = *guard
+                *guard = (started + 1, guard.1)
+            }
+            LoadPhase::Finished => {
+                {
+                    let mut guard = self.load.lock()
+                    let (started, _) = *guard
+                    *guard = (guard.0, started)
+                }
+                self.loaded.notify_all()
+            }
+        }
+    }
+    /// The user closed the pane's window (`:1041-1050`).
+    pub fn on_closed(&self) {
+        self.created.store(false)
+        self.inner.with_mut(fn(i) { i.visible = false })
+    }
+    /// Wait for a `Finished` whose generation is past `gen_before`, or until the deadline (`:452-469`).
+    ///
+    /// Returns whether it timed out; a timeout still falls through so the caller reads whatever the
+    /// pane has. The re-check happens *under* the lock on both sides of the wait, so a `Finished`
+    /// landing between the check and the wait is not a lost wakeup.
+    pub fn wait_for_load(&self, gen_before: u64) -> bool {
+        let budget = self.load_timeout.with(fn(d) { *d })
+        let deadline = std::time::Instant::now() + budget
+        let mut guard = self.load.lock()
+        loop {
+            if guard.1 > gen_before {
+                return false
+            }
+            let left = deadline.duration_since(std::time::Instant::now())
+            if left.is_zero() {
+                return true
+            }
+            let _ = self.loaded.wait_timeout(&mut guard, left)
+        }
+    }
+    /// Wait out a load in flight (`:471-484`).
+    ///
+    /// `started`'s current value names the load in flight (or most recently started), so waiting for
+    /// a `Finished` past *that minus one* covers both states: an in-flight load is waited out, an
+    /// already-settled page resolves immediately.
+    pub fn wait_for_pending_load(&self) {
+        let started = self.load.with(fn(g) { g.0 })
+        let finished = self.load.with(fn(g) { g.1 })
+        if finished >= started {
+            return
+        }
+        let _ = self.wait_for_load(started.saturating_sub(1))
+    }
+    /// `(started, finished)`, for a test and for `navigate`'s snapshot.
+    pub fn load_generations(&self) -> (u64, u64) {
+        self.load.with(fn(g) { *g })
+    }
+    /// Apply the toolbar's switches, pinning a fresh scripting grant to whatever origin the pane is
+    /// on right now (`:669-688`).
+    pub fn set_permissions(&self, next: BrowserPermissions) -> BrowserPermissions {
+        let current = self.current_scope()
+        // Held across the write so a waiter's re-check cannot interleave with it (see
+        // `wait_for_grant`).
+        {
+            let _held = self.perm_lock.lock()
+            self.inner.with_mut(
+                fn(inner) {
+                    // Re-pin only on the off→on edge. Re-pinning on every write would let a no-op
+                    // toolbar update silently move a grant onto a page the user never looked at,
+                    // which is exactly what the pinning prevents.
+                    if next.script && !inner.permissions.script {
+                        inner.script_scope = current
+                    }
+                    if !next.script {
+                        inner.script_scope = None
+                    }
+                    inner.permissions = next
+                },
+            )
+        }
+        // Wake `request_permission`, which is waiting on exactly this write.
+        self.permissions_cv.notify_all()
+        self.stored_permissions()
+    }
+    /// Wait until `action` is allowed or `budget` runs out. `true` when it became allowed.
+    ///
+    /// The predicate is re-checked **under `perm_lock`**, the same lock `set_permissions` takes around
+    /// its write. Checking it in the caller and then waiting was a lost wakeup: a switch flipped in
+    /// between blocked `eval` for the whole remaining budget (up to 120 s) after the user had already
+    /// lit it.
+    fn wait_for_grant(&self, action: &str, budget: Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget
+        let mut guard = self.perm_lock.lock()
+        loop {
+            if self.permissions().refusal(action).is_none() {
+                return true
+            }
+            let left = deadline.duration_since(std::time::Instant::now())
+            if left.is_zero() {
+                return false
+            }
+            let _ = self.permissions_cv.wait_timeout(&mut guard, left)
+        }
+    }
+    /// The switches as the user set them, before the origin check (`:690-693`).
+    pub fn stored_permissions(&self) -> BrowserPermissions {
+        self.inner.with(fn(i) { i.permissions })
+    }
+    /// The approval scope the scripting grant is pinned to.
+    pub fn script_scope(&self) -> Option<String> {
+        self.inner.with(fn(i) { i.script_scope.clone() })
+    }
+    /// The current approval scope of the pane, read straight off the webview (`:695-700`).
+    ///
+    /// Synchronous — no `eval` round trip just to learn the URL, which matters because
+    /// `permissions()` is called by the toolbar every couple of seconds.
+    fn current_scope(&self) -> Option<String> {
+        let backend = self.maybe_backend()?
+        if !self.is_created() {
+            return None
+        }
+        let url = backend.url(&self.label)?
+        Some(approval_scope_of(&url))
+    }
+    /// The raw current URL, for `scope_drift`.
+    fn current_url(&self) -> Option<String> {
+        let backend = self.maybe_backend()?
+        if !self.is_created() {
+            return None
+        }
+        backend.url(&self.label)
+    }
+    /// One injection attempt: no liveness probing, no retry (`:486-521`).
+    fn eval_once(&self, js: &str, timeout: Duration) -> EvalOutcome {
+        if !self.is_created() {
+            return EvalOutcome::Done(Err("the browser pane is not open".to_string()))
+        }
+        let Ok(backend) = self.require_backend() else {
+            return EvalOutcome::Done(Err("the browser pane is not open".to_string()))
+        }
+        match backend.eval(&self.label, js, timeout) {
+            EvalOutcome::Done(Ok(v)) => EvalOutcome::Done(Ok(unquote_once(v)))
+            EvalOutcome::Done(Err(e)) => EvalOutcome::Done(Err(e))
+            EvalOutcome::TimedOut => EvalOutcome::TimedOut
+        }
+    }
+    /// Evaluate `js` and return the JSON-serialized result, with crash recovery (`:523-601`).
+    ///
+    /// A timeout on the first attempt does not mean the script is slow — the page may have crashed
+    /// its own renderer. So a timeout triggers a short liveness probe; if the probe also times out
+    /// the renderer is gone, and the pane is reloaded and the original script retried exactly once.
+    fn eval_raw(&self, js: &str) -> Result<String, String> {
+        let eval_timeout = Duration::from_secs(limits::BROWSER_EVAL_TIMEOUT_SECS)
+        if let EvalOutcome::Done(r) = self.eval_once(js, eval_timeout) {
+            return r
+        }
+        let timeout_msg = fn() {
+            format(
+                "script did not return within {}s — it may be blocking the page's main thread, or awaiting something that never settles",
+                limits::BROWSER_EVAL_TIMEOUT_SECS,
+            )
+        }
+        // Probe answered (Ok or Err, just not another timeout): the page's main thread was genuinely
+        // busy, not gone.
+        let probed = self.eval_once("1", Duration::from_secs(limits::BROWSER_PROBE_TIMEOUT_SECS))
+        match probed {
+            EvalOutcome::TimedOut => {}
+            _ => return Err(timeout_msg())
+        }
+        // The probe timed out too: the renderer is gone. Reload once and retry exactly once.
+        let backend = self.require_backend().map_err(
+            fn(_) { "the browser pane is not open".to_string() },
+        )?
+        let gen_before = self.load.with(fn(g) { g.0 })
+        backend.reload(&self.label).map_err(
+            fn(e) { format("the renderer crashed, and reloading the pane failed: {e}") },
+        )?
+        let _ = self.wait_for_load(gen_before)
+        match self.eval_once(js, eval_timeout) {
+            EvalOutcome::Done(Ok(v)) => Ok(v)
+            EvalOutcome::Done(Err(e)) => {
+                Err(
+                    format(
+                        "the browser pane's renderer crashed; it was reloaded, but the retried script still failed: {e}",
+                    ),
+                )
+            }
+            EvalOutcome::TimedOut => {
+                Err(
+                    format(
+                        "the browser pane's renderer crashed; it was reloaded, but the retried script still did not return within {}s",
+                        limits::BROWSER_EVAL_TIMEOUT_SECS,
+                    ),
+                )
+            }
+        }
+    }
+    /// Run `js` in the page and return its result, JSON-serialized once (`:603-667`).
+    ///
+    /// Tries each [`Inject`] form in turn until one produces an envelope: the wrong form for a given
+    /// script is a compile error, which cannot be caught in the page, so "no envelope came back" is
+    /// the signal to try the next. A page that refuses `eval` is remembered for as long as it stays
+    /// loaded, so only the first script on such a page pays for the discovery.
+    pub fn eval_json(&self, js: &str) -> Result<String, String> {
+        let refused = self.eval_refused.load()
+        let order = Inject::order(js, refused)
+        let mut unparsed: Option<String> = None
+        for how in order {
+            let raw = self.eval_raw(&wrap(js, how))?
+            let Some(env) = parse_envelope(&raw) else {
+                // This form did not compile. Remember the text in case every form fails, so the
+                // model is told something real rather than "no envelope".
+                unparsed = Some(raw)
+                continue
+            }
+            match env {
+                Envelope::Ok(v) => return Ok(v)
+                Envelope::Pending(id) => return self.await_pending(&id)
+                e if e.is_eval_refusal() && how == Inject::IndirectEval => {
+                    // Latched, not retried blindly: every later script on this page skips straight
+                    // to the inline forms.
+                    self.eval_refused.store(true)
+                    continue
+                }
+                e => return Err(e.error_text())
+            }
+        }
+        Err(
+            match unparsed {
+                Some(raw) if !raw.trim().is_empty() => {
+                    format(
+                        "the script could not be compiled in the page — neither as an expression nor as a function body. The engine reported: {}",
+                        head(&raw, 400),
+                    )
+                }
+                _ => {
+                    "the script could not be compiled in the page — neither as an expression nor as a function body. Check it for a syntax error.".to_string()
+                }
+            },
+        )
+    }
+    /// Wait out a script that returned a promise, polling the slot it was parked in (`:669-700`).
+    ///
+    /// `evaluateJavaScript` resolves with the promise *object*, never with what it settles to, so a
+    /// script using `await` used to come back as an opaque `{}` — while the tool's own schema said
+    /// "await works". This is what makes that true.
+    pub fn await_pending(&self, id: &str) -> Result<String, String> {
+        let script = poll_script(id)
+        let deadline = std::time::Instant::now() +
+            Duration::from_secs(limits::BROWSER_EVAL_TIMEOUT_SECS)
+        loop {
+            let raw = self.eval_raw(&script)?
+            if let Some(env) = parse_envelope(&raw) {
+                return match env {
+                    Envelope::Ok(v) => Ok(v)
+                    // A slot never re-parks; `pending` here would be a bug.
+                    Envelope::Pending(_) => {
+                        Err("the browser pane lost track of an awaited script".to_string())
+                    }
+                    e => Err(e.error_text())
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    format(
+                        "the script returned a promise that had not settled after {}s",
+                        limits::BROWSER_EVAL_TIMEOUT_SECS,
+                    ),
+                )
+            }
+            self.pause_between_polls(limits::BROWSER_PENDING_POLL_MS)
+        }
+    }
+    /// Wait one poll interval before re-reading the page's slot.
+    ///
+    /// A condvar rather than `thread::sleep` so the wait is interruptible: the state being polled is
+    /// the *page's*, so nothing here notifies — but a pane torn down mid-poll can, and the wait is
+    /// then over at once instead of after a full interval.
+    fn pause_between_polls(&self, ms: u64) {
+        // Its own condvar: sharing `permissions_cv` meant a toolbar write during an `await` woke the
+        // poll early, so the loop re-evaluated the page's slot immediately. It sleeps a fixed
+        // `PENDING_POLL`.
+        let mut tick = std::sync::Mutex::new(())
+        let _ = self.poll_cv.wait_timeout(&mut tick.lock(), Duration::from_millis(ms))
+    }
+    /// Whether the pane's actual document is the one we asked for.
+    ///
+    /// A settled generation alone does not prove a navigation landed: the blank document a fresh
+    /// webview loads settles asynchronously, and on this side of a pipe that `Finished` can arrive
+    /// *after* `navigate` snapshotted its generation — so the wait is satisfied by a load nobody
+    /// asked for, and `page_info` then reads `about:blank`. Comparing the document is what closes the gap.
+    fn at_document(&self, url: &str) -> bool {
+        match self.maybe_backend().and_then(fn(b) { b.url(&self.label) }) {
+            Some(cur) => same_document(&cur, url) ||
+                approval_scope_of(&cur) == approval_scope_of(url) ||
+                same_opaque(&cur, url)
+            None => false
+        }
+    }
+    /// The page's url, title and a cheap fingerprint of the rendered document (`:702-736`).
+    fn page_info(&self) -> Result<PageInfo, String> {
+        // The fingerprint is a djb2 over the rendered HTML: cheap enough to run on every
+        // `navigate`/`reload`/`info`, and different whenever the document actually differs — which is
+        // what lets a reload after a rebuild read as new work rather than a repeated call.
+        let raw = self.eval_json(PAGE_INFO_SCRIPT)?
+        // `eval_json` hands back the result JSON-serialized, so a string result arrives
+        // double-encoded: unwrap one layer, then parse.
+        let once = match std::json::parse(&raw) {
+            Ok(v) => match v.as_str() {
+                Some(s) => s.to_string()
+                None => raw
+            }
+            Err(_) => raw
+        }
+        // The parse failing here is not a serde problem the model can act on: it means the page
+        // handed back something that is not the shape this script asks for. Name the text, not the
+        // byte offset — `expected value at line 1 column 1` was what the model actually saw.
+        PageInfo::from_json(&std::json::parse(&once).unwrap_or(std::json::Value::Null)).ok_or_else(
+            fn() {
+                format(
+                    "the page did not return a readable url and title (got: {})",
+                    head(&once, 200),
+                )
+            },
+        )
+    }
+}
+
+/// The `page_info` probe (`:706-712`).
+pub const PAGE_INFO_SCRIPT: &str = "JSON.stringify({url: location.href, title: document.title, fingerprint: (function(){var s = document.documentElement.outerHTML, h = 5381; for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return s.length.toString(36) + '-' + h.toString(36);})()})"
+
+impl BrowserHost for BrowserPanel {
+    fn navigate(&self, url: &str) -> BrowserResult<PageInfo> {
+        let backend = self.ensure_webview()?
+        // Parse first and refuse with our own sentence, so a
+        // malformed URL is a message about the URL rather than whatever the webview happens to say.
+        if !is_opaque_url(url) {
+            if let Err(e) = pkg::base::url::parse(url) {
+                return Err(format("'{url}' is not a valid URL: {e}"))
+            }
+        }
+        // Snapshot the generation *before* navigating: `wait_for_load` then only accepts a `Finished`
+        // whose generation is past this, so the previous page's own (already in-flight) `Finished`
+        // cannot satisfy this call.
+        let current = backend.url(&self.label)
+        let mut gen_before = self.load.with(fn(g) { g.0 })
+        backend.navigate(&self.label, url).map_err(fn(e) { format("navigation failed: {e}") })?
+        // A fragment-only change is same-document: no load fires, and a rewritten file would not be
+        // re-read. Reload to get both.
+        if let Some(c) = current {
+            if same_document(&c, url) {
+                gen_before = self.load.with(fn(g) { g.0 })
+                backend.reload(&self.label).map_err(fn(e) { format("reload failed: {e}") })?
+            }
+        }
+        let timed_out = {
+            let mut baseline = gen_before
+            let mut timed_out = self.wait_for_load(baseline)
+            // A `Finished` for a document we did not ask for can land after our snapshot: the
+            // blank one a fresh webview loads, or the page we are navigating away from. Each pass
+            // advances the baseline past the `Finished` just observed, so this converges on our own
+            // load — or on the deadline, which is reported as a timeout rather than as a page.
+            while !timed_out && !self.at_document(url) {
+                let settled = self.load.with(fn(g) { g.1 })
+                if settled <= baseline {
+                    break
+                }
+                baseline = settled
+                timed_out = self.wait_for_load(baseline)
+            }
+            timed_out
+        }
+        // This is the only path that goes through the tool's approval gate, so it is the only place
+        // that needs to record what was approved.
+        self.inner.with_mut(fn(i) { i.approved_scope = Some(approval_scope_of(url)) })
+        let mut info = self.page_info().unwrap_or_else(
+            fn(_) { PageInfo { url: url.to_string(), title: String::new(), fingerprint: None } },
+        )
+        if timed_out {
+            info.title = format(
+                "{} [load did not finish within {}]",
+                info.title,
+                human_duration(self.load_timeout.with(fn(d) { *d })),
+            )
+        }
+        Ok(info)
+    }
+    fn reload(&self) -> BrowserResult<PageInfo> {
+        let backend = self.require_backend()?
+        if !self.is_created() {
+            return Err("the browser pane is not open".to_string())
+        }
+        let gen_before = self.load.with(fn(g) { g.0 })
+        backend.reload(&self.label).map_err(fn(e) { format("reload failed: {e}") })?
+        let _ = self.wait_for_load(gen_before)
+        self.page_info()
+    }
+    fn eval(&self, js: &str) -> BrowserResult<String> {
+        self.eval_json(js)
+    }
+    fn info(&self) -> BrowserResult<PageInfo> {
+        self.page_info()
+    }
+    fn screenshot(&self, path: &str, full_page: bool) -> BrowserResult<Shot> {
+        let backend = self.require_backend()?
+        if !self.is_created() {
+            return Err("the browser pane is not open".to_string())
+        }
+        // A hidden native view has nothing composited to snapshot, so refuse rather than return a
+        // blank PNG the model would then reason about as if it were the page. A *detached* window is
+        // visible in its own right, so it can always be captured.
+        let visible = self.inner.with(fn(i) { i.visible })
+        if !visible && !self.is_detached() {
+            return Err(
+                "the browser pane is hidden; show it before taking a screenshot (the capture reads composited pixels, so a hidden pane would come back blank)".to_string(),
+            )
+        }
+        // A load still in flight has not composited its content yet, so the snapshot would read the
+        // old page (or a blank one). Wait it out; a timeout still captures what is there.
+        self.wait_for_pending_load()
+        let bytes = backend.snapshot(
+            &self.label,
+            path,
+            Duration::from_secs(limits::BROWSER_SNAPSHOT_TIMEOUT_SECS),
+        )?
+        // Read only the header: the capture is already a valid PNG because the helper just encoded
+        // it, and reading a 4 MB screenshot back off disk to learn two numbers is waste.
+        let head_bytes = read_head(path, 24).map_err(
+            fn(e) { format("could not read the screenshot: {}", e.message()) },
+        )?
+        let (width, height) = png_dimensions(head_bytes.as_slice()).unwrap_or((0, 0))
+        Ok(
+            Shot {
+                width,
+                height,
+                bytes,
+                // Real full-document capture means resizing the view, which is out of scope here:
+                // always the viewport, regardless of what `full_page` asked for.
+                full_page: false,
+            },
+        )
+    }
+    fn resize(&self, viewport: Option<(u32, u32)>) -> BrowserResult<(u32, u32)> {
+        let viewport = viewport.map(fn(v) { clamp_viewport(v.0, v.1) })
+        let bounds = self.inner.with_mut(
+            fn(inner) {
+                inner.viewport = viewport
+                inner.bounds
+            },
+        )
+        let backend = self.require_backend()?
+        if !self.is_created() {
+            return Err("the browser pane is not open".to_string())
+        }
+        // Position still follows the pane; only the size is ours. Visibility is deliberately left
+        // alone: `set_bounds` owns it, and showing a covered pane here would draw the page over the
+        // modal hiding it.
+        let b = match bounds {
+            Some(b) if b.is_usable() => b
+            _ => BrowserPanel::fallback_bounds(Some(&backend))
+        }
+        let (w, h) = match viewport {
+            Some(v) => v
+            None => b.size()
+        }
+        backend.set_frame(&self.label, b.x, b.y, w as f64, h as f64)?
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("paneId".to_string(), std::json::Value::text(&self.key))
+        let _ = payload.insert("width".to_string(), u64::from(w).to_json())
+        let _ = payload.insert("height".to_string(), u64::from(h).to_json())
+        let _ = payload.insert(
+            "overridden".to_string(),
+            std::json::Value::boolean(viewport.is_some()),
+        )
+        self.emit("browser-viewport-changed", std::json::Value::object(payload))
+        Ok((w, h))
+    }
+    fn console(&self) -> BrowserResult<Vec<ConsoleMessage>> {
+        if !self.is_created() {
+            return Ok(Vec::new())
+        }
+        // The patch may be absent for one tick after a cross-document navigation; an empty array is
+        // the right answer then, not an error.
+        let raw = self.eval_json(
+            "JSON.stringify(window.__shibaConsole ? window.__shibaConsole.drain() : [])",
+        )?
+        let once = match std::json::parse(&raw) {
+            Ok(v) => match v.as_str() {
+                Some(s) => s.to_string()
+                None => raw
+            }
+            Err(_) => raw
+        }
+        // A malformed entry costs only itself: both fields default, so one bad object cannot hide
+        // the rest of the buffer.
+        let parsed = std::json::parse(&once).ok().and_then(
+            fn(v) { std::json::from_value::<Vec<ConsoleMessage>>(&v).ok() },
+        ).map(
+            fn(msgs) {
+                // No level rewriting: a level is whatever the page wrote and never invented here.
+                // Inventing `log` for an absent one would render `[log] …` instead of `[] …`.
+                msgs.iter().map(fn(m) { m.clone() }).collect::<Vec<ConsoleMessage>>()
+            },
+        )
+        match parsed {
+            Some(msgs) => {
+                Ok(
+                    msgs.iter().filter(fn(m) { !is_plugin_acl_noise(&m.text) }).map(
+                        fn(m) { m.clone() },
+                    ).collect(),
+                )
+            }
+            None => {
+                Err(
+                    format(
+                        "the page did not return a readable console buffer (got: {})",
+                        head(&once, 200),
+                    ),
+                )
+            }
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.is_created()
+    }
+    /// The toolbar's switches, with the scripting grant re-checked against where the pane actually is
+    /// (`:912-938`).
+    ///
+    /// A page is free to move — a redirect, a `location.href` from its own script, a login bounce —
+    /// and the switch the user lit was lit for the origin they were looking at. Re-deriving it here
+    /// rather than trusting the stored flag is what stops a drifted pane from carrying the grant with
+    /// it.
+    fn permissions(&self) -> BrowserPermissions {
+        let (mut perms, granted) = self.inner.with(
+            fn(i) { (i.permissions, i.script_scope.clone()) },
+        )
+        if perms.script {
+            // No grant recorded, or the pane has moved off it: no scripting. A pane with no webview
+            // yet also fails this, which is right — there is nothing to script.
+            let current = self.current_scope()
+            if granted.is_none() || granted != current {
+                perms.script = false
+            }
+        }
+        perms
+    }
+    fn script_suspended(&self) -> Option<(String, String)> {
+        let (script, granted) = self.inner.with(
+            fn(i) { (i.permissions.script, i.script_scope.clone()) },
+        )
+        if !script {
+            return None
+        }
+        let granted = granted?
+        let current = self.current_scope()?
+        if granted != current {
+            return Some((granted, current))
+        }
+        None
+    }
+    fn can_request_permission(&self) -> bool {
+        // A pane with no switch to show cannot ask: the toolbar renders the switches only once the
+        // webview exists.
+        self.is_created()
+    }
+    fn request_permission(&self, action: &str) -> bool {
+        let Some(key) = BrowserPermissions::switch_key(action) else {
+            return false
+        }
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("paneId".to_string(), std::json::Value::text(&self.key))
+        let _ = payload.insert("key".to_string(), std::json::Value::text(key))
+        self.emit("browser-permission-requested", std::json::Value::object(payload))
+        let budget = self.permission_wait.with(fn(d) { *d })
+        // Re-checks the predicate under `perm_lock` on every wakeup, so a switch flipped between the
+        // request and the wait is seen rather than waited out.
+        let granted = self.wait_for_grant(action, budget)
+        // The flag clears either way, so the toolbar stops highlighting a switch nobody waits on.
+        let mut cleared = std::json::Object::new()
+        let _ = cleared.insert("paneId".to_string(), std::json::Value::text(&self.key))
+        let _ = cleared.insert("key".to_string(), std::json::Value::Null)
+        self.emit("browser-permission-requested", std::json::Value::object(cleared))
+        granted
+    }
+    fn scope_drift(&self) -> Option<ScopeDrift> {
+        let approved = self.inner.with(fn(i) { i.approved_scope.clone() })?
+        // Synchronous: no `eval` round trip needed just to read the URL.
+        let current = self.current_url()?
+        scope_drift_between(&approved, &current)
+    }
+    fn close(&self) -> BrowserResult<()> {
+        if let Some(backend) = self.maybe_backend() {
+            if self.is_created() {
+                backend.close(&self.label)?
+            }
+        }
+        self.inner.with_mut(
+            fn(inner) {
+                inner.visible = false
+                // A viewport override belongs to the page that was open; the next page must not
+                // inherit a size the model set for the last one.
+                inner.viewport = None
+            },
+        )
+        self.created.store(false)
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("paneId".to_string(), std::json::Value::text(&self.key))
+        self.emit("browser-closed", std::json::Value::object(payload))
+        Ok(())
+    }
+}
+
+/// Every live pane, keyed by the frontend tab that owns it, plus the session→pane bindings the tool
+/// resolves through (`:977-1039`).
+///
+/// The agent gets a [`SessionBrowser`] over this instead of a panel, so a tool call always lands in
+/// *its own* tab's pane — including the pane that does not exist yet when the tool first runs.
+pub struct BrowserPanels {
+    panes: Mutex<std::collections::Map<String, Arc<BrowserPanel>>>
+    /// session id → pane key. Written by `browser_set_bounds`: the frontend is the only side that
+    /// knows which tab is showing which session, and it re-publishes the binding whenever a
+    /// lazily-opened session arrives.
+    bound: Mutex<std::collections::Map<String, String>>
+    /// Signalled on every binding, awaited by `SessionBrowser::panel`.
+    bound_cv: std::sync::Condvar
+    backend: Mutex<Option<Backend>>
+    events: Mutex<Option<Emitter>>
+    next_label: AtomicU64
+    /// A weak self-reference, so `attach` can install a sink that calls back into this table.
+    ///
+    /// The sink has to own
+    /// something `'static`, and a `Weak` keeps the table from keeping itself alive.
+    me: Mutex<Option<Weak<BrowserPanels>>>
+}
+
+impl BrowserPanels {
+    pub fn new(events: Option<Emitter>) -> BrowserPanels {
+        BrowserPanels {
+            panes: Mutex::new(std::collections::Map::new()),
+            bound: Mutex::new(std::collections::Map::new()),
+            bound_cv: std::sync::Condvar::new(),
+            backend: Mutex::new(None),
+            events: Mutex::new(events),
+            next_label: AtomicU64::new(0),
+            me: Mutex::new(None),
+        }
+    }
+    /// A table that can route pane events back into itself.
+    ///
+    /// The two-step is what a self-referential sink costs: `attach` has to hand the backend a closure
+    /// that calls `on_pane_event` on the *same* table, and `&self` cannot be turned into `'static`
+    /// without a weak pointer to the `Arc` the caller already holds.
+    pub fn shared(events: Option<Emitter>) -> Arc<BrowserPanels> {
+        let panels = Arc::new(BrowserPanels::new(events))
+        panels.me.with_mut(fn(m) { *m = Some(Arc::downgrade(&panels)) })
+        panels
+    }
+    fn emit(&self, name: &str, payload: std::json::Value) {
+        let held = self.events.with(fn(e) { e.clone() })
+        if let Some(e) = held {
+            e.emit(name, payload)
+        }
+    }
+    /// Called once from setup, before any pane exists (`:987-990`).
+    pub fn attach(&self, backend: Backend) {
+        backend.on_event(self.sink())
+        self.backend.with_mut(fn(b) { *b = Some(backend.clone()) })
+        // A pane created before the backend arrived picks it up now.
+        let panes = self.panes.with(
+            fn(p) { p.iter().map(fn(e) { e.1.clone() }).collect::<Vec<_>>() },
+        )
+        for p in panes {
+            p.set_backend(backend.clone())
+        }
+    }
+    /// The sink handed to the backend: routes each pane event back into this table.
+    fn sink(self: &BrowserPanels) -> PaneSink {
+        let weak = self.me.with(fn(m) { m.clone() })
+        Arc::new(
+            move fn(ev: PaneEvent) {
+                if let Some(panels) = weak.as_ref().and_then(fn(w) { w.upgrade() }) {
+                    panels.on_pane_event(ev)
+                }
+            },
+        )
+    }
+    /// A fresh webview label (`:47-55`).
+    fn next_label(&self) -> String {
+        format("{LABEL_PREFIX}-{}", self.next_label.fetch_add(1))
+    }
+    /// The pane for `key`, created on first use (`:1005-1013`).
+    ///
+    /// Creation is the frontend's prerogative in practice — it calls `browser_set_bounds` from the
+    /// pane's `ResizeObserver` — with the one exception of the fallback pane in
+    /// [`SessionBrowser::panel`].
+    pub fn get_or_create(&self, key: &str) -> Arc<BrowserPanel> {
+        let existing = self.panes.with(fn(p) { p.get(key).cloned() })
+        if let Some(p) = existing {
+            return p
+        }
+        let label = self.next_label()
+        let backend = self.backend.with(fn(b) { b.clone() })
+        let events = self.events.with(fn(e) { e.clone() })
+        let fresh = Arc::new(BrowserPanel::new(key.to_string(), label, backend, events))
+        // A racing creator may have won; whoever is in the map is the one that answers.
+        self.panes.with_mut(
+            fn(p) {
+                if let Some(existing) = p.get(key) {
+                    return existing.clone()
+                }
+                let _ = p.insert(key.to_string(), fresh.clone())
+                fresh
+            },
+        )
+    }
+    pub fn get(&self, key: &str) -> Option<Arc<BrowserPanel>> {
+        self.panes.with(fn(p) { p.get(key).cloned() })
+    }
+    /// Publish which pane a session drives (`:1017-1025`).
+    pub fn bind(&self, session_id: &str, key: &str) {
+        let previous = self.bound.with_mut(
+            fn(b) {
+                let previous = b.get(session_id).cloned()
+                if previous.as_ref().map(fn(v) { v.as_str() }) == Some(key) {
+                    return None
+                }
+                let _ = b.insert(session_id.to_string(), key.to_string())
+                previous
+            },
+        )
+        // A pane this session invented while waiting for the frontend is orphaned by the real bind:
+        // nothing else ever names it, so its webview would live until the host exits. The fallback
+        // key is `session:<id>`, which no frontend tab can produce.
+        if let Some(old) = previous {
+            if old != key && old.starts_with("session:") {
+                if let Some(orphan) = self.remove(&old) {
+                    let _ = orphan.close()
+                }
+            }
+        }
+        self.bound_cv.notify_all()
+    }
+    pub fn for_session(&self, session_id: &str) -> Option<Arc<BrowserPanel>> {
+        let key = self.bound.with(fn(b) { b.get(session_id).cloned() })?
+        self.get(&key)
+    }
+    /// Drop a pane and every binding that pointed at it (`:1027-1035`).
+    ///
+    /// The tab closed, or the user closed its pane. A stale binding here would send the next tool call
+    /// to a pane whose webview is gone.
+    pub fn remove(&self, key: &str) -> Option<Arc<BrowserPanel>> {
+        let pane = self.panes.with_mut(fn(p) { p.remove(key) })
+        self.bound.with_mut(fn(b) { b.retain(fn(_k, v) { v.as_str() != key }) })
+        pane
+    }
+    /// The pane labels currently live, for a test.
+    pub fn labels(&self) -> Vec<String> {
+        self.panes.with(
+            fn(p) { p.iter().map(fn(e) { e.1.label().to_string() }).collect::<Vec<_>>() },
+        )
+    }
+    /// Route a pane event to the pane it is about (`:1041-1050`).
+    pub fn on_pane_event(&self, ev: PaneEvent) {
+        match ev {
+            PaneEvent::Load { pane, phase } => {
+                let target = self.panes.with(
+                    fn(p) {
+                        p.iter().find(fn(e) { e.1.label() == pane }).map(fn(e) { e.1.clone() })
+                    },
+                )
+                if let Some(panel) = target {
+                    panel.on_load(phase)
+                }
+            }
+            PaneEvent::Closed { pane } => {
+                let key = self.panes.with(
+                    fn(p) {
+                        p.iter().find(fn(e) { e.1.label() == pane }).map(fn(e) { e.0.clone() })
+                    },
+                )
+                let Some(key) = key else {
+                    return
+                }
+                if let Some(panel) = self.remove(&key) {
+                    panel.on_closed()
+                    // `close` emits `browser-closed` itself, which is what the frontend unmounts the
+                    // pane on — so it is not emitted a second time here.
+                    let _ = panel.close()
+                }
+            }
+        }
+    }
+}
+
+/// One session's view of [`BrowserPanels`]: the `BrowserHost` handed to an agent, resolving to
+/// whichever pane the frontend has bound to that session (`:1053-1203`).
+pub struct SessionBrowser {
+    panels: Arc<BrowserPanels>
+    session_id: String
+}
+
+impl SessionBrowser {
+    pub fn new(panels: Arc<BrowserPanels>, session_id: String) -> SessionBrowser {
+        SessionBrowser { panels, session_id }
+    }
+    /// The pane this session drives, asking the frontend to open one if the tab has none (`:1057-1090`).
+    ///
+    /// Falls back to a pane of its own — laid out on the right half of the window — if the frontend
+    /// never answers, so a tool call never fails merely because no tab was listening.
+    pub fn panel(&self) -> Result<Arc<BrowserPanel>, String> {
+        if let Some(p) = self.panels.for_session(&self.session_id) {
+            return Ok(p)
+        }
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("sessionId".to_string(), std::json::Value::text(&self.session_id))
+        self.panels.emit("browser-open-requested", std::json::Value::object(payload))
+        let deadline = std::time::Instant::now() +
+            Duration::from_secs(limits::BROWSER_LAYOUT_TIMEOUT_SECS)
+        let mut guard = self.panels.bound.lock()
+        loop {
+            let bound = guard.get(self.session_id.as_str()).cloned()
+            if let Some(key) = bound {
+                drop(guard)
+                return Ok(self.panels.get_or_create(&key))
+            }
+            let left = deadline.duration_since(std::time::Instant::now())
+            if left.is_zero() {
+                break
+            }
+            let _ = self.panels.bound_cv.wait_timeout(&mut guard, left)
+        }
+        drop(guard)
+        if let Some(p) = self.panels.for_session(&self.session_id) {
+            return Ok(p)
+        }
+        // Nothing was listening. Keyed by session so a later `browser_set_bounds` for the real tab
+        // does not collide with it.
+        let key = format("session:{}", self.session_id)
+        let pane = self.panels.get_or_create(&key)
+        self.panels.bind(&self.session_id, &key)
+        Ok(pane)
+    }
+    /// The pane, when one already exists — never creating one (`:1160-1175`).
+    fn existing(&self) -> Option<Arc<BrowserPanel>> {
+        self.panels.for_session(&self.session_id)
+    }
+}
+
+impl BrowserHost for SessionBrowser {
+    fn navigate(&self, url: &str) -> BrowserResult<PageInfo> {
+        self.panel()?.navigate(url)
+    }
+    fn reload(&self) -> BrowserResult<PageInfo> {
+        self.panel()?.reload()
+    }
+    fn eval(&self, js: &str) -> BrowserResult<String> {
+        self.panel()?.eval(js)
+    }
+    fn info(&self) -> BrowserResult<PageInfo> {
+        self.panel()?.info()
+    }
+    fn screenshot(&self, path: &str, full_page: bool) -> BrowserResult<Shot> {
+        self.panel()?.screenshot(path, full_page)
+    }
+    fn resize(&self, viewport: Option<(u32, u32)>) -> BrowserResult<(u32, u32)> {
+        self.panel()?.resize(viewport)
+    }
+    fn console(&self) -> BrowserResult<Vec<ConsoleMessage>> {
+        self.panel()?.console()
+    }
+    /// Deliberately does **not** open a pane: "is a page open?" is a question, not a request, and
+    /// answering it by mounting a pane would make the tool pop the browser open on a session that
+    /// only asked.
+    fn is_open(&self) -> bool {
+        match self.existing() {
+            Some(p) => p.is_open()
+            None => false
+        }
+    }
+    /// Only a session with a pane has a switch to show.
+    fn can_request_permission(&self) -> bool {
+        self.existing().is_some()
+    }
+    fn request_permission(&self, action: &str) -> bool {
+        match self.existing() {
+            Some(p) => p.request_permission(action)
+            None => false
+        }
+    }
+    /// No pane yet means no grant: the default has scripting off, which is the right answer for a
+    /// session whose pane the user has never seen.
+    fn permissions(&self) -> BrowserPermissions {
+        match self.existing() {
+            Some(p) => p.permissions()
+            None => BrowserPermissions::default()
+        }
+    }
+    fn script_suspended(&self) -> Option<(String, String)> {
+        self.existing()?.script_suspended()
+    }
+    fn scope_drift(&self) -> Option<ScopeDrift> {
+        self.existing()?.scope_drift()
+    }
+    /// Same reasoning as `is_open`: closing a pane that was never open is already done.
+    fn close(&self) -> BrowserResult<()> {
+        match self.existing() {
+            Some(p) => p.close()
+            None => Ok(())
+        }
+    }
+}

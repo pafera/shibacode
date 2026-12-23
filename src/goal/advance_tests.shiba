@@ -1,0 +1,983 @@
+//! Tests: the stage machine (the cases that call `GoalSession::start`/`start_autonomous`
+//! live in `advance_start_tests`).
+//!
+//! Every fixture parks the session on a real (empty) temp directory:
+//! an empty repo path leaves `effective_cwd()` at `None`, and the acceptance gates fail *closed*
+//! there — a run with no tree to read has verified nothing. These cases are about stage transitions,
+//! so they get a tree; with no `## Acceptance` in it the gate is absent and the transition logic is
+//! what is exercised.
+use std::sync::CancelToken
+
+use pkg::base::redact::redact_secrets
+use pkg::config::autoreview::AutoreviewConfig
+use pkg::goal::state::{AcceptanceBaseProbe, GoalAction, GoalSession, GoalStage, TurnOutcome, DEFAULT_VERIFY_MAX_ITER, REVIEW_CHURN_CONSOLIDATE, REVIEW_CHURN_EXIT}
+use pkg::session::goal_template::strip_goal_template
+use pkg::testing::vectors
+
+fn outcome(h: Option<u64>) -> TurnOutcome {
+    TurnOutcome { plan_hash_now: h, plan_path_report: None }
+}
+
+fn fixture_repo() -> std::fs::TempDir {
+    std::fs::TempDir::new().unwrap()
+}
+
+fn repo_path(t: &std::fs::TempDir) -> String {
+    std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+}
+
+/// A plan good enough to satisfy the mandatory `## Acceptance` requirement, with a script that
+/// trivially passes so the review → commit gate is a no-op for tests about *transitions*.
+const PLAN_WITH_ACCEPTANCE: &str = "# Plan\n\n1. do the thing\n\n## Acceptance\n\n```sh\ntrue\n```\n"
+
+fn session_at(stage: GoalStage, repo: &str) -> GoalSession {
+    let mut s = GoalSession::default()
+    s.text = "g"
+    s.max_iter = 5
+    s.review_max_iter = 3
+    s.verify_max_iter = 3
+    s.stage = stage
+    s.main_repo_path = repo.to_string()
+    s.plan_path = "PLAN.md"
+    s
+}
+
+/// [`session_at`] with a plan on disk carrying an `## Acceptance` section, so leaving planning is
+/// possible.
+fn session_with_plan(stage: GoalStage, repo: &str, plan_body: &str) -> GoalSession {
+    std::fs::write(format("{repo}/PLAN.md").as_str(), plan_body).unwrap()
+    session_at(stage, repo)
+}
+
+fn advance(s: &mut GoalSession, o: TurnOutcome) -> GoalAction {
+    s.advance(o, &CancelToken::new())
+}
+
+/// One review round with the given per-turn signals, returning the action.
+fn review_round(s: &mut GoalSession, findings: u32, edits: u32) -> GoalAction {
+    s.review_findings = findings
+    s.mutating_calls = edits
+    advance(s, outcome(None))
+}
+
+// ---- the review loop ---------------------------------------------------------------------------
+/// A clean pass reports zero findings — even if it happened to edit a file —
+/// so the loop commits.
+#[test]
+fn review_with_no_findings_advances_to_commit() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.mutating_calls = 9
+    s.verify_iters = 1
+    let action = advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Committing)
+    assert_eq(s.review_iters, 1)
+    match action {
+        GoalAction::Inject(prompt) => assert(prompt.contains("Commit"), prompt.as_str())
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+}
+
+/// Findings drive the re-review, not edits — zero mutating_calls but non-zero
+/// findings still loops.
+#[test]
+fn review_with_findings_reviews_again() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_findings = 2
+    s.verify_iters = 1
+    let action = advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Reviewing { iter: 1 })
+    assert_eq(s.review_findings, 0)
+    match action {
+        GoalAction::Inject(prompt) => {
+            assert(prompt.contains("Review the current code changes"), "expected the review prompt")
+        }
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+}
+
+#[test]
+fn review_cap_forces_commit() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.max_iter = 1
+    s.review_max_iter = 1
+    s.verify_max_iter = 1
+    s.mutating_calls = 5
+    s.review_findings = 5
+    s.verify_iters = 1
+    let action = advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Committing)
+    match action {
+        GoalAction::Inject(prompt) => assert(prompt.contains("Commit"), prompt.as_str())
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+}
+
+/// `max_iter` is the user's cap for the run; the review loop takes the smaller
+/// of that and `review_max_iter`.
+#[test]
+fn review_loop_capped_by_review_max_iter_not_max_iter() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_findings = 1
+    advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Reviewing { iter: 1 })
+    s.review_findings = 1
+    advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Reviewing { iter: 2 })
+    s.review_findings = 1
+    let a = advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Committing)
+    match a {
+        GoalAction::Inject(prompt) => assert(prompt.contains("Commit"), prompt.as_str())
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+}
+
+// ---- review churn (findings created by the previous round's own fix) ---------------------------
+/// Round 1 has no predecessor whose fix could have created its findings.
+#[test]
+fn first_review_round_is_never_churn() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    review_round(&mut s, 3, 4)
+    assert_eq(s.review_churn, 0)
+    assert(s.review_edited_last_round, "round 1 found and fixed")
+}
+
+#[test]
+fn refinding_after_a_round_that_fixed_counts_as_churn() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    review_round(&mut s, 3, 4)
+    review_round(&mut s, 2, 2)
+    assert_eq(s.review_churn, 1)
+}
+
+/// The critic reported but the fixer changed nothing (it errored, or the
+/// findings were advisory). The next round is seeing the SAME unfixed issues, not issues the previous
+/// fix created — blaming the fix would make the signal fire on an ordinary stuck review.
+#[test]
+fn findings_after_a_round_that_fixed_nothing_are_not_churn() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    review_round(&mut s, 3, 0)
+    assert(!s.review_edited_last_round, "nothing was fixed")
+    review_round(&mut s, 3, 0)
+    assert_eq(s.review_churn, 0)
+}
+
+#[test]
+fn churn_switches_the_review_prompt_to_consolidation() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    let p1 = match review_round(&mut s, 1, 1) {
+        GoalAction::Inject(x) => x
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+    assert(!p1.contains("Review churn"), "no churn observed yet")
+    let p2 = match review_round(&mut s, 1, 1) {
+        GoalAction::Inject(x) => x
+        other => panic(&format("expected an Inject step, got {other:?}"))
+    }
+    assert_eq(s.review_churn, REVIEW_CHURN_CONSOLIDATE)
+    assert(p2.contains("Review churn"), "guidance not injected")
+    assert(p2.contains("CONSOLIDATE"), "guidance not injected")
+    // Appended as a suffix, so the prompt still strips out of the transcript.
+    assert(p2.starts_with("Review the current code changes"), "prefix lost")
+    assert_eq(strip_goal_template(&p2), Some(String::new()))
+}
+
+/// The cap is deliberately far away — it is the churn signal, not
+/// `review_max_iter`, that stops the loop patching its own patches.
+#[test]
+fn churn_ends_the_review_loop_before_the_iteration_cap() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    for i in 0..3 {
+        review_round(&mut s, 1, 1)
+    }
+    assert_eq(s.review_churn, REVIEW_CHURN_EXIT)
+    assert_eq(
+        s.stage,
+        GoalStage::Committing,
+        "churn must end the loop even though findings remain and the cap is 9",
+    )
+    assert_eq(s.review_iters, 3)
+}
+
+/// `/autoreview` used to skip the churn exit entirely. That held until a run
+/// spent its remaining passes re-finding what the previous pass's fixer had just created, so churn is
+/// now the earlier stop on both paths — and `[autoreview] churn_exit = false` restores the old
+/// behaviour.
+#[test]
+fn autoreview_honours_the_churn_exit_and_can_turn_it_off() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_mode = true
+    s.review_max_iter = 9
+    assert(s.autoreview.churn_exit, "churn exit is on by default")
+    for i in 0..3 {
+        review_round(&mut s, 1, 1)
+    }
+    assert_eq(s.review_churn, REVIEW_CHURN_EXIT)
+    assert_eq(s.stage, GoalStage::Committing, "churn must stop a review run even at cap 9")
+    let mut off = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    off.review_mode = true
+    off.review_max_iter = 9
+    off.autoreview.churn_exit = false
+    for j in 0..3 {
+        review_round(&mut off, 1, 1)
+    }
+    assert_eq(off.review_churn, REVIEW_CHURN_EXIT)
+    let still_reviewing = match off.stage {
+        GoalStage::Reviewing { .. } => true
+        _ => false
+    }
+    assert(still_reviewing, "churn_exit = false keeps reviewing")
+}
+
+// ---- the completion line -----------------------------------------------------------------------
+#[test]
+fn commit_summary_reports_review_churn() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Committing, &p)
+    s.verify_iters = 1
+    s.review_iters = 3
+    s.review_churn = 2
+    let msg = match advance(&mut s, outcome(None)) {
+        GoalAction::Finish(m) => m
+        other => panic(&format("expected Finish, got {other:?}"))
+    }
+    assert(msg.contains("2 review round(s) raised findings created by"), msg.as_str())
+    assert(msg.contains("consolidating"), msg.as_str())
+}
+
+#[test]
+fn commit_summary_omits_the_churn_note_on_a_clean_run() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Committing, &p)
+    s.verify_iters = 1
+    s.review_iters = 1
+    let msg = match advance(&mut s, outcome(None)) {
+        GoalAction::Finish(m) => m
+        other => panic(&format("expected Finish, got {other:?}"))
+    }
+    assert(!msg.contains("raised findings created by"), msg.as_str())
+}
+
+#[test]
+fn commit_finishes_with_summary() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Committing, &p)
+    s.verify_iters = 2
+    s.review_iters = 3
+    let action = advance(&mut s, outcome(None))
+    assert_eq(s.stage, GoalStage::Done)
+    match action {
+        GoalAction::Finish(msg) => {
+            assert(msg.contains("verify: 2"), msg.as_str())
+            assert(msg.contains("review: 3"), msg.as_str())
+        }
+        other => panic(&format("expected Finish, got {other:?}"))
+    }
+}
+
+/// Write a plan carrying the section, drive `advance` to `Committing`, and
+/// assert the Finish text contains "KNOWN RESIDUALS" and one bullet.
+#[test]
+fn the_completion_line_reports_known_residuals() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(
+        GoalStage::Reviewing { iter: 0 },
+        &p,
+        "# Plan\n\n## Known residuals\n\n- src/foo.rs:12 — a leftover debug print\n\n## Notes\n\nnot part of the section\n",
+    )
+    match advance(&mut s, outcome(None)) {
+        GoalAction::Inject(_) => {}
+        other => panic(&format("a clean review pass must advance to commit, got {other:?}"))
+    }
+    assert_eq(s.stage, GoalStage::Committing)
+    let msg = match advance(&mut s, outcome(None)) {
+        GoalAction::Finish(m) => m
+        other => panic(&format("expected Finish, got {other:?}"))
+    }
+    assert(msg.contains("KNOWN RESIDUALS"), msg.as_str())
+    assert(msg.contains("- src/foo.rs:12 — a leftover debug print"), msg.as_str())
+}
+
+// ---- resume() ----------------------------------------------------------------------------------
+#[test]
+fn resume_returns_inject_for_implementing_stage() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Implementing, &p)
+    match s.resume() {
+        GoalAction::Inject(prompt) => assert(
+            prompt.contains("Implement the plan"),
+            "expected the implement prompt",
+        )
+        other => panic(&format("expected Inject for Implementing, got {other:?}"))
+    }
+}
+
+#[test]
+fn resume_resets_mutating_calls() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Implementing, &p)
+    s.mutating_calls = 17
+    s.review_findings = 4
+    let _ = s.resume()
+    assert_eq(s.mutating_calls, 0)
+}
+
+#[test]
+fn resume_resets_review_findings() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Implementing, &p)
+    s.review_findings = 5
+    let _ = s.resume()
+    assert_eq(s.review_findings, 0)
+}
+
+#[test]
+fn save_and_load_roundtrip() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let dir = pkg::goal::persist::session_id_to_state_path_in(&p, "unused")
+    let dir = std::path::Path::new(dir.as_str()).parent().unwrap().to_string_lossy()
+    let mut s = session_at(GoalStage::Implementing, &p)
+    s.text = "roundtrip test"
+    s.max_iter = 7
+    s.plan_hash = Some(42)
+    s.mutating_calls = 3
+    s.review_findings = 1
+    s.verify_iters = 2
+    s.review_iters = 1
+    let id = "test-resume-roundtrip"
+    pkg::goal::persist::remove_saved_state_in(&dir, id)
+    pkg::goal::persist::save_state_in(&dir, &s, id)
+    let loaded = pkg::goal::persist::load_state_in(&dir, id).unwrap_or_else(
+        fn() { panic("load_state returned None after save") },
+    )
+    assert_eq(loaded.text, "roundtrip test")
+    assert_eq(loaded.max_iter, 7)
+    assert_eq(loaded.stage, GoalStage::Implementing)
+    assert_eq(loaded.verify_iters, 2)
+    assert_eq(loaded.review_iters, 1)
+    pkg::goal::persist::remove_saved_state_in(&dir, id)
+}
+
+#[test]
+fn has_saved_state_returns_false_for_missing() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let id = "test-nonexistent-id-42"
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+    assert(!pkg::goal::persist::has_saved_state_in(&p, id))
+}
+
+/// The round trip the `.goal-state` sidecar exists for.
+#[test]
+fn has_saved_state_returns_true_after_save() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let s = session_at(GoalStage::Clarifying, &p)
+    let id = "test-has-saved-state"
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+    pkg::goal::persist::save_state_in(&p, &s, id)
+    assert(pkg::goal::persist::has_saved_state_in(&p, id), "save_state wrote nothing")
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+}
+
+#[test]
+fn remove_saved_state_does_not_error_on_missing() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let id = "test-nonexistent-remove"
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+}
+
+// ---- the final review pass is report-only ------------------------------------------------------
+/// Under the default `review_max_iter` of 3, the third pass is the last one —
+/// so it must be told to report rather than fix. One session is the case: its pass-3 fixer
+/// performed the run's largest refactor and no critic ever saw the result.
+#[test]
+fn last_review_pass_is_told_to_report_not_fix() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    let p2 = match review_round(&mut s, 3, 4) {
+        GoalAction::Inject(x) => x
+        other => panic(&format("expected round 2 to be injected, got {other:?}"))
+    }
+    assert(!p2.contains("FINAL REVIEW PASS"), "round 2 of 3 still has a successor")
+    let p3 = match review_round(&mut s, 2, 3) {
+        GoalAction::Inject(x) => x
+        other => panic(&format("expected round 3 to be injected, got {other:?}"))
+    }
+    assert(p3.contains("FINAL REVIEW PASS"), "the last pass must be marked final")
+    assert(p3.contains("Do NOT dispatch a fixer"), "the last pass must not dispatch a fixer")
+    // Still a suffix, so the prompt keeps stripping out of the transcript.
+    assert(p3.starts_with("Review the current code changes"), "prefix lost")
+    assert_eq(strip_goal_template(&p3), Some(String::new()))
+}
+
+/// The churn ceiling can end the loop before the iteration cap. When it is
+/// about to, the pass it ends on is equally final.
+#[test]
+fn churn_ceiling_also_marks_the_pass_final() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    s.review_max_iter = 9
+    review_round(&mut s, 3, 4)
+    let prompt = match review_round(&mut s, 2, 2) {
+        GoalAction::Inject(x) => x
+        other => panic(&format("expected another round, got {other:?}"))
+    }
+    // churn is now 1; one more churned round hits `REVIEW_CHURN_EXIT`, so this pass is the last one
+    // whose findings the loop would act on.
+    assert_eq(s.review_churn, REVIEW_CHURN_EXIT - 1)
+    assert(prompt.contains("FINAL REVIEW PASS"), "the churn-final pass must be marked final")
+}
+
+/// A gate must stay satisfiable — the acceptance report is a mechanically
+/// verified finding that MUST be fixed, so a pass carrying one is never told to report-only.
+#[test]
+fn acceptance_hold_is_never_report_only() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 2 }, &p)
+    s.review_max_iter = 3
+    s.acceptance_report = Some("## Acceptance failed\n`cargo test` exited 101")
+    let prompt = s.review_inject()
+    assert(
+        !prompt.contains("FINAL REVIEW PASS"),
+        "an armed acceptance report must still be fixable",
+    )
+    assert(prompt.contains("Acceptance failed"), "the report must ride along")
+}
+
+/// The report-only instruction must still permit the fixes the mechanical
+/// gate requires, or it becomes the trap it is meant to prevent.
+#[test]
+fn final_pass_still_allows_gate_breaking_fixes() {
+    let p = pkg::goal::prompts::review_final_pass_section()
+    assert(p.contains("breaks the build"), p.as_str())
+    assert(p.contains("fails the frozen acceptance script"), p.as_str())
+    assert(p.contains("KNOWN RESIDUAL"), p.as_str())
+}
+
+// ---- persistence: the layout and the 0600 mode -------------------------------------------------
+/// The layout under the root, so a future change to `worktrees_root` cannot quietly
+/// move the key or branch component with it.
+#[test]
+fn worktree_path_composes_root_key_and_branch() {
+    // Under the test harness `data_dir()` is this process's own temp dir (no env mutation needed), so
+    // the keyed root is `<that>/worktrees`.
+    let data = pkg::base::paths::data_dir().unwrap().to_string_lossy()
+    let cwd = "/Users/j/projects/shibacode"
+    let want = format("{data}/worktrees/{}/goal-x-1", pkg::base::paths::repo_key_for(cwd))
+    let got = pkg::base::paths::worktree_path_for(cwd, "goal-x-1").to_string_lossy()
+    assert_eq(got, want, "the worktree path layout moved")
+    // The sidecar is a sibling of the worktree dir, not a child.
+    let sidecar = pkg::base::paths::goal_run_state_path(cwd, "goal-x-1").to_string_lossy()
+    assert_eq(sidecar, format("{want}.goal-state.json"), "the sidecar is not a sibling")
+}
+
+/// A saved state file is 0600: it carries the verbatim goal text and an acceptance-report tail of
+/// captured command output, the same payload `goal_runs.jsonl` redacts.
+#[test]
+fn save_state_writes_a_0600_file() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let s = session_at(GoalStage::Implementing, &p)
+    let id = "mode-0600"
+    pkg::goal::persist::save_state_in(&p, &s, id)
+    let path = pkg::goal::persist::session_id_to_state_path_in(&p, id)
+    let meta = std::fs::metadata(path.as_str()).unwrap()
+    let mode = meta.permissions().mode()
+    assert_eq(mode & 0o777, 0o600, &format("state file mode is {:o}", mode & 0o777))
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+}
+
+/// A secret in the goal text is redacted on disk: the whole serialized document goes through
+/// `redact_secrets` before the write, so any future field is covered automatically.
+#[test]
+fn save_state_redacts_a_secret_in_the_goal_text() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Clarifying, &p)
+    s.text = "deploy with sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ and ship it"
+    let id = "redacted"
+    pkg::goal::persist::save_state_in(&p, &s, id)
+    let path = pkg::goal::persist::session_id_to_state_path_in(&p, id)
+    let on_disk = std::fs::read_to_string(path.as_str()).unwrap()
+    assert(
+        !on_disk.contains("sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"),
+        "the goal text was written verbatim",
+    )
+    assert(on_disk.contains("deploy with"), "the rest of the goal text was lost")
+    pkg::goal::persist::remove_saved_state_in(&p, id)
+}
+
+/// A sidecar written by another build loads: every field is read by name, so a document produced
+/// elsewhere is accepted as long as the names and types agree.
+#[test]
+fn an_externally_written_sidecar_loads() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let path = pkg::goal::persist::session_id_to_state_path_in(&p, "external-written")
+    // The pretty-printed sidecar shape, trimmed to the fields a resume reads. Every
+    // absent `#[json(default)]` field takes its default, which is the compatibility guarantee.
+    let doc = "{\n  \"text\": \"an external goal\",\n  \"max_iter\": 5,\n  \"review_max_iter\": 3,\n  \"verify_max_iter\": 3,\n  \"stage\": {\"Reviewing\": {\"iter\": 1}},\n  \"plan_hash\": 4242,\n  \"mutating_calls\": 0,\n  \"review_findings\": 0,\n  \"verify_iters\": 2,\n  \"review_iters\": 1,\n  \"goal_branch\": \"goal-rust-1\",\n  \"plan_path\": \"docs/plan-rust.md\"\n}\n"
+    std::fs::write(path.as_str(), doc).unwrap()
+    let s = pkg::goal::persist::load_state_in(&p, "external-written").unwrap_or_else(
+        fn() { panic("an externally written sidecar did not load") },
+    )
+    assert_eq(s.text, "an external goal")
+    assert_eq(s.stage, GoalStage::Reviewing { iter: 1 })
+    assert_eq(s.plan_hash, Some(4242))
+    assert_eq(s.verify_iters, 2)
+    assert_eq(s.goal_branch, "goal-rust-1")
+    assert_eq(s.plan_path, "docs/plan-rust.md")
+    assert_eq(s.hash_algo, 0, "a sidecar with no hash_algo reads as the legacy algo")
+    assert(!s.autonomous, "absent flags default to false")
+    pkg::goal::persist::remove_saved_state_in(&p, "external-written")
+}
+
+/// A legacy sidecar's `DefaultHasher` hashes are re-expressed in FNV-1a on the first
+/// `advance`. A frozen script whose legacy hash no longer matches cannot be told apart from a
+/// toolchain change, so it is re-frozen with a notice rather than reported as tampering.
+#[test]
+fn a_legacy_sidecar_is_migrated_on_the_first_advance() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Clarifying, &p, PLAN_WITH_ACCEPTANCE)
+    s.hash_algo = pkg::goal::state::HASH_ALGO_LEGACY
+    // A legacy plan hash that does NOT match the plan on disk: it cannot be re-expressed, so it is
+    // dropped rather than kept as a value nothing will ever match.
+    s.plan_hash = Some(7)
+    // A legacy acceptance hash that does not match either: the script is re-frozen with a notice.
+    s.acceptance_hash = Some(9)
+    let _ = advance(&mut s, outcome(None))
+    assert_eq(s.hash_algo, pkg::goal::state::HASH_ALGO_FNV1A, "the algo was not migrated")
+    assert_eq(s.plan_hash, None, "an unmatched legacy plan hash must be dropped")
+    assert_eq(
+        s.acceptance_hash,
+        pkg::goal::plan::plan_acceptance_hash(&p, "PLAN.md"),
+        "the script was not re-frozen as it stands",
+    )
+    assert(
+        s.driver_notices.iter().any(
+            fn(n) { n.contains("could not be checked against its frozen hash") },
+        ),
+        "the re-freeze must be reported, not silent",
+    )
+}
+
+/// The legacy migration keeps a plan hash that DOES still match, so a resumed run does not re-verify
+/// a plan it already verified.
+#[test]
+fn a_matching_legacy_plan_hash_is_kept() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Implementing, &p, PLAN_WITH_ACCEPTANCE)
+    s.hash_algo = pkg::goal::state::HASH_ALGO_LEGACY
+    let legacy = pkg::goal::plan::legacy_plan_hash(&p, "PLAN.md").unwrap()
+    s.plan_hash = Some(legacy)
+    let _ = advance(&mut s, outcome(Some(legacy)))
+    assert_eq(
+        s.plan_hash,
+        pkg::goal::plan::plan_hash(&p, "PLAN.md"),
+        "a matching legacy hash must be re-expressed, not dropped",
+    )
+}
+
+// ---- review_critic_fanout: the session half of `fanout_collapses_on_a_small_diff...` -----------
+/// The session half (the prompt half is in `prompts_tests`): one critic below
+/// `fanout_min_lines`, the full per-lens fan-out at or above it, and `None` disables the collapse.
+#[test]
+fn review_critic_fanout_collapses_below_the_threshold_and_not_at_it() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Reviewing { iter: 0 }, &p)
+    assert_eq(s.autoreview.fanout_min_lines, Some(200), "the default threshold")
+    s.review_diff_lines = 199
+    assert_eq(s.review_critic_fanout(), 1, "below the threshold must collapse")
+    s.review_diff_lines = 200
+    assert_eq(s.review_critic_fanout(), 4, "at the threshold must fan out")
+    s.review_diff_lines = 5000
+    assert_eq(s.review_critic_fanout(), 4)
+    // A `None` threshold disables the collapse, which is the pre-change behaviour.
+    s.autoreview.fanout_min_lines = None
+    s.review_diff_lines = 0
+    assert_eq(s.review_critic_fanout(), 4, "a None threshold must never collapse")
+}
+
+// ---- the seam bodies' no-worktree branch --------------------------------------------------
+/// `effective_cwd` is the worktree when there is one, else the main repo, else
+/// `None`. A session with neither is the state every gate fails closed in.
+#[test]
+fn effective_cwd_prefers_the_worktree_then_the_main_repo_then_none() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Implementing, &p)
+    assert_eq(s.effective_cwd(), Some(p.clone()), "the main repo when there is no worktree")
+    s.worktree_path = Some(format("{p}/wt"))
+    assert_eq(s.effective_cwd(), Some(format("{p}/wt")), "the worktree wins")
+    s.worktree_path = None
+    s.main_repo_path = String::new()
+    assert_eq(s.effective_cwd(), None, "neither is None, not an empty path")
+}
+
+/// A run with no tree to read the plan from is `Exhausted`, not `Present` — a gate
+/// that cannot see the thing it gates must not report clear. This USED to return `Present`, which let
+/// a run reach "goal complete" having had nothing checked.
+#[test]
+fn a_run_with_no_tree_cannot_leave_planning() {
+    let mut s = GoalSession::default()
+    s.plan_path = "PLAN.md"
+    let demand = s.require_acceptance_section()
+    match demand {
+        pkg::goal::gates::AcceptanceDemand::Exhausted(msg) => {
+            assert(msg.starts_with("goal ABANDONED — no acceptance criteria"), msg.as_str())
+            assert(msg.contains("no working tree"), msg.as_str())
+        }
+        other => panic(&format("expected Exhausted, got {other:?}"))
+    }
+}
+
+/// A plan with no `## Acceptance` section is demanded, at most
+/// `ACCEPTANCE_DEMAND_MAX` times, and then abandoned. The counter is reset the moment a section
+/// appears, so a model that answers the demand keeps its budget.
+#[test]
+fn a_missing_acceptance_section_is_demanded_then_abandoned() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Clarifying, &p, "# Plan\n\n1. do it\n")
+    // Two demands, then exhaustion on the third.
+    for i in 0..2 {
+        match s.require_acceptance_section() {
+            pkg::goal::gates::AcceptanceDemand::Demand(prompt) => {
+                assert(prompt.contains("## Acceptance"), &format("demand {i} lost the ask"))
+            }
+            other => panic(&format("expected Demand, got {other:?}"))
+        }
+    }
+    match s.require_acceptance_section() {
+        pkg::goal::gates::AcceptanceDemand::Exhausted(msg) => {
+            assert(msg.contains("after 2 attempts"), msg.as_str())
+        }
+        other => panic(&format("expected Exhausted, got {other:?}"))
+    }
+    // A section resets the budget.
+    std::fs::write(format("{p}/PLAN.md").as_str(), PLAN_WITH_ACCEPTANCE).unwrap()
+    assert_eq(s.require_acceptance_section(), pkg::goal::gates::AcceptanceDemand::Present)
+    assert_eq(s.acceptance_demands, 0, "observing a section must reset the demand budget")
+}
+
+/// A frozen script that no longer matches fails the gate WITHOUT running it. This is
+/// the anti-tamper freeze: a real run deleted the checks it could not pass and re-ran green.
+#[test]
+fn a_rewritten_acceptance_script_fails_without_running() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Reviewing { iter: 0 }, &p, PLAN_WITH_ACCEPTANCE)
+    s.arm_acceptance_gate()
+    assert(s.acceptance_hash.is_some(), "the gate was not armed")
+    // Weaken the script.
+    std::fs::write(
+        format("{p}/PLAN.md").as_str(),
+        "# Plan\n\n1. do it\n\n## Acceptance\n\n```sh\ntrue # was: cargo test\n```\n",
+    ).unwrap()
+    let section = s.acceptance_gate(&CancelToken::new()).unwrap()
+    assert(
+        section.contains("tampered") || section.contains("changed since the gate was armed"),
+        &format("got: {section}"),
+    )
+    // Removing the whole section is the same tamper.
+    std::fs::write(format("{p}/PLAN.md").as_str(), "# Plan\n\n1. do it\n").unwrap()
+    let section = s.acceptance_gate(&CancelToken::new()).unwrap()
+    assert(section.contains("is gone"), &format("got: {section}"))
+}
+
+/// A plan with no `## Acceptance` section clears the gate — there is nothing to
+/// check, and the loop behaves exactly as it did before the gate existed.
+#[test]
+fn no_acceptance_section_clears_the_gate() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Reviewing { iter: 0 }, &p, "# Plan\n\n1. do it\n")
+    assert_eq(s.acceptance_gate(&CancelToken::new()), None, "no section means no gate")
+    assert_eq(s.acceptance_hash, None, "an absent section freezes nothing")
+}
+
+/// Arming is one-way — a second call cannot adopt a script edited after the freeze.
+#[test]
+fn arming_the_gate_is_one_way() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_with_plan(GoalStage::Verifying { iter: 0 }, &p, PLAN_WITH_ACCEPTANCE)
+    s.arm_acceptance_gate()
+    let frozen = s.acceptance_hash.unwrap()
+    std::fs::write(
+        format("{p}/PLAN.md").as_str(),
+        "# Plan\n\n## Acceptance\n\n```sh\nfalse\n```\n",
+    ).unwrap()
+    s.arm_acceptance_gate()
+    assert_eq(s.acceptance_hash, Some(frozen), "a second arm must not re-freeze")
+}
+
+/// Notices are drained into the next injected prompt, framed as a system notice,
+/// and a second call has nothing left to prepend.
+#[test]
+fn notices_are_drained_into_the_next_prompt() {
+    let t = fixture_repo()
+    let p = repo_path(&t)
+    let mut s = session_at(GoalStage::Implementing, &p)
+    assert_eq(s.with_notices("body"), "body", "no notices is a pass-through")
+    s.note("could not switch to task branch `x`")
+    s.note("the checkpoint failed")
+    let framed = s.with_notices("body")
+    assert(framed.starts_with("SYSTEM NOTICE — the goal loop's own git machinery"), framed.as_str())
+    assert(framed.contains("- could not switch to task branch `x`"), framed.as_str())
+    assert(framed.contains("- the checkpoint failed"), framed.as_str())
+    assert(framed.ends_with("\n\nbody"), framed.as_str())
+    assert(s.driver_notices.is_empty(), "the notices must be drained")
+    assert_eq(s.with_notices("body2"), "body2", "drained means nothing left")
+}
+
+/// A manifest change under typecheck-only verification is named; a source-only
+/// change gets no note at all.
+#[test]
+fn a_task_that_changed_a_manifest_is_told_to_run_the_suite() {
+    let paths: Vec<String> = vec!["src/lib.rs", "shibacode-exec/Cargo.toml", "Cargo.toml"]
+    let n = pkg::goal::task_verify::note_for(&paths)
+    assert(n.contains("(shibacode-exec/Cargo.toml, Cargo.toml)"), n.as_str())
+    assert(n.contains("full test suite"), n.as_str())
+    let clean: Vec<String> = vec!["src/lib.rs", "docs/Cargo.toml.md", "Cargo.lock"]
+    assert_eq(pkg::goal::task_verify::note_for(&clean), "", "a source-only change needs no note")
+}
+
+// ---- the `goal_state_load` vector family ------------------------------------------------
+/// The sessions the `goal_state_load` vectors are recorded from, by fixture name.
+///
+/// Together they cover a fresh plan stage, a mid-implement run with counters, a failed acceptance
+/// gate with a report tail, a halted run, task mode and a remote goal — and put every `Option` field
+/// through both `Some` and `None`, so a field dropped or defaulted differently cannot hide.
+fn goal_state_sessions() -> Vec<(String, GoalSession)> {
+    let mut out: Vec<(String, GoalSession)> = Vec::new()
+    // 1. Fresh: the plan stage, every optional field absent.
+    let mut s = GoalSession::default()
+    s.text = "ship the thing"
+    s.max_iter = 5
+    s.review_max_iter = 3
+    s.verify_max_iter = 3
+    s.plan_path = "docs/plan-ship.md"
+    s.goal_branch = "goal-ship-1"
+    out.push(("fresh_plan_stage", s))
+    // 2. Mid-implement: the counters and hashes a real run carries.
+    let mut s = GoalSession::default()
+    s.text = "implement the parser"
+    s.max_iter = 5
+    s.review_max_iter = 3
+    s.verify_max_iter = 2
+    s.stage = GoalStage::Implementing
+    s.plan_hash = Some(0xDEAD_BEEF)
+    s.mutating_calls = 7
+    s.code_mutations = 3
+    s.plan_written_this_turn = true
+    s.verify_iters = 1
+    s.review_iters = 0
+    s.acceptance_gated_tip = Some("0123456789abcdef")
+    s.worktree_path = Some("/tmp/wt/goal-ship-1")
+    s.goal_branch = "goal-ship-1"
+    s.base_commit = Some("0123456789abcdef0123456789abcdef01234567")
+    s.origin_branch = Some("main")
+    s.task_branches = vec!["goal-ship-1-t1", "goal-ship-1-t2"]
+    s.autonomous = true
+    s.plan_path = "docs/plan-ship.md"
+    out.push(("mid_implement_counters", s))
+    // 3. The acceptance gate failed, with the report tail it captured.
+    let mut s = GoalSession::default()
+    s.text = "make the gate pass"
+    s.max_iter = 4
+    s.review_max_iter = 2
+    s.verify_max_iter = 3
+    s.stage = GoalStage::Reviewing { iter: 1 }
+    s.acceptance_failures = 2
+    s.acceptance_report = Some("$ cargo test\nfailed: 2 passed; 1 failed\n")
+    s.acceptance_hash = Some(0x1234_5678_9ABC_DEF0)
+    s.acceptance_base = AcceptanceBaseProbe::Failed("$ cargo test\n1 failed\n")
+    s.acceptance_inherited = Some("the same two tests failed on the base tree")
+    s.acceptance_demands = 1
+    s.goal_branch = "goal-gate-1"
+    s.plan_path = "PLAN.md"
+    out.push(("acceptance_failed", s))
+    // 4. Halted: the terminal summary and the churn counters of a run that gave up.
+    let mut s = GoalSession::default()
+    s.text = "a goal that ran out of iterations"
+    s.max_iter = 2
+    s.review_max_iter = 2
+    s.verify_max_iter = 2
+    s.stage = GoalStage::Done
+    s.plan_hash = Some(42)
+    s.terminal_summary = Some("halted: 2 of 2 review rounds produced findings")
+    s.review_churn = REVIEW_CHURN_EXIT
+    s.review_edited_last_round = true
+    s.driver_notices = vec!["git: the merge was aborted, so the worktree is unchanged"]
+    s.goal_branch = "goal-halt-1"
+    s.plan_path = "PLAN.md"
+    out.push(("halted", s))
+    // 5. `/task` mode: the plan-verify and review stages are skipped.
+    let mut s = GoalSession::default()
+    s.text = "just do it"
+    s.max_iter = 3
+    s.review_max_iter = 3
+    s.verify_max_iter = 3
+    s.stage = GoalStage::Implementing
+    s.task_mode = true
+    s.goal_branch = "task-just-do-it"
+    s.plan_path = "PLAN.md"
+    out.push(("task_mode", s))
+    // 6. A remote goal: the worktree-less fallback and every `/autoreview` field set.
+    let mut s = GoalSession::default()
+    s.text = "review the branch"
+    s.max_iter = 5
+    s.review_max_iter = 3
+    s.verify_max_iter = 3
+    s.stage = GoalStage::Committing
+    s.worktree_path = Some("/tmp/wt/goal-review-1")
+    s.in_repo_fallback = true
+    s.goal_branch = "goal-review-1"
+    s.origin_branch = Some("f676")
+    s.autonomous = true
+    s.review_mode = true
+    s.review_parent = Some("f676")
+    s.autoreview = AutoreviewConfig {
+        max_diff_lines: Some(4000),
+        fanout_min_lines: None,
+        critic_server_url: Some("http://127.0.0.1:8080"),
+        critic_model: Some("critic"),
+        churn_exit: false,
+    }
+    s.review_diff_files = 12
+    s.review_diff_lines = 340
+    s.review_diff_path = Some("docs/autoreview/pass-1.diff")
+    s.review_diff_incremental = Some("docs/autoreview/pass-1-incr.diff")
+    s.review_fixer_commits = vec!["0123456789abcdef0123456789abcdef01234567"]
+    s.review_ledger_digest = Some("## pass 1: 3 findings, 2 fixed")
+    s.plan_path = "PLAN.md"
+    out.push(("remote_goal", s))
+    out
+}
+
+/// `SHIBA_BLESS=1` rewrites the fixtures instead of comparing (`dist/differential.sh`'s convention).
+fn blessing() -> bool {
+    std::env::var("SHIBA_BLESS").map(fn(v) -> bool { v == "1" }).unwrap_or(false)
+}
+
+/// The sidecar each session must produce, byte for byte, through the same path
+/// `save_goal_run_state` takes: `redact_secrets(session.to_json_pretty())`.
+#[test]
+fn port_goal_states_match_fixtures() {
+    let dir = format("{}/tests/fixtures/goal_state", vectors::repo_root())
+    let _ = std::fs::create_dir_all(dir.as_str())
+    let sessions = goal_state_sessions()
+    assert_eq(sessions.len(), 6, "the family covers six shapes")
+    let bless = blessing()
+    let mut written = 0
+    for (name, session) in sessions {
+        let want = redact_secrets(&session.to_json_pretty())
+        let path = format("{dir}/{name}.goal-state")
+        if bless {
+            std::fs::write(path.as_str(), want.as_str()).unwrap()
+            written += 1
+            continue
+        }
+        let Ok(got) = std::fs::read_to_string(path.as_str()) else {
+            panic(&format("{name}: {path} is missing; run with SHIBA_BLESS=1 to write it"))
+        }
+        assert_eq(
+            got,
+            want,
+            &format("{name}: the fixture drifted from what save_goal_run_state writes"),
+        )
+    }
+    if bless {
+        assert_eq(written, 6, "every fixture was written")
+    }
+}
+
+/// Every fixture sidecar loads and re-serialises to the field set recorded in the expected vectors.
+/// The comparison is on `json::Value`, so key order does not matter; a field dropped or defaulted
+/// differently is a real finding, not a formatting difference.
+#[test]
+fn goal_states_match_the_recorded_vectors() {
+    let root = vectors::repo_root()
+    let file = format("{root}/tests/vectors/goal_state_load.json")
+    if !std::fs::exists(file.as_str()) {
+        // Recorded expected vectors for the fixtures above; skip until they land.
+        eprintln("skip: tests/vectors/goal_state_load.json is missing")
+        return
+    }
+    let text = std::fs::read_to_string(file.as_str()).unwrap()
+    let doc = std::json::parse(&text).unwrap()
+    let cases = doc.get_array("cases").unwrap().clone()
+    assert(!cases.is_empty(), "the family has no cases")
+    let dir = format("{root}/tests/fixtures/goal_state")
+    let mut checked = 0
+    for case in &cases {
+        let name = case.get_str("name").unwrap()
+        let loaded = match case.get("loaded") {
+            Some(v) => v.as_bool().unwrap_or(false)
+            None => false
+        }
+        assert(loaded, &format("{name}: the recorded vector did not load the sidecar"))
+        let path = format("{dir}/{name}.goal-state")
+        let fixture = std::fs::read_to_string(path.as_str()).unwrap()
+        let value = std::json::parse(&fixture).unwrap()
+        let session = match GoalSession::from_json(&value) {
+            Ok(s) => s
+            Err(e) => panic(&format("{name}: cannot read back its own sidecar: {e}"))
+        }
+        let mine = std::json::parse(&session.to_json_pretty()).unwrap()
+        let theirs = case.get("value").unwrap()
+        assert(
+            mine == *theirs,
+            &format(
+                "{name}: field set differs from the recorded vector\n  got: {}\n  expected: {}",
+                std::json::to_string_pretty(&mine),
+                std::json::to_string_pretty(theirs),
+            ),
+        )
+        checked += 1
+    }
+    assert_eq(checked, cases.len(), "every case was checked")
+}

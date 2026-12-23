@@ -1,0 +1,367 @@
+//! Tests: the vision proxy over the session gateway, the per-turn VisionCtx, the pending-image
+//! drain (a budget stop and a cancel variant) and the pasted-image path. Loopback
+//! scripted provider; no real network.
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::sync::{Arc, Mutex, Receiver}
+use std::thread
+
+use pkg::agent::run::RunCtx
+use pkg::agent::vision_port::{build_vision, instruction, pasted_message, pending_messages, proxy_pair, VisionPort, VISION_SYSTEM_PROMPT}
+use pkg::config::settings::Settings
+use pkg::model::event::Event
+use pkg::model::message::{Content, ContentPart, Message, Origin, Role, SyntheticKind}
+use pkg::tools::media::image_prep_tests::png_bytes
+use pkg::tools::media::vision::{Describe, VisionCtx}
+
+pub fn sse(chunk: &str) -> String {
+    format("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+pub fn text_chunk(t: &str) -> String {
+    sse(
+        &format(
+            "{{\"choices\":[{{\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":\"stop\"}}]}}",
+        ),
+    )
+}
+
+/// Round 0 calls `read_image` on `shot.png`; every later round answers.
+pub fn read_then_answer(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (
+            200,
+            sse(
+                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_img\",\"type\":\"function\",\"function\":{\"name\":\"read_image\",\"arguments\":\"{\\\"path\\\":\\\"shot.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            ),
+        )
+    } else {
+        (200, text_chunk("done"))
+    }
+}
+
+fn describe_ok(_i: usize, _b: &str) -> (u16, String) {
+    (200, text_chunk("  a gray rectangle \\n"))
+}
+
+fn describe_500(_i: usize, _b: &str) -> (u16, String) {
+    (500, "{\"error\":{\"message\":\"upstream exploded\"}}")
+}
+
+fn describe_empty(_i: usize, _b: &str) -> (u16, String) {
+    (200, text_chunk(""))
+}
+
+/// Loopback provider: `respond(i, body)` -> (status, body); 200 is served as SSE. Captures request bodies.
+pub fn serve(respond: fn(usize, &str) -> (u16, String)) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                let body = text[body_at..].to_string()
+                b2.lock().push(body.clone())
+                let (code, out) = respond(i, body.as_str())
+                let ctype = if code == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+                let reply = format(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len(),
+                )
+                i += 1
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+pub fn tempdir() -> (std::fs::TempDir, String) {
+    let t = std::fs::TempDir::new().unwrap()
+    let d = std::fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+/// Settings against a loopback provider; `vision` is `model_supports_vision`, `proxy` the `{port}` of a proxy.
+pub fn settings(
+    cwd: &str,
+    port: u16,
+    vision: Option<bool>,
+    proxy: Option<(u16, &str)>,
+) -> Settings {
+    let mut s = Settings::defaults(cwd)
+    s.server_url = format("http://127.0.0.1:{port}/v1")
+    s.model = "test-model"
+    s.api_key = Some("test-key")
+    if let Some(b) = vision {
+        let _ = s.values.insert("model_supports_vision", std::json::Value::boolean(b))
+    }
+    if let Some((p, m)) = proxy {
+        let _ = s.values.insert(
+            "vision_proxy_server_url",
+            std::json::Value::text(&format("http://127.0.0.1:{p}/v1")),
+        )
+        let _ = s.values.insert("vision_proxy_model", std::json::Value::text(m))
+    }
+    s
+}
+
+pub fn rctx(s: Settings) -> (RunCtx, Receiver<Event>) {
+    let (tx, rx) = std::sync::sync_channel::<Event>(8192)
+    let cfg = pkg::agent::run::llm_cfg(&s)
+    let mut c = pkg::agent::run::test_ctx(s, tx)
+    c.llm_cfg = cfg
+    (c, rx)
+}
+
+pub fn drain_events(rx: &Receiver<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::new()
+    while let Ok(e) = rx.try_recv() {
+        out.push(e)
+    }
+    out
+}
+
+// ---- bytes ----
+/// The vision system prompt, as recorded in the proxy scenario's request.
+#[test]
+fn vision_system_prompt_bytes() {
+    assert_eq(
+        VISION_SYSTEM_PROMPT,
+        "You are a vision transcription proxy for a text-only coding assistant. The assistant cannot see images — your description is the ONLY information it will receive about this image. Describe the image completely and precisely. Transcribe verbatim any code, terminal output, error messages, stack traces, UI labels, or text that appears. Note colors, layout, arrows, and diagram structure when relevant. Do not add commentary, do not speculate about intent, and do not offer to help — output only the description.",
+    )
+}
+
+/// The instruction quotes the user text Debug-style (escaped, in double quotes).
+#[test]
+fn instruction_quotes_the_user_text_like_debug() {
+    assert_eq(instruction(""), String::from("Describe this image."))
+    assert_eq(instruction("  \n "), String::from("Describe this image."))
+    assert_eq(
+        instruction("what is \"this\"?\nline2\\ \u{1}"),
+        String::from(
+            "Describe this image. The user's request that accompanies it is: \"what is \\\"this\\\"?\\nline2\\\\ \\u{1}\"",
+        ),
+    )
+}
+
+// ---- describe over the loopback ----
+#[test]
+fn describe_sends_the_exact_request_and_trims_the_answer() {
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(describe_ok)
+    let (ctx, _rx) = rctx(settings(&cwd, 1, Some(false), None))
+    let url = format("http://127.0.0.1:{port}")
+    let p = VisionPort { ctx, url, model: "mock-vision" }
+    let got = p.describe("data:image/webp;base64,AAAA", "").unwrap()
+    // Content only, trimmed (the stream text is padded with spaces and a newline).
+    assert_eq(got, String::from("a gray rectangle"))
+    let b = bodies.lock()[0].clone()
+    assert_eq(
+        b,
+        format(
+            "{{\"model\":\"mock-vision\",\"messages\":[{{\"role\":\"system\",\"content\":\"{VISION_SYSTEM_PROMPT}\"}},{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"Describe this image.\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/webp;base64,AAAA\"}}}}]}}],\"stream\":true,\"temperature\":0.7,\"cache_prompt\":true,\"stream_options\":{{\"include_usage\":true}},\"top_p\":0.8,\"top_k\":20}}",
+        ),
+    )
+    // With the user's text the instruction carries the Debug-quoted request.
+    let _ = p.describe("data:image/webp;base64,AAAA", "why \"red\"?").unwrap()
+    assert(
+        bodies.lock()[1].contains(
+            "Describe this image. The user's request that accompanies it is: \\\"why \\\\\\\"red\\\\\\\"?\\\"",
+        ),
+        bodies.lock()[1].as_str(),
+    )
+}
+
+#[test]
+fn describe_error_texts() {
+    let (_t, cwd) = tempdir()
+    let (port, _b) = serve(describe_500)
+    let (ctx, _rx) = rctx(settings(&cwd, 1, Some(false), None))
+    let p = VisionPort { ctx, url: format("http://127.0.0.1:{port}"), model: "m" }
+    let e = p.describe("data:image/webp;base64,AAAA", "").unwrap_err()
+    assert(e.starts_with("vision proxy request failed: "), e.as_str())
+    assert(e.contains("upstream exploded"), e.as_str())
+    let (port2, _b2) = serve(describe_empty)
+    let (ctx2, _rx2) = rctx(settings(&cwd, 1, Some(false), None))
+    let p2 = VisionPort {
+        ctx: ctx2,
+        url: format("http://127.0.0.1:{port2}"),
+        model: "m",
+    }
+    assert_eq(
+        p2.describe("data:image/webp;base64,AAAA", "").unwrap_err(),
+        String::from("vision proxy returned an empty description"),
+    )
+}
+
+// ---- VisionCtx per turn ----
+#[test]
+fn vision_ctx_follows_the_settings() {
+    let (_t, cwd) = tempdir()
+    let (ctx, _rx) = rctx(settings(&cwd, 1, Some(false), Some((2, "mock-vision"))))
+    let v = build_vision(&ctx)
+    assert_eq(v.main_model.clone(), String::from("test-model"))
+    assert(!v.supports_vision, "override false")
+    assert_eq(
+        v.proxy.clone(),
+        Some((String::from("http://127.0.0.1:2/v1"), String::from("mock-vision"))),
+    )
+    assert(v.describer.is_some(), "describer with a proxy")
+    let (ctx2, _rx2) = rctx(settings(&cwd, 1, Some(true), None))
+    let v2 = build_vision(&ctx2)
+    assert(v2.supports_vision, "override true")
+    assert(v2.proxy.is_none() && v2.describer.is_none(), "no proxy")
+    // Both halves, non-empty: a url alone engages nothing.
+    let mut s = settings(&cwd, 1, Some(false), None)
+    let _ = s.values.insert("vision_proxy_server_url", std::json::Value::text("http://x"))
+    let (ctx3, _rx3) = rctx(s)
+    assert(proxy_pair(&ctx3).is_none(), "url without model")
+}
+
+// ---- the drain ----
+#[test]
+fn pending_images_become_user_messages_in_queue_order() {
+    let v = VisionCtx::new("m", true, None, None)
+    v.pending.with_mut(
+        fn(q) {
+            q.push(
+                (
+                    "[read_image] contents of a.png (resized to 1x1):",
+                    vec!["data:image/webp;base64,AA"],
+                ),
+            )
+            q.push(("[read_image] contents of b.mp4 — 2 frames", vec!["u1", "u2"]))
+        },
+    )
+    let ms = pending_messages(&v)
+    assert_eq(ms.len(), 2)
+    assert(v.take_pending().is_empty(), "queue emptied")
+    assert(ms[0].role == Role::User, "user")
+    assert(ms[0].origin == Origin::Synthetic(SyntheticKind::ReadImage), "synthetic")
+    let Content::Parts(p) = &ms[1].content else {
+        panic("parts expected")
+    }
+    assert_eq(p.len(), 3)
+    assert(p[0] == ContentPart::text("[read_image] contents of b.mp4 — 2 frames"), "caption")
+    assert(p[2] == ContentPart::image("u2"), "second frame")
+    assert(!pkg::agent::rewind::is_real_turn(&ms[0]), "an image injection opens no turn")
+}
+
+// ---- pasted images ----
+#[test]
+fn a_paste_to_a_vision_model_is_normalised_and_attached() {
+    let (_t, cwd) = tempdir()
+    let (ctx, rx) = rctx(settings(&cwd, 1, Some(true), Some((2, "mock-vision"))))
+    let url = format(
+        "data:image/png;base64,{}",
+        std::encoding::base64::Engine::Standard.encode(&png_bytes(32, 32)),
+    )
+    let m = pasted_message(&ctx, "look", &url)
+    let Content::Parts(p) = &m.content else {
+        panic("parts expected")
+    }
+    assert(p[0] == ContentPart::text("look"), "text part")
+    match &p[1] {
+        ContentPart::ImageUrl { url, detail: _ } => {
+            assert(url.starts_with("data:image/webp;base64,"), "re-encoded as WebP")
+        }
+        _ => panic("image part expected")
+    }
+    assert(drain_events(&rx).is_empty(), "a vision model engages no proxy")
+}
+
+#[test]
+fn a_failed_normalisation_keeps_the_original_url() {
+    let (_t, cwd) = tempdir()
+    let (ctx, _rx) = rctx(settings(&cwd, 1, Some(true), None))
+    let m = pasted_message(&ctx, "t", "data:image/png;base64,AAAA")
+    let Content::Parts(p) = &m.content else {
+        panic("parts expected")
+    }
+    assert(p[1] == ContentPart::image("data:image/png;base64,AAAA"), "original url kept")
+}
+
+#[test]
+fn a_paste_to_a_text_model_is_transcribed_by_the_proxy() {
+    let (_t, cwd) = tempdir()
+    let (pp, _b) = serve(describe_ok)
+    let (ctx, rx) = rctx(settings(&cwd, 1, Some(false), Some((pp, "mock-vision"))))
+    let url = format(
+        "data:image/png;base64,{}",
+        std::encoding::base64::Engine::Standard.encode(&png_bytes(8, 8)),
+    )
+    let m = pasted_message(&ctx, "what is it", &url)
+    assert_eq(
+        m.content_text().unwrap().to_string(),
+        String::from(
+            "what is it\n\n[Attached image, transcribed by vision proxy (mock-vision) — the assistant cannot see the raw image]:\na gray rectangle",
+        ),
+    )
+    let evs = drain_events(&rx)
+    assert_eq(evs.len(), 1)
+    let Event::System(t) = &evs[0] else {
+        panic("System event expected")
+    }
+    assert_eq(t.clone(), String::from("vision proxy: transcribing image with mock-vision…"))
+}
+
+#[test]
+fn a_failed_proxy_drops_the_image_instead_of_sending_it_raw() {
+    let (_t, cwd) = tempdir()
+    let (pp, _b) = serve(describe_500)
+    let (ctx, rx) = rctx(settings(&cwd, 1, Some(false), Some((pp, "mock-vision"))))
+    let url = format(
+        "data:image/png;base64,{}",
+        std::encoding::base64::Engine::Standard.encode(&png_bytes(8, 8)),
+    )
+    let m = pasted_message(&ctx, "x", &url)
+    let text = m.content_text().unwrap().to_string()
+    assert(
+        text.starts_with(
+            "x\n\n[image not sent: vision proxy failed (vision proxy request failed: ",
+        ),
+        text.as_str(),
+    )
+    assert(text.contains("model_supports_vision = true"), text.as_str())
+    let evs = drain_events(&rx)
+    assert_eq(evs.len(), 2)
+    let Event::Warning(t) = &evs[1] else {
+        panic("Warning event expected")
+    }
+    assert(t.starts_with("vision proxy failed (vision proxy request failed: "), t.as_str())
+    assert(t.contains("the image was not sent"), t.as_str())
+}

@@ -1,0 +1,286 @@
+//! Shell: pre-expansion of simple `VAR=value` shell assignments for the approval gate.
+//!
+//! The tokenizer does not model `VAR=value` assignments, so a bare `$VAR` reaches the path
+//! check as the literal `"$VAR"` — letting `X=/etc/passwd; cat $X` skip the approval prompt.
+//! This pass records simple assignments and substitutes later plain `$VAR` / `${VAR}` refs
+//! with the recorded value before tokenization.
+//!
+//! Invariant: only ever ADDS path coverage, never removes it. Every consumed char is
+//! re-emitted — assignments verbatim, refs replaced or left byte-for-byte. Any uncertainty
+//! (unrecorded name, modifier form, single-quoted `$VAR`, a work cap hit) leaves the
+//! reference literal: over-flagging costs a confirmation, under-flagging would be a bypass.
+use std::collections::HashMap
+
+use pkg::base::limits::{SHELL_MAX_EXPANSION_BYTES, SHELL_MAX_EXPANSION_PASSES, SHELL_MAX_TRACKED_VARS}
+
+/// Expand simple `VAR=value` assignments into later `$VAR` / `${VAR}` uses, iterated to a fixed
+/// point.
+///
+/// Records `NAME=value` at a command-start position (start of string, or just after `;`,
+/// `|`, `&`, newline — the same separators as `tokenize::extract_commands`) and substitutes
+/// later plain `$NAME` / `${NAME}`. Suppressed inside single quotes, performed inside double
+/// quotes. Modifier forms like `${NAME:-default}` are left for the tokenizer.
+///
+/// Multiple passes: in `X=/etc; Y=$X/passwd; cat $Y`, one pass resolves `$Y` but leaves the
+/// `$X` inside its recorded value literal; the next pass resolves that link too.
+pub fn expand_simple_vars(command: &str) -> String {
+    let mut budget = SHELL_MAX_EXPANSION_BYTES
+    let mut out = expand_once(command, &mut budget)
+    for _ in 1..SHELL_MAX_EXPANSION_PASSES {
+        let next = expand_once(&out, &mut budget)
+        // Fixed point: `X=$X` reproduces itself, so equality is the normal exit and the
+        // pass cap only catches oscillating cycles.
+        if next == out {
+            break
+        }
+        out = next
+    }
+    out
+}
+
+/// One expansion pass. `budget` is the remaining substitution allowance, shared across passes and
+/// decremented in place.
+fn expand_once(command: &str, budget: &mut usize) -> String {
+    let chars: Vec<char> = command.chars().collect()
+    let n = chars.len()
+    let mut out = String::with_capacity(command.len())
+    let mut vars: HashMap<String, String> = HashMap::new()
+    // Quote state: single quotes suppress `$` expansion, double do not. A positional
+    // approximation, not a full nested-context model — fine since any expansion only ADDS
+    // coverage and every char is re-emitted anyway.
+    let mut in_single = false
+    let mut in_double = false
+    // True at a command-start boundary (start of input, or just past `;`, `|`, `&`,
+    // newline) so leading `NAME=value` is eligible as an assignment. Leading whitespace
+    // doesn't clear it; the first non-assignment token does.
+    let mut at_cmd_start = true
+    let mut i = 0
+    while i < n {
+        let ch = chars[i]
+        // Inside single quotes: copy verbatim, never expand.
+        if in_single {
+            out.push(ch)
+            i += 1
+            if ch == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        // Assignment recognition at a command-start boundary.
+        if at_cmd_start && !in_double {
+            if ch == ' ' || ch == '\t' {
+                out.push(ch)
+                i += 1
+                continue
+            }
+            // A modifier keyword (`export`/`declare`/…) precedes `NAME=value` while staying
+            // at command-start, so `export X=/etc/passwd; cat $X` still records `X`.
+            if let Some(end) = match_assignment_keyword(&chars, i) {
+                for c in &chars[i..end] {
+                    out.push(*c)
+                }
+                i = end
+                continue
+            }
+            if let Some((name, value, end)) = parse_assignment(&chars, i) {
+                // Emit verbatim so nothing is corrupted; record the name so later `$NAME`
+                // uses expand.
+                for c in &chars[i..end] {
+                    out.push(*c)
+                }
+                if vars.len() < SHELL_MAX_TRACKED_VARS || vars.contains_key(&name) {
+                    vars.insert(name, value)
+                }
+                i = end
+                // Still at command start: more leading assignments may follow.
+                continue
+            }
+            // First non-assignment token = the command word; leave cmd-start.
+            at_cmd_start = false
+        }
+        // Quote toggles.
+        if ch == '\'' && !in_double {
+            in_single = true
+            out.push(ch)
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            in_double = !in_double
+            out.push(ch)
+            i += 1
+            continue
+        }
+        // Backslash escape: copy the pair untouched so an escaped `$` is never treated as
+        // a reference.
+        if ch == '\\' {
+            out.push(ch)
+            i += 1
+            if i < n {
+                out.push(chars[i])
+                i += 1
+            }
+            continue
+        }
+        // Variable reference.
+        if ch == '$' {
+            if let Some((name, end)) = parse_var_ref(&chars, i) {
+                if let Some(val) = vars.get(&name) && val.len() <= *budget {
+                    *budget = budget.saturating_sub(val.len())
+                    out.push_str(val)
+                    i = end
+                    continue
+                }
+                // Unrecorded or over budget: emit verbatim, stays literal.
+                for c in &chars[i..end] {
+                    out.push(*c)
+                }
+                i = end
+                continue
+            }
+            // Bare `$`, a modifier form (`${VAR:-x}`), or a non-name ref (`$1`, `$?`,
+            // `$(`) — copy `$`, let the tokenizer handle the rest.
+            out.push(ch)
+            i += 1
+            continue
+        }
+        // Command separators reset command-start mode (outside quotes only).
+        if !in_double && (ch == ';' || ch == '|' || ch == '&' || ch == '\n') {
+            out.push(ch)
+            i += 1
+            at_cmd_start = true
+            continue
+        }
+        // Ordinary character.
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+/// If `chars[i..]` begins with a modifier keyword (`export`/`declare`/`local`/`readonly`/
+/// `typeset`) followed by whitespace, return the index just past it. Requiring trailing whitespace
+/// means `exported`/`exportX` don't match.
+fn match_assignment_keyword(chars: &[char], i: usize) -> Option<usize> {
+    let keywords: [&str; 5] = ["export", "declare", "local", "readonly", "typeset"]
+    for kw in keywords {
+        let end = i + kw.chars().count()
+        // `end < len` guarantees the trailing-whitespace char exists.
+        if end < chars.len() && chars[i..end].iter().copied().eq(kw.chars()) {
+            if chars[end] == ' ' || chars[end] == '\t' {
+                return Some(end)
+            }
+        }
+    }
+    None
+}
+
+/// True when `c` is a valid shell identifier character. `first` selects the stricter name-start
+/// class (no leading digit).
+fn is_name_char(c: char, first: bool) -> bool {
+    if first {
+        c.is_ascii_alphabetic() || c == '_'
+    } else {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+}
+
+/// Parse a plain variable reference at `chars[i]` (must be `$`). Returns `(name, end)`, `end` one
+/// past the reference. Only plain `$NAME` / `${NAME}` are recognized; a modifier form or non-name
+/// reference returns `None` so the caller leaves it for the tokenizer.
+fn parse_var_ref(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let n = chars.len()
+    let mut j = i + 1
+    if j >= n {
+        return None
+    }
+    if chars[j] == '{' {
+        j += 1
+        let name_start = j
+        while j < n && is_name_char(chars[j], j == name_start) {
+            j += 1
+        }
+        // Plain form only: a non-empty name immediately followed by `}`.
+        if j > name_start && j < n && chars[j] == '}' {
+            let name: String = chars[name_start..j].iter().collect()
+            return Some((name, j + 1))
+        }
+        return None
+    }
+    // `$NAME`
+    let name_start = j
+    while j < n && is_name_char(chars[j], j == name_start) {
+        j += 1
+    }
+    if j > name_start {
+        let name: String = chars[name_start..j].iter().collect()
+        Some((name, j))
+    } else {
+        None
+    }
+}
+
+/// Try to parse a simple `NAME=value` assignment at `chars[i]` (a known command-start position).
+/// Returns `(name, dequoted_value, end)`. The value runs to the next unquoted whitespace/separator;
+/// quotes and escapes are stripped for the recorded value while the caller still emits the original
+/// text verbatim.
+fn parse_assignment(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    let n = chars.len()
+    let mut j = i
+    // Name: `[A-Za-z_][A-Za-z0-9_]*`.
+    if j >= n || !is_name_char(chars[j], true) {
+        return None
+    }
+    while j < n && is_name_char(chars[j], false) {
+        j += 1
+    }
+    if j >= n || chars[j] != '=' {
+        return None
+    }
+    let name: String = chars[i..j].iter().collect()
+    j += 1  // skip '='
+    // Value: to the next unquoted whitespace / separator.
+    let mut value = String::new()
+    while j < n {
+        let c = chars[j]
+        match c {
+            '\'' => {
+                j += 1
+                while j < n && chars[j] != '\'' {
+                    value.push(chars[j])
+                    j += 1
+                }
+                if j < n {
+                    j += 1  // closing quote
+                }
+            }
+            '"' => {
+                j += 1
+                while j < n && chars[j] != '"' {
+                    if chars[j] == '\\' && j + 1 < n {
+                        j += 1
+                    }
+                    value.push(chars[j])
+                    j += 1
+                }
+                if j < n {
+                    j += 1  // closing quote
+                }
+            }
+            '\\' => {
+                j += 1
+                if j < n {
+                    value.push(chars[j])
+                    j += 1
+                }
+            }
+            c if c.is_whitespace() => break
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' => break
+            _ => {
+                value.push(c)
+                j += 1
+            }
+        }
+    }
+    Some((name, value, j))
+}

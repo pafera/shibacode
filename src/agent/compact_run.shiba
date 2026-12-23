@@ -1,0 +1,1049 @@
+//! Compaction driver:
+//! per-round prune and autocompact decisions, mid-turn autocompact with the truncation floor, shrink-to-fit,
+//! the summarization call itself, ledger and tree rebuild. Session-scoped state is `CompactState`, held by the
+//! caller (never process-global).
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::checkpoint
+use pkg::agent::compact::{CompactionShape, add_usage, apply_compaction_result, compaction_cut_point, fitted_compaction_request, summary_from_assistant}
+use pkg::agent::compact_working_set
+use pkg::agent::prune::{PruneBudget, PruneOutcome, PruneIndex, PrunePolicy, expected_remaining_round_trips, growth_per_round_trip, prior_turn_start, threshold_prune_defers_compaction}
+use pkg::agent::retain
+use pkg::agent::run::{RunCtx, emit}
+use pkg::agent::truncate::{truncate_history_to_fit, truncation_target_tokens}
+use pkg::base::limits
+use pkg::llm::assemble::Assembler
+use pkg::llm::ctx::LlmCfg
+use pkg::llm::net::LlmErrorKind
+use pkg::llm::outbound::{Outbound, ToolForce}
+use pkg::llm::stream::{StreamItem, start_round_with}
+use pkg::llm::tokens::{discount_usage, estimate_total_tokens, should_autocompact, should_compact_at_boundary, should_prune_stale_now, usage_after_assistant}
+use pkg::model::event::Event
+use pkg::model::message::{Message, Role}
+use pkg::model::tree::{MessageTree, Node}
+use pkg::model::usage::Usage
+use pkg::session::Session
+use pkg::session::compacted::append as ledger_append
+use pkg::session::compacted::{CompactedRecord}
+
+const CANCELLED: &str = "cancelled context compaction"
+
+/// Session-scoped compaction/prune state (lives across turns).
+pub struct CompactState {
+    /// Incremental prune engine over the active path.
+    pub index: PruneIndex
+    /// Occupancy of the last round. `CostGates` owns the same figure once wired.
+    pub last_usage_total: Option<u64>
+    /// Wholesale or in-turn rewrites: the turn's within-turn caches key on it.
+    pub history_rebuilds: u64
+    /// `prune_*@idx:NB`, `shrink`, `compact`, … for the next round's record.
+    pub pending_rewrites: Vec<String>
+    /// This turn's tallies (reset by `begin_turn`, read into the turn record).
+    pub turn: TurnCompaction
+    /// Per-message estimate units, reused while the history prefix is unchanged (the per-round window check).
+    units: Vec<(Arc<Message>, u64)>
+    /// Tool-call ids already saved to the elided sidecar.
+    pub elided: pkg::session::elided::Ledger
+}
+
+impl CompactState {
+    pub fn new(cwd: &str) -> CompactState {
+        CompactState {
+            index: PruneIndex::new(cwd, limits::STALE_RESULT_AFTER_TURNS as usize),
+            last_usage_total: None,
+            history_rebuilds: 0,
+            pending_rewrites: Vec::new(),
+            turn: TurnCompaction::new(),
+            units: Vec::new(),
+            elided: pkg::session::elided::Ledger::new(),
+        }
+    }
+    /// `estimate_total_tokens(hist, tool_units)`, scanning only messages not seen at the same index.
+    pub fn estimate_total(&mut self, hist: &[Arc<Message>], tool_units: u64) -> u64 {
+        let mut keep = 0
+        while keep < self.units.len() && keep < hist.len() &&
+            Arc::ptr_eq(&self.units[keep].0, &hist[keep]) {
+            keep += 1
+        }
+        self.units.truncate(keep)
+        for m in &hist[keep..] {
+            self.units.push((m.clone(), pkg::llm::tokens::message_units(m)))
+        }
+        let mut n = tool_units
+        for u in &self.units {
+            n += u.1
+        }
+        pkg::llm::tokens::tokens_from_units(n)
+    }
+    pub fn begin_turn(&mut self) {
+        self.turn = TurnCompaction::new()
+    }
+}
+
+/// What one in-turn compaction attempt did and cost.
+#[derive(Clone, PartialEq)]
+pub struct CompactionOutcome {
+    pub ran: bool
+    pub tokens_reclaimed: u64
+    pub llm_wait_ms: u64
+    pub billed_prompt_tokens: u64
+    pub billed_cache_hit_tokens: u64
+    pub completion_tokens: u64
+    /// The provider's reported bill for the summarizer request, when it sent one.
+    pub reported_cost_usd: Option<f64>
+    pub reported_cost_byok: bool
+}
+
+impl CompactionOutcome {
+    fn none(ms: u64) -> CompactionOutcome {
+        CompactionOutcome {
+            ran: false,
+            tokens_reclaimed: 0,
+            llm_wait_ms: ms,
+            billed_prompt_tokens: 0,
+            billed_cache_hit_tokens: 0,
+            completion_tokens: 0,
+            reported_cost_usd: None,
+            reported_cost_byok: false,
+        }
+    }
+}
+
+/// One `compact()` call.
+pub struct CompactionRun {
+    pub messages_compacted: usize
+    pub summary_tokens: Option<u64>
+    pub usage: Option<Usage>
+    /// Bytes of read windows the working set carried.
+    pub working_set_bytes: usize
+}
+
+/// The stop a rejected key leaves in a compaction's `Err(String)`; callers end the
+/// turn asking for the key. Readable as is where nothing maps it.
+pub const COMPACT_AUTH_STOP: &str = "authentication failed during compaction: check the API key"
+
+pub fn is_auth_stop(m: &str) -> bool {
+    m == COMPACT_AUTH_STOP
+}
+
+pub enum CompactError {
+    Cancelled(String)
+    Other(String)
+}
+
+/// Per-turn prune/compaction tallies for the turn record (`TurnExtras` fields of the same names).
+#[derive(Clone, PartialEq)]
+pub struct TurnCompaction {
+    pub compaction_count: u32
+    pub compaction_tokens_saved: u64
+    pub stale_bytes_reclaimed: u64
+    pub break_prune_bytes: u64
+    /// Bytes the compaction working sets carried.
+    pub working_set_bytes: u64
+    pub prune_min_index: Option<u32>
+    pub prune_history_len: u32
+    /// Charged to the turn's own counters by `charge`.
+    pub llm_wait_ms: u64
+    pub billed_prompt_tokens: u64
+    pub billed_cache_hit_tokens: u64
+    pub completion_tokens: u64
+}
+
+impl TurnCompaction {
+    pub fn new() -> TurnCompaction {
+        TurnCompaction {
+            compaction_count: 0,
+            compaction_tokens_saved: 0,
+            stale_bytes_reclaimed: 0,
+            break_prune_bytes: 0,
+            working_set_bytes: 0,
+            prune_min_index: None,
+            prune_history_len: 0,
+            llm_wait_ms: 0,
+            billed_prompt_tokens: 0,
+            billed_cache_hit_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+    /// Charge a compaction to the turn: time and tokens always, the count only when it ran.
+    pub fn charge(&mut self, co: &CompactionOutcome) {
+        self.llm_wait_ms = self.llm_wait_ms.saturating_add(co.llm_wait_ms)
+        self.billed_prompt_tokens = self.billed_prompt_tokens.saturating_add(
+            co.billed_prompt_tokens,
+        )
+        self.completion_tokens = self.completion_tokens.saturating_add(co.completion_tokens)
+        self.billed_cache_hit_tokens = self.billed_cache_hit_tokens.saturating_add(
+            co.billed_cache_hit_tokens,
+        )
+        if co.ran {
+            self.compaction_count = self.compaction_count.saturating_add(1)
+            self.compaction_tokens_saved = self.compaction_tokens_saved.saturating_add(
+                co.tokens_reclaimed,
+            )
+        }
+    }
+    fn observe_depth(&mut self, idx: usize, len: usize) {
+        let i = u32::saturating_from(idx)
+        self.prune_history_len = u32::saturating_from(len)
+        if self.prune_min_index.map_or(true, fn(p) { i < p }) {
+            self.prune_min_index = Some(i)
+        }
+    }
+    /// Fold into the turn record's extras.
+    pub fn fill(&self, x: &mut pkg::agent::turn_record::TurnExtras) {
+        x.compaction_count = self.compaction_count
+        x.compaction_tokens_saved = self.compaction_tokens_saved
+        x.stale_bytes_reclaimed = self.stale_bytes_reclaimed
+        x.break_prune_bytes = self.break_prune_bytes
+        x.compaction_working_set_bytes = self.working_set_bytes
+        x.prune_min_index = self.prune_min_index
+        x.prune_history_len = self.prune_history_len
+    }
+}
+
+fn threshold(ctx: &RunCtx) -> Option<u32> {
+    Some(ctx.settings.autocompact_threshold)
+}
+
+// ---- history installation ----------------------------------------------------------------------------
+/// Point the tree's active-path nodes at the rewritten messages: `replaced[k]` (found by identity, so a send-time
+/// repaired view still maps) becomes `hist[changed[k]]`. Nodes keep id, parent and metadata.
+fn save_elided(ctx: &RunCtx, st: &mut CompactState, hist: &[Arc<Message>], out: &PruneOutcome) {
+    pkg::session::elided::save(
+        ctx.session_path.as_deref(),
+        ctx.clock.now_unix(),
+        &mut st.elided,
+        hist,
+        out.replaced.as_slice(),
+    )
+}
+
+pub fn sync_tree(
+    session: &mut Session,
+    hist: &[Arc<Message>],
+    changed: &[usize],
+    replaced: &[Arc<Message>],
+) {
+    if changed.is_empty() {
+        return
+    }
+    let path = session.tree.active_nodes()
+    let mut j = 0
+    for (k, i) in changed.iter().enumerate() {
+        let i = *i
+        if i >= hist.len() || k >= replaced.len() {
+            continue
+        }
+        // Path order equals view order (repairs only insert): the node is at or after `j`.
+        while j < path.len() && !Arc::ptr_eq(&path[j].message, &replaced[k]) {
+            j += 1
+        }
+        if j == path.len() {
+            j = 0
+            continue
+        }
+        let mut n = Node::clone(&path[j])
+        n.origin = hist[i].origin.clone()
+        n.message = hist[i].clone()
+        if let Some(at) = session.tree.index.get(&n.id).copied() {
+            session.tree.nodes[at] = Arc::new(n)
+        }
+    }
+}
+
+/// Swap in a rebuilt history: a fresh linear tree over the SAME message `Arc`s,
+/// undo/redo re-anchored on the verbatim tail, rebuild counter bumped. The cross-turn cache is kept.
+pub fn replace_history(
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    new: Vec<Arc<Message>>,
+) {
+    let old_ids = session.tree.active_path_ids()
+    let old_msgs: Vec<Arc<Message>> = session.tree.linearize()
+    let stamps = pkg::model::tree::inherited_stamps(
+        session.tree.linearize_stamped().as_slice(),
+        new.as_slice(),
+    )
+    let mut t = MessageTree::new()
+    let mut prev: Option<String> = None
+    for (idx, m) in new.iter().enumerate() {
+        let id = std::random::uuid_v4()
+        let n = Node {
+            id: id.clone(),
+            parent_id: prev.clone(),
+            message: m.clone(),
+            branch_id: "main",
+            created_unix: stamps[idx],
+            turn_meta: None,
+            finish_reason: None,
+            origin: m.origin.clone(),
+            raw: None,
+        }
+        t.index.insert(id.clone(), t.nodes.len())
+        t.nodes.push(Arc::new(n))
+        if t.root_id.is_none() {
+            t.root_id = Some(id.clone())
+        }
+        prev = Some(id)
+    }
+    if let Some(leaf) = &prev {
+        t.active_leaf = Some(leaf.clone())
+        t.leaf_ids = vec![leaf.clone()]
+    }
+    session.tree = t
+    st.history_rebuilds = st.history_rebuilds.saturating_add(1)
+    let new_ids = session.tree.active_path_ids()
+    let map = pkg::agent::undo::tail_anchor_map(
+        old_ids.as_slice(),
+        old_msgs.as_slice(),
+        new_ids.as_slice(),
+        new.as_slice(),
+    )
+    pkg::agent::undo::remap_anchors(&mut session.undo_stack, &map)
+    pkg::agent::undo::remap_anchors(&mut session.redo_stack, &map)
+    *hist = new
+}
+
+// ---- prune at the round boundary ----------------------------------------------------------------------
+/// What `prepare_round` needs from the caller beyond the context.
+pub struct RoundInputs {
+    /// Round trips of this turn so far.
+    pub round_trips: u32
+    /// Billed prompt tokens of this session's recent round trips (growth estimate).
+    pub prompts: Vec<u64>
+    /// Token units of this round's tool array.
+    pub tool_units: u64
+    /// The tool array changed: the prefix re-bills from index 0 anyway.
+    pub prefix_lost: bool
+    /// `read_text_file` answered a circling model with a whole-file copy.
+    pub superset_read: bool
+    /// Round 0 only: whether the prior turn's reasoning leaves the wire (`prune::boundary_drops_reasoning`) and
+    /// that turn reasoned.
+    pub boundary_break: bool
+    /// Upstream's live miss:hit price ratio, when known.
+    pub live_ratio: Option<u32>
+}
+
+fn prune_policy(
+    ctx: &RunCtx,
+    st: &CompactState,
+    rts: u32,
+    live: Option<u32>,
+    prompts: &[u64],
+) -> PrunePolicy {
+    if should_autocompact(st.last_usage_total, ctx.settings.context_length, threshold(ctx)) {
+        return PrunePolicy::Unconditional
+    }
+    let ratio = match live {
+        Some(r) => u64::from(r)
+        None => match ctx.settings.cache_price_ratio {
+            Some(r) => u64::from(r)
+            None => limits::MISS_TO_HIT_PRICE_RATIO
+        }
+    }
+    PrunePolicy::PaysForItself(
+        PruneBudget::horizon(
+            ratio,
+            expected_remaining_round_trips(u64::from(rts)),
+            st.last_usage_total,
+            ctx.settings.context_length,
+            threshold(ctx),
+            pkg::agent::prune::growth_per_round_trip(prompts),
+        ),
+    )
+}
+
+/// Policy for a pass on a lost prefix: at the autocompact threshold reclaim wins, else the window holds.
+pub fn policy_on_break(at_threshold: bool) -> PrunePolicy {
+    if at_threshold {
+        PrunePolicy::Unconditional
+    } else {
+        PrunePolicy::OnBreak
+    }
+}
+
+fn last_real_user(hist: &[Arc<Message>]) -> Option<usize> {
+    let mut i = hist.len()
+    while i > 0 {
+        i -= 1
+        if hist[i].role == Role::User && !hist[i].is_synthetic_turn() {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The prune + compact half of turn preparation: boundary prune (round 0), pressure prune (trial at the
+/// threshold), then shrink-to-fit / autocompact / boundary compaction. Rewrites `hist` and the tree.
+pub fn prepare_round(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    inp: &RoundInputs,
+    cancel: &CancelToken,
+) -> Result<Option<CompactionOutcome>, String> {
+    st.index.sync(hist.as_slice())
+    if inp.round_trips == 0 && inp.boundary_break {
+        if let Some(from) = prior_turn_start(hist.as_slice()) {
+            let out = st.index.prune_after_break(hist, from)
+            save_elided(ctx, st, hist.as_slice(), &out)
+            sync_tree(session, hist.as_slice(), out.changed.as_slice(), out.replaced.as_slice())
+            let b = out.report.bytes_elided
+            if b > 0 {
+                st.pending_rewrites.push(format("prune_boundary@{from}:{b}B"))
+                st.last_usage_total = discount_usage(st.last_usage_total, b)
+                st.turn.stale_bytes_reclaimed = st.turn.stale_bytes_reclaimed.saturating_add(
+                    b as u64,
+                )
+                st.turn.break_prune_bytes = st.turn.break_prune_bytes.saturating_add(b as u64)
+            }
+        }
+    }
+    let ctxlen = ctx.settings.context_length
+    if inp.prefix_lost || inp.superset_read ||
+        should_prune_stale_now(
+            st.last_usage_total,
+            ctxlen,
+            threshold(ctx),
+            ctx.settings.prune_floor_tokens,
+        ) {
+        let policy = if inp.prefix_lost {
+            policy_on_break(should_autocompact(st.last_usage_total, ctxlen, threshold(ctx)))
+        } else {
+            prune_policy(ctx, st, inp.round_trips, inp.live_ratio, inp.prompts.as_slice())
+        }
+        let at_threshold = !inp.prefix_lost &&
+            should_autocompact(st.last_usage_total, ctxlen, threshold(ctx))
+        let label = if inp.prefix_lost {
+            "prune_tools"
+        } else if at_threshold {
+            "prune_threshold"
+        } else if inp.superset_read {
+            "prune_superset"
+        } else {
+            "prune_pressure"
+        }
+        // At the threshold the pass runs on a copy first: one that cannot outlast the turn is dropped.
+        let mut trial: Option<Vec<Arc<Message>>> = if at_threshold {
+            Some(hist.clone())
+        } else {
+            None
+        }
+        let out = match &mut trial {
+            Some(t) => st.index.prune(t, &policy)
+            None => st.index.prune(hist, &policy)
+        }
+        let keep = !at_threshold ||
+            threshold_prune_defers_compaction(
+                st.last_usage_total,
+                out.report.bytes_elided,
+                ctxlen,
+                threshold(ctx),
+                u64::from(inp.round_trips),
+                growth_per_round_trip(inp.prompts.as_slice()),
+            )
+        if keep {
+            if let Some(t) = trial {
+                *hist = t
+            }
+            save_elided(ctx, st, hist.as_slice(), &out)
+            sync_tree(session, hist.as_slice(), out.changed.as_slice(), out.replaced.as_slice())
+        } else {
+            // Trial declined: the index saw the rewrite, put the originals back.
+            for i in &out.changed {
+                st.index.note_changed(hist.as_slice(), *i)
+            }
+            if out.report.min_mutated_index.is_some() {
+                st.pending_rewrites.push(
+                    format("prune_threshold_declined:{}B", out.report.bytes_elided),
+                )
+            }
+        }
+        let pruned = if keep {
+            out.report.bytes_elided
+        } else {
+            0
+        }
+        if keep {
+            if let Some(idx) = out.report.min_mutated_index {
+                st.pending_rewrites.push(format("{label}@{idx}:{pruned}B"))
+                if last_real_user(hist.as_slice()).map_or(false, fn(u) { idx > u }) {
+                    st.history_rebuilds = st.history_rebuilds.saturating_add(1)
+                }
+                st.turn.observe_depth(idx, out.report.history_len)
+            }
+        }
+        if pruned > 0 {
+            st.last_usage_total = discount_usage(st.last_usage_total, pruned)
+            st.turn.stale_bytes_reclaimed = st.turn.stale_bytes_reclaimed.saturating_add(
+                pruned as u64,
+            )
+            if inp.prefix_lost {
+                st.turn.break_prune_bytes = st.turn.break_prune_bytes.saturating_add(pruned as u64)
+            }
+        }
+    }
+    let over = match ctx.settings.context_length {
+        Some(c) => c > 0 && st.estimate_total(hist.as_slice(), inp.tool_units) >= c
+        None => false
+    }
+    let co = if over {
+        st.pending_rewrites.push("shrink")
+        Some(shrink_to_fit(ctx, st, session, hist, inp.tool_units, cancel)?)
+    } else if should_autocompact(st.last_usage_total, ctxlen, threshold(ctx)) {
+        st.pending_rewrites.push("compact")
+        Some(autocompact_in_turn(ctx, st, session, hist, cancel)?)
+    } else if inp.round_trips == 0 &&
+        should_compact_at_boundary(st.last_usage_total, ctxlen, threshold(ctx)) {
+        st.pending_rewrites.push("compact_boundary")
+        Some(autocompact_in_turn(ctx, st, session, hist, cancel)?)
+    } else {
+        None
+    }
+    if let Some(c) = &co {
+        st.turn.charge(c)
+    }
+    Ok(co)
+}
+
+// ---- compaction ---------------------------------------------------------------------------------------
+/// The request (history + tools) is estimated at or past the window.
+pub fn request_exceeds_window(ctx: &RunCtx, hist: &[Arc<Message>], tool_units: u64) -> bool {
+    match ctx.settings.context_length {
+        Some(c) => c > 0 && estimate_total_tokens(hist, tool_units) >= c
+        None => false
+    }
+}
+
+/// History budget for shrink-to-fit: the truncation target less the tools, never under half of what they leave.
+pub fn shrink_target(context_length: Option<u64>, history_est: u64, tools_est: u64) -> u64 {
+    let target = truncation_target_tokens(
+        context_length,
+        history_est.saturating_add(tools_est),
+    ).saturating_sub(tools_est)
+    match context_length {
+        Some(c) => target.max(c.saturating_sub(tools_est) / 2)
+        None => target
+    }
+}
+
+pub fn floor_loss(messages_dropped: usize, tokens_dropped: u64) -> String {
+    if messages_dropped == 0 {
+        return format("clipped oversized tool output (~{tokens_dropped} tokens)")
+    }
+    format(
+        "dropped the {messages_dropped} oldest messages (~{tokens_dropped} tokens), clipping any oversized tool output",
+    )
+}
+
+fn after_est(hist: &[Arc<Message>]) -> u64 {
+    usage_after_assistant(hist, 0).total_tokens
+}
+
+fn load_checkpoints(ctx: &RunCtx) -> Vec<checkpoint::Checkpoint> {
+    match &ctx.session_path {
+        Some(p) => checkpoint::load(p)
+        None => Vec::new()
+    }
+}
+
+/// Drop oldest turns / clip the tail to `target`; `(messages_dropped, tokens_dropped)` when it shrank.
+pub fn truncate_floor(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    target: u64,
+    before_est: u64,
+) -> Option<(usize, u64)> {
+    let cps = load_checkpoints(ctx)
+    let new = truncate_history_to_fit(hist.as_slice(), target, cps.as_slice())?
+    let dropped = hist.len().saturating_sub(new.len())
+    replace_history(st, session, hist, new)
+    session.save_async()
+    st.last_usage_total = None
+    Some((dropped, before_est.saturating_sub(after_est(hist.as_slice()))))
+}
+
+/// Mid-turn autocompact: partial compaction; on a summarization failure, the truncation floor.
+pub fn autocompact_in_turn(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    cancel: &CancelToken,
+) -> Result<CompactionOutcome, String> {
+    let started = ctx.clock.mono_ms()
+    let before = after_est(hist.as_slice())
+    emit(ctx, Event::CompactStarted)
+    match compact(ctx, st, session, hist, true, None, cancel) {
+        Ok(run) => {
+            session.save_async()
+            st.last_usage_total = None
+            emit(
+                ctx,
+                Event::CompactDone {
+                    messages_compacted: run.messages_compacted,
+                    summary_tokens: run.summary_tokens,
+                },
+            )
+            let u = run.usage.clone()
+            Ok(
+                CompactionOutcome {
+                    ran: true,
+                    tokens_reclaimed: before.saturating_sub(after_est(hist.as_slice())),
+                    llm_wait_ms: ctx.clock.mono_ms().saturating_sub(started),
+                    billed_prompt_tokens: u.as_ref().map_or(0, fn(u) { u.prompt_tokens }),
+                    billed_cache_hit_tokens: u.as_ref().and_then(
+                        fn(u) { u.prompt_cache_hit_tokens },
+                    ).unwrap_or(0),
+                    completion_tokens: u.as_ref().map_or(0, fn(u) { u.completion_tokens }),
+                    reported_cost_usd: u.as_ref().and_then(fn(u) { u.cost_usd }),
+                    reported_cost_byok: u.as_ref().map_or(false, fn(u) { u.is_byok }),
+                },
+            )
+        }
+        Err(CompactError::Cancelled(m)) => Err(m)
+        Err(CompactError::Other(e)) if is_auth_stop(&e) => Err(e)
+        Err(CompactError::Other(e)) => {
+            let target = truncation_target_tokens(ctx.settings.context_length, before)
+            match truncate_floor(ctx, st, session, hist, target, before) {
+                Some((md, td)) => {
+                    emit(
+                        ctx,
+                        Event::System(
+                            format(
+                                "autocompact could not summarize ({e}) — {} to fit the context window. That context is gone rather than summarized; re-state anything from earlier that this work still needs.",
+                                floor_loss(md, td),
+                            ),
+                        ),
+                    )
+                    let mut co = CompactionOutcome::none(
+                        ctx.clock.mono_ms().saturating_sub(started),
+                    )
+                    co.ran = true
+                    co.tokens_reclaimed = td
+                    Ok(co)
+                }
+                None => {
+                    emit(ctx, Event::Warning(format("autocompact failed: {e}")))
+                    st.last_usage_total = None
+                    Ok(CompactionOutcome::none(ctx.clock.mono_ms().saturating_sub(started)))
+                }
+            }
+        }
+    }
+}
+
+/// Shrink to fit: autocompact, then the floor when still over the shrink target.
+pub fn shrink_to_fit(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    tool_units: u64,
+    cancel: &CancelToken,
+) -> Result<CompactionOutcome, String> {
+    let tools_est = estimate_total_tokens(Vec::new().as_slice(), tool_units)
+    let before = estimate_total_tokens(hist.as_slice(), 0)
+    if let Some(c) = ctx.settings.context_length {
+        if c > 0 && tools_est >= c {
+            emit(
+                ctx,
+                Event::Warning(
+                    format(
+                        "the tool definitions alone (~{tools_est} tokens) fill the {c}-token context window, so no request can fit — raise the window (`/context`, or the server's context size) or disable tools",
+                    ),
+                ),
+            )
+            return Ok(CompactionOutcome::none(0))
+        }
+    }
+    let mut co = autocompact_in_turn(ctx, st, session, hist, cancel)?
+    let target = shrink_target(ctx.settings.context_length, before, tools_est)
+    let now = estimate_total_tokens(hist.as_slice(), 0)
+    if now > target {
+        if let Some((md, td)) = truncate_floor(ctx, st, session, hist, target, now) {
+            emit(
+                ctx,
+                Event::System(
+                    format(
+                        "the request did not fit the context window even after compaction — {}. That context is gone; re-read or re-run narrower anything this work still needs.",
+                        floor_loss(md, td),
+                    ),
+                ),
+            )
+            co.ran = true
+            co.tokens_reclaimed = co.tokens_reclaimed.saturating_add(td)
+        }
+    }
+    Ok(co)
+}
+
+/// The summarizer's endpoint: `(cfg, model, separate)`; `separate` = a configured compact pair.
+fn compact_route(ctx: &RunCtx) -> (LlmCfg, String, bool) {
+    let s: &pkg::config::settings::Settings = &ctx.settings
+    let url = s.get("compact_server_url").and_then(
+        fn(v) { v.as_str().map(fn(x) { x.to_string() }) },
+    ).unwrap_or_default()
+    let model = s.get("compact_model").and_then(
+        fn(v) { v.as_str().map(fn(x) { x.to_string() }) },
+    ).unwrap_or_default()
+    if url.is_empty() || model.is_empty() {
+        return (ctx.llm_cfg.clone(), s.model.clone(), false)
+    }
+    let main = pkg::base::url::normalize(&s.server_url)
+    if pkg::base::url::normalize(&url) == main && model == s.model {
+        return (ctx.llm_cfg.clone(), s.model.clone(), false)
+    }
+    let mut c = ctx.llm_cfg.clone()
+    c.server_url = url.clone()
+    c.api_key = pkg::config::settings::api_key_for(s, &url)
+    (c, model, true)
+}
+
+fn is_cancel(k: &LlmErrorKind) -> bool {
+    match k {
+        LlmErrorKind::Cancelled => true
+        _ => false
+    }
+}
+
+fn is_auth(k: &LlmErrorKind) -> bool {
+    match k {
+        LlmErrorKind::Auth { status: _, key_sent: _ } => true
+        _ => false
+    }
+}
+
+/// `cfg` with a resolved Copilot bearer.
+fn mint(ctx: &RunCtx, cfg: &LlmCfg, cancel: &CancelToken) -> Result<LlmCfg, CompactError> {
+    let keys = pkg::config::service::copilot_keys()
+    let url = cfg.server_url.as_str()
+    match pkg::llm::copilot::resolve_token(&ctx.llm, url, &keys, cancel, &ctx.clock) {
+        Ok(t) => {
+            let mut c = cfg.clone()
+            c.api_key = t
+            Ok(c)
+        }
+        Err(e) => Err(
+            CompactError::Other(format("compaction authentication failed: {}", e.message())),
+        )
+    }
+}
+
+/// Start the request; on a rejected key (`refreshable`: a Copilot route) re-mint once and send again.
+/// A second rejection is returned as is.
+pub fn start_refreshing(
+    ctx: &RunCtx,
+    cfg: &LlmCfg,
+    req: &mut Outbound,
+    cancel: &CancelToken,
+    refreshable: bool,
+    refresh: &dyn Fn(&CancelToken) -> Result<Option<String>, String>,
+) -> Result<std::sync::Receiver<StreamItem>, pkg::llm::error::LlmError> {
+    // The send consumes the request: keep a (shared, shallow) copy for the one retry.
+    let mut again = if refreshable {
+        Some(
+            Outbound {
+                system: req.system.clone(),
+                messages: req.messages.clone(),
+                notes: req.notes.clone(),
+                tools: req.tools.clone(),
+                opts: req.opts.clone(),
+            },
+        )
+    } else {
+        None
+    }
+    match start_round_with(&ctx.llm, req, cfg, cancel, &ctx.clock) {
+        Err(e) => {
+            if !refreshable || !is_auth(&e.kind) || cancel.is_cancelled() {
+                return Err(e)
+            }
+            match refresh(cancel) {
+                Ok(t) => {
+                    let mut c = cfg.clone()
+                    c.api_key = t
+                    match again.as_mut() {
+                        Some(r) => start_round_with(&ctx.llm, r, &c, cancel, &ctx.clock)
+                        None => Err(e)
+                    }
+                }
+                Err(m) => Err(
+                    pkg::llm::error::LlmError::new(
+                        LlmErrorKind::Provider { retryable: false },
+                        false,
+                        &m,
+                    ),
+                )
+            }
+        }
+        ok => ok
+    }
+}
+
+/// Stream one summarization request; Token/Thinking events go to the UI as they arrive.
+fn summarize_once(ctx: &RunCtx, cfg: &LlmCfg, req: &mut Outbound, cancel: &CancelToken) -> Result<
+    (Message, Option<Usage>),
+    CompactError,
+> {
+    let copilot = pkg::llm::copilot::is_copilot(&cfg.server_url)
+    let minted = if copilot {
+        mint(ctx, cfg, cancel)?
+    } else {
+        cfg.clone()
+    }
+    let refresh = fn(c: &CancelToken) -> Result<Option<String>, String> {
+        pkg::llm::copilot::refresh_token(
+            &ctx.llm,
+            &cfg.server_url,
+            &pkg::config::service::copilot_keys(),
+            c,
+            &ctx.clock,
+        ).map_err(fn(e) { e.message() })
+    }
+    let rx = match start_refreshing(ctx, &minted, req, cancel, copilot, &refresh) {
+        Ok(rx) => rx
+        Err(e) => {
+            if cancel.is_cancelled() || is_cancel(&e.kind) {
+                return Err(CompactError::Cancelled(CANCELLED.to_string()))
+            }
+            if is_auth(&e.kind) {
+                return Err(CompactError::Other(COMPACT_AUTH_STOP.to_string()))
+            }
+            return Err(CompactError::Other(format("compaction stream_chat failed: {}", e.message)))
+        }
+    }
+    let mut asm = Assembler::new()
+    loop {
+        match rx.recv() {
+            Ok(StreamItem::Event(ev)) => {
+                for e in asm.push(ev) {
+                    emit(ctx, e)
+                }
+            }
+            Ok(StreamItem::End(Ok(()))) => break
+            Ok(StreamItem::End(Err(e))) => {
+                if cancel.is_cancelled() || is_cancel(&e.kind) {
+                    return Err(CompactError::Cancelled(CANCELLED.to_string()))
+                }
+                if is_auth(&e.kind) {
+                    return Err(CompactError::Other(COMPACT_AUTH_STOP.to_string()))
+                }
+                return Err(
+                    CompactError::Other(format("compaction stream consume failed: {}", e.message)),
+                )
+            }
+            Err(_) => {
+                if cancel.is_cancelled() {
+                    return Err(CompactError::Cancelled(CANCELLED.to_string()))
+                }
+                return Err(
+                    CompactError::Other(
+                        "compaction stream consume failed: stream ended without a terminator",
+                    ),
+                )
+            }
+        }
+    }
+    let mut c = asm.finish()
+    for e in c.tail.drain(..) {
+        emit(ctx, e)
+    }
+    Ok((c.message, c.usage))
+}
+
+/// PreCompact hooks, cut point, checkpoints, summarization (shared-prefix with a
+/// standalone retry), retained reads, ledger, `replace_history`. `partial` false = `/compact` (hooks see "full").
+pub fn compact(
+    ctx: &RunCtx,
+    st: &mut CompactState,
+    session: &mut Session,
+    hist: &mut Vec<Arc<Message>>,
+    partial: bool,
+    focus: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<CompactionRun, CompactError> {
+    let pre_count = hist.len()
+    let kind = if partial {
+        "partial"
+    } else {
+        "full"
+    }
+    for note in pkg::agent::hooks_seams::pre_compact(&ctx.settings, kind, cancel) {
+        emit(ctx, Event::Warning(note))
+    }
+    let ctxlen = ctx.settings.context_length
+    let cut = compaction_cut_point(hist.as_slice(), partial, ctxlen).map_err(
+        fn(e) { CompactError::Other(e) },
+    )?
+    let cps = load_checkpoints(ctx)
+    let (cfg, model, separate) = compact_route(ctx)
+    let mut shape = if separate {
+        CompactionShape::Standalone
+    } else {
+        CompactionShape::SharedPrefix
+    }
+    // The turn loop's own tool array, so the shared prefix matches its requests.
+    let last_tools = ctx.gates.with(fn(g) { g.last_sent_tools.clone() })
+    let tools = pkg::tools::disclosure::append_only(
+        last_tools.as_ref(),
+        pkg::agent::run::tools_for(ctx),
+    )
+    let tool_units = pkg::llm::tokens::tools_units(tools.as_str())
+    let mut usage: Option<Usage> = None
+    // The shared prefix repeats the last live request's reasoning shaping byte for byte.
+    let echo_cut = ctx.gates.with(fn(g) { g.last_sent_echo_cut.clone() })
+    let shaped = match &echo_cut {
+        Some(c) if shape == CompactionShape::SharedPrefix => Some(
+            pkg::llm::outbound::shape_reasoning_echo_at(hist.as_slice(), c),
+        )
+        _ => None
+    }
+    let assistant = loop {
+        let view: &[Arc<Message>] = match &shaped {
+            Some(h) if shape == CompactionShape::SharedPrefix => h.as_slice()
+            _ => hist.as_slice()
+        }
+        let (msgs, fitted) = fitted_compaction_request(
+            view,
+            cut,
+            cps.as_slice(),
+            shape,
+            tool_units,
+            ctxlen,
+            focus,
+        )
+        shape = fitted
+        let (system, body) = if !msgs.is_empty() && msgs[0].role == Role::System {
+            (Some(msgs[0].content.flatten_text()), msgs[1..].to_vec())
+        } else {
+            (None, msgs)
+        }
+        let mut opts = pkg::agent::prepare::request_opts(&ctx.settings, ToolForce::Unforced)
+        opts.model = model.clone()
+        opts.base_url = pkg::base::url::normalize(&cfg.server_url)
+        // Same model: keep the turn's reasoning retention (part of the cached prefix); else client default.
+        opts.retain_completed_reasoning = shape == CompactionShape::SharedPrefix &&
+            (shaped.is_some() || ctx.gates.with(fn(g) { g.retain_completed_reasoning }))
+        let mut req = Outbound {
+            system,
+            messages: body,
+            notes: Vec::new(),
+            tools: if shape == CompactionShape::SharedPrefix {
+                Some(tools.clone())
+            } else {
+                None
+            },
+            opts,
+        }
+        let (assistant, u) = summarize_once(ctx, &cfg, &mut req, cancel)?
+        if let Some(u) = &u {
+            persist_compaction_usage(ctx, &cfg, &model, separate, u)
+            emit(ctx, Event::Usage(u.clone()))
+        }
+        usage = add_usage(usage, u)
+        if shape == CompactionShape::SharedPrefix && summary_from_assistant(&assistant).is_err() {
+            shape = CompactionShape::Standalone
+            continue
+        }
+        break assistant
+    }
+    let summary_tokens = usage.as_ref().map(fn(u) { u.total_tokens })
+    let mut summary = summary_from_assistant(&assistant).map_err(fn(e) { CompactError::Other(e) })?
+    let end = cut.unwrap_or(hist.len()).min(hist.len())
+    let pending = compact_working_set::pending_text(
+        &summary,
+        pkg::agent::compact::current_request(hist.as_slice()).as_deref(),
+    )
+    // One retain budget: the working set first, retained reads get the rest.
+    let mut ws_text: Option<String> = None
+    let mut working_set_bytes = 0usize
+    if compact_working_set::due(ctx) {
+        pkg::tools::exec::secret_read::register_for_result()
+        let denied = fn(r: &str) -> bool { compact_working_set::read_denied(ctx, r) }
+        let read = fn(p: &str) -> Option<String> {
+            compact_working_set::guarded_read(&ctx.cwd, p, &denied)
+        }
+        if let Some(ws) = compact_working_set::working_set(
+            hist.as_slice(),
+            end,
+            &ctx.cwd,
+            &pending,
+            compact_working_set::budget(ctxlen),
+            &read,
+        ) {
+            working_set_bytes = ws.bytes
+            ws_text = Some(ws.text)
+        }
+    }
+    if let Some(block) = retain::retained_reads(
+        hist.as_slice(),
+        end,
+        &ctx.cwd,
+        retain::retain_budget(ctxlen).saturating_sub(working_set_bytes),
+        Some(&pending),
+    ) {
+        summary = format("{summary}\n\n{block}")
+    }
+    if let Some(t) = ws_text {
+        summary = format("{summary}\n\n{t}")
+    }
+    st.turn.working_set_bytes = st.turn.working_set_bytes.saturating_add(working_set_bytes as u64)
+    let sys = match hist.first() {
+        Some(m) => m.content.flatten_text()
+        None => String::new()
+    }
+    let new = apply_compaction_result(hist.as_slice(), &sys, &summary, cut)
+    let post = new.len()
+    if let Some(p) = &ctx.session_path {
+        let msgs: Vec<std::json::Value> = if end > 1 {
+            hist[1..end].iter().map(fn(m) { m.to_json() }).collect()
+        } else {
+            Vec::new()
+        }
+        let rec = CompactedRecord {
+            compacted_at: ctx.clock.now_unix(),
+            partial,
+            messages: msgs,
+        }
+        if let Err(e) = ledger_append(p, &rec) {
+            pkg::base::log::warn("compact", &format("compacted-history ledger append failed: {e}"))
+        }
+    }
+    replace_history(st, session, hist, new)
+    session.save_async()
+    Ok(
+        CompactionRun {
+            messages_compacted: pre_count.saturating_sub(post),
+            summary_tokens,
+            usage,
+            working_set_bytes,
+        },
+    )
+}
+
+/// Compaction usage on the summarizer's own route (a configured pair blanks the upstream pin).
+fn persist_compaction_usage(ctx: &RunCtx, cfg: &LlmCfg, model: &str, separate: bool, u: &Usage) {
+    if !separate {
+        pkg::agent::usage_sink::persist(ctx, u, 0)
+        return
+    }
+    let url = pkg::base::url::normalize(&cfg.server_url)
+    let origin = pkg::llm::ledger::Origin {
+        session_id: ctx.session_id.clone(),
+        turn_index: ctx.turn_index,
+        round_index: 0,
+        project_cwd: ctx.cwd.clone(),
+        subagent_session_id: String::new(),
+        subagent_id: 0,
+        upstream: String::new(),
+    }
+    let cached = u.prompt_cache_hit_tokens.unwrap_or(0)
+    let kind = pkg::llm::pricing::kind_for(&cfg.server_url, &cfg.provider_kinds)
+    let cost = pkg::llm::pricing::request_cost_millicents(kind, model, u, "", &ctx.clock)
+    pkg::llm::ledger::enqueue(&url, model, u, cached, cost, &origin)
+}

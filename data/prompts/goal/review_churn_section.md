@@ -1,0 +1,5 @@
+Review churn — {churn} review round(s) in this run raised findings that exist only because the PREVIOUS round's fix created them (a fix changed one call site; the next reviewer found the copy that was missed). Site-by-site patching is generating the work, so stop widening it:
+- For each remaining finding, first ask whether it is another instance of a rule an earlier round already patched somewhere else. If it is, CONSOLIDATE: put the rule in ONE place (one helper, one constant, one derived value) and make every site call it. Do not add another site-specific patch.
+- Sweep for the other copies in the same pass — if a rule now lives in three places, fix all three now, not one per round.
+- Do not chain extra reviewers to re-check this pass's own fix; that is what produced the churn.
+- A finding that cannot be consolidated and does not break the build, the tests, or the acceptance script: leave it and report it rather than patching it.

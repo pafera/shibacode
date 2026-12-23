@@ -1,0 +1,1169 @@
+//! `git commit` from bash, held to `git_commit`'s since-green-suite gate, and the
+//! whole-suite credit a bash run earns.
+use std::sync::Arc
+
+use pkg::base::dir_grant::within_root
+use pkg::base::path_access::{canonicalize_for_access, resolve}
+use pkg::config::policy::expand_tilde
+use pkg::git::tree_id::working_tree_id
+use pkg::shell::api
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::exec::pipefail::{pipefail_script_forced, program}
+use pkg::tools::exec::spill::{Spill, first_pipe}
+use pkg::tools::exec::{bash_words, gate_status}
+use pkg::tools::fs::suite_inert::drop_suite_inert
+use pkg::tools::gate::check_gate::{CheckGate, UncreditedRun}
+use pkg::tools::gate::check_gate_credit::{RedRun, SuiteVerdict}
+use pkg::tools::gate::check_gate_rerun::with_failures
+use pkg::tools::git::commit_checks::canon_lenient
+use pkg::tools::suite::head_baseline
+
+/// `hint` is `CheckGate::after_green_hint`.
+pub fn refusal_text(hit: &Vec<String>, hint: &str) -> String {
+    format(
+        "refusing `git commit`: {} file(s) changed since the last green whole-suite `test` run — {}. A package-scoped run can miss a failure elsewhere (a formatter fixed point, a guard). Run `test` with no filter first. If you have checked and mean to commit unverified, write `Unverified: <reason>` (three words or more) in the message and run it again.{hint}",
+        hit.len(),
+        hit.join(", "),
+    )
+}
+
+/// A `git commit` that would take in a review record claiming a verdict its reviewer did not give.
+/// Judged in the repo the command commits in: its leading `cd`, then `git -C`.
+fn record_refusal(cwd: &str, command: &str, ctx: &ToolCtx) -> Option<String> {
+    let signals = ctx.signals.as_ref()?
+    if !signals.has_review_verdicts() {
+        return None
+    }
+    let at = fn(base: &str, d: &str) -> String {
+        resolve(base, &pkg::base::path_access::typed_msys_drive(d).unwrap_or(d.to_string()))
+    }
+    let home = match pkg::tools::approval::guards::leading_cd_operand(command) {
+        Some(d) => at(cwd, &d)
+        None => cwd.to_string()
+    }
+    let mut takes = Takes::none()
+    // Stages, not commands: a redirect target (`>/dev/null`) is no pathspec. Off Windows
+    // `extract_stages` keeps the plain command view (the recorded vectors pin it), so the
+    // harmless redirect is stripped first as every other pre-import caller does.
+    let cleaned = pkg::shell::api::without_harmless_redirects(command)
+    for argv in pkg::shell::tokenize::extract_stages(&cleaned) {
+        let Some(rest) = pkg::shell::staging::git_subcommand(&argv) else {
+            continue
+        }
+        match rest.first().map(fn(s) { s.as_str() }) {
+            Some("add") | Some("stage") => takes.read_add(&rest[1..])
+            Some("commit") => {
+                let mut dir = home.clone()
+                for d in pkg::shell::staging::git_chdirs(&argv) {
+                    dir = at(&dir, &d)
+                }
+                takes.read_commit(&rest[1..])
+                if let Some(why) = takes.conflict(signals, &dir) {
+                    return Some(format("refusing `git commit`: {why}"))
+                }
+                // The index is read before anything runs: what was added stays in play for a later commit.
+                takes.only = Vec::new()
+                takes.with_index = false
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What a command line's `git add`s and `git commit` take in besides the index.
+struct Takes {
+    all: bool
+    added: Vec<String>
+    /// `git commit <paths>`: these and nothing else.
+    only: Vec<String>
+    /// `git commit -i <paths>`: the index too.
+    with_index: bool
+}
+
+impl Takes {
+    fn none() -> Takes {
+        Takes {
+            all: false,
+            added: Vec::new(),
+            only: Vec::new(),
+            with_index: false,
+        }
+    }
+    /// Why the commit made in `dir` may not land.
+    fn conflict(&self, signals: &pkg::tools::signals::ToolSignals, dir: &str) -> Option<String> {
+        let staged = match pkg::git::query::run_git(
+            dir,
+            &["diff", "--cached", "--name-only", "--no-ext-diff"],
+        ) {
+            Ok(Some(o)) => o
+            _ => String::new()
+        }
+        let staged: Vec<String> = staged.lines().map(fn(l) { l.trim().to_string() }).collect()
+        let included = fn(top: &str, rel: &str) -> bool {
+            if self.only.iter().any(fn(w) { names(w, top, rel) }) {
+                return true
+            }
+            if !self.only.is_empty() && !self.with_index {
+                return false
+            }
+            self.all || staged.iter().any(fn(s) { s == rel }) ||
+                self.added.iter().any(fn(w) { names(w, top, rel) })
+        }
+        pkg::tools::gate::review_verdict::record_conflict(signals, dir, &included)
+    }
+    fn read_add(&mut self, args: &[String]) {
+        for a in args {
+            if a == "--all" || a == "--update" || short_flag(a, &['A', 'u']) {
+                self.all = true
+            } else if !a.starts_with("-") {
+                self.added.push(a.clone())
+            }
+        }
+    }
+    fn read_commit(&mut self, args: &[String]) {
+        let mut i = 0
+        let mut paths = false
+        while i < args.len() {
+            let a = &args[i]
+            i += 1
+            if !paths && (a == "--include" || short_flag(a, &['i'])) {
+                self.with_index = true
+            }
+            if paths || !a.starts_with("-") {
+                self.only.push(a.clone())
+            } else if a == "--" {
+                paths = true
+            } else if a == "--all" || short_flag(a, &['a']) {
+                self.all = true
+                if takes_value(a) {
+                    i += 1
+                }
+            } else if takes_value(a) {
+                i += 1
+            }
+        }
+    }
+}
+
+/// Short options of `git commit` that take a value.
+const COMMIT_VALUE_FLAGS: &[char] = &['m', 'F', 'C', 'c', 't']
+
+/// The cluster `a` (`-qam`) sets one of `want`; letters past a value flag are its value.
+fn short_flag(a: &str, want: &[char]) -> bool {
+    if !a.starts_with("-") || a.starts_with("--") {
+        return false
+    }
+    a.chars().skip(1).take_while(fn(c) { !COMMIT_VALUE_FLAGS.contains(c) }).any(
+        fn(c) { want.contains(&c) },
+    )
+}
+
+/// The next word is the value of the `git commit` option `a`.
+fn takes_value(a: &str) -> bool {
+    if a.starts_with("--") {
+        return [
+            "--message",
+            "--file",
+            "--author",
+            "--date",
+            "--template",
+            "--reuse-message",
+            "--reedit-message",
+            "--fixup",
+            "--squash",
+            "--trailer",
+            "--cleanup",
+            "--pathspec-from-file",
+        ].contains(&a)
+    }
+    // Text after the first value letter is its value already: `-m"add test"`.
+    match a.find(COMMIT_VALUE_FLAGS) {
+        Some(at) => at + 1 == a.len()
+        None => false
+    }
+}
+
+/// The pathspec `w` names the changed file `rel` or a directory above it (a glob: the directory
+/// before it). A path given from a subdirectory is matched by its tail.
+fn names(w: &str, top: &str, rel: &str) -> bool {
+    let fixed = match w.find(['*', '?', '[']) {
+        Some(at) => w[..at].rsplit_once("/").map_or("", fn(x) { x.0 })
+        None => w
+    }
+    let typed = pkg::base::path_access::typed_msys_drive(fixed).unwrap_or(fixed.to_string())
+    let typed = pkg::base::path_access::slashed(&typed)
+    if pkg::base::path_access::is_absolute(&typed) {
+        let file = format("{top}/{rel}")
+        return std::path::Path::new(file.as_str()).starts_with(canon_lenient(&typed).as_str())
+    }
+    let w = typed.trim_start_matches(":/").trim_start_matches("./").trim_start_matches("../")
+    let w = w.trim_end_matches("/")
+    if w.is_empty() || w == "." || w == ".." {
+        return true
+    }
+    let mut at = rel
+    loop {
+        if at == w || w.ends_with(&format("/{at}")) || at.ends_with(&format("/{w}")) {
+            return true
+        }
+        let Some((up, _)) = at.rsplit_once("/") else {
+            return false
+        }
+        at = up
+    }
+}
+
+/// The refusal, or None to let the command run; once per turn.
+pub fn refusal(command: &str, ctx: &ToolCtx) -> Option<String> {
+    if !api::runs_git(command, "commit") {
+        return None
+    }
+    let cwd = ctx.cwd.as_str()
+    if let Some(why) = record_refusal(cwd, command, ctx) {
+        return Some(why)
+    }
+    let gate = ctx.check_gate.as_ref()?
+    let written = drop_suite_inert(cwd, gate.unsuited_writes())
+    if written.is_empty() {
+        return None
+    }
+    // Files, not `dir/` folds, relative to the top level (porcelain's base), not the cwd.
+    let top = pkg::git::query::run_git(cwd, &["rev-parse", "--show-toplevel"]).ok()??
+    let changed = pkg::git::query::changed_paths(cwd)?
+    let written: Vec<String> = written.iter().map(fn(p) { canon_lenient(p) }).collect()
+    let base = top.trim_end_matches("/")
+    let mut hit: Vec<String> = Vec::new()
+    for rel in &changed {
+        let full = canon_lenient(&format("{base}/{rel}"))
+        // A dirty submodule entry holds the written files under it.
+        if written.iter().any(
+            fn(w) { std::path::Path::new(w.as_str()).starts_with(full.as_str()) },
+        ) {
+            hit.push(rel.clone())
+        }
+    }
+    hit.sort()
+    hit.dedup()
+    if hit.is_empty() {
+        return None
+    }
+    let signals = ctx.signals.as_ref()?
+    let unverified = says_unverified(cwd, command)
+    // After a red whole-suite run, `unverified` is held to `git_commit`'s rule: every failure
+    // pre-existing at HEAD, the run unraced with clean ceilings and no edit since, and a reason given.
+    // Refused every time, not once per turn.
+    if unverified && !pkg::tools::git::commit_checks::docs_only_in(base, &hit) {
+        if let Some(why) = gate.unverified_refusal(
+            has_unverified_reason(cwd, command),
+            "write `Unverified: <reason>` in the commit message",
+        ) {
+            return Some(format("refusing `git commit`: {why}"))
+        }
+    }
+    // The first refusal of a turn always fires; a retry passes only when it says `unverified` and why.
+    let first = !signals.unsuited_commit_notice.swap(true)
+    if !first && unverified && has_unverified_reason(cwd, command) {
+        return None
+    }
+    Some(
+        refusal_text(
+            &hit,
+            &format(
+                "{}{}",
+                CheckGate::after_green_hint(&ctx.check_gate),
+                uncredited_run_hint(&ctx.check_gate, cwd),
+            ),
+        ),
+    )
+}
+
+/// The message of every `git commit` in `command`: its `-m`/`--message` values and the text of a
+/// `-F`/`--file` file (read relative to `cwd`), one per line.
+pub fn commit_messages(cwd: &str, command: &str) -> String {
+    let mut out: Vec<String> = Vec::new()
+    for argv in api::extract_commands(command) {
+        let Some(at) = argv.iter().position(fn(a) { a == "commit" }) else {
+            continue
+        }
+        if !argv.first().map(fn(p) { program_base(p) == "git" }).unwrap_or(false) {
+            continue
+        }
+        let rest = &argv[at + 1..]
+        let mut i = 0usize
+        while i < rest.len() {
+            let a = rest[i].as_str()
+            i += 1
+            if a == "--" {
+                break
+            }
+            let got = if let Some(v) = a.strip_prefix("--message=") {
+                Some(v.to_string())
+            } else if a == "--message" {
+                arg_value(rest, &mut i, None, false, cwd)
+            } else if let Some(v) = a.strip_prefix("--file=") {
+                arg_value(rest, &mut i, Some(v.to_string()), true, cwd)
+            } else if a == "--file" {
+                arg_value(rest, &mut i, None, true, cwd)
+            } else if a.starts_with('-') && !a.starts_with("--") {
+                // A short cluster: `-qm msg`, `-mmsg`, `-F file`.
+                let body = &a[1..]
+                match body.find(fn(c: char) { c == 'm' || c == 'F' }) {
+                    Some(k) => {
+                        let file = body[k..].starts_with('F')
+                        let tail = &body[k + 1..]
+                        let value = if tail.is_empty() {
+                            None
+                        } else {
+                            Some(tail.to_string())
+                        }
+                        arg_value(rest, &mut i, value, file, cwd)
+                    }
+                    None => None
+                }
+            } else {
+                None
+            }
+            if let Some(m) = got {
+                out.push(m)
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// An option's value: `inline` (`-mmsg`, `--file=x`), else the next word (consumed). `file`: the
+/// value names a file whose text is the message.
+fn arg_value(
+    rest: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+    file: bool,
+    cwd: &str,
+) -> Option<String> {
+    let v = match inline {
+        Some(v) => v
+        None => {
+            let v = rest.get(*i)?.clone()
+            *i += 1
+            v
+        }
+    }
+    if file {
+        std::fs::read_to_string(resolve(cwd, &v).as_str()).ok()
+    } else {
+        Some(v)
+    }
+}
+
+/// Byte offsets of the word `unverified` in `text` (any case): not part of a longer word, a path or
+/// a name (`unverified-tests/x.rs`, `test_unverified`).
+fn unverified_words(text: &str) -> Vec<usize> {
+    let lower = text.to_ascii_lowercase()
+    let word = "unverified"
+    let part = fn(c: char) { c.is_alphanumeric() || c == '-' || c == '_' || c == '/' || c == '.' }
+    let mut out: Vec<usize> = Vec::new()
+    let mut from = 0usize
+    while let Some(i) = lower[from..].find(word) {
+        let at = from + i
+        let end = at + word.len()
+        let before = lower[..at].chars().last()
+        let after = lower[end..].chars().next()
+        // `unverified.` / `unverified-` followed by a space ends a sentence or a dash clause.
+        let after_ok = match after {
+            None => true
+            Some(c) => !part(c) ||
+                ((c == '.' || c == '-') &&
+                    lower[end + 1..].chars().next().map(fn(d) { d == ' ' || d == '\n' }).unwrap_or(
+                        true,
+                    ))
+        }
+        if !before.map(fn(c) { part(c) }).unwrap_or(false) && after_ok {
+            out.push(at)
+        }
+        from = end
+    }
+    out
+}
+
+/// A `git commit` in `command` whose message says `unverified` (as a word, not a path).
+pub fn says_unverified(cwd: &str, command: &str) -> bool {
+    !unverified_words(&commit_messages(cwd, command)).is_empty()
+}
+
+/// The commit message gives a reason after the word `unverified`: on the same line, past any `:`, `-`,
+/// `(` or spaces, at least three words or 15 characters (`Unverified: HEAD fails the same 600 tests`),
+/// as `git_commit` writes it.
+pub fn has_unverified_reason(cwd: &str, command: &str) -> bool {
+    let msg = commit_messages(cwd, command)
+    for at in unverified_words(&msg) {
+        let line = msg[at + "unverified".len()..].lines().next().unwrap_or("")
+        let reason = line.trim_start_matches(
+            fn(c: char) { c == ':' || c == '-' || c == '(' || c == ' ' || c == '\u{2014}' },
+        ).trim_end_matches(fn(c: char) { c == ')' || c == ' ' || c == '\'' || c == '"' })
+        if pkg::tools::gate::check_gate_credit::substantial_reason(reason) {
+            return true
+        }
+    }
+    false
+}
+
+/// `cd <dir> && rest`, `<dir>` an existing directory inside `cwd` (e.g. a worktree under `.wt/`) and
+/// not `cwd` itself: (`<dir>` canonical, `rest`). A suite run in `rest` is judged there, crediting
+/// writes under `<dir>` only. Any other shape (`pushd`, a later `cd`, `cd ..`, a variable) is `None`.
+pub fn leading_cd_into(cwd: &str, command: &str) -> Option<(String, String)> {
+    let segs = gate_status::and_segments(command)
+    if segs.len() < 2 || has_substitution(segs[0]) {
+        return None
+    }
+    let first = stages_of(segs[0])
+    if first.len() != 1 || first[0].len() != 2 || first[0][0] != "cd" {
+        return None
+    }
+    let dir = first[0][1].as_str()
+    if dir.starts_with('-') || dir.contains('$') || dir.contains('`') || dir.starts_with('~') {
+        return None
+    }
+    let here = canonicalize_for_access(cwd).ok()?
+    let to = canonicalize_for_access(&resolve(&here, dir)).ok()?
+    if !std::path::Path::new(to.as_str()).is_dir() || to == here || !within_root(&to, &here) {
+        return None
+    }
+    let rest: Vec<&str> = segs[1..].to_vec()
+    Some((to, rest.join("&&")))
+}
+
+/// Where a suite run in `command` ran, and the command as run there: a leading `cd` into the project
+/// moves it ([`leading_cd_into`]), anything else runs at `cwd`.
+pub fn suite_site(cwd: &str, command: &str) -> (String, String) {
+    match leading_cd_into(cwd, command) {
+        Some((d, rest)) => (d, rest)
+        None => (cwd.to_string(), command.to_string())
+    }
+}
+
+/// Names re-run alone at HEAD for [`judge_red_suite_rechecking`]: in a detached worktree at
+/// `sha`, one name at a time, each under the session's build confinement
+/// (`check::confine::confine_build`, the policy a `test` run gets), inside `HEAD_CHECK_BUDGET_SECS`
+/// and this call's cancel. A name passes only when its run reports passes and no failures; a run
+/// that timed out, was cancelled or never mentioned the name yields nothing for it (never credited).
+pub fn recheck_at_head(ctx: &ToolCtx, root: &str, sha: &str, names: &[String]) -> Vec<(
+    String,
+    u8,
+    String,
+)> {
+    let mut out: Vec<(String, u8, String)> = Vec::new()
+    let Some(wt) = head_baseline::HeadWorktree::create(root, sha) else {
+        return out
+    }
+    let dir = wt.suite_dir(root)
+    // A `../` path dependency the worktree cannot reach fails every test there for a reason HEAD lacks.
+    if !wt.deps_resolve(&dir) {
+        return out
+    }
+    let Some(backend) = pkg::lang::detect(&dir) else {
+        return out
+    }
+    let started = std::time::Instant::now()
+    let budget = std::time::Duration::from_secs(pkg::base::limits::HEAD_CHECK_BUDGET_SECS)
+    for n in names {
+        let Some(left) = budget.checked_sub(started.elapsed()) else {
+            break
+        }
+        if ctx.cancel.is_cancelled() || left.is_zero() {
+            break
+        }
+        let lc = pkg::tools::suite::commands::build_test_command(&backend, Some(n.as_str()))
+        let mut cmd = pkg::tools::check::confine::confine_build(&lc, ctx)
+        // Same guarantees a `test` run gets (`commands::Runner::run_once`): its own isolated data
+        // dir (so the recheck cannot see the session's data dir), nulled stdin, its own process
+        // group and the parent-death signal so a timeout/cancel kills the whole tree rather than
+        // orphaning it; a rust recheck queues on the build permit like any other build.
+        let Ok(data_dir) = pkg::exec::env::isolate_data_dir(
+            &mut cmd,
+            pkg::tools::suite::commands::DATA_DIR_PREFIX,
+        ) else {
+            break
+        }
+        pkg::tools::suite::commands::harden_test_command(&mut cmd)
+        let _permit = if backend.name() == "rust" {
+            pkg::exec::build::build_permit_bounded(left)
+        } else {
+            None
+        }
+        let Some(left) = left.checked_sub(started.elapsed()) else {
+            break
+        }
+        if left.is_zero() {
+            break
+        }
+        let Ok(o) = pkg::exec::spawn::run_command(cmd, &dir, left, &ctx.cancel, None) else {
+            break
+        }
+        drop(data_dir)
+        if o.cancelled || o.timed_out || o.exit_code.is_none() {
+            break
+        }
+        if ctx.cancel.is_cancelled() {
+            break
+        }
+        let s = backend.parse_test_output(&o.stdout, &o.stderr)
+        match s.failures.iter().find(fn(f) { f.name == *n }) {
+            Some(f) => out.push((n.clone(), head_baseline::FAIL, f.message.clone()))
+            None => if s.passed > 0 && s.failed == 0 {
+                out.push((n.clone(), head_baseline::PASS, String::new()))
+            }
+        }
+    }
+    out
+}
+
+/// A red whole-suite run from bash at `dir`, `output` its text, `start` the tree it started on: when
+/// the output is whole and names every failure, they are judged against the HEAD failing set of the
+/// start sha (cached per sha; a run on a tree clean at start and end that no write raced is HEAD's
+/// own; HEAD moved since the start: unchecked), recorded as the red run with that verdict, and credited
+/// like a green when every failure fails at HEAD the same way. `false` (nothing recorded) when the
+/// output was cut or does not name every failure.
+pub fn judge_red_suite(
+    gate: &CheckGate,
+    dir: &str,
+    output: &str,
+    writes_at_start: u64,
+    start: Option<&head_baseline::SuiteStart>,
+) -> bool {
+    judge_red_suite_rechecking(
+        gate,
+        dir,
+        output,
+        writes_at_start,
+        start,
+        fn(_, _, _) { Vec::new() },
+    )
+}
+
+/// [`judge_red_suite`] with a HEAD re-run channel for the failures (`items`) its cached set calls
+/// new (`recheck(root, sha, names)`, e.g. [`recheck_at_head`]): a flaky failure HEAD's recorded run
+/// happened to pass is pre-existing when the re-run shows HEAD fails it the same way; a
+/// failure the re-run passes, fails differently, or never reported stays new. A no-op `recheck`
+/// verifies nothing more and keeps them new, as [`judge_red_suite`] does.
+pub fn judge_red_suite_rechecking<F>(
+    gate: &CheckGate,
+    dir: &str,
+    output: &str,
+    writes_at_start: u64,
+    start: Option<&head_baseline::SuiteStart>,
+    recheck: F,
+) -> bool where F: Fn(&str, &str, &[String]) -> Vec<(String, u8, String)> {
+    if head_baseline::output_cut(output) {
+        return false
+    }
+    let Some(backend) = pkg::lang::detect(dir) else {
+        return false
+    }
+    let summary = backend.parse_test_output(output.as_bytes(), &[])
+    let Some(items) = head_baseline::complete_failures(&summary) else {
+        return false
+    }
+    let unraced = gate.unraced_in(writes_at_start, dir)
+    let j = match start {
+        Some(st) => match st.sha_now() {
+            Some(sha) => head_baseline::judge_cached_rechecking_new(
+                st,
+                &items,
+                unraced,
+                fn(miss) { recheck(&st.root, &sha, miss) },
+            )
+            None => head_baseline::judge_cached(st, &items, unraced)
+        }
+        None => head_baseline::Judged::unchecked(&items)
+    }
+    let run = with_failures(
+        RedRun {
+            label: "test".to_string(),
+            dir: dir.to_string(),
+            writes_at_end: gate.writes_total(),
+            tree: working_tree_id(dir),
+            failing: Vec::new(),
+            nextest: false,
+            rerun_refused: false,
+            known: j.all_old(),
+            old: j.old.clone(),
+        },
+        output,
+    )
+    gate.record_red_suite_judged(
+        run,
+        SuiteVerdict {
+            raced: !unraced,
+            why: j.why.clone(),
+            ..SuiteVerdict::new(summary.failed, j.new.clone(), j.checked)
+        },
+    )
+    if j.all_old() && unraced {
+        gate.record_full_suite_baseline_red_unraced_under(writes_at_start, dir, &j.old)
+    }
+    true
+}
+
+/// The start state of the whole suite `command` runs (at its leading-`cd` site), captured before it
+/// runs; `None` when it runs no whole suite.
+pub fn suite_start_for(cwd: &str, command: &str) -> Option<head_baseline::SuiteStart> {
+    let (site, at_site) = suite_site(cwd, command)
+    if !runs_whole_suite(&site, &at_site) {
+        return None
+    }
+    Some(head_baseline::suite_start(&site))
+}
+
+/// `shibac test` for this project, or `cargo test --workspace` when none is detected.
+fn backend_test_command(cwd: &str) -> String {
+    let Some(b) = pkg::lang::detect(cwd) else {
+        return "cargo test --workspace".to_string()
+    }
+    let c = b.test_command(None)
+    let mut v: Vec<String> = vec![c.program.clone()]
+    v.extend(c.args.iter().map(fn(a) { a.clone() }))
+    v.join(" ")
+}
+
+/// The backend's test command words, program first.
+fn suite_prefix(cwd: &str) -> Vec<String> {
+    let Some(b) = pkg::lang::detect(cwd) else {
+        return Vec::new()
+    }
+    let c = b.test_command(None)
+    let mut v: Vec<String> = vec![c.program.clone()]
+    v.extend(c.args.iter().map(fn(a) { a.clone() }))
+    v
+}
+
+/// A stage meant to be the suite: this project's test command, or cargo's test/nextest subcommand.
+fn looks_like_suite_attempt(cwd: &str, argv: &Vec<String>) -> bool {
+    if is_gate_script_argv(cwd, argv) {
+        return true
+    }
+    let argv = suite_argv(argv)
+    let w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+    if w.len() < 2 {
+        return false
+    }
+    if w[0] == "cargo" && (w[1] == "test" || w[1] == "nextest") {
+        return true
+    }
+    let want = suite_prefix(cwd)
+    want.len() >= 2 && bash_words::same_program(w[0], &want[0]) && w[1] == want[1].as_str()
+}
+
+/// Why a green run that was meant to be the suite earned nothing: `None` when it was
+/// not such a run, so an unrelated green command records nothing.
+pub fn no_credit_reason(cwd: &str, command: &str) -> Option<&'static str> {
+    if has_substitution(command) {
+        return None
+    }
+    let stages = stages_of(command)
+    if !stages.iter().any(fn(a) { looks_like_suite_attempt(cwd, a) }) {
+        return None
+    }
+    let moved = stages.iter().any(
+        fn(a) {
+            match a.first().map(fn(p) { p.as_str() }) {
+                Some("cd") => !api::cd_stays_in(cwd, a)
+                Some("pushd") | Some("popd") => true
+                _ => false
+            }
+        },
+    )
+    if moved {
+        return Some("cd away")
+    }
+    // A pipe or a file redirect hides the suite's status from the caller.
+    if api::only_harmless_redirects(command).is_none() || first_pipe(command).is_some() {
+        return Some("pipe")
+    }
+    if stages.len() != 1 {
+        return Some("not the suite command")
+    }
+    Some("filter")
+}
+
+/// Name the channel a green `bash` run used, so the next attempt is not the same one; with none,
+/// the forms that do credit.
+pub fn uncredited_run_hint(gate: &Option<Arc<CheckGate>>, cwd: &str) -> String {
+    let Some(g) = gate else {
+        return String::new()
+    }
+    let Some(r) = g.uncredited_suite_run_here() else {
+        return credit_forms(cwd)
+    }
+    format(
+        " Your bash run `{}` was green but not credited ({}); run `test` with no filter, or `{}` with no filter{}.",
+        r.command,
+        r.reason,
+        backend_test_command(cwd),
+        creditable_form(r.reason, &r.command),
+    )
+}
+
+/// What earns the credit besides `test`: the suite or gate script from bash, and the formatter that
+/// keeps it. Empty outside a detected project.
+pub fn credit_forms(cwd: &str) -> String {
+    let Some(b) = pkg::lang::detect(cwd) else {
+        return String::new()
+    }
+    let base = cwd.trim_end_matches("/")
+    let gate = if std::path::Path::new(&format("{base}/scripts/gate.sh")).is_file() {
+        " or `sh scripts/gate.sh`"
+    } else {
+        ""
+    }
+    let fmt = match b.name() {
+        "shiba" => " A later bare `shibac fmt <paths>` (alone in its bash call) whose rewrite is horizontal whitespace or blank lines only keeps the credit."
+        "rust" => " A later `cargo fmt` that only re-lays whitespace keeps the credit."
+        _ => ""
+    }
+    format(
+        " A green bash `{}`{gate} also credits: unfiltered, bare or piped only into `tail`, foreground or backgrounded, with nothing but `echo`/`tail`/`head`/`wc`/`grep` after it; `cd <dir> && …` first runs it in that directory inside the project (e.g. a worktree under `.wt/`), crediting writes there only. A red run whose every failure also fails at HEAD with the same message (unraced, output not cut) credits like a green.{fmt}",
+        backend_test_command(cwd),
+    )
+}
+
+/// The channel that would have earned the credit, named so the next attempt is not this one: a pipe
+/// into `rg` says `pipe into `tail`, not `rg``.
+fn creditable_form(reason: &str, command: &str) -> String {
+    if reason != "pipe" {
+        return " or pipe other than `| tail`".to_string()
+    }
+    match stages_of(command).last() {
+        Some(last) if stages_of(command).len() > 1 => {
+            format(", and pipe into `tail`, not `{}`", program(last))
+        }
+        _ => ", with no pipe or file redirect".to_string()
+    }
+}
+
+fn has_substitution(command: &str) -> bool {
+    bash_words::has_substitution(command)
+}
+
+fn stages_of(s: &str) -> Vec<Vec<String>> {
+    api::extract_commands(&api::without_harmless_redirects(s))
+}
+
+/// A green whole-suite cargo run clears the commit gate like `test` with no filter; a red one whose
+/// failures all fail at HEAD too earns the same ([`judge_red_suite`]). `output` is the run's text
+/// (stdout and stderr) when it was not piped. A leading `cd` into the project judges the run there
+/// ([`leading_cd_into`]); any other `cd` away forfeits it.
+pub fn credit_whole_suite(
+    cwd: &str,
+    command: &str,
+    exit_code: i32,
+    spill: Option<&Spill>,
+    first_green: Option<&str>,
+    gate: &CheckGate,
+) {
+    credit_whole_suite_with_output(
+        cwd,
+        command,
+        exit_code,
+        spill,
+        first_green,
+        None,
+        None,
+        None,
+        gate,
+    )
+}
+
+/// [`credit_whole_suite`] with the run's unpiped text and the tree it started on
+/// ([`suite_start_for`]).
+pub fn credit_whole_suite_with_output(
+    cwd: &str,
+    command: &str,
+    exit_code: i32,
+    spill: Option<&Spill>,
+    first_green: Option<&str>,
+    output: Option<&str>,
+    start: Option<&head_baseline::SuiteStart>,
+    writes_at_start: Option<u64>,
+    gate: &CheckGate,
+) {
+    credit_whole_suite_with_output_at(
+        cwd,
+        command,
+        exit_code,
+        spill,
+        first_green,
+        output,
+        start,
+        writes_at_start,
+        None,
+        gate,
+    )
+}
+
+/// [`credit_whole_suite_with_output`] with `ctx`, whose session policy the HEAD re-runs of a red
+/// run's `new` failures run under ([`recheck_at_head`]); `None` keeps them new.
+pub fn credit_whole_suite_with_output_at(
+    cwd: &str,
+    command: &str,
+    exit_code: i32,
+    spill: Option<&Spill>,
+    first_green: Option<&str>,
+    output: Option<&str>,
+    start: Option<&head_baseline::SuiteStart>,
+    writes_at_start: Option<u64>,
+    ctx: Option<&ToolCtx>,
+    gate: &CheckGate,
+) {
+    if has_substitution(command) {
+        return
+    }
+    let full = command
+    let command = inert_prefix_tail(cwd, command)
+    let (site, moved) = suite_site(cwd, command)
+    let cwd = site.as_str()
+    let command = moved.as_str()
+    let stages = stages_of(command)
+    // A `cd` to the cwd itself moves nothing.
+    let moves = stages.iter().any(
+        fn(a) {
+            match a.first().map(fn(p) { p.as_str() }) {
+                Some("cd") => !api::cd_stays_in(cwd, a)
+                Some("pushd") | Some("popd") => true
+                _ => false
+            }
+        },
+    )
+    if moves {
+        note_uncredited(cwd, command, exit_code, gate)
+    }
+    if moves {
+        return
+    }
+    let first_suite = match first_green {
+        Some(f) => match gate_status::and_segments(f).last() {
+            Some(last) => is_whole_suite(cwd, last)
+            None => false
+        }
+        None => false
+    }
+    // Every path: no write may follow the suite in the same command.
+    // ctest exits 0 on zero tests and compiles nothing.
+    let green = !output.unwrap_or("").contains("No tests were found!!!") &&
+        nothing_writes_after_suite(cwd, command) &&
+        (first_suite ||
+            match spill {
+                Some(s) => s.suite_green(fn(up) { is_whole_suite(cwd, up) })
+                None => exit_code == 0 && whole_suite_green(cwd, command, full)
+            })
+    if green {
+        gate.record_background_suite_green(gate.writes_total(), cwd)
+    } else {
+        // The suite's whole text: the spilled upstream of a pipe, else the unpiped output.
+        let text: Option<String> = match spill.and_then(
+            fn(s) { s.suite_output(fn(up) { is_whole_suite(cwd, up) }) },
+        ) {
+            Some(t) => Some(t)
+            None => if first_pipe(command).is_none() {
+                output.map(fn(o) { o.to_string() })
+            } else {
+                None
+            }
+        }
+        // A gate script runs more than the tests: its red is never judged as the suite's.
+        let judged = background_whole_suite(cwd, command) &&
+            !stages.iter().any(fn(a) { is_gate_script_argv(cwd, a) }) &&
+            api::only_harmless_redirects(command).is_some() &&
+            match &text {
+                // Sampled before the spawn: a write while it ran races it (the end count when unknown).
+                Some(t) => judge_red_suite_rechecking(
+                    gate,
+                    cwd,
+                    t,
+                    writes_at_start.unwrap_or(gate.writes_total()),
+                    start,
+                    fn(root, sha, names) {
+                        match ctx {
+                            Some(c) => recheck_at_head(c, root, sha, names)
+                            None => Vec::new()
+                        }
+                    },
+                )
+                None => false
+            }
+        if !judged && exit_code != 0 &&
+            gate_status::and_segments(command).iter().any(fn(seg) { is_whole_suite(cwd, seg) }) {
+            gate.record_suite_red(0)
+        }
+        note_uncredited(cwd, command, exit_code, gate)
+    }
+}
+
+/// A green run that looked like the suite and earned nothing: the refusal names it.
+fn note_uncredited(cwd: &str, command: &str, exit_code: i32, gate: &CheckGate) {
+    if exit_code != 0 {
+        return
+    }
+    if let Some(reason) = no_credit_reason(cwd, command) {
+        gate.record_uncredited_suite_run(
+            UncreditedRun {
+                command: command.to_string(),
+                reason,
+                writes_at_end: gate.writes_total(),
+            },
+        )
+    }
+}
+
+/// A green whole-suite run in the shapes agents write it: bare, after a `cd` that
+/// stays, or piped into `tail` when the pipeline really ran under `pipefail` (else the exit is the
+/// filter's, and a red suite reads as green).
+/// `full` is the whole command when `command` is its [`inert_prefix_tail`]: `pipefail` is set (or
+/// not) for all of it.
+fn whole_suite_green(cwd: &str, command: &str, full: &str) -> bool {
+    // A file-writing redirect hides the status the way a pipe does.
+    if api::only_harmless_redirects(command).is_none() || !background_whole_suite(cwd, command) {
+        return false
+    }
+    tail_status_real(command, full)
+}
+
+/// `command`'s exit is its suite's: unpiped, or piped under the `pipefail` `full` runs with.
+pub fn tail_status_real(command: &str, full: &str) -> bool {
+    first_pipe(command).is_none() ||
+        pkg::tools::check::gates::run_is_creditable(command, &pipefail_script_forced(full, false))
+}
+
+/// `p1; …; tail`: the last `;` segment when every earlier one is inert (writes nothing, stays in
+/// `cwd`). `;` drops their status, so the list exits with the tail's.
+pub fn inert_prefix_tail<'a>(cwd: &str, command: &'a str) -> &'a str {
+    let segs = gate_status::split_unquoted(command, ";")
+    if segs.len() < 2 {
+        return command
+    }
+    for s in &segs[..segs.len() - 1] {
+        if s.trim().is_empty() || !bash_words::inert_links(cwd, &gate_status::and_segments(s)) {
+            return command
+        }
+    }
+    segs[segs.len() - 1]
+}
+
+/// `suite | tail`: the status survives the pipe only under `pipefail`, which the background spawn
+/// forces for it (`bash_job`) — `tail` reads to EOF, so nothing closes early.
+pub fn suite_then_tail(cwd: &str, stages: &Vec<Vec<String>>) -> bool {
+    stages.len() == 2 && is_whole_suite_argv(cwd, &stages[0]) && program(&stages[1]) == "tail"
+}
+
+/// A backgrounded `a && b && cargo test --workspace` with no pipe, or a whole suite piped into
+/// `tail`.
+pub fn background_whole_suite(cwd: &str, command: &str) -> bool {
+    if has_substitution(command) {
+        return false
+    }
+    let mut any = false
+    for seg in gate_status::and_segments(command) {
+        let stages = stages_of(seg)
+        if stages.len() == 1 {
+            let argv = &stages[0]
+            match argv.first().map(fn(p) { p.as_str() }) {
+                Some("cd") => if !api::cd_stays_in(cwd, argv) {
+                    return false
+                } else {
+                    any = any || is_whole_suite_argv(cwd, argv)
+                }
+                Some("pushd") | Some("popd") => return false
+                _ => any = any || is_whole_suite_argv(cwd, argv)
+            }
+        } else if suite_then_tail(cwd, &stages) {
+            any = true
+        } else {
+            return false
+        }
+    }
+    any && nothing_writes_after_suite(cwd, command)
+}
+
+/// Programs that cannot write or run another: all that may run after the suite in its command (not
+/// `rg`: `--pre` runs a program).
+const SUITE_RIDERS: [&str; 6] = ["echo", "true", "tail", "head", "wc", "grep"]
+
+/// After the last whole-suite stage only read-only riders run, with no file redirect anywhere: a write
+/// there postdates the suite it would ride on.
+pub fn nothing_writes_after_suite(cwd: &str, command: &str) -> bool {
+    let stages = stages_of(command)
+    let Some(last) = stages.iter().rposition(fn(a) { is_whole_suite_argv(cwd, a) }) else {
+        return true
+    }
+    let after = &stages[last + 1..]
+    after.is_empty() ||
+        (api::only_harmless_redirects(command).is_some() &&
+            after.iter().all(
+                fn(a) {
+                    a.first().map(fn(p) { SUITE_RIDERS.contains(&p.as_str()) }).unwrap_or(false)
+                },
+            ))
+}
+
+/// `background_whole_suite`, or a whole suite piped into filters.
+pub fn runs_whole_suite(cwd: &str, command: &str) -> bool {
+    let command = inert_prefix_tail(cwd, command)
+    if background_whole_suite(cwd, command) {
+        return true
+    }
+    match gate_status::first_stage(command) {
+        Some(f) => gate_status::and_segments(f).iter().any(fn(s) { is_whole_suite(cwd, s) })
+        None => false
+    }
+}
+
+pub fn is_whole_suite(cwd: &str, stage: &str) -> bool {
+    let stages = stages_of(stage)
+    stages.len() == 1 && is_whole_suite_argv(cwd, &stages[0])
+}
+
+const VALUE_FLAGS: [&str; 11] = [
+    "--features",
+    "-F",
+    "--target-dir",
+    "--profile",
+    "-j",
+    "--jobs",
+    "--target",
+    "--color",
+    "--message-format",
+    "--config",
+    "-Z",
+]
+
+const NARROWING: [&str; 14] = [
+    "--test",
+    "--doc",
+    "--no-run",
+    "--manifest-path",
+    "-E",
+    "--filterset",
+    "--partition",
+    "--skip",
+    "--exact",
+    "--ignored",
+    "--bench",
+    "--benches",
+    "--examples",
+    "--bins",
+]
+
+/// `cargo test` / `cargo nextest run` over the whole workspace with no name filter.
+pub fn is_whole_suite_argv(cwd: &str, argv: &Vec<String>) -> bool {
+    let argv = suite_argv(argv)
+    if is_gate_script_argv(cwd, &argv) {
+        return true
+    }
+    if !bash_words::argv_is_verification(cwd, &argv) {
+        return false
+    }
+    let w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+    let rest = if w.len() >= 2 && w[0] == "cargo" && w[1] == "test" {
+        &w[2..]
+    } else if w.len() >= 3 && w[0] == "cargo" && w[1] == "nextest" && w[2] == "run" {
+        &w[3..]
+    } else {
+        return is_backend_whole_suite(cwd, &w)
+    }
+    let mut after_dashdash = false
+    let mut i = 0usize
+    while i < rest.len() {
+        let t = rest[i]
+        i += 1
+        if t == "--" {
+            after_dashdash = true
+            continue
+        }
+        let head = t.split('=').next().unwrap_or(t)
+        if !t.starts_with('-') || NARROWING.contains(&head) {
+            return false
+        }
+        if !after_dashdash && VALUE_FLAGS.contains(&t) {
+            i += 1
+        }
+    }
+    true
+}
+
+/// `argv` as the whole-suite check reads it: the wrappers whose exit status is the wrapped
+/// command's peeled (`timeout 900 shibac test`, which `strip_env_prefix` already does), the runner
+/// compared by basename (`~/bin/shibac`, `/abs/bin/shibac` are `shibac`), and shibac's
+/// `--no-daemon` dropped — it is not a name filter.
+fn suite_argv(argv: &Vec<String>) -> Vec<String> {
+    let argv = bash_words::strip_env_prefix(argv)
+    let shibac = match argv.first() {
+        Some(p) => program_base(p) == "shibac"
+        None => false
+    }
+    if !shibac {
+        return argv
+    }
+    // Stop at `--`. Everything after it is a test-filter argument, so a
+    // `--no-daemon` there is the FILTER, not the flag — dropping it would read a
+    // filtering run as the whole suite.
+    let mut out: Vec<String> = Vec::with_capacity(argv.len())
+    let mut after_dashdash = false
+    for t in argv.iter() {
+        if !after_dashdash && t.as_str() == "--" {
+            after_dashdash = true
+        } else if !after_dashdash && t.as_str() == "--no-daemon" {
+            continue
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// A non-cargo backend's unfiltered test command, word for word (`shibac test`): what `test` with no
+/// filter runs there. Any extra word may narrow. The program is compared by basename, so `shibac`,
+/// `~/bin/shibac` and `/abs/bin/shibac` are the same runner.
+fn is_backend_whole_suite(cwd: &str, words: &[&str]) -> bool {
+    let Some(backend) = pkg::lang::detect(cwd) else {
+        return false
+    }
+    if backend.name() == "rust" {
+        return false
+    }
+    let spec = backend.test_command(None)
+    let mut want: Vec<String> = vec![spec.program.clone()]
+    want.extend(spec.args.iter().map(fn(a) { a.clone() }))
+    if words.len() != want.len() {
+        return false
+    }
+    let Some((first, rest)) = words.split_first() else {
+        return false
+    }
+    program_base(&expand_tilde(first)) == program_base(&expand_tilde(&want[0])) &&
+        rest.iter().zip(want[1..].iter()).all(fn(p) { *p.0 == p.1.as_str() })
+}
+
+/// A program's name: `~/bin/shibac` and `/abs/bin/shibac` are both `shibac`.
+fn program_base(p: &str) -> String {
+    match p.rfind('/') {
+        Some(i) => p[i + 1..].to_string()
+        None => p.to_string()
+    }
+}
+
+/// `sh|bash scripts/gate.sh` or `./scripts/gate.sh`, no args: it runs `shibac test` unfiltered and
+/// exits 0 only when all of it passes, so a green exit is a green whole suite.
+// A green `sh scripts/gate.sh` run credits as a whole-suite green.
+fn is_gate_script_argv(cwd: &str, argv: &Vec<String>) -> bool {
+    let argv = bash_words::strip_env_prefix(argv)
+    let mut w: Vec<&str> = argv.iter().map(fn(s) { s.as_str() }).collect()
+    if w.len() == 2 && ["sh", "bash", "zsh", "dash"].contains(&program_base(w[0]).as_str()) {
+        w.remove(0)
+    }
+    if w.len() != 1 {
+        return false
+    }
+    let base = cwd.trim_end_matches("/")
+    let abs = format("{base}/scripts/gate.sh")
+    (w[0] == "scripts/gate.sh" || w[0] == "./scripts/gate.sh" || w[0] == abs.as_str()) &&
+        std::path::Path::new(&abs).is_file()
+}

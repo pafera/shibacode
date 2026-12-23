@@ -1,0 +1,984 @@
+//! Tools: grep. Agreed `call` signature. Spawns `rg` when on PATH, else walks with `regex`.
+use std::collections::{Map, Set}
+use std::fs
+use std::glob::Glob
+use std::io::{ErrorKind, Read}
+use std::process::{Command, Stdio}
+use std::sync::{CancelToken, Sender, mpsc}
+use std::time::{Duration, Instant}
+use std::walk::WalkBuilder
+
+use regex::Regex
+
+use pkg::base::limits::{DEFAULT_TOOL_CALL_TIMEOUT_SECS, EXEC_READ_BUF_BYTES, FS_WHOLE_FILE_READ_MAX_BYTES}
+use pkg::base::limits::{GREP_MAX_MATCHES, GREP_MAX_OUTPUT_BYTES, GREP_MAX_PATHS, RG_MAX_BYTES, WIDEN_TIMEOUT_SECS}
+use pkg::base::sensitive_paths
+use pkg::exec::spawn::scrub_env
+use pkg::tools::args::{missing_field, Args}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::glob_paths
+use pkg::tools::fs::grep_context
+use pkg::tools::fs::grep_provenance
+use pkg::tools::fs::grep_widen
+use pkg::tools::fs::guard
+use pkg::tools::fs::read_partial
+use pkg::tools::registry::{ToolError, ToolResult}
+
+const CENSUS_BUDGET: usize = 512
+
+const CENSUS_FILES: usize = 6
+
+const BROAD_SEARCH_FILES: usize = 8
+
+const NARROWING_HINT: &str = "\nhint: narrow it — a more specific pattern, a `path` to search under, or a `glob` for the file type. Re-running this call returns the same cut."
+
+const BROAD_SEARCH_HINT: &str = "\nhint: this spans many files — `find_relevant` ranks them against the question instead of reading each one."
+
+const REGEX_HINT: &str = "\nhint: this is Rust `regex` crate syntax — no lookaround (?=,?!) or backreferences (\\1); escape metacharacters like ( ) [ ] { } . * + ? | ^ $ \\ with a backslash to match them literally."
+
+pub struct GrepArgs {
+    pub patterns: Vec<String>
+    pub paths: Vec<String>
+    pub globs: Vec<String>
+    pub case_insensitive: bool
+    pub timeout_secs: u64
+    /// Skip `rg` and use the in-process walk (tests, machines without rg).
+    pub no_rg: bool
+}
+
+fn other(m: &str) -> ToolError {
+    ToolError::Other(m.to_string())
+}
+
+/// Parse the call arguments (errors are the model-visible texts).
+pub fn parse_args(args: &Args) -> Result<GrepArgs, ToolError> {
+    if let Err(e) = args.validate("grep") {
+        // A misplaced regex names the `path` value.
+        let mut m = e.message()
+        if args.value.get("pattern").is_none() {
+            if let Some(p) = args.value.get("path") {
+                m = format(
+                    "{m}. You passed `path`: {} and no `pattern` — if that is the regex, send it as `pattern` (and `path` as the directory or file to search).",
+                    std::json::to_string(p),
+                )
+            }
+        }
+        return Err(other(&m))
+    }
+    let paths = {
+        let v = args.strs("path")
+        if v.is_empty() {
+            vec![".".to_string()]
+        } else {
+            v
+        }
+    }
+    Ok(
+        GrepArgs {
+            patterns: args.strs("pattern"),
+            paths,
+            globs: args.strs("glob"),
+            case_insensitive: args.bool("case_insensitive").unwrap_or(false),
+            timeout_secs: args.u64("timeout_seconds").unwrap_or(DEFAULT_TOOL_CALL_TIMEOUT_SECS).min(
+                pkg::base::limits::MAX_TOOL_CALL_TIMEOUT_SECS,
+            ),
+            no_rg: false,
+        },
+    )
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let a = parse_args(args)?
+    let mut text = run_grep(&a, &ctx.cwd, &ctx.cancel)?
+    // Searched the cwd's tree while the recent edits are in another.
+    if text != "grep timed out" {
+        let searched: Vec<String> = a.paths.iter().map(
+            fn(p) { glob_paths::resolve(&ctx.cwd, p) },
+        ).collect()
+        text.push_str(
+            &pkg::tools::gate::tree_drift::search_note(
+                ctx.check_gate.as_deref(),
+                &ctx.cwd,
+                searched.as_slice(),
+            ),
+        )
+        text.push_str(&read_partial::grep_note(ctx.turn_number, &ctx.cwd, &a.paths))
+    }
+    Ok(
+        ToolResult {
+            text,
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+/// Dispatcher gate: refusal text for paths outside the project or over
+/// credential files, a `--glob` naming one included; None = proceed or unparseable args.
+pub fn grep_refusal(ctx: &ToolCtx, args: &Args) -> Option<String> {
+    let Ok(a) = parse_args(args) else {
+        return None
+    }
+    let mut flagged: Vec<(String, guard::Approval)> = Vec::new()
+    for p in &a.paths {
+        if let Some(ap) = guard::file_approval(&ctx.cwd, p) {
+            flagged.push((p.clone(), ap))
+        }
+    }
+    for g in &a.globs {
+        if let Some(reason) = sensitive_paths::sensitive_glob_reason(g) {
+            flagged.push(
+                (
+                    g.clone(),
+                    guard::Approval {
+                        reason,
+                        scope_key: None,
+                    },
+                ),
+            )
+        }
+    }
+    let ap = if flagged.is_empty() {
+        return None
+    } else if flagged.len() == 1 {
+        flagged.remove(0).1
+    } else {
+        guard::Approval {
+            reason: format(
+                "searching {} paths outside the project tree or over sensitive files requires approval: {}",
+                flagged.len(),
+                flagged.iter().map(fn(f) { f.0.clone() }).collect::<Vec<String>>().join(", "),
+            ),
+            scope_key: None,
+        }
+    }
+    guard::approval_refusal(ctx, &ap, false)
+}
+
+/// `\n` escape pairs, skipping `\\` so `\newcommand` does not count.
+fn contains_newline_escape(p: &str) -> bool {
+    let mut it = p.chars()
+    while let Some(c) = it.next() {
+        if c == '\\' && it.next() == Some('n') {
+            return true
+        }
+    }
+    false
+}
+
+/// The tool body without a `ToolCtx` (unit-testable).
+pub fn run_grep(a: &GrepArgs, cwd: &str, cancel: &CancelToken) -> Result<String, ToolError> {
+    if a.patterns.is_empty() {
+        return Err(other("grep: `pattern` is an empty list — pass at least one regex."))
+    }
+    for p in &a.patterns {
+        if p.contains("\n") || contains_newline_escape(p) {
+            return Err(
+                other(
+                    &format(
+                        "grep: pattern {} contains '\\n', but matches are line-oriented. Rewrite the pattern to match a single line (e.g. drop the trailing \\n).",
+                        grep_widen::debug_str(p),
+                    ),
+                ),
+            )
+        }
+    }
+    let n = a.paths.len()
+    if n > GREP_MAX_PATHS {
+        return Err(
+            other(
+                &format(
+                    "grep: too many paths: {n} (max {GREP_MAX_PATHS} per call); search their common parent directory, or split into batches of at most {GREP_MAX_PATHS}",
+                ),
+            ),
+        )
+    }
+    let search_paths: Vec<String> = a.paths.iter().map(
+        fn(p) { glob_paths::resolve(cwd, p) },
+    ).collect()
+    let timeout = Duration::from_secs(a.timeout_secs)
+    let Some(raw) = search(a, &a.patterns, cwd, &search_paths, timeout, cancel)? else {
+        return Ok("grep timed out".to_string())
+    }
+    let nothing = found_nothing(&raw)
+    let widened = if nothing {
+        widen_note(a, cwd, &search_paths, timeout, cancel)
+    } else {
+        grep_provenance::recent_change_note(&raw, cwd)
+    }
+    if nothing {
+        return Ok(grep_context::attach_hit_context(wrap_no_matches(raw), cwd) + &widened)
+    }
+    Ok(grep_context::attach_hit_context(raw + &widened, cwd))
+}
+
+/// rg first; `None` result = timed out. Falls back to the in-process walk when rg is absent.
+fn search(
+    a: &GrepArgs,
+    patterns: &[String],
+    cwd: &str,
+    search_paths: &[String],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<Option<String>, ToolError> {
+    let first = if a.no_rg {
+        RgEnd::Missing
+    } else {
+        run_ripgrep(a, patterns, cwd, search_paths, timeout, cancel)?
+    }
+    match first {
+        RgEnd::Out(s) => Ok(Some(s))
+        RgEnd::TimedOut => Ok(None)
+        RgEnd::Missing => run_fallback(a, patterns, cwd, search_paths, timeout, cancel)
+    }
+}
+
+/// `file:line:text` lines of a result, dropping the tool's own `[...]` notes.
+fn match_lines(out: &str) -> String {
+    out.lines().filter(
+        fn(l) { !l.starts_with("[") && l.splitn(3, ":").nth(2).is_some() },
+    ).collect::<Vec<&str>>().join("\n")
+}
+
+fn found_nothing(out: &str) -> bool {
+    match_lines(out).trim().is_empty()
+}
+
+fn wrap_no_matches(out: String) -> String {
+    if out.trim().is_empty() {
+        "(no matches)".to_string()
+    } else {
+        out
+    }
+}
+
+/// Search once more on a zero-match result (no `glob`, longest literals); never fails.
+fn widen_note(
+    a: &GrepArgs,
+    cwd: &str,
+    search_paths: &[String],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> String {
+    let has_glob = !a.globs.is_empty()
+    if !grep_widen::widening_would_differ(&a.patterns, has_glob) {
+        return grep_widen::already_definitive_note(&a.patterns, &a.paths)
+    }
+    let Some(literals) = grep_widen::widened_literals(&a.patterns) else {
+        return String::new()
+    }
+    let widened = GrepArgs {
+        patterns: literals.clone(),
+        paths: a.paths.clone(),
+        globs: Vec::new(),
+        case_insensitive: a.case_insensitive,
+        timeout_secs: a.timeout_secs,
+        no_rg: a.no_rg,
+    }
+    let cap = Duration::from_secs(WIDEN_TIMEOUT_SECS)
+    let budget = if timeout < cap {
+        timeout
+    } else {
+        cap
+    }
+    let Ok(Some(h)) = search(&widened, &literals, cwd, search_paths, budget, cancel) else {
+        return String::new()
+    }
+    let hits = match_lines(&h)
+    if hits.trim().is_empty() {
+        grep_widen::absent_note(&literals, &a.paths, has_glob)
+    } else {
+        grep_widen::found_note(&literals, &hits, has_glob)
+    }
+}
+
+/// Name the patterns that matched nothing among several (over the uncapped stream).
+fn zero_match_note(raw: &str, patterns: &[String], ci: bool) -> String {
+    if patterns.len() < 2 {
+        return String::new()
+    }
+    let texts: Vec<&str> = raw.lines().filter_map(fn(l) { l.splitn(3, ":").nth(2) }).collect()
+    let mut missing: Vec<String> = Vec::new()
+    for p in patterns {
+        let src = if ci {
+            format("(?i){p}")
+        } else {
+            p.clone()
+        }
+        let Ok(re) = Regex::new(&src) else {
+            continue
+        }
+        if !texts.iter().any(fn(t) { re.is_match(t) }) {
+            missing.push(grep_widen::debug_str(p))
+        }
+    }
+    if missing.is_empty() {
+        return String::new()
+    }
+    format("\n[no matches for: {}]", missing.join(", "))
+}
+
+fn names_sensitive(globs: &[String], search_paths: &[String]) -> bool {
+    globs.iter().any(fn(g) { sensitive_paths::sensitive_glob(g) }) ||
+        search_paths.iter().any(fn(p) { sensitive_paths::sensitive_file(p) })
+}
+
+/// Drop `file:line:text` hits in credential files.
+fn drop_sensitive_hits(out: &str) -> String {
+    out.lines().filter(
+        fn(l) {
+            match l.split_once(":") {
+                Some((path, _)) => !sensitive_paths::sensitive_file(path)
+                None => true
+            }
+        },
+    ).collect::<Vec<&str>>().join("\n")
+}
+
+// ---- ripgrep ------------------------------------------------------------------
+enum RgEnd {
+    Missing
+    TimedOut
+    Out(String)
+}
+
+enum Run {
+    Missing
+    TimedOut
+    Done(i32, Vec<u8>, Vec<u8>)
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+}
+
+/// Search root as rg should see it: cwd-relative inside cwd, as given outside.
+fn rel_search(cwd: &str, sp: &str) -> String {
+    let cc = glob_paths::components(cwd)
+    let sc = glob_paths::components(sp)
+    if sc.len() >= cc.len() && sc[..cc.len()] == cc[..] {
+        let rest = &sc[cc.len()..]
+        if rest.is_empty() {
+            return ".".to_string()
+        }
+        return rest.join("/")
+    }
+    sp.to_string()
+}
+
+enum Chunk {
+    Data(bool, Vec<u8>)
+    Eof(bool)
+    Cancel
+}
+
+/// Drain one rg pipe into `tx` with blocking reads; `Eof` on end or error.
+fn pump<R>(mut pipe: R, is_err: bool, tx: Sender<Chunk>) where R: Read {
+    let mut buf = vec![0u8; EXEC_READ_BUF_BYTES]
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => {
+                if tx.send(Chunk::Data(is_err, buf[..n].to_vec())).is_err() {
+                    return
+                }
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::Interrupted {
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let _ = tx.send(Chunk::Eof(is_err))
+}
+
+fn spawn_rg(argv: &Vec<String>, cwd: &str, timeout: Duration, cancel: &CancelToken) -> Result<
+    Run,
+    ToolError,
+> {
+    let mut cmd = Command::new("rg")
+    scrub_env(&mut cmd)
+    cmd.args(argv)
+    cmd.current_dir(cwd)
+    cmd.stdin(Stdio::null())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::piped())
+    pkg::base::no_window::apply(&mut cmd)
+    let mut child = match cmd.spawn() {
+        Ok(c) => c
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(Run::Missing)
+            }
+            return Err(other(&e.message()))
+        }
+    }
+    let so = child.stdout.take().unwrap()
+    let se = child.stderr.take().unwrap()
+    // Blocking reads (as the pumps): readers park in `read`; deadline and cancel wake the loop.
+    let (tx, rx) = mpsc::channel()
+    let (tx2, tx3) = (tx.clone(), tx.clone())
+    let _r1 = std::thread::spawn(move fn() { pump(so, false, tx) })
+    let _r2 = std::thread::spawn(move fn() { pump(se, true, tx2) })
+    let _reg = cancel.on_cancel(
+        move fn() {
+            let _ = tx3.send(Chunk::Cancel)
+        },
+    )
+    let mut out: Vec<u8> = Vec::new()
+    let mut err: Vec<u8> = Vec::new()
+    let mut so_open = true
+    let mut se_open = true
+    let deadline = Instant::now() + timeout
+    let mut capped = false
+    while so_open || se_open {
+        let now = Instant::now()
+        if now >= deadline {
+            let _ = child.kill()
+            let _ = child.wait()
+            return Ok(Run::TimedOut)
+        }
+        match rx.recv_timeout(deadline.duration_since(now)) {
+            Ok(Chunk::Data(false, b)) => out.extend(b.iter().cloned())
+            Ok(Chunk::Data(true, b)) => err.extend(b.iter().cloned())
+            Ok(Chunk::Eof(false)) => so_open = false
+            Ok(Chunk::Eof(true)) => se_open = false
+            Ok(Chunk::Cancel) => {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Err(ToolError::Cancelled)
+            }
+            Err(_) => {}
+        }
+        if out.len() > RG_MAX_BYTES {
+            capped = true
+            let _ = child.kill()
+            break
+        }
+    }
+    let status = child.wait()
+    let code = if capped {
+        0
+    } else {
+        match status {
+            Ok(s) => s.code().unwrap_or(-1)
+            Err(_) => -1
+        }
+    }
+    Ok(Run::Done(code, out, err))
+}
+
+fn run_ripgrep(
+    a: &GrepArgs,
+    patterns: &[String],
+    cwd: &str,
+    search_paths: &[String],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<RgEnd, ToolError> {
+    let mut argv: Vec<String> = Vec::new()
+    for s in ["--line-number", "--no-heading", "--color=never", "--with-filename", "--crlf"] {
+        argv.push(s.to_string())
+    }
+    if a.case_insensitive {
+        argv.push("--ignore-case".to_string())
+    }
+    for g in &a.globs {
+        argv.push("--glob".to_string())
+        argv.push(g.clone())
+    }
+    let hide_sensitive = !names_sensitive(&a.globs, search_paths)
+    if hide_sensitive {
+        for x in &sensitive_paths::SENSITIVE_RG_EXCLUDES {
+            argv.push("--glob".to_string())
+            argv.push(x.to_string())
+        }
+    }
+    for p in patterns {
+        argv.push("-e".to_string())
+        argv.push(p.clone())
+    }
+    argv.push("--".to_string())
+    for sp in search_paths {
+        argv.push(rel_search(cwd, sp))
+    }
+    let (code, so, se) = match spawn_rg(&argv, cwd, timeout, cancel)? {
+        Run::Missing => return Ok(RgEnd::Missing)
+        Run::TimedOut => return Ok(RgEnd::TimedOut)
+        Run::Done(c, o, e) => (c, o, e)
+    }
+    let stdout = lossy(&so)
+    let stderr = lossy(&se)
+    let mut partial = String::new()
+    if code == 2 {
+        let msg = stderr.trim()
+        if stdout.trim().is_empty() {
+            if msg.contains("No such file or directory") {
+                let hint = nearest_path_hints(search_paths)
+                if hint.is_empty() && search_paths.len() > 1 {
+                    return Err(
+                        other(
+                            &format(
+                                "grep failed: none of the {} paths exist, so nothing was searched. They were passed as given, not resolved against anything — check them with `glob` or `ls` before searching them.",
+                                search_paths.len(),
+                            ),
+                        ),
+                    )
+                }
+                return Err(other(&format("grep failed: {msg}{hint}")))
+            }
+            return Err(other(&format("grep failed: {msg}")))
+        }
+        partial = format("\n[some paths could not be searched: {msg}]")
+    }
+    let stdout = if hide_sensitive {
+        drop_sensitive_hits(&stdout)
+    } else {
+        stdout
+    }
+    let note = zero_match_note(&stdout, patterns, a.case_insensitive)
+    Ok(RgEnd::Out(with_broad_hint(cap_matches(&stdout) + &note + &partial)))
+}
+
+fn nearest_path_hints(search_paths: &[String]) -> String {
+    let mut out = String::new()
+    for sp in search_paths {
+        let hint = glob_paths::nearest_path_hint(sp)
+        if !hint.is_empty() && !out.contains(&hint) {
+            out.push_str(&hint)
+        }
+    }
+    out
+}
+
+/// Cap a `file:line:match` stream to GREP_MAX_MATCHES lines then GREP_MAX_OUTPUT_BYTES, with one footer.
+fn cap_matches(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect()
+    let line_budget = GREP_MAX_OUTPUT_BYTES.saturating_sub(CENSUS_BUDGET)
+    let mut kept = 0usize
+    let mut bytes = 0usize
+    for line in &lines {
+        if kept >= GREP_MAX_MATCHES {
+            break
+        }
+        let with_sep = bytes +
+            line.len() +
+            if kept > 0 {
+                1
+            } else {
+                0
+            }
+        if with_sep > line_budget && kept > 0 {
+            break
+        }
+        bytes = with_sep
+        kept += 1
+    }
+    let mut out = lines[..kept].join("\n")
+    let dropped = &lines[kept..]
+    if !dropped.is_empty() {
+        out.push_str(
+            &format(
+                "\n[truncated, {} more matches hidden]{}",
+                dropped.len(),
+                dropped_file_census(dropped),
+            ),
+        )
+    }
+    with_narrowing_hint(glob_paths::truncate_with_footer(out, GREP_MAX_OUTPUT_BYTES))
+}
+
+/// `\n  not shown: <file> (<n>), …` for the matches that did not fit.
+fn dropped_file_census(dropped: &[&str]) -> String {
+    let mut counts: Map<String, usize> = Map::new()
+    for line in dropped {
+        if let Some((file, _)) = line.split_once(":") {
+            let key = file.to_string()
+            let c = match counts.get(&key) {
+                Some(c) => *c
+                None => 0
+            }
+            counts.insert(key, c + 1)
+            ()
+        }
+    }
+    if counts.is_empty() {
+        return String::new()
+    }
+    let mut ranked: Vec<(String, usize)> = Vec::new()
+    for (k, v) in counts.iter() {
+        ranked.push((k.clone(), *v))
+    }
+    ranked.sort_by(fn(x, y) { y.1.cmp(&x.1).then_with(fn() { x.0.cmp(&y.0) }) })
+    let shown: Vec<String> = ranked.iter().take(CENSUS_FILES).map(
+        fn(e) { format("{} ({})", e.0, e.1) },
+    ).collect()
+    let rest = ranked.len().saturating_sub(shown.len())
+    let more = if rest > 0 {
+        format(", and {rest} more file(s)")
+    } else {
+        String::new()
+    }
+    let census = format("\n  not shown: {}{more}", shown.join(", "))
+    if census.len() > CENSUS_BUDGET {
+        return format(
+            "\n  not shown: {} file(s), most in {} ({})",
+            ranked.len(),
+            ranked[0].0,
+            ranked[0].1,
+        )
+    }
+    census
+}
+
+fn with_narrowing_hint(s: String) -> String {
+    if s.contains("[truncated") {
+        s + NARROWING_HINT
+    } else {
+        s
+    }
+}
+
+fn distinct_files(raw: &str) -> usize {
+    let mut set: Set<String> = Set::new()
+    for l in raw.lines() {
+        if let Some((f, _)) = l.split_once(":") {
+            let _ = set.insert(f.to_string())
+        }
+    }
+    set.len()
+}
+
+fn with_broad_hint(s: String) -> String {
+    if !s.contains("[truncated") && distinct_files(&s) >= BROAD_SEARCH_FILES {
+        s + BROAD_SEARCH_HINT
+    } else {
+        s
+    }
+}
+
+// ---- fallback -----------------------------------------------------------------
+/// Rust-`regex`-style parse error text for the cases the model is likely to hit.
+fn regex_error_text(src: &str, msg: &str) -> String {
+    let (rust_msg, at): (String, usize) = if msg == "a class is never closed" {
+        ("unclosed character class".to_string(), unclosed_opener(src, '[', true))
+    } else if msg == "a group is never closed" {
+        ("unclosed group".to_string(), unclosed_opener(src, '(', false))
+    } else if msg == "an unbalanced `)`" {
+        ("unopened group".to_string(), unopened_close(src))
+    } else if msg == "a repetition has nothing to repeat" {
+        ("repetition operator missing expression".to_string(), first_repeat_op(src))
+    } else {
+        (msg.to_string(), 0)
+    }
+    format(
+        "regex parse error:\n    {src}\n    {}^\nerror: {rust_msg}",
+        " ".repeat(src[..at].chars().count()),
+    )
+}
+
+/// Byte index of the unclosed `open` (class: outermost, group: innermost), or 0.
+fn unclosed_opener(src: &str, open: char, outermost: bool) -> usize {
+    let mut stack: Vec<usize> = Vec::new()
+    let mut in_class = false
+    let mut class_start = 0usize
+    let mut prev_open = false
+    let mut skip = false
+    for (i, c) in src.char_indices() {
+        if skip {
+            skip = false
+            continue
+        }
+        if c == '\\' {
+            skip = true
+            continue
+        }
+        if in_class {
+            if c == ']' && !prev_open {
+                in_class = false
+                if open == '[' && !stack.is_empty() {
+                    stack.pop()
+                }
+            }
+            prev_open = c == '[' || (c == '^' && prev_open)
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            prev_open = true
+            class_start = i
+            if open == '[' {
+                stack.push(class_start)
+            }
+        } else if c == '(' && open == '(' {
+            stack.push(i)
+        } else if c == ')' && open == '(' {
+            stack.pop()
+        }
+    }
+    if stack.is_empty() {
+        return 0
+    }
+    if outermost {
+        stack[0]
+    } else {
+        stack[stack.len() - 1]
+    }
+}
+
+fn unopened_close(src: &str) -> usize {
+    let mut depth = 0i32
+    let mut in_class = false
+    let mut skip = false
+    for (i, c) in src.char_indices() {
+        if skip {
+            skip = false
+            continue
+        }
+        if c == '\\' {
+            skip = true
+        } else if in_class {
+            if c == ']' {
+                in_class = false
+            }
+        } else if c == '[' {
+            in_class = true
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return i
+            }
+            depth -= 1
+        }
+    }
+    0
+}
+
+fn first_repeat_op(src: &str) -> usize {
+    for (i, c) in src.char_indices() {
+        if c == '*' || c == '+' || c == '?' {
+            return i
+        }
+        if c != '(' && c != '|' && c != '^' {
+            break
+        }
+    }
+    0
+}
+
+fn run_fallback(
+    a: &GrepArgs,
+    patterns: &[String],
+    cwd: &str,
+    search_paths: &[String],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<Option<String>, ToolError> {
+    let mut res: Vec<Regex> = Vec::new()
+    for p in patterns {
+        let src = if a.case_insensitive {
+            format("(?i){p}")
+        } else {
+            p.clone()
+        }
+        match Regex::new(&src) {
+            Ok(r) => res.push(r)
+            Err(e) => {
+                let shown = regex_error_text(&src, e.message())
+                return Err(
+                    other(
+                        &format("invalid regex {}: {shown}{REGEX_HINT}", grep_widen::debug_str(p)),
+                    ),
+                )
+            }
+        }
+    }
+    let mut globs: Vec<Glob> = Vec::new()
+    for g in &a.globs {
+        match Glob::new(g) {
+            Ok(x) => globs.push(x)
+            Err(e) => return Err(other(&format("invalid glob: {}", e.message())))
+        }
+    }
+    let hide_sensitive = !names_sensitive(&a.globs, search_paths)
+    let deadline = Instant::now() + timeout
+    let mut scan = FallbackScan { cwd: cwd.to_string(), res, out: String::new(), count: 0 }
+    let mut batch: Vec<String> = Vec::new()
+    let mut seen: Set<String> = Set::new()
+    let mut files = 0usize
+    let project_root = guard::root_of(cwd)
+    let missing: Vec<&String> = search_paths.iter().filter(
+        fn(p) { !std::path::Path::new(p.as_str()).exists() },
+    ).collect()
+    if !search_paths.is_empty() && missing.len() == search_paths.len() {
+        return Err(
+            other(
+                &format(
+                    "grep failed: no such file or directory: {}{}",
+                    guard::display_rel(cwd, missing[0]),
+                    nearest_path_hints(search_paths),
+                ),
+            ),
+        )
+    }
+    let missing_note = if missing.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = missing.iter().map(fn(p) { guard::display_rel(cwd, p) }).collect()
+        format(
+            "\n[some paths could not be searched: {}: No such file or directory]",
+            names.join(", "),
+        )
+    }
+    for sp in search_paths {
+        let root_inside = guard::under(&project_root, &guard::canon_for_access(sp))
+        let mut b = WalkBuilder::new(sp)
+        b.require_git(false)
+        b.sort(true)
+        for entry in b.build() {
+            let Ok(e) = entry else {
+                continue
+            }
+            if !e.is_file() {
+                continue
+            }
+            let path = e.path_str().to_string()
+            files += 1
+            if files % 64 == 0 {
+                if cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled)
+                }
+                if Instant::now() >= deadline {
+                    return Ok(None)
+                }
+            }
+            if !seen.insert(path.clone()) {
+                continue
+            }
+            if hide_sensitive && sensitive_paths::sensitive_file(&path) {
+                continue
+            }
+            if !globs.is_empty() {
+                let name = e.file_name().unwrap_or("")
+                if !globs.iter().any(fn(g) { g.is_match(name) }) {
+                    continue
+                }
+            }
+            // A search rooted in the project never reads through a link out of it.
+            if root_inside && !guard::under(&project_root, &guard::canon_for_access(&path)) {
+                continue
+            }
+            batch.push(path)
+            if batch.len() >= FALLBACK_BATCH && scan.files(&mut batch) {
+                return Ok(Some(scan.truncated(patterns, a.case_insensitive)))
+            }
+        }
+    }
+    if scan.files(&mut batch) {
+        return Ok(Some(scan.truncated(patterns, a.case_insensitive)))
+    }
+    let raw = scan.out.trim_end_matches("\n").to_string()
+    Ok(Some(finish_fallback(raw, patterns, a.case_insensitive) + &missing_note))
+}
+
+/// Files read per round, and the threads that read them: a file scanner can make each open take
+/// milliseconds, so opens must overlap.
+const FALLBACK_BATCH: usize = 64
+
+const FALLBACK_READERS: usize = 8
+
+struct FallbackScan {
+    cwd: String
+    res: Vec<Regex>
+    out: String
+    count: usize
+}
+
+impl FallbackScan {
+    /// Read and empty `batch`, then match in walk order; true at the match cap.
+    fn files(&mut self, batch: &mut Vec<String>) -> bool {
+        let paths = std::mem::take(batch)
+        let texts = read_all(&paths)
+        for (path, text) in paths.iter().zip(texts) {
+            let Some(text) = text else {
+                continue
+            }
+            let shown = guard::display_rel(&self.cwd, path)
+            for (idx, line) in text.lines().enumerate() {
+                if self.res.iter().any(fn(re) { re.is_match(line) }) {
+                    if self.count >= GREP_MAX_MATCHES {
+                        return true
+                    }
+                    self.out.push_str(&format("{shown}:{}:{line}\n", idx + 1))
+                    self.count += 1
+                }
+            }
+        }
+        false
+    }
+    fn truncated(&self, patterns: &[String], ci: bool) -> String {
+        finish_fallback(
+            format("{}\n[truncated, {}+ more matches hidden]", self.out, self.count),
+            patterns,
+            ci,
+        )
+    }
+}
+
+/// Each file's text in order; `None` when unreadable, too large or binary.
+fn read_all(paths: &Vec<String>) -> Vec<Option<String>> {
+    if paths.len() < 2 {
+        return paths.iter().map(fn(p) { read_searchable(p) }).collect()
+    }
+    let mut texts: Vec<Option<String>> = paths.iter().map(fn(_) { None }).collect()
+    std::thread::scope(
+        fn(sc) {
+            let mut readers = Vec::new()
+            for k in 0..FALLBACK_READERS {
+                readers.push(
+                    sc.spawn(
+                        move fn() {
+                            let mut got: Vec<(usize, Option<String>)> = Vec::new()
+                            let mut i = k
+                            while i < paths.len() {
+                                got.push((i, read_searchable(&paths[i])))
+                                i += FALLBACK_READERS
+                            }
+                            got
+                        },
+                    ),
+                )
+            }
+            for r in readers {
+                for (i, t) in r.join().unwrap_or_else(fn(_) { Vec::new() }) {
+                    texts[i] = t
+                }
+            }
+        },
+    )
+    texts
+}
+
+/// Non-UTF-8 text is searched lossily, as rg does; NUL bytes mean binary.
+fn read_searchable(path: &str) -> Option<String> {
+    let b = guard::read_regular(path, FS_WHOLE_FILE_READ_MAX_BYTES).ok()?
+    match std::str::from_utf8(b.as_slice()) {
+        Ok(s) => Some(s.to_string())
+        Err(_) => if b.contains(&0u8) {
+            None
+        } else {
+            Some(lossy(b.as_slice()))
+        }
+    }
+}
+
+fn finish_fallback(raw: String, patterns: &[String], ci: bool) -> String {
+    let note = zero_match_note(&raw, patterns, ci)
+    with_broad_hint(
+        with_narrowing_hint(glob_paths::truncate_with_footer(raw, GREP_MAX_OUTPUT_BYTES)),
+    ) +
+        &note
+}

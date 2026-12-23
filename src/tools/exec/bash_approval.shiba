@@ -1,0 +1,761 @@
+//! The bash approval layers and the network
+//! grant prompt's trigger (`ensure_network_grant`, raised from the dispatch gate).
+use pkg::config::grants
+use pkg::config::grants::types::{ProxyBinding, SecretGrant}
+use pkg::config::grants::{Denial, Plan}
+use pkg::config::project::Store
+use pkg::config::settings::BashApproval
+use pkg::llm::transport::ProxySource
+use pkg::model::wire::{NetworkPermission, SandboxPermissions}
+use pkg::shell::api
+use pkg::tools::exec::cred_proxy
+use pkg::tools::exec::cred_proxy::ProxyHandle
+use pkg::tools::exec::egress
+use pkg::tools::registry::ToolError
+
+pub const ALWAYS_REASON: &str = "bash command requires approval in current security mode"
+
+/// The network grant prompt.
+pub const NETWORK_GRANT_PROMPT: &str = "sandbox mode is on and this command looks like it needs the network. Confined shells run with egress denied until you allow it — allowing covers every command for the rest of this session."
+
+/// Its scope key.
+pub const NETWORK_GRANT_SCOPE: &str = "sandbox:network"
+
+/// Layer 3 reason.
+pub fn egress_subcommand_reason(prog: &str, sub: &str) -> String {
+    format(
+        "`{prog} {sub}` contacts a remote and can transmit local data — network egress requires approval",
+    )
+}
+
+/// Refusal.
+pub fn daemon_refusal(why: &str) -> String {
+    format(
+        "refused: {why}. Approvals are bypassed, so nobody can approve it; ask the user to run it themselves.",
+    )
+}
+
+/// `SandboxMode::active_for`: an explicit preference wins; unset follows bypass.
+pub fn sandbox_active_for(mode_on: bool, explicit: bool, approvals_bypassed: bool) -> bool {
+    if explicit {
+        return mode_on
+    }
+    mode_on || approvals_bypassed
+}
+
+/// `SandboxMode::effective_for`: active and the host has a backend.
+pub fn sandbox_effective_for(mode_on: bool, explicit: bool, approvals_bypassed: bool) -> bool {
+    sandbox_active_for(mode_on, explicit, approvals_bypassed) &&
+        pkg::exec::sandbox::detect::available()
+}
+
+/// What the bash approval layers decided for one command.
+#[derive(Debug, PartialEq)]
+pub enum BashGate {
+    /// Runs without a prompt.
+    Run
+    /// Needs the normal prompt: `(reason, scope)`.
+    Ask(String, Option<String>)
+    /// Approvals are bypassed (agent mode) and no sandbox backend can confine the command.
+    /// `reason` is why it would need approval. Agent mode approves it like any other prompt;
+    /// dispatch never caches it and records the auto-approval.
+    Unconfined(String)
+}
+
+/// `(reason, scope)` when the command needs a prompt; `Err` is a refusal (or the check's own error).
+/// `writes` = the session's writes; `sandbox_effective` =
+/// `effective_for(true)` (only read under bypass). [`approval_gate`] with the unconfined-bypass
+/// case as a non-cacheable ask.
+pub fn approval(
+    command: &str,
+    cwd: &str,
+    mode: BashApproval,
+    writes: &Vec<String>,
+    bypassed: bool,
+    sandbox_effective: bool,
+) -> Result<Option<(String, Option<String>)>, ToolError> {
+    gate_result(approval_gate(command, cwd, mode, writes, bypassed, sandbox_effective)?)
+}
+
+/// `gate` as the legacy `(reason, scope)` shape: `Unconfined` is a non-cacheable ask.
+fn gate_result(gate: BashGate) -> Result<Option<(String, Option<String>)>, ToolError> {
+    match gate {
+        BashGate::Run => Ok(None)
+        BashGate::Ask(r, s) => Ok(Some((r, s)))
+        BashGate::Unconfined(r) => Ok(Some((r, None)))
+    }
+}
+
+/// Layers 1-3 and the bypass guards. `Err` is a refusal no human can lift (the daemon launcher) or
+/// The own error.
+pub fn approval_gate(
+    command: &str,
+    cwd: &str,
+    mode: BashApproval,
+    writes: &Vec<String>,
+    bypassed: bool,
+    sandbox_effective: bool,
+) -> Result<BashGate, ToolError> {
+    let (reason, scope, paths_trusted) = match mode {
+        BashApproval::Always => (Some(ALWAYS_REASON.to_string()), None, false)
+        BashApproval::OutsideProject => outside_project(command, cwd, writes)?
+    }
+    if bypassed && sandbox_effective {
+        if let Some(why) = api::daemon_launcher_reason(command) {
+            return Err(ToolError::Other(daemon_refusal(&why)))
+        }
+    }
+    // Agent mode with no backend never runs a command naming shibacode's own settings, data or
+    // grant files: nothing else would stop it widening its own permissions.
+    if bypassed && !pkg::exec::sandbox::detect::available() {
+        if let Some(why) = protected_settings_named(cwd, command) {
+            return Err(
+                ToolError::Other(pkg::exec::sandbox::notes::protected_settings_refusal(&why)),
+            )
+        }
+    }
+    // Layer 4 (secrets) is `approval_with_secrets`, over this result.
+    match reason {
+        Some(r) => {
+            if pkg::exec::sandbox::notes::runs_unconfined_under_bypass(bypassed, paths_trusted) {
+                Ok(BashGate::Unconfined(r))
+            } else {
+                Ok(BashGate::Ask(r, scope))
+            }
+        }
+        None => Ok(BashGate::Run)
+    }
+}
+
+/// Why `command` names shibacode's own settings/data, or `None`. Every path its operands resolve to
+/// (also when an opaque stage hides the rest), again with the home and app-dir variables expanded
+/// from this process's environment, and, as a backstop, any spelling of a protected root's tail
+/// in the text (`notes::text_names_protected_root`). Commands that build the path at run time from
+/// other parts are not seen.
+pub fn protected_settings_named(cwd: &str, command: &str) -> Option<String> {
+    let mut texts: Vec<String> = vec![command.to_string()]
+    let env = with_dir_vars(command)
+    if env != command {
+        texts.push(env)
+    }
+    for t in &texts {
+        if let Some(r) = pkg::exec::sandbox::notes::names_protected_settings(
+            &api::named_paths(cwd, t),
+        ) {
+            return Some(r)
+        }
+        if let Some(r) = pkg::exec::sandbox::notes::text_names_protected_root(t) {
+            return Some(r)
+        }
+    }
+    None
+}
+
+/// The variables a command can name shibacode's settings through without assigning them itself.
+const DIR_VARS: [&str; 6] = [
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+]
+
+/// `command` with `$VAR`, `${VAR}` and `%VAR%` for each of [`DIR_VARS`] set in this process replaced
+/// by its (slashed) value.
+pub fn with_dir_vars(command: &str) -> String {
+    let mut out = command.to_string()
+    for name in DIR_VARS {
+        let Ok(v) = std::env::var(name) else {
+            continue
+        }
+        if v.is_empty() {
+            continue
+        }
+        let v = pkg::base::path_access::slashed(&v)
+        out = out.replace(&format("${{{name}}}"), &v).replace(&format("%{name}%"), &v)
+        out = replace_bare_var(&out, name, &v)
+    }
+    out
+}
+
+/// `$name` (not followed by an identifier character) replaced by `value`.
+fn replace_bare_var(text: &str, name: &str, value: &str) -> String {
+    let pat = format("${name}")
+    let mut out = String::new()
+    let mut rest = text
+    while let Some(i) = rest.find(pat.as_str()) {
+        let after = &rest[i + pat.len()..]
+        let ident = match after.chars().next() {
+            Some(c) => c.is_alphanumeric() || c == '_'
+            None => false
+        }
+        out.push_str(&rest[..i])
+        if ident {
+            out.push_str(&pat)
+        } else {
+            out.push_str(value)
+        }
+        rest = after
+    }
+    out.push_str(rest)
+    out
+}
+
+/// `OutsideProject` layers 1-3: `(reason, scope, paths_trusted)`. `paths_trusted` means the ONLY
+/// reason is the outside-path one and every path it names is in a root the user vouched for
+/// (project, worktree of the repo, add-dir, `trusted_dirs`): the unconfined-bypass guard admits it.
+fn outside_project(command: &str, cwd: &str, writes: &Vec<String>) -> Result<
+    (Option<String>, Option<String>, bool),
+    ToolError,
+> {
+    let mut reasons: Vec<String> = Vec::new()
+    let mut scope: Option<String> = None
+    let mut outside_paths = 0usize
+    let mut path_roots_trusted = false
+    match api::outside_bash_path_reason(cwd, command) {
+        Err(e) => return Err(ToolError::Other(e))
+        Ok(Some((r, paths))) => {
+            outside_paths = paths.len()
+            path_roots_trusted = pkg::exec::sandbox::notes::paths_trusted(cwd, &paths)
+            reasons.push(
+                match pkg::base::add_dir_hint::add_dir_hint(&paths) {
+                    Some(h) => format("{r}; {h}")
+                    None => r
+                },
+            )
+            if !paths.is_empty() {
+                scope = Some(paths[0].clone())
+            }
+        }
+        Ok(None) => {}
+    }
+    let mut non_cacheable = api::unvettable_reason(command).is_some()
+    if non_cacheable {
+        scope = None
+    }
+    if let Some(hint) = api::risky_bash_reason(cwd, command, writes) {
+        reasons.push(hint.reason)
+        match hint.scope_key {
+            None => {
+                scope = None
+                non_cacheable = true
+            }
+            Some(k) => {
+                if scope.is_none() && !non_cacheable {
+                    scope = Some(k)
+                }
+            }
+        }
+    }
+    if let Some((prog, sub)) = pkg::base::sensitive_paths::egress_subcommand(command) {
+        reasons.push(egress_subcommand_reason(prog, sub))
+        if scope.is_none() && !non_cacheable {
+            scope = Some(format("net:{prog}-{sub}"))
+        }
+    }
+    if outside_paths > 0 && (outside_paths > 1 || reasons.len() > 1) {
+        scope = None
+    }
+    let trusted = path_roots_trusted && reasons.len() == 1 && !non_cacheable &&
+        !edits_git_config(command) &&
+        !blocks_trust_in(cwd, command)
+    if reasons.is_empty() {
+        Ok((None, None, false))
+    } else {
+        Ok((Some(reasons.join("; ")), scope, trusted))
+    }
+}
+
+/// Environment variables that change what a program loads, runs or where `cd` goes, so a command
+/// carrying one is never run on the strength of its paths alone.
+fn is_loader_variable(name: &str) -> bool {
+    let n = name.to_ascii_uppercase()
+    n.starts_with("GIT_") || n == "PAGER" || n == "EDITOR" || n == "VISUAL" || n == "BASH_ENV" ||
+        n == "ENV" ||
+        n == "HOME" ||
+        n == "PATH" ||
+        n == "CDPATH" ||
+        n == "OLDPWD" ||
+        n == "PWD" ||
+        n.starts_with("LD_") ||
+        n.starts_with("DYLD_") ||
+        n.starts_with("PYTHON") ||
+        n == "NODE_OPTIONS" ||
+        n.starts_with("PERL5") ||
+        n.starts_with("RUBY")
+}
+
+/// Programs that change shell state the path guard cannot follow (the directory, the environment,
+/// what a name means) or run text as code.
+fn is_shell_state_program(p: &str) -> bool {
+    match p {
+        "cd" | "pushd" | "popd" | "source" | "." | "eval" | "exec" | "set" | "shopt" | "export" | "declare" | "typeset" | "local" | "readonly" | "alias" | "unset" | "chdir" | "sl" | "set-location" | "push-location" | "pop-location" => true
+        _ => false
+    }
+}
+
+/// Programs whose single-dash clusters may carry `C` (change directory) among other letters.
+fn clusters_may_chdir(p: &str) -> bool {
+    match p {
+        "tar" | "make" | "gmake" | "env" | "git" | "cpio" | "bsdtar" => true
+        _ => false
+    }
+}
+
+/// Flags that point a program at a directory other than the cwd the path guard resolved relative
+/// operands against.
+fn is_redirecting_flag(a: &str) -> bool {
+    if a == "-C" || (a.starts_with("-C") && !a.starts_with("--")) {
+        return true
+    }
+    if a == "-w" || a == "-D" {
+        return true
+    }
+    for f in [
+        "--directory",
+        "--chdir",
+        "--git-dir",
+        "--work-tree",
+        "--prefix",
+        "--output",
+        "--cwd",
+        "--dir",
+        "--workdir",
+    ] {
+        if a == f || a.starts_with(format("{f}=").as_str()) {
+            return true
+        }
+    }
+    // A glued value that climbs (`-vC..`, `-o../..`): opaque.
+    a.starts_with("-") && a.contains("..")
+}
+
+/// Program-specific destination flags: `unzip -d`, `patch -d`, `7z -o<dir>`, a single-dash cluster
+/// with `C` for the programs that read it as `-C`, tar's dashless first word.
+fn redirects_for(prog: &str, args: &[String]) -> bool {
+    if clusters_may_chdir(prog) {
+        for a in args.iter() {
+            if a.starts_with("-") && !a.starts_with("--") && a.contains("C") {
+                return true
+            }
+        }
+        if prog == "tar" || prog == "bsdtar" {
+            if let Some(f) = args.first() {
+                if !f.starts_with("-") && f.contains("C") {
+                    return true
+                }
+            }
+        }
+    }
+    if prog == "unzip" || prog == "patch" {
+        if args.iter().any(
+            fn(a) { a == "-d" || (a.starts_with("-d") && a.len() > 2) || a == "--directory" },
+        ) {
+            return true
+        }
+    }
+    if prog == "7z" || prog == "7za" || prog == "7zr" || prog == "7zz" || prog == "7zg" {
+        if args.iter().any(fn(a) { a.starts_with("-o") }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a stage creates a link or can materialise one (a link-preserving copy, an archive
+/// extraction, a checkout): a link inside a trusted root points the next command out of it.
+fn creates_link(prog: &str, args: &[String]) -> bool {
+    // PowerShell cmdlets and Windows tools are case-insensitive on every host:
+    // `New-Item` is the same cmdlet as `new-item`, and `program_name` folds case
+    // only on Windows.
+    let prog = prog.to_ascii_lowercase()
+    let prog = prog.as_str()
+    if prog == "ln" || prog == "link" || prog == "mklink" || prog == "junction" {
+        return true
+    }
+    let lowered: Vec<String> = args.iter().map(fn(a) { a.to_ascii_lowercase() }).collect()
+    let cluster = fn(a: &String, letters: &str) -> bool {
+        a.starts_with("-") && !a.starts_with("--") && a.chars().any(fn(c) { letters.contains(c) })
+    }
+    if prog == "cp" {
+        for a in args.iter() {
+            if cluster(a, "slaPdH") || a == "--symbolic-link" || a == "--link" ||
+                a == "--archive" ||
+                a == "--no-dereference" ||
+                a.starts_with("--preserve") {
+                return true
+            }
+        }
+    }
+    if prog == "rsync" {
+        for a in args.iter() {
+            if cluster(a, "alH") || a == "--links" || a == "--archive" || a == "--hard-links" ||
+                a == "--safe-links" {
+                return true
+            }
+        }
+    }
+    if prog == "tar" || prog == "bsdtar" || prog == "gtar" || prog == "cpio" || prog == "pax" ||
+        prog == "unzip" ||
+        prog == "unrar" ||
+        prog == "jar" ||
+        prog == "expand" ||
+        prog == "busybox" {
+        return true
+    }
+    if prog.starts_with("python") || prog == "py" {
+        for (k, a) in args.iter().enumerate() {
+            if a == "-m" && k + 1 < args.len() &&
+                (args[k + 1] == "tarfile" || args[k + 1] == "zipfile" || args[k + 1] == "shutil") {
+                return true
+            }
+        }
+    }
+    if (prog == "7z" || prog == "7za" || prog == "7zr" || prog == "7zz") &&
+        lowered.iter().any(fn(a) { a == "-snl" || a == "x" || a == "e" }) {
+        return true
+    }
+    if prog == "fsutil" && lowered.iter().any(fn(a) { a == "hardlink" }) {
+        return true
+    }
+    if (prog == "new-item" || prog == "ni") &&
+        lowered.iter().any(
+            fn(a) { a.contains("junction") || a.contains("symboliclink") || a.contains("hardlink") },
+        ) {
+        return true
+    }
+    if prog == "git" {
+        for a in args.iter() {
+            if let "checkout-index" | "read-tree" | "bisect" | "sparse-checkout" | "filter-branch" | "checkout" | "switch" | "reset" | "restore" | "stash" | "merge" | "rebase" | "pull" | "clone" | "worktree" | "submodule" | "apply" | "am" | "cherry-pick" | "revert" | "fetch" = a {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether anything in `command` makes "every path is in a trusted root" insufficient on its own:
+/// the guard resolved each path lexically from the cwd, so anything that can change the working
+/// directory or the meaning of a path (a `cd` it does not see, a flag, a variable, a link, a
+/// program that runs other programs) sends the command back to the normal prompt.
+pub fn blocks_trust(command: &str) -> bool {
+    blocks_trust_in("", command)
+}
+
+/// A recursive operation (`cp -r`, `rsync -r`, `rm -r`, `mv` of a directory): nested repositories
+/// and `.git` directories can sit below its operand, so it is never trusted by its path alone.
+fn is_recursive_op(cwd: &str, prog: &str, args: &[String]) -> bool {
+    let cluster = fn(a: &String, letters: &str) -> bool {
+        a.starts_with("-") && !a.starts_with("--") && a.chars().any(fn(c) { letters.contains(c) })
+    }
+    if prog == "cp" || prog == "rsync" || prog == "rm" || prog == "chmod" || prog == "chown" {
+        for a in args.iter() {
+            if cluster(a, "rRa") || a == "--recursive" || a == "--archive" {
+                return true
+            }
+        }
+    }
+    if prog == "mv" {
+        for a in args.iter() {
+            if a.starts_with("-") {
+                continue
+            }
+            let f = pkg::base::path_access::slashed(a)
+            let full = if pkg::base::path_access::is_absolute(&f) || cwd.is_empty() {
+                f
+            } else {
+                format("{}/{f}", pkg::base::path_access::slashed(cwd).trim_end_matches("/"))
+            }
+            if std::fs::metadata(full.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A program word the guard cannot read (`{cd,}`, `$c`, a glob, a leading `-`) may be anything.
+fn opaque_program_word(w: &str) -> bool {
+    w.contains("{") || w.contains("$") || w.contains("*") || w.contains("?") || w.contains("[") ||
+        w.starts_with("-")
+}
+
+/// [`blocks_trust`] with the session `cwd`, for the checks that look at the disk.
+pub fn blocks_trust_in(cwd: &str, command: &str) -> bool {
+    for argv in pkg::shell::tokenize::extract_stages(command) {
+        // Redirect targets are paths, not a program or its flags.
+        if pkg::shell::tokenize::is_redirect_stage(&argv) {
+            continue
+        }
+        for t in argv.iter() {
+            if t.contains("{}") {
+                return true
+            }
+            if pkg::shell::wrappers::is_assignment_prefix(t) {
+                let name = t.split("=").next().unwrap_or("")
+                if is_loader_variable(name) {
+                    return true
+                }
+            }
+            if is_redirecting_flag(t) {
+                return true
+            }
+            let w = pkg::base::path_access::program_name(t)
+            if w == "xargs" || w == "parallel" {
+                return true
+            }
+            // Backstop: a shell-state name anywhere (other than the `.` that is also a path) may
+            // be a hidden `cd` the tokenizer or the guard did not see as one.
+            if t != "." && t != ".." && is_shell_state_program(&w) {
+                return true
+            }
+            if t == "{" {
+                return true
+            }
+        }
+        // `env -vC/ rm x`: the wrappers peel off, so read each directory-changing program's own
+        // flags where they stand.
+        for (k, item) in argv.iter().enumerate() {
+            let w = pkg::base::path_access::program_name(item)
+            if redirects_for(&w, &argv[k + 1..]) {
+                return true
+            }
+        }
+        // The first real word as written (past assignments), and the program after every wrapper.
+        let mut first = 0
+        while first < argv.len() && pkg::shell::wrappers::is_assignment_prefix(&argv[first]) {
+            first += 1
+        }
+        if first < argv.len() &&
+            is_shell_state_program(&pkg::base::path_access::program_name(&argv[first])) {
+            return true
+        }
+        if first < argv.len() && opaque_program_word(&argv[first]) {
+            return true
+        }
+        let stripped = pkg::shell::wrappers::strip_command_wrappers(&argv)
+        if stripped.is_empty() {
+            continue
+        }
+        if opaque_program_word(&stripped[0]) {
+            return true
+        }
+        let prog = pkg::base::path_access::program_name(&stripped[0])
+        let prog = prog.as_str()
+        let args = &stripped[1..]
+        if is_shell_state_program(prog) || redirects_for(prog, args) || creates_link(prog, args) ||
+            is_recursive_op(cwd, prog, args) {
+            return true
+        }
+        if prog == "find" &&
+            args.iter().any(
+                fn(a) { a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" },
+            ) {
+            return true
+        }
+        if cfg(target_os = "windows") && (prog == "sed" || prog == "gsed") &&
+            !pkg::shell::unvettable::sed_args_safe(args) {
+            return true
+        }
+    }
+    false
+}
+
+/// A `git` stage that changes configuration (`git config`, `-c core.hooksPath=..`): git runs what
+/// its config names (hooks, fsmonitor, ssh command, aliases), so a trusted `-C <dir>` does not
+/// make it safe even though `<dir>` itself is trusted.
+pub fn edits_git_config(command: &str) -> bool {
+    for argv in pkg::shell::api::extract_commands(command) {
+        let argv = pkg::shell::wrappers::strip_command_wrappers(&argv)
+        if argv.is_empty() || pkg::base::path_access::program_name(&argv[0]) != "git" {
+            continue
+        }
+        for a in argv.iter().skip(1) {
+            let l = a.to_ascii_lowercase()
+            if l == "config" || l.contains("hookspath") || l.contains("fsmonitor") ||
+                l.contains("sshcommand") ||
+                l.starts_with("alias.") ||
+                l.starts_with("core.") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the session's network grant should be asked before this command
+/// `ensure_network_grant`'s guard, plus: S8-S10 would not refuse first). `perms` None = default.
+pub fn wants_network_grant(
+    command: &str,
+    cwd: &str,
+    bypassed: bool,
+    grant: Option<bool>,
+    perms: Option<&SandboxPermissions>,
+    sandbox_active: bool,
+) -> bool {
+    let ask = match perms {
+        Some(p) => p.network == NetworkPermission::Ask
+        None => SandboxPermissions::default_policy().network == NetworkPermission::Ask
+    }
+    if bypassed || grant.is_some() || !ask || !sandbox_active || !egress::may_egress(command) {
+        return false
+    }
+    // S8-S10 run before the prompt: a refused call is never asked about.
+    let is_dir = match std::fs::metadata(cwd) {
+        Ok(m) => m.is_dir()
+        Err(_) => false
+    }
+    is_dir && api::outside_worktree_write_reason(cwd, command).is_none() &&
+        api::goal_branch_merge_reason(command).is_none()
+}
+
+// ---- secrets ----
+pub const PROXY_DENIED_NET_REFUSAL: &str = "a proxied credential cannot be used while the sandbox denies network egress: on Linux the sandbox gives this command its own loopback, so it cannot reach the proxy. Set the 🛡 menu's network permission to \"allow\" (or `sandbox_deny_network = false` in config.toml), or ask the user for a direct (non-proxy) grant."
+
+/// Where `secrets:` resolve: grants (settings), the vault, the proxy's outbound client. Tests count reads.
+pub trait SecretSource {
+    /// The settings store grants are read from; `None` = unresolvable (no grants).
+    fn store(&self) -> Option<Store>
+    /// `materialize`: the first vault read; values registered with the redactor.
+    fn read(&self, names: &[String]) -> Result<Vec<(String, String)>, Denial>
+    /// `proxy::start`.
+    fn proxy(&self, bindings: Vec<(ProxyBinding, String)>) -> Result<ProxyHandle, String>
+}
+
+/// The process's data dir, keyring + global config vault, and proxy settings.
+pub struct ProcessSecrets {}
+
+impl SecretSource for ProcessSecrets {
+    fn store(&self) -> Option<Store> {
+        Store::from_env().ok()
+    }
+    fn read(&self, names: &[String]) -> Result<Vec<(String, String)>, Denial> {
+        let vault = grants::ConfigVault {
+            secrets: pkg::config::secrets::SecretStore::process().clone(),
+            config_path: pkg::config::persist::global_path().unwrap_or_default(),
+        }
+        grants::materialize(&vault, names)
+    }
+    fn proxy(&self, bindings: Vec<(ProxyBinding, String)>) -> Result<ProxyHandle, String> {
+        cred_proxy::start_with(bindings, &ProxySource::Process)
+    }
+}
+
+/// `plan_with_grants` over `src`; an empty request reads nothing.
+pub fn plan_in(src: &dyn SecretSource, cwd: &str, secrets: &[String], command: &str) -> Result<
+    Option<(Plan, Vec<SecretGrant>)>,
+    Denial,
+> {
+    if secrets.is_empty() {
+        return Ok(None)
+    }
+    match src.store() {
+        Some(store) => grants::plan_with_grants(&store, cwd, secrets, command)
+        None => {
+            let names = grants::policy::dedup(secrets)
+            let p = grants::policy::plan_checked(
+                &[],
+                &names,
+                fn(g) { grants::policy::check_command(g, command) },
+            )?
+            Ok(p.map(fn(p) { (p, Vec::new()) }))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn on_linux() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_linux() -> bool {
+    false
+}
+
+/// The sandbox is active and its network permission is Deny; `perms` None = the default policy.
+pub fn sandbox_denies_network(active: bool, perms: Option<&SandboxPermissions>) -> bool {
+    let net = match perms {
+        Some(p) => p.network.clone()
+        None => SandboxPermissions::default_policy().network
+    }
+    active && net == NetworkPermission::Deny
+}
+
+/// Linux + network-denied sandbox + a planned name with a proxied grant: the child cannot reach the proxy.
+pub fn proxy_unreachable(plan: &Plan, grants: &[SecretGrant], denies_net: bool) -> bool {
+    on_linux() && denies_net &&
+        grants.iter().any(
+            fn(g) { g.proxy.is_some() && plan.names.iter().any(fn(n) { *n == g.secret }) },
+        )
+}
+
+/// `approval` plus layer 4: a grant prompt joins the reason; `Err` from the plan is
+/// left to `call`. `denies_net` = [`sandbox_denies_network`].
+pub fn approval_with_secrets(
+    command: &str,
+    cwd: &str,
+    mode: BashApproval,
+    writes: &Vec<String>,
+    bypassed: bool,
+    sandbox_effective: bool,
+    src: &dyn SecretSource,
+    secrets: &[String],
+    denies_net: bool,
+) -> Result<Option<(String, Option<String>)>, ToolError> {
+    gate_result(
+        approval_gate_with_secrets(
+            command,
+            cwd,
+            mode,
+            writes,
+            bypassed,
+            sandbox_effective,
+            src,
+            secrets,
+            denies_net,
+        )?,
+    )
+}
+
+/// [`approval_gate`] plus layer 4 (what dispatch reads). A grant prompt joins the reason of an
+/// `Ask` or an `Unconfined`; it never turns `Unconfined` back into an `Ask`.
+pub fn approval_gate_with_secrets(
+    command: &str,
+    cwd: &str,
+    mode: BashApproval,
+    writes: &Vec<String>,
+    bypassed: bool,
+    sandbox_effective: bool,
+    src: &dyn SecretSource,
+    secrets: &[String],
+    denies_net: bool,
+) -> Result<BashGate, ToolError> {
+    let base = approval_gate(command, cwd, mode, writes, bypassed, sandbox_effective)?
+    let Ok(Some((plan, grants))) = plan_in(src, cwd, secrets, command) else {
+        return Ok(base)
+    }
+    if !plan.needs_prompt {
+        return Ok(base)
+    }
+    if proxy_unreachable(&plan, &grants, denies_net) {
+        return Err(ToolError::Other(PROXY_DENIED_NET_REFUSAL.to_string()))
+    }
+    let (reason, scope) = match base {
+        // The grant reason first, then the command-derived one.
+        BashGate::Unconfined(r) => return Ok(BashGate::Unconfined(format("{}\n{r}", plan.reason)))
+        BashGate::Ask(r, s) => (format("{r}\n{}", plan.reason), s)
+        BashGate::Run => (plan.reason.clone(), None)
+    }
+    // A non-cacheable secret (Ask) makes the whole scope `None`.
+    let scope = plan.scope_key.map(
+        fn(k) {
+            match &scope {
+                Some(existing) => format("{existing}+{k}")
+                None => k
+            }
+        },
+    )
+    Ok(BashGate::Ask(reason, scope))
+}

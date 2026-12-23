@@ -1,0 +1,385 @@
+//! The five terminal commands, driven
+//! through `dispatch` against a real pty.
+//!
+//! These are not `#[ignore]`d: a pty is what the module is for, so the suite
+//! spawns one. The window's `Emitter` is replaced by a `Recorder`, which is the
+//! only way to see the binary `pty_output` frames -- they never ride the text
+//! protocol `TestHost::invoke` speaks.
+use std::json::{Object, Value}
+use std::sync::Arc
+use std::sync::Mutex
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::front::gui::cmd::pty::{dispatch, validate_pty_cwd}
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::emit::WsSink
+use pkg::front::gui::error::{CmdError, CmdResult}
+
+/// Collects the binary frames the pty reader would have broadcast.
+struct Recorder { binaries: Mutex<Vec<Vec<u8>>> }
+
+impl WsSink for Recorder {
+    fn send_text(&self, _text: &str) -> bool {
+        true
+    }
+    fn send_binary(&self, bytes: &[u8]) -> bool {
+        self.binaries.lock().push(bytes.to_vec())
+        true
+    }
+}
+
+/// A `GuiCtx` whose window is a recorder.
+fn host() -> (GuiCtx, Arc<Recorder>) {
+    let ctx = GuiCtx::new()
+    let recorder = Arc::new(Recorder { binaries: Mutex::new(Vec::new()) })
+    let sink: Arc<dyn WsSink + Send + Sync> = recorder.clone()
+    ctx.events.attach(sink)
+    (ctx, recorder)
+}
+
+fn obj(pairs: Vec<(&str, Value)>) -> Value {
+    let mut o = Object::new()
+    for (k, v) in pairs.iter() {
+        let _ = o.insert(k.to_string(), v.clone())
+    }
+    Value::object(o)
+}
+
+fn call(ctx: &GuiCtx, cmd: &str, args: &Value) -> CmdResult {
+    dispatch(ctx, cmd, args).unwrap_or_else(fn() { panic(&format("pty must own {cmd}")) })
+}
+
+fn session_args(id: i64) -> Value {
+    obj(vec![("sessionId", id.to_json())])
+}
+
+/// The `(session id, payload)` of every binary frame received so far.
+fn frames(recorder: &Arc<Recorder>) -> Vec<(i64, Vec<u8>)> {
+    let mut out: Vec<(i64, Vec<u8>)> = Vec::new()
+    let held = recorder.binaries.lock()
+    for bytes in held.iter() {
+        if bytes.len() < 9 || bytes[0] != 1 {
+            continue
+        }
+        let mut id: i64 = 0
+        for at in 1..9 {
+            id = (id << 8) | bytes[at] as i64
+        }
+        out.push((id, bytes.slice(9, bytes.len()).to_vec()))
+    }
+    out
+}
+
+/// Everything session `id` has emitted, decoded lossily.
+fn text_of(recorder: &Arc<Recorder>, id: i64) -> String {
+    let mut out = String::new()
+    for (session, bytes) in frames(recorder).iter() {
+        if *session == id {
+            out.push_str(&String::from_utf8_lossy(bytes.as_slice()))
+        }
+    }
+    out
+}
+
+/// Wait for `check` to hold, or give up at the ceiling.
+///
+/// The wait between attempts is `Notify::notified_timeout`, not
+/// `thread::sleep`: a sleep in a loop that reads shared state is exactly what
+/// W0008 steers away from, and a `Notify` gives the same bounded pause through
+/// the primitive the warning names. Nothing signals this one, because the pty's
+/// reader thread writes into the host's own state and the test has no handle on
+/// it to be woken from -- the ceiling is what keeps the wait finite.
+fn wait_for<F>(ceiling_ms: u64, check: F) -> bool where F: Fn() -> bool {
+    let pause = std::sync::Notify::new()
+    let deadline = Clock::real().mono_ms() + ceiling_ms
+    loop {
+        if check() {
+            return true
+        }
+        if Clock::real().mono_ms() >= deadline {
+            return false
+        }
+        pause.notified_timeout(Duration::from_millis(20))
+    }
+}
+
+/// A temp `$HOME` holding `proj/`, with `$SHELL` pinned to `/bin/sh` so the
+/// prompt and job control are the same on every developer's machine.
+struct Sandbox {
+    home: std::fs::TempDir
+    root: String
+    cwd: String
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        let home = std::fs::TempDir::with_prefix("gui-pty").unwrap()
+        let root = std::fs::canonicalize(home.path()).unwrap().to_string_lossy()
+        let cwd = format("{root}/proj")
+        std::fs::create_dir_all(cwd.as_str()).unwrap()
+        Sandbox { home, root, cwd }
+    }
+    /// The env overlays a spawn needs. Held by the caller for the whole test.
+    fn enter(&self) -> (
+        std::env::ScopedVar,
+        std::env::ScopedVar,
+        std::env::ScopedVar,
+        std::env::ScopedVar,
+    ) {
+        let _ = &self.home
+        // Windows ignores SHELL (terminal_shell picks PowerShell or cmd);
+        // pin it to cmd.exe so the prompt and job control are predictable.
+        let shell_override = std::env::var("COMSPEC").unwrap_or("cmd.exe".to_string())
+        (
+            std::env::scoped_var("HOME", self.root.as_str()),
+            std::env::scoped_var("USERPROFILE", self.root.as_str()),
+            std::env::scoped_var("SHELL", "/bin/sh"),
+            std::env::scoped_var("SHIBACODE_TERMINAL_SHELL", shell_override.as_str()),
+        )
+    }
+}
+
+/// One input line for the sandbox's shell: cmd ends a line only on CR, a
+/// POSIX shell on LF.
+fn line(text: &str) -> Vec<u8> {
+    if cfg(target_os = "windows") {
+        return format("{text}\r").into_bytes()
+    }
+    format("{text}\n").into_bytes()
+}
+
+fn spawn_in(ctx: &GuiCtx, cwd: &str) -> i64 {
+    let out = call(ctx, "spawn_shell", &obj(vec![("cwd", Value::text(cwd))]))
+    match out {
+        Ok(v) => v.as_i64().unwrap_or_else(fn() { panic("spawn_shell must answer a number") })
+        Err(e) => panic(&format("spawn_shell failed: {e:?}"))
+    }
+}
+
+fn write_pty(ctx: &GuiCtx, id: i64, data: &[u8]) -> CmdResult {
+    let mut bytes: Vec<Value> = Vec::new()
+    for b in data.iter() {
+        bytes.push((*b).to_json())
+    }
+    call(ctx, "write_pty", &obj(vec![("sessionId", id.to_json()), ("data", Value::array(bytes))]))
+}
+
+fn resize_pty(ctx: &GuiCtx, id: i64, cols: u64, rows: u64) -> CmdResult {
+    call(
+        ctx,
+        "resize_pty",
+        &obj(vec![("sessionId", id.to_json()), ("cols", cols.to_json()), ("rows", rows.to_json())]),
+    )
+}
+
+fn close_terminal(ctx: &GuiCtx, id: i64) -> CmdResult {
+    call(ctx, "close_terminal", &session_args(id))
+}
+
+/// The status's `command` field, or `None` when the shell is at the prompt.
+fn status_command(ctx: &GuiCtx, id: i64) -> Option<String> {
+    match call(ctx, "pty_status", &session_args(id)) {
+        Ok(value) => value.get_str("command").map(fn(s) { s.to_string() })
+        Err(_) => None
+    }
+}
+
+fn not_found(result: CmdResult) -> String {
+    match result {
+        Err(CmdError::NotFound(text)) => text
+        other => panic(&format("expected NotFound, got {other:?}"))
+    }
+}
+
+fn bad_arguments(result: CmdResult) -> String {
+    match result {
+        Err(CmdError::BadArguments(text)) => text
+        other => panic(&format("expected BadArguments, got {other:?}"))
+    }
+}
+
+// ---- validate_pty_cwd -----------------------------
+/// The PTY cwd is an IPC-supplied path, so it must resolve to a
+/// real directory inside a root the user has actually opened.
+#[test]
+fn validate_pty_cwd_rejects_missing_and_unknown_roots() {
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    assert(
+        validate_pty_cwd(&sandbox.cwd).is_ok(),
+        "a directory under $HOME is a root the user opened",
+    )
+    match (
+        &bad_arguments(
+            call(
+                &GuiCtx::new(),
+                "spawn_shell",
+                &obj(vec![("cwd", Value::text("/nonexistent/xyzzy-terminal"))]),
+            ),
+        ).starts_with("cannot open a terminal in \"/nonexistent/xyzzy-terminal\""),
+        &true,
+    ) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("a missing directory is refused with the expected text"),
+                ),
+            )
+        }
+    }
+    // A real directory outside every root the user opened: `/etc` on Unix,
+    // the Windows folder on Windows.
+    let outside = if cfg(target_os = "windows") {
+        "C:/Windows"
+    } else {
+        "/etc"
+    }
+    match (
+        &bad_arguments(
+            call(&GuiCtx::new(), "spawn_shell", &obj(vec![("cwd", Value::text(outside))])),
+        ).starts_with(&format("refusing to open a terminal in \"{outside}\"")),
+        &true,
+    ) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("a directory outside every root is refused"),
+                ),
+            )
+        }
+    }
+}
+
+// ---- spawn_shell -----------------------------------------------------------
+#[test]
+fn spawn_in_a_temp_project_streams_output_until_close() {
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    assert_eq(id, 1, "the first terminal is session 1")
+    let _ = write_pty(&ctx, id, line("echo hi").as_slice())
+    assert(
+        wait_for(30_000, fn() { text_of(&recorder, id).contains("hi") }),
+        "the shell's echo reaches the window as pty_output frames",
+    )
+    ctx.ptys.close_all()
+}
+
+#[test]
+fn resize_succeeds_and_reports_a_bad_size_as_bad_arguments() {
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, _recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    assert(resize_pty(&ctx, id, 100, 30).is_ok(), "a sane size is accepted")
+    assert(
+        bad_arguments(resize_pty(&ctx, id, 70_000, 30)).contains("expected u16"),
+        "past u16 is a bad argument, not a silent truncation",
+    )
+    ctx.ptys.close_all()
+}
+
+// ---- pty_status ------------------------------------------------------------
+/// On Windows there is no tcgetpgrp and `cwd_of` answers nothing (both process
+/// queries return `-ENOTSUP` from the runtime), so the status line is the empty
+/// status -- and it still names the live session rather than failing.
+#[test]
+fn pty_status_is_empty_on_windows() {
+    if !cfg(target_os = "windows") {
+        return
+    }
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, _recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    let out = call(&ctx, "pty_status", &session_args(id)).unwrap()
+    assert_eq(out.get_str("command"), None, "no foreground group to name")
+    assert_eq(out.get_str("cwd"), None, "cwd_of is -ENOTSUP on Windows")
+    ctx.ptys.close_all()
+}
+
+#[test]
+fn pty_status_shows_the_foreground_job_then_null_at_the_prompt() {
+    if cfg(target_os = "windows") {
+        // Windows has no tcgetpgrp: foreground_pgid() is always None.
+        return
+    }
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, _recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    let _ = write_pty(&ctx, id, "sleep 30\n".as_bytes())
+    assert(
+        wait_for(30_000, fn() { status_command(&ctx, id) == Some("sleep".to_string()) }),
+        "a running job is the tab's label",
+    )
+    let _ = write_pty(&ctx, id, &[3u8])
+    assert(
+        wait_for(30_000, fn() { status_command(&ctx, id).is_none() }),
+        "Ctrl-C returns the shell to the prompt, where the command is null",
+    )
+    ctx.ptys.close_all()
+}
+
+#[test]
+fn pty_status_reports_the_shell_cwd() {
+    if cfg(target_os = "windows") {
+        // cwd_of is -ENOTSUP on Windows.
+        return
+    }
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, _recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    let out = call(&ctx, "pty_status", &session_args(id)).unwrap()
+    assert_eq(out.get_str("cwd"), Some(sandbox.cwd.as_str()))
+    ctx.ptys.close_all()
+}
+
+// ---- close_terminal --------------------------------------------------------
+#[test]
+fn close_drains_the_session_and_the_id_is_gone() {
+    let sandbox = Sandbox::new()
+    let _env = sandbox.enter()
+    let (ctx, recorder) = host()
+    let id = spawn_in(&ctx, &sandbox.cwd)
+    let _ = write_pty(&ctx, id, line("echo bye").as_slice())
+    assert(
+        wait_for(30_000, fn() { text_of(&recorder, id).contains("bye") }),
+        "the output is drained before close returns",
+    )
+    assert(close_terminal(&ctx, id).is_ok(), "assertion failed: close_terminal(&ctx, id).is_ok()")
+    assert_eq(
+        not_found(call(&ctx, "pty_status", &session_args(id))),
+        format("pty session {id} not found"),
+    )
+    // Infallible: closing an id that is already gone is a no-op.
+    assert(close_terminal(&ctx, id).is_ok(), "assertion failed: close_terminal(&ctx, id).is_ok()")
+    ctx.ptys.close_all()
+}
+
+// ---- the unknown-id rejections --------------------------------------------
+#[test]
+fn every_session_command_rejects_an_unknown_id() {
+    let (ctx, _recorder) = host()
+    assert_eq(not_found(write_pty(&ctx, 99, "x".as_bytes())), "pty session 99 not found")
+    assert_eq(not_found(resize_pty(&ctx, 99, 80, 24)), "pty session 99 not found")
+    assert_eq(not_found(call(&ctx, "pty_status", &session_args(99))), "pty session 99 not found")
+}
+
+#[test]
+fn write_pty_rejects_bytes_outside_u8() {
+    let (ctx, _recorder) = host()
+    let out = call(
+        &ctx,
+        "write_pty",
+        &obj(vec![("sessionId", Value::int(1)), ("data", Value::array(vec![Value::uint(256)]))]),
+    )
+    assert(bad_arguments(out).contains("expected u8"), "a byte is 0..=255")
+}

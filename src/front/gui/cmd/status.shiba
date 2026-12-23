@@ -1,0 +1,295 @@
+//! `status_snapshot`, the GUI status bar's one consolidated command.
+//!
+//! The TUI renders its bar by reading a fat `App` every frame; the GUI instead pulls
+//! the *non-live* pieces (cost/usage/LSP/context-length/monthly) through this one
+//! command, while the live pieces (tokens, streaming spinner) ride the event stream.
+//! One command per refresh keeps the bar internally consistent and avoids a fan-out
+//! of round-trips. No network: OpenRouter's credit is the cached
+//! `service::get_openrouter_usage`.
+use std::json::Value
+use std::path::Path
+use std::sync::{LazyLock, Mutex}
+
+use pkg::base::clock::Clock
+use pkg::config::budget::UsageRow
+use pkg::config::persist::global_path
+use pkg::config::service::{context_length_for, get_openrouter_usage, get_provider_usage}
+use pkg::front::gui::args::req_str
+use pkg::front::gui::args::req_u64
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::error::CmdError
+use pkg::front::gui::error::CmdResult
+use pkg::llm::ledger::spend_rows
+use pkg::llm::model_capability::{ModelCapability, lookup}
+use pkg::llm::openrouter::is_openrouter_url
+use pkg::llm::pricing::{CostInfo, blend_recorded_cost, cost_label_for}
+
+/// Reduce a `CostInfo` to the label the status bar should show, or `None` when the
+/// TUI would suppress it. The TUI hides a bare "<n> tokens" label (it is
+/// indistinguishable from the live IN-OUT token pill) and shows only real cost info
+/// (mirrors `src/front/tui/render/status.shiba:218,363`).
+pub fn gate_cost(info: CostInfo) -> Option<String> {
+    if info.cents.is_some() || !info.label.ends_with(" tokens") {
+        Some(info.label)
+    } else {
+        None
+    }
+}
+
+/// The tier as the front end's `model_capability` field spells it.
+pub fn capability_str(cap: ModelCapability) -> &'static str {
+    match cap {
+        ModelCapability::Frontier => "frontier"
+        ModelCapability::Normal => "normal"
+        ModelCapability::Flash => "flash"
+        ModelCapability::Outdated => "outdated"
+    }
+}
+
+/// `(mtime in ms, len)` of one file; `None` when it cannot be stat'ed.
+type FileStamp = Option<(u64, u64)>
+
+/// `(db path, db, wal, UTC day)`: any usage write, or a day (hence month)
+/// rollover. The path is in the key because a test switches the data dir under a
+/// live process; with one data dir it is a constant.
+type MonthlyStamp = (String, FileStamp, FileStamp, u64)
+
+struct MonthlyCache {
+    stamp: MonthlyStamp
+    rows: Vec<UsageRow>
+}
+
+fn new_monthly() -> Mutex<Option<MonthlyCache>> {
+    Mutex::new(None)
+}
+
+static MONTHLY: LazyLock<Mutex<Option<MonthlyCache>>> = LazyLock::new(new_monthly)
+
+fn stamp(path: Path) -> FileStamp {
+    let m = std::fs::metadata(path).ok()?
+    Some((m.modified().duration_since_epoch().saturating_nanos() / 1_000_000, m.len()))
+}
+
+fn monthly_stamp() -> MonthlyStamp {
+    let day = Clock::real().now_unix() / 86_400
+    let Some(d) = pkg::base::paths::data_dir() else {
+        return (String::new(), None, None, day)
+    }
+    let p = d.join("shibacode.db")
+    let wal = p.with_file_name("shibacode.db-wal")
+    (p.to_string_lossy(), stamp(&p), stamp(&wal), day)
+}
+
+/// This calendar month's rows, single-flight and cached on the DB's file stamp.
+/// The lock is held across the query so a
+/// burst of refreshes runs it once instead of each queueing on the global DB mutex.
+fn monthly_rows() -> Result<Vec<UsageRow>, String> {
+    let stamp_now = monthly_stamp()
+    // One lock across the check *and* the query: a burst of refreshes runs the
+    // query once and the rest wait for the result, rather than each queueing on
+    // the global DB mutex in turn.
+    MONTHLY.with_mut(
+        fn(c) -> Result<Vec<UsageRow>, String> {
+            if let Some(e) = c.as_ref() {
+                if e.stamp == stamp_now {
+                    return Ok(e.rows.clone())
+                }
+            }
+            let rows = spend_rows(true)?
+            *c = Some(MonthlyCache { stamp: stamp_now, rows: rows.clone() })
+            Ok(rows)
+        },
+    )
+}
+
+fn empty_row() -> UsageRow {
+    UsageRow {
+        server_url: String::new(),
+        model: String::new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+        request_count: 0,
+        cached_prompt_tokens: 0,
+        rec_millicents: 0,
+        rec_prompt_tokens: 0,
+        rec_completion_tokens: 0,
+        rec_request_count: 0,
+        rec_cached_prompt_tokens: 0,
+    }
+}
+
+/// Mirrors the TUI's `App::refresh_monthly_usage`: prefer the most recent SQLite
+/// month-group row, fall back to TOML accumulated usage, else zero. A DB error is
+/// non-fatal -- a missing usage DB must not blank the whole bar. The TOML fallback
+/// never stored a per-row price, so it is all-legacy.
+fn monthly_row(server_url: &str, model: &str) -> UsageRow {
+    match monthly_rows() {
+        Ok(rows) => {
+            for row in rows.iter() {
+                if row.server_url == server_url && row.model == model {
+                    return row.clone()
+                }
+            }
+        }
+        Err(e) => pkg::base::log::warn("status", &format("monthly_totals failed: {e}"))
+    }
+    if let Ok(path) = global_path() {
+        if let Some(acc) = get_provider_usage(&path, server_url, model) {
+            let mut row = empty_row()
+            row.server_url = server_url.to_string()
+            row.model = model.to_string()
+            row.prompt_tokens = acc.prompt_tokens
+            row.completion_tokens = acc.completion_tokens
+            row.total_tokens = acc.total_tokens
+            row.request_count = acc.request_count
+            row.cached_prompt_tokens = acc.cached_prompt_tokens
+            return row
+        }
+    }
+    let mut row = empty_row()
+    row.server_url = server_url.to_string()
+    row.model = model.to_string()
+    row
+}
+
+fn opt_uint(v: Option<u64>) -> Value {
+    match v {
+        Some(n) => n.to_json()
+        None => Value::Null
+    }
+}
+
+fn opt_text(v: Option<String>) -> Value {
+    match v {
+        Some(s) => Value::text(&s)
+        None => Value::Null
+    }
+}
+
+/// The all-time accumulated cost label for `(server_url, model)`, gated to real cost.
+fn accumulated_cost(server_url: &str, model: &str) -> Option<String> {
+    let path = global_path().ok()?
+    let u = get_provider_usage(&path, server_url, model)?
+    if u.total_tokens == 0 {
+        return None
+    }
+    let info = cost_label_for(
+        server_url,
+        model,
+        u.prompt_tokens,
+        u.completion_tokens,
+        u.request_count,
+        u.cached_prompt_tokens,
+        &Clock::real(),
+    )
+    gate_cost(info)
+}
+
+/// The OpenRouter credit pill: only for `openrouter.ai`, only when capped and above 0.
+fn openrouter_remaining(server_url: &str) -> Option<f64> {
+    if !is_openrouter_url(server_url) {
+        return None
+    }
+    let path = global_path().ok()?
+    let remaining = get_openrouter_usage(&path)?.limit_remaining?
+    if remaining > 0.0 {
+        Some(remaining)
+    } else {
+        None
+    }
+}
+
+fn snapshot(args: &Value) -> Result<Value, CmdError> {
+    let cmd = "status_snapshot"
+    // `cwd` is unused, but it is still required: the front end always sends it,
+    // and a missing one is an argument error.
+    let _cwd = req_str(args, cmd, "cwd")?
+    let server_url = req_str(args, cmd, "serverUrl")?
+    let model = req_str(args, cmd, "model")?
+    let session_cost_millicents = req_u64(args, cmd, "sessionCostMillicents")?
+    let unpriced_prompt = req_u64(args, cmd, "sessionUnpricedPromptTokens")?
+    let unpriced_completion = req_u64(args, cmd, "sessionUnpricedCompletionTokens")?
+    let unpriced_requests = req_u64(args, cmd, "sessionUnpricedRequestCount")?
+    let unpriced_cached = req_u64(args, cmd, "sessionUnpricedCachedPromptTokens")?
+    let context_length = context_length_for(&global_path().unwrap_or_default(), &server_url, &model)
+    let accumulated = accumulated_cost(&server_url, &model)
+    let remaining = openrouter_remaining(&server_url)
+    // The front end sums `cost_millicents` from turns already priced
+    // at record time and reports separately the token/request remainder for turns
+    // with no stored price. Neither is re-derived from raw totals at the current rate.
+    let session = if session_cost_millicents > 0 ||
+        unpriced_prompt.saturating_add(unpriced_completion) > 0 {
+        let legacy = cost_label_for(
+            &server_url,
+            &model,
+            unpriced_prompt,
+            unpriced_completion,
+            unpriced_requests,
+            unpriced_cached,
+            &Clock::real(),
+        )
+        gate_cost(blend_recorded_cost(session_cost_millicents, legacy))
+    } else {
+        None
+    }
+    let monthly = monthly_row(&server_url, &model)
+    let monthly_cost = if monthly.prompt_tokens.saturating_add(monthly.completion_tokens) > 0 {
+        let legacy = cost_label_for(
+            &server_url,
+            &model,
+            monthly.prompt_tokens.saturating_sub(monthly.rec_prompt_tokens),
+            monthly.completion_tokens.saturating_sub(monthly.rec_completion_tokens),
+            monthly.request_count.saturating_sub(monthly.rec_request_count),
+            monthly.cached_prompt_tokens.saturating_sub(monthly.rec_cached_prompt_tokens),
+            &Clock::real(),
+        )
+        gate_cost(blend_recorded_cost(monthly.rec_millicents, legacy))
+    } else {
+        None
+    }
+    let mut out = std::json::Object::new()
+    let _ = out.insert("context_length".to_string(), opt_uint(context_length))
+    let _ = out.insert("accumulated_cost".to_string(), opt_text(accumulated))
+    let _ = out.insert(
+        "openrouter_remaining".to_string(),
+        match remaining {
+            Some(r) => Value::float(r)
+            None => Value::Null
+        },
+    )
+    let _ = out.insert("session_cost".to_string(), opt_text(session))
+    let _ = out.insert("monthly_prompt_tokens".to_string(), monthly.prompt_tokens.to_json())
+    let _ = out.insert("monthly_completion_tokens".to_string(), monthly.completion_tokens.to_json())
+    let _ = out.insert("monthly_request_count".to_string(), monthly.request_count.to_json())
+    let _ = out.insert("monthly_cost".to_string(), opt_text(monthly_cost))
+    let _ = out.insert(
+        "lsp_summary".to_string(),
+        Value::text(&pkg::lsp::registry::global().status_summary()),
+    )
+    let _ = out.insert("model_capability".to_string(), Value::text(capability_str(lookup(&model))))
+    // The GUI exposes no agent-mode toggle; constant until it does.
+    let _ = out.insert("agent_mode".to_string(), Value::boolean(false))
+    Ok(Value::Object(out))
+}
+
+/// `status`'s commands. `None` means "not mine", which is every name the table
+/// gives another module.
+pub fn dispatch(ctx: &GuiCtx, cmd: &str, args: &Value) -> Option<CmdResult> {
+    let _ = ctx
+    if !claimed(cmd) {
+        return None
+    }
+    Some(snapshot(args))
+}
+
+/// Whether this module owns `cmd`. The table is the authority, but a module must
+/// also answer for a name it is handed directly.
+pub fn claimed(cmd: &str) -> bool {
+    for row in pkg::front::gui::commands::rows().iter() {
+        if row.cmd == cmd {
+            return row.module == "status"
+        }
+    }
+    false
+}

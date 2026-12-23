@@ -1,0 +1,543 @@
+//! Rust backend: cargo JSON check parser, libtest and nextest parsers,
+//! workspace detection, project map.
+use std::json::Value
+use std::path::Path
+use std::process::{Command, Stdio}
+use std::sync::OnceLock
+use std::time::Duration
+
+use pkg::base::limits::PROJECT_MAP_MAX_LINES
+use pkg::base::path_access::join
+use pkg::exec::env::scrub_env_toolchain
+use pkg::lang::spec
+use pkg::lang::walk::{append_file_section, push_capped, sorted_entries}
+use pkg::lang::{Backend, Diagnostic, Severity, TestFailure, TestSummary}
+
+pub fn detect(cwd: &str) -> Option<Backend> {
+    Backend::detect_spec(cwd, &spec::RUST_SPEC)
+}
+
+/// `root`'s `Cargo.toml` declares a `[workspace]` table. Scans for the header rather
+/// than parsing, so a manifest mid-edit does not fail the check. Callers add `--workspace` when true.
+pub fn is_cargo_workspace_root(root: &str) -> bool {
+    let Ok(src) = std::fs::read_to_string(join(root, "Cargo.toml").as_str()) else {
+        return false
+    }
+    // `[workspace.package]` / `[workspace.dependencies]` imply a root too.
+    for l in src.lines() {
+        let t = l.trim()
+        if t == "[workspace]" || t.starts_with("[workspace.") {
+            return true
+        }
+    }
+    false
+}
+
+/// A virtual workspace root (`[workspace]`, no `[package]`, no `default-members`): a bare
+/// `cargo test`/`cargo nextest run` there already covers every member.
+pub fn is_virtual_workspace_all_members(root: &str) -> bool {
+    let Ok(src) = std::fs::read_to_string(join(root, "Cargo.toml").as_str()) else {
+        return false
+    }
+    let mut ws = false
+    for l in src.lines() {
+        let t = l.trim()
+        if t == "[package]" || t.starts_with("default-members") {
+            return false
+        }
+        ws = ws || t == "[workspace]"
+    }
+    ws
+}
+
+#[derive(Default, Deserialize)]
+#[json(lenient)]
+struct RawCode { code: Option<String> }
+
+#[derive(Default, Deserialize)]
+#[json(lenient)]
+struct RawSpan {
+    is_primary: bool
+    file_name: String
+    line_start: u64
+    column_start: u64
+}
+
+#[derive(Default, Deserialize)]
+#[json(lenient)]
+struct RawMsg {
+    level: Option<String>
+    message: Option<String>
+    code: Option<RawCode>
+    spans: Option<Vec<Value>>
+    rendered: Option<String>
+}
+
+#[derive(Default, Deserialize)]
+#[json(lenient)]
+struct RawLine {
+    reason: Option<String>
+    message: Option<RawMsg>
+}
+
+/// cargo JSON lines to diagnostics. Lossy: one bad byte must not zero the parse.
+pub fn parse_check_output(stdout: &[u8], _stderr: &[u8]) -> Vec<Diagnostic> {
+    let text = String::from_utf8_lossy(stdout)
+    let mut out: Vec<Diagnostic> = Vec::new()
+    for line in text.lines() {
+        let Ok(v) = std::json::parse(line) else {
+            continue
+        }
+        let Ok(raw) = std::json::from_value::<RawLine>(&v) else {
+            continue
+        }
+        if raw.reason.as_deref() != Some("compiler-message") {
+            continue
+        }
+        let Some(msg) = raw.message else {
+            continue
+        }
+        let severity = match msg.level.as_deref().unwrap_or("") {
+            "error" => Severity::Error
+            "error: internal compiler error" => Severity::Error
+            "warning" => Severity::Warning
+            "note" => Severity::Note
+            "help" => Severity::Note
+            _ => continue
+        }
+        let message = msg.message.unwrap_or_default()
+        let code = msg.code.and_then(fn(c) { c.code })
+        let Some(spans) = msg.spans else {
+            continue
+        }
+        let mut primary: Option<RawSpan> = None
+        for sp in &spans {
+            if let Ok(s) = std::json::from_value::<RawSpan>(sp) {
+                if s.is_primary {
+                    primary = Some(s)
+                    break
+                }
+            }
+        }
+        let Some(span) = primary else {
+            continue
+        }
+        let line_no = u32::saturating_from(span.line_start)
+        let character = u32::saturating_from(span.column_start)
+        // `rendered` is cargo's own text: code frame + notes/help.
+        let rendered = match msg.rendered {
+            Some(r) => {
+                let t = r.trim_end()
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => None
+        }
+        out.push(
+            Diagnostic {
+                severity,
+                message,
+                path: span.file_name,
+                line: line_no,
+                character,
+                code,
+                rendered,
+            },
+        )
+    }
+    out
+}
+
+/// The Rust test runner this project gates on: same filter, `--test` flag and `--workspace` as
+/// `cargo test`; only the output format differs (routed on the text by `is_nextest_output`).
+pub const NEXTEST_COMMAND: &[&str] = &["cargo", "nextest", "run", "--no-fail-fast"]
+
+static NEXTEST: OnceLock<bool> = OnceLock::new()
+
+/// Whether `cargo nextest` is installed, probed once per process. A miss falls back
+/// to `cargo test`. Probe: toolchain env, null stdio, bounded wait.
+pub fn nextest_available() -> bool {
+    *NEXTEST.get_or_init(probe_nextest)
+}
+
+fn probe_nextest() -> bool {
+    let mut cmd = Command::new("cargo")
+    cmd.args(&["nextest", "--version"])
+    scrub_env_toolchain(&mut cmd)
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+    match cmd.output_timeout(Duration::from_secs(30)) {
+        Ok(Some(o)) => o.status.success()
+        _ => false
+    }
+}
+
+/// `cargo nextest` output rather than libtest's: keyed on nextest's own summary line.
+pub fn is_nextest_output(text: &str) -> bool {
+    for l in text.lines() {
+        // `1 test run:` when a filter selects exactly one.
+        if l.trim_start().starts_with("Summary [") &&
+            (l.contains(" tests run: ") || l.contains(" test run: ")) {
+            return true
+        }
+    }
+    false
+}
+
+const FAILURE_PREFIXES: [(&str, &str); 8] = [
+    ("FAIL [", ""),
+    ("TIMEOUT [", "(timed out)"),
+    ("SIGSEGV [", "(crashed: SIGSEGV)"),
+    ("SIGABRT [", "(crashed: SIGABRT)"),
+    ("SIGILL [", "(crashed: SIGILL)"),
+    ("SIGBUS [", "(crashed: SIGBUS)"),
+    ("SIGKILL [", "(crashed: SIGKILL)"),
+    ("ABORT [", "(aborted)"),
+]
+
+const OTHER_STATUS: [&str; 5] = ["TRY ", "PASS [", "LEAK [", "TERMINATING ", "Summary ["]
+
+/// A nextest status line (a failure block ends at the next one).
+fn is_status(l: &str) -> bool {
+    let t = l.trim_start()
+    for (p, _) in &FAILURE_PREFIXES {
+        if t.starts_with(p) {
+            return true
+        }
+    }
+    for p in &OTHER_STATUS {
+        if t.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// The failing-test prefix (tag text) of a trimmed nextest line, with the rest after it.
+fn failure_prefix(t: &str) -> Option<(&str, &'static str)> {
+    for (p, tag) in &FAILURE_PREFIXES {
+        if let Some(r) = t.strip_prefix(p) {
+            return Some((r, tag))
+        }
+    }
+    None
+}
+
+/// Counts and failures from `cargo nextest run`. nextest runs each test in its own
+/// process, libtest runs a binary's tests as threads: the counts differ on process-global races.
+fn parse_nextest_output(text: &str) -> TestSummary {
+    let mut summary = TestSummary::default()
+    for line in text.lines() {
+        let l = line.trim_start()
+        let Some(rest) = l.strip_prefix("Summary [") else {
+            continue
+        }
+        let Some((secs, counts)) = rest.split_once(']') else {
+            continue
+        }
+        if let Ok(s) = secs.trim().trim_end_matches('s').parse::<f64>() {
+            summary.duration_ms = summary.duration_ms.saturating_add(
+                u64::saturating_from(s * 1000.0),
+            )
+        }
+        // `5569 tests run: 5568 passed (1 slow), 1 failed, 3 skipped`
+        let Some((_, tail)) = counts.split_once(": ") else {
+            continue
+        }
+        for part in tail.split(',') {
+            // `(1 slow)` and friends annotate the count before them.
+            let part = part.trim()
+            let part = part.split('(').next().unwrap_or(part).trim()
+            let Some((n, what)) = part.split_once(' ') else {
+                continue
+            }
+            let Ok(n) = n.parse::<u32>() else {
+                continue
+            }
+            // `skipped` is dropped on purpose: nextest folds `#[ignore]` and filtered-out into one
+            // number, so a narrowed run would print `ignored: 5570`. A leak alone is not a failure.
+            if what == "passed" {
+                summary.passed = summary.passed.saturating_add(n)
+            } else if what == "failed" || what == "timed out" {
+                summary.failed = summary.failed.saturating_add(n)
+            }
+        }
+    }
+    // `FAIL [   4.898s] (4835/5569) <binary-id> <test::name>`, then the captured output indented
+    // beneath it until the next status line. `LEAK [` ends a block but is not a failure.
+    let lines: Vec<&str> = text.lines().collect()
+    let mut i = 0
+    while i < lines.len() {
+        let t = lines[i].trim_start()
+        let Some((rest, tag)) = failure_prefix(t) else {
+            i += 1
+            continue
+        }
+        // Past the duration and the `(n/m)` counter: the last word is the test name.
+        let after = match rest.split_once(']') {
+            Some((_, a)) => a
+            None => rest
+        }
+        let words: Vec<&str> = after.split_whitespace().collect()
+        if words.is_empty() {
+            i += 1
+            continue
+        }
+        let name = words[words.len() - 1].to_string()
+        let mut body_lines: Vec<&str> = Vec::new()
+        i += 1
+        while i < lines.len() && !is_status(lines[i]) {
+            body_lines.push(lines[i])
+            i += 1
+        }
+        let body = body_lines.join("\n")
+        let (path, line_no) = extract_panic_location(&body)
+        let mut kept: Vec<&str> = Vec::new()
+        for bl in &body_lines {
+            let t = bl.trim()
+            // The captured stdout carries libtest's `failures:` roster; the test is named a line above.
+            if !t.is_empty() && !t.starts_with("thread '") && !t.starts_with("panicked at ") &&
+                !t.starts_with("note: run with") &&
+                !t.starts_with("running ") &&
+                !t.starts_with("test ") &&
+                !t.starts_with("failures:") &&
+                !t.starts_with("test result:") &&
+                !t.ends_with('─') &&
+                t != name.as_str() {
+                kept.push(t)
+            }
+        }
+        let message = kept.join("\n")
+        let message = if tag.is_empty() {
+            message
+        } else if message.is_empty() {
+            tag.to_string()
+        } else {
+            format("{tag} {message}")
+        }
+        push_or_enrich(&mut summary.failures, TestFailure { name, path, line: line_no, message })
+    }
+    summary
+}
+
+/// Record `f` unless a failure of that name exists, in which case keep the copy with more detail:
+/// nextest names every failure twice (as it fails, and bare in the recap under `Summary [`).
+fn push_or_enrich(failures: &mut Vec<TestFailure>, f: TestFailure) {
+    let mut at: Option<usize> = None
+    for (k, failure) in failures.iter().enumerate() {
+        if failure.name == f.name {
+            at = Some(k)
+            break
+        }
+    }
+    let Some(idx) = at else {
+        failures.push(f)
+        return
+    }
+    if failures[idx].path.is_none() && f.path.is_some() {
+        failures[idx].path = f.path
+        failures[idx].line = f.line
+    }
+    if f.message.len() > failures[idx].message.len() {
+        failures[idx].message = f.message
+    }
+}
+
+/// Last whitespace-separated word of `s` parsed as a `u32`, `0` on any failure.
+fn last_count(s: &str) -> u32 {
+    s.split_whitespace().last().unwrap_or("0").parse::<u32>().unwrap_or(0)
+}
+
+/// libtest / nextest output to a summary. Lossy: one bad byte must not zero the parse.
+pub fn parse_test_output(stdout: &[u8]) -> TestSummary {
+    let text = String::from_utf8_lossy(stdout)
+    if is_nextest_output(&text) {
+        return parse_nextest_output(&text)
+    }
+    let lines: Vec<&str> = text.lines().collect()
+    let mut summary = TestSummary::default()
+    // Sum every `test result:` line: a workspace run emits one per test target.
+    for rl in &lines {
+        if !rl.starts_with("test result:") {
+            continue
+        }
+        for token in rl.split(';') {
+            let t = token.trim()
+            if let Some(rest) = t.strip_suffix(" passed") {
+                summary.passed = summary.passed.saturating_add(last_count(rest))
+            } else if let Some(rest) = t.strip_suffix(" failed") {
+                summary.failed = summary.failed.saturating_add(last_count(rest))
+            } else if let Some(rest) = t.strip_suffix(" ignored") {
+                summary.ignored = summary.ignored.saturating_add(last_count(rest))
+            }
+        }
+        // `finished in <secs>s`
+        if let Some(idx) = rl.find("finished in ") {
+            let after = &rl[idx + "finished in ".len()..]
+            if let Some(s_idx) = after.find('s') {
+                if let Ok(secs) = after[..s_idx].parse::<f64>() {
+                    summary.duration_ms = summary.duration_ms.saturating_add(
+                        u64::saturating_from(secs * 1000.0),
+                    )
+                }
+            }
+        }
+    }
+    // Failure stdout blocks: `---- <name> stdout ----`.
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with("---- ") && line.ends_with(" stdout ----") {
+            // `---- stdout ----` is a nameless block (no slice panic).
+            let name = if line.len() >= 17 {
+                line[5..line.len() - 12].trim().to_string()
+            } else {
+                String::new()
+            }
+            // Body until the next `---- ` marker or `failures:` line.
+            let mut body_lines: Vec<&str> = Vec::new()
+            i += 1
+            while i < lines.len() {
+                let bl = lines[i]
+                if (bl.starts_with("---- ") && bl.ends_with(" stdout ----")) ||
+                    bl.trim() == "failures:" {
+                    break
+                }
+                body_lines.push(bl)
+                i += 1
+            }
+            let body = body_lines.join("\n")
+            let (path, line_no) = extract_panic_location(&body)
+            let mut kept: Vec<&str> = Vec::new()
+            for bl in &body_lines {
+                let t = bl.trim()
+                if !t.is_empty() && !t.starts_with("thread '") && !t.starts_with("panicked at ") &&
+                    !t.starts_with("note: run with") {
+                    kept.push(t)
+                }
+            }
+            summary.failures.push(
+                TestFailure { name, path, line: line_no, message: kept.join("\n") },
+            )
+            continue
+        }
+        i += 1
+    }
+    summary
+}
+
+/// `(path, line)` from a `panicked at <path>:<line>:<col>` line of a failure body.
+pub fn extract_panic_location(body: &str) -> (Option<String>, Option<u32>) {
+    for line in body.lines() {
+        // libtest sometimes appends a trailing `:`.
+        let trimmed = line.trim().trim_end_matches(':')
+        // Anywhere in the line: current rustc emits `thread 'x' (123) panicked at src/f.rs:1:2:` on one.
+        let Some(i) = trimmed.find("panicked at ") else {
+            continue
+        }
+        let rest = &trimmed[i + "panicked at ".len()..]
+        // `<path>:<line>:<col>` or `<path>:<line>`, split from the right.
+        let parts: Vec<&str> = rest.rsplitn(3, ':').collect()
+        if parts.len() >= 2 {
+            if parts.len() == 3 {
+                if let Ok(ln) = parts[1].parse::<u32>() {
+                    return (Some(parts[2].to_string()), Some(ln))
+                }
+            }
+            if let Ok(ln) = parts[0].parse::<u32>() {
+                return (Some(parts[1].to_string()), Some(ln))
+            }
+        }
+    }
+    (None, None)
+}
+
+/// First `//!` line of a Rust file; stops at the first non-comment, non-blank line.
+pub fn first_module_doc(path: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?
+    for line in content.lines() {
+        let t = line.trim()
+        if let Some(rest) = t.strip_prefix("//!") {
+            return Some(rest.trim().to_string())
+        }
+        if t.starts_with("//") || t.is_empty() {
+            continue
+        }
+        break
+    }
+    None
+}
+
+/// Cargo project map. Errors are context texts.
+pub fn project_map(root: &str) -> Result<String, String> {
+    let max = PROJECT_MAP_MAX_LINES
+    let manifest = join(root, "Cargo.toml")
+    let Ok(src) = std::fs::read_to_string(manifest.as_str()) else {
+        return Err(format("reading {manifest}"))
+    }
+    let Ok(doc) = toml::Document::parse(&src) else {
+        return Err(format("parsing {manifest}"))
+    }
+    let mut name = "(unknown)".to_string()
+    if let Some(toml::Value::String(n)) = doc.get(&["package", "name"]) {
+        name = n
+    }
+    let mut lines: Vec<String> = Vec::new()
+    lines.push(format("# Project: {name} (Rust)"))
+    lines.push(format("Root: {root}"))
+    lines.push("Build: cargo build, cargo check, cargo test".to_string())
+    if let Some(toml::Value::Array(members)) = doc.get(&["workspace", "members"]) {
+        if lines.len() < max {
+            lines.push("Workspace members:".to_string())
+            for m in &members {
+                if lines.len() >= max {
+                    lines.push("  [truncated]".to_string())
+                    break
+                }
+                if let toml::Value::String(s) = m {
+                    lines.push(format("  - {s}"))
+                }
+            }
+        }
+    }
+    let src_dir = join(root, "src")
+    if Path::new(src_dir.as_str()).is_dir() && lines.len() < max {
+        lines.push("Modules:".to_string())
+        for fname in sorted_entries(&src_dir) {
+            let path = join(&src_dir, &fname)
+            let mut candidate: Option<String> = None
+            if Path::new(path.as_str()).is_file() {
+                if Path::new(path.as_str()).extension() == Some("rs") {
+                    if let Some(stem) = Path::new(path.as_str()).file_stem() {
+                        candidate = Some(
+                            match first_module_doc(&path) {
+                                Some(d) => format("  - {stem} — {d}")
+                                None => format("  - {stem}")
+                            },
+                        )
+                    }
+                }
+            } else if Path::new(path.as_str()).is_dir() {
+                let mod_rs = join(&path, "mod.rs")
+                if std::fs::exists(mod_rs.as_str()) {
+                    candidate = Some(
+                        match first_module_doc(&mod_rs) {
+                            Some(d) => format("  - {fname} — {d}")
+                            None => format("  - {fname}")
+                        },
+                    )
+                }
+            }
+            if let Some(line) = candidate {
+                if !push_capped(&mut lines, line, max) {
+                    break
+                }
+            }
+        }
+    }
+    // List tests/ directly so the agent need not glob for them.
+    append_file_section(root, "tests", "Tests", &["rs"], &mut lines, max)
+    Ok(lines.join("\n").trim_end().to_string())
+}

@@ -1,0 +1,1118 @@
+//! `shibacode doctor` — preflight diagnostics.
+//!
+//! The default provider is `http://localhost:8080`, which almost no first-time
+//! user has running; this surfaces that (and other) problems before the user
+//! types a prompt and waits for it to fail.
+//!
+//! Mostly aggregates checks the process already performs somewhere: provider
+//! reachability (the catalog's `list_models`), API-key presence (`api_key_for`),
+//! LSP binaries, git availability and the sandbox/devcontainer state.
+//!
+//! `run` returns a `Report` rather than printing, so the same checks back three
+//! surfaces: the `doctor` CLI command, the startup probe (failures only, and
+//! only when blocking), and tests — one implementation instead of a parallel
+//! printed one.
+//!
+//! # Layer
+//!
+//! `agent`: the checks import `tools::exec::devcontainer`, `goal::retention`,
+//! `exec::sandbox`, `llm`, `git` and `config`, and `/doctor` in `src/slash/**`
+//! may import `agent` but not `front`. `transport_check` therefore lives here
+//! and `front::headless::preflight` delegates to it — the reverse direction
+//! would be a layering violation.
+//!
+//! Blocking throughout: the three out-of-process checks run
+//! in sequence. Report order is the render order and is unchanged.
+use std::sync::CancelToken
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::exe_lookup
+/// `timeouts.doctor`'s built-in default, re-exported so a caller that resolves
+/// settings without the timeouts table still gets the one value `limits.shiba` owns.
+pub use pkg::base::limits::DEFAULT_DOCTOR_TIMEOUT_SECS as DEFAULT_DOCTOR_PROBE_SECS
+use pkg::base::paths
+use pkg::base::url as base_url
+/// The crate version, for the update row — re-exported from `base::version` so
+/// `agent` need not import `front`.
+pub use pkg::base::version::VERSION
+use pkg::config::engine
+use pkg::config::persist
+use pkg::config::project::Store
+use pkg::config::settings::{api_key_for, vendor_env_name_for, CliOverrides, Settings}
+use pkg::config::update_check
+use pkg::config::update_check::UpdateStatus
+use pkg::exec::sandbox::detect
+use pkg::goal::retention::plan::{human_bytes, plan_in}
+use pkg::goal::retention::policy::Policy
+use pkg::goal::retention::scan::{measure_in, Roots}
+use pkg::llm::catalog
+use pkg::llm::ctx
+use pkg::llm::error::{LlmErrorKind, API_KEY_REQUIRED}
+use pkg::llm::spec
+use pkg::llm::tokens::estimate_text_tokens
+use pkg::llm::transport
+use pkg::lsp::language::ALL_LANGUAGES
+use pkg::lsp::probe::binary_on_path
+use pkg::model::wire::NetworkPermission
+use pkg::tools::exec::devcontainer
+
+/// The bare model name used when no `--model`/config model is set.
+/// `config/schema.shiba` defaults `model` to this; a hosted provider rejects or
+/// silently mis-routes it, so the resolver warns when it leaks through.
+pub const DEFAULT_MODEL_PLACEHOLDER: &str = "local"
+
+/// How a single check came out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Status {
+    /// Working.
+    Ok
+    /// Not configured or not installed, but nothing is broken — the feature is
+    /// simply unavailable.
+    Info
+    /// Degraded: shibacode runs, but something the user probably wants does not
+    /// (a missing LSP, an unreachable MCP server).
+    Warn
+    /// The next turn will fail. Only the provider and config checks can produce
+    /// this.
+    Fail
+}
+
+impl Status {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Status::Ok => "✓"
+            Status::Info => "·"
+            Status::Warn => "!"
+            Status::Fail => "✗"
+        }
+    }
+    /// The word beside the glyph, for surfaces that render a column rather than
+    /// a line — `/doctor`'s table. Uppercase for the one status that stops the
+    /// next turn.
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Ok => "ok"
+            Status::Info => "info"
+            Status::Warn => "warn"
+            Status::Fail => "FAIL"
+        }
+    }
+}
+
+/// One diagnostic line.
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub name: String
+    pub status: Status
+    pub detail: String
+    /// What to do about it. Empty when there is nothing to do.
+    pub remedy: String
+}
+
+impl Check {
+    pub fn new(name: &str, status: Status, detail: String) -> Check {
+        Check {
+            name: String::from(name),
+            status,
+            detail,
+            remedy: String::new(),
+        }
+    }
+    pub fn with_remedy(self, remedy: String) -> Check {
+        Check {
+            name: self.name,
+            status: self.status,
+            detail: self.detail,
+            remedy,
+        }
+    }
+}
+
+/// The full diagnostic result.
+#[derive(Clone, Debug, Default)]
+pub struct Report { pub checks: Vec<Check> }
+
+impl Report {
+    /// True when something will stop the very next turn from working.
+    ///
+    /// Deliberately narrower than "any problem": the startup probe uses this,
+    /// and warning on every launch about an LSP the user does not want is how a
+    /// preflight check becomes noise that gets ignored.
+    pub fn has_blocking_failure(&self) -> bool {
+        let mut found = false
+        for c in self.checks.iter() {
+            if c.status == Status::Fail {
+                found = true
+            }
+        }
+        found
+    }
+    /// Whether a blocking failure is the provider refusing the request for want
+    /// of a key. `docs/manual.md` promises exit 2 for "API key required", and
+    /// `--no-probe` produced it — but the default path reported the same
+    /// condition as a generic blocking failure and exited 1, so a script gating
+    /// on 2 never saw the case the code exists for.
+    ///
+    /// Classified from the check's detail rather than a new `Check` field: that
+    /// sentence comes from `auth_message`, which is already the one place that
+    /// decides what "401 with no key" says.
+    pub fn needs_api_key(&self) -> bool {
+        let mut found = false
+        for c in self.checks.iter() {
+            if c.status == Status::Fail && c.detail.contains(API_KEY_REQUIRED) {
+                found = true
+            }
+        }
+        found
+    }
+    /// One line per blocking failure, for the startup probe.
+    pub fn blocking_summary(&self) -> String {
+        let mut out = String::new()
+        for c in self.checks.iter() {
+            if c.status != Status::Fail {
+                continue
+            }
+            if !out.is_empty() {
+                out.push('\n')
+            }
+            out.push_str(c.status.glyph())
+            out.push(' ')
+            out.push_str(&c.detail)
+            if !c.remedy.is_empty() {
+                out.push_str("\n  ")
+                out.push_str(&c.remedy)
+            }
+        }
+        out
+    }
+    /// Full human-readable report, for the `doctor` command.
+    pub fn render(&self) -> String {
+        let mut width = 0
+        for c in self.checks.iter() {
+            let n = c.name.chars().count()
+            if n > width {
+                width = n
+            }
+        }
+        let mut out = String::from("shibacode doctor\n\n")
+        for c in self.checks.iter() {
+            out.push_str("  ")
+            out.push_str(c.status.glyph())
+            out.push(' ')
+            out.push_str(&c.name)
+            out.push_str(&pad(width - c.name.chars().count()))
+            out.push_str("  ")
+            out.push_str(&c.detail)
+            out.push('\n')
+            if !c.remedy.is_empty() {
+                out.push_str("      → ")
+                out.push_str(&c.remedy)
+                out.push('\n')
+            }
+        }
+        out.push('\n')
+        out.push_str(&self.summary_line())
+        out.push('\n')
+        out
+    }
+    /// How many checks ran and how many came out badly, in one line.
+    ///
+    /// Its own method because two surfaces print it — the `--doctor` report and
+    /// `/doctor`'s prose — and a second count written by hand is a second count
+    /// that can disagree.
+    pub fn summary_line(&self) -> String {
+        let mut fails = 0
+        let mut warns = 0
+        for c in self.checks.iter() {
+            if c.status == Status::Fail {
+                fails += 1
+            }
+            if c.status == Status::Warn {
+                warns += 1
+            }
+        }
+        let n = self.checks.len()
+        format(
+            "{n} check{}, {fails} blocking, {warns} warning{}",
+            if n == 1 {
+                ""
+            } else {
+                "s"
+            },
+            if warns == 1 {
+                ""
+            } else {
+                "s"
+            },
+        )
+    }
+}
+
+/// Run every check against the resolved settings.
+pub fn run(s: &Settings) -> Report {
+    run_with_roots(s, true, &Roots::for_settings(Some(s)))
+}
+
+/// Every check except the ones that leave the process for the provider — what
+/// `--no-probe` should have meant all along (UX-9).
+///
+/// The flag's help text promises to skip "one `/v1/models` round-trip"; it used
+/// to gate `run` wholesale, so a user avoiding a slow endpoint also lost
+/// config-path, API-key, transport, git, LSP, MCP, sandbox, tokenizer and disk —
+/// nine offline checks that cost nothing and cannot hang.
+pub fn run_without_provider_probe(s: &Settings) -> Report {
+    run_with_roots(s, false, &Roots::for_settings(Some(s)))
+}
+
+/// `run` with the retention roots handed in, so a test measures temp directories
+/// instead of the user's data dir. Same shape as every other `_in` twin
+/// (no `set_var`, so the roots are a parameter).
+pub fn run_with_roots(s: &Settings, probe_provider: bool, roots: &Roots) -> Report {
+    run_inner(s, probe_provider, roots)
+}
+
+fn run_inner(s: &Settings, probe_provider: bool, roots: &Roots) -> Report {
+    let mut checks: Vec<Check> = config_paths(s)
+    checks.push(provider_check(s, probe_provider))
+    checks.push(api_key_check(s))
+    checks.push(transport_check(s))
+    checks.push(git_check(&s.cwd))
+    checks.push(lsp_check())
+    checks.push(mcp_check(s))
+    checks.push(sandbox_check(s))
+    checks.push(devcontainer_check(&s.cwd))
+    checks.push(gates_check(&s.cwd))
+    checks.push(team_policy_check(s))
+    checks.push(tokenizer_check(s, probe_provider))
+    checks.push(disk_check_in(s, roots))
+    checks.push(update_row(s))
+    Report { checks }
+}
+
+/// The same checks, for a front-end that holds a cwd and a live provider/model
+/// rather than resolved settings — the `/doctor` slash command.
+///
+/// Resolves the configuration from the same files a real run reads, then points
+/// it at the provider the session is *actually* using: a `/provider` switch made
+/// this session is not on disk yet, and diagnosing the stale endpoint is how a
+/// preflight report sends someone after a problem they do not have. Empty
+/// strings mean "no live override", so a caller that does not track one gets the
+/// resolved pair.
+///
+/// No check logic lives here — it is `run` with its input assembled differently,
+/// so the startup probe and the command cannot drift over what healthy means.
+pub fn run_for_session(cwd: &str, server_url: &str, model: &str) -> Result<Report, String> {
+    let cli = CliOverrides {
+        server_url: opt_str(server_url),
+        model: opt_str(model),
+        cwd: Some(String::from(cwd)),
+        session_dir: None,
+        system_prompt: None,
+        agent_mode: None,
+        auto_approve: None,
+        plan_mode: None,
+    }
+    let s = Settings::resolve(&cli)?
+    Ok(run(&s))
+}
+
+fn opt_str(v: &str) -> Option<String> {
+    if v.is_empty() {
+        None
+    } else {
+        Some(String::from(v))
+    }
+}
+
+/// Informational only: whether a newer release is tagged on GitHub. Never a
+/// blocking `Fail` — a stale binary still runs fine.
+///
+/// Returns `"not checked in tests"` under `cfg(test)`,
+/// which is what keeps a test off the network without a parameter to thread.
+/// `update_check::check` never errors.
+fn update_row(s: &Settings) -> Check {
+    if cfg(test) {
+        return Check::new("update", Status::Info, "not checked in tests")
+    }
+    let current = VERSION
+    // Reads the `check_for_updates` setting, defaulting to ON (`None` = on).
+    // Taking it from the settings is also what keeps a test off the network.
+    let enabled = s.get_bool("check_for_updates").unwrap_or(true)
+    match update_check::check(current, enabled) {
+        UpdateStatus::UpToDate => Check::new("update", Status::Ok, format("{current} is current"))
+        UpdateStatus::Available { latest } => {
+            Check::new(
+                "update",
+                Status::Info,
+                format("{current} → {latest} available"),
+            ).with_remedy("see https://github.com/pafera/shibacode/releases/latest")
+        }
+        UpdateStatus::Unknown => {
+            Check::new(
+                "update",
+                Status::Info,
+                "could not check (offline, rate-limited, or no releases yet)",
+            )
+        }
+    }
+}
+
+/// A representative sample for the estimator calibration below.
+///
+/// Deliberately a mix of the four classes `llm::tokens` weights separately —
+/// ASCII prose, punctuation-dense tool JSON, a long dense run, and non-Latin
+/// text — because a sample of pure English would confirm only the one class the
+/// flat 4:1 rule already got right, and hide the two the estimator exists to fix.
+pub const CALIBRATION_SAMPLE: &str = "The agent reads a file, edits it, and runs the test suite to check the change.\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"src/lib.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}}\nZGVhZGJlZWZkZWFkYmVlZmRlYXJiZWVmZGVhZGJlZWZkZWFkYmVlZmRlYXJiZWVm\nエージェントはファイルを読み、編集し、テストを実行して変更を確認します。\n"
+
+/// How far the estimate may sit from the server's own tokenizer before this is
+/// worth a user's attention, as a percentage of the exact count.
+///
+/// 15% is chosen against what the number is *used for*: it feeds the autocompact
+/// trigger, which already carries headroom beneath it and rounds every message
+/// up. An error inside that band cannot change a compaction decision; one
+/// outside it can.
+pub const CALIBRATION_TOLERANCE_PCT: f64 = 15.0
+
+/// Compare the token estimator against the model's own tokenizer.
+///
+/// `llm::tokens` is a class-weighted heuristic, used whenever a provider returns
+/// no `usage` object. There is no exact count (e.g. llama.cpp's `POST /tokenize`), so this reports the estimate and says why the
+/// comparison is missing rather than inventing a number it cannot obtain.
+fn tokenizer_check(s: &Settings, probe: bool) -> Check {
+    let estimated = estimate_text_tokens(CALIBRATION_SAMPLE)
+    if !probe {
+        return Check::new(
+            "tokenizer",
+            Status::Info,
+            format(
+                "not probed (--no-probe); estimator only ({estimated} tok on the calibration sample)",
+            ),
+        )
+    }
+    let _ = s
+    Check::new(
+        "tokenizer",
+        Status::Info,
+        format(
+            "no /tokenize probe in this build — token counts are estimated ({estimated} tok on the calibration sample)",
+        ),
+    )
+}
+
+/// Report the containment in force, and whether the host can deliver it.
+///
+/// The `Warn` case is deliberately the *unattended-and-unconfinable* one. An
+/// interactive session without a sandbox is a normal, chosen configuration with a
+/// human answering prompts; an agent-mode session on a host with no backend has
+/// neither prompts nor a boundary.
+fn sandbox_check(s: &Settings) -> Check {
+    let backend = match detect::backend() {
+        detect::Backend::SandboxExec(_) => "seatbelt"
+        detect::Backend::Bubblewrap(_) => "bubblewrap"
+        detect::Backend::Landlock => "landlock"
+        detect::Backend::Unavailable => "none"
+    }
+    // What a spawn would actually get, for both worlds `SandboxMode::active_for`
+    // distinguishes.
+    let unattended = s.sandbox_mode || !s.sandbox_explicit
+    let source = if s.sandbox_explicit {
+        "configured"
+    } else {
+        "unset — on for unattended runs"
+    }
+    let egress = if s.sandbox_permissions.network == NetworkPermission::Deny {
+        "network denied"
+    } else {
+        "network allowed"
+    }
+    let detail = format(
+        "backend {backend}; interactive {}; unattended {}; {source}; {egress}",
+        if s.sandbox_mode {
+            "on"
+        } else {
+            "off"
+        },
+        if unattended {
+            "on"
+        } else {
+            "off"
+        },
+    )
+    match detect::unavailable_note() {
+        Some(note) => {
+            if unattended {
+                Check::new("sandbox", Status::Warn, detail).with_remedy(note)
+            } else {
+                Check::new("sandbox", Status::Info, detail)
+            }
+        }
+        None => Check::new("sandbox", Status::Info, detail)
+    }
+}
+
+/// Whether this project's devcontainer is found, opted into, trusted and usable.
+/// `Warn` only when opted in and something blocks it.
+fn devcontainer_check(cwd: &str) -> Check {
+    let store = match Store::from_env() {
+        Ok(st) => st
+        Err(e) => return Check::new("devcontainer", Status::Info, e)
+    }
+    let (lines, problem) = devcontainer::status_lines(&store, cwd)
+    let detail = join_with("; ", lines.as_slice())
+    if problem {
+        Check::new("devcontainer", Status::Warn, detail).with_remedy(
+            "run /devcontainer for the details, or /devcontainer off to run on the host",
+        )
+    } else {
+        Check::new("devcontainer", Status::Info, detail)
+    }
+}
+
+/// Warns when `SHIBACODE.md` has a fenced shell block but no `## Gates` heading:
+/// `check` then finds no gate, so no verification is ever credited.
+pub fn gates_check(cwd: &str) -> Check {
+    let path = format("{}/SHIBACODE.md", cwd.trim_end_matches('/'))
+    let body = match std::fs::symlink_metadata(path.as_str()) {
+        Ok(m) => {
+            if m.is_symlink() {
+                None
+            } else {
+                read_opt(&path)
+            }
+        }
+        Err(_) => None
+    }
+    match body {
+        None => Check::new("gates", Status::Info, "no SHIBACODE.md in this directory")
+        Some(text) => match gates_status(&text) {
+            GatesStatus::Declared => {
+                Check::new("gates", Status::Ok, "`## Gates` declared in SHIBACODE.md")
+            }
+            GatesStatus::None => {
+                Check::new("gates", Status::Info, "SHIBACODE.md declares no gates")
+            }
+            GatesStatus::Undeclared => {
+                Check::new(
+                    "gates",
+                    Status::Warn,
+                    "SHIBACODE.md has shell commands but no `## Gates` section; `check` runs no gate and verification is never credited",
+                ).with_remedy(
+                    "add a `## Gates` heading to SHIBACODE.md followed by a ```sh block of the verification commands",
+                )
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+pub enum GatesStatus {
+    Declared
+    /// Shell fence present, no `## Gates` heading.
+    Undeclared
+    None
+}
+
+pub fn gates_status(body: &str) -> GatesStatus {
+    let mut declared = false
+    for l in body.lines() {
+        if l.trim() == "## Gates" {
+            declared = true
+        }
+    }
+    if declared {
+        return GatesStatus::Declared
+    }
+    let mut shell_fence = false
+    for l in body.lines() {
+        let t = l.trim()
+        let lang = match t.strip_prefix("```") {
+            Some(rest) => rest.trim()
+            None => ""
+        }
+        if lang == "sh" || lang == "bash" || lang == "shell" || lang == "zsh" || lang == "console" {
+            shell_fence = true
+        }
+    }
+    if shell_fence {
+        GatesStatus::Undeclared
+    } else {
+        GatesStatus::None
+    }
+}
+
+/// Threshold at which the data directory is worth mentioning as a problem rather
+/// than a fact (`limits.shiba` owns the number).
+pub use pkg::base::limits::DOCTOR_DISK_WARN_BYTES as DISK_WARN_BYTES
+
+/// Report the size of the data directory, and what a `/gc` would reclaim. Growth
+/// is otherwise invisible until someone measures it by hand; a number nobody can
+/// see is a number nobody bounds.
+fn disk_check_in(s: &Settings, roots: &Roots) -> Check {
+    let usage = measure_in(roots)
+    // Build caches and worktrees are named because they are the two components
+    // that actually grow; omitting them from the breakdown would read as false
+    // reassurance.
+    let detail = format(
+        "{} total — {} build caches, {} worktrees, {} indexes, {} sessions",
+        human_bytes(usage.total()),
+        human_bytes(usage.build_cache),
+        human_bytes(usage.worktrees),
+        human_bytes(usage.code_index),
+        human_bytes(usage.sessions),
+    )
+    // What `/gc` would reclaim right now, under the user's own policy.
+    let reclaimable = match plan_in(&Policy::from_settings(s), roots) {
+        Ok(p) => p.bytes()
+        Err(_) => 0
+    }
+    if reclaimable > 0 {
+        Check::new(
+            "disk",
+            Status::Warn,
+            format("{detail}; {} reclaimable", human_bytes(reclaimable)),
+        ).with_remedy("run `/gc` to see exactly what would be removed, then `/gc apply`")
+    } else if usage.total() >= DISK_WARN_BYTES {
+        Check::new("disk", Status::Warn, detail).with_remedy(
+            "set `session_retention_days` / `index_retention_days` in config.toml, then `/gc`",
+        )
+    } else {
+        Check::new("disk", Status::Info, detail)
+    }
+}
+
+fn config_paths(s: &Settings) -> Vec<Check> {
+    match persist::global_path() {
+        Ok(g) => config_paths_at(s, &g)
+        Err(_) => config_paths_at(s, "")
+    }
+}
+
+/// `config_paths` with the global `config.toml` path handed in: a test points it
+/// at a temp file rather than the user's own config.
+pub fn config_paths_at(s: &Settings, global: &str) -> Vec<Check> {
+    let global = String::from(global)
+    let sessions = match paths::sessions_dir(None) {
+        Ok(p) => p.to_string_lossy()
+        Err(_) => "(unresolved)"
+    }
+    // Which wire format this endpoint is treated as, and whether that was
+    // declared or guessed (a host-substring match) — the guess selects the auth
+    // header, body schema, path-join rule and pricing table, so a wrong detection
+    // is visible here instead of as a 404 or a mispriced turn.
+    let overrides = provider_overrides(s)
+    let sp = spec::detect(&s.server_url, overrides.as_slice())
+    let declared = declared_kind(s, &s.server_url)
+    let kind_detail = format(
+        "{} ({})",
+        sp.declared_name,
+        if declared.is_some() {
+            "declared"
+        } else {
+            "detected from URL"
+        },
+    )
+    // A vendor's own host is not a gateway.
+    let vendor_host = vendor_env_name_for(&s.server_url).is_some()
+    let kind_check = if declared.is_none() && !vendor_host {
+        Check::new("provider kind", Status::Info, kind_detail).with_remedy(
+            "if this endpoint is a gateway or proxy, declare the real kind with `/provider kind <name>` — URL detection cannot see through it",
+        )
+    } else {
+        Check::new("provider kind", Status::Info, kind_detail)
+    }
+    // The global config used to print as a neutral `·` row even when it failed to
+    // parse and the whole run fell back to defaults — providers, keys and
+    // preferences silently reverted with nothing said. `Fail`/blocking, the same
+    // classification the per-project case gets below: a config that silently
+    // reverts security-relevant settings (sandbox, approval patterns, API keys) is
+    // worth stopping on, not just noting.
+    let config_check = match persist::load_checked(&global) {
+        Err(e) => {
+            Check::new("config", Status::Fail, e).with_remedy(
+                "fix the syntax, or move the file aside to start from defaults",
+            )
+        }
+        Ok(_) => Check::new("config", Status::Info, global.clone())
+    }
+    let model_check = match model_default_warning(&s.server_url, &s.model) {
+        Some(msg) => {
+            Check::new("model", Status::Warn, msg).with_remedy(
+                "run `/models` (or pass `--model`) to pick a real model",
+            )
+        }
+        None => Check::new("model", Status::Info, s.model.clone())
+    }
+    let mut checks: Vec<Check> = Vec::new()
+    checks.push(config_check)
+    checks.push(Check::new("sessions", Status::Info, sessions))
+    checks.push(model_check)
+    checks.push(kind_check)
+    // Same rationale as the parse-failure row: an unrecognised key reads as "the
+    // setting is off" with no notice otherwise.
+    if let Some(text) = read_opt(&global) {
+        if let Some(msg) = engine::unknown_keys_advisory(
+            engine::unknown_keys_of(&text).as_slice(),
+        ) {
+            checks.push(Check::new("config keys", Status::Warn, msg))
+        }
+    }
+    // Its own row rather than folded into the one above — "a key you misspelled is
+    // ignored" and "an entry you wrote is not loading" are different problems with
+    // different remedies.
+    if let Ok(Some(m)) = persist::load_checked(&global) {
+        if let Some(v) = m.get("mcp_servers") {
+            if let Some(msg) = engine::mcp_servers_advisory(engine::mcp_skipped(v).as_slice()) {
+                checks.push(Check::new("mcp servers", Status::Warn, msg))
+            }
+        }
+    }
+    // A per-project file that does not parse is discarded in FULL and was reported
+    // nowhere — the user followed the manual's `[mcp_servers]` shape, lost their
+    // provider, model, threshold and permission lists, and `--doctor` printed the
+    // config path as though everything had loaded.
+    if let Ok(st) = Store::from_env() {
+        if let Some(e) = st.parse_error_for(&s.cwd) {
+            let path = st.path_for(&s.cwd)
+            checks.push(
+                Check::new(
+                    "project settings",
+                    Status::Fail,
+                    format("{path} does not parse ({e}) — every key in it is being ignored"),
+                ).with_remedy("fix the syntax, or move the file aside to start from defaults"),
+            )
+        }
+    }
+    checks
+}
+
+/// A hosted provider with the bare default model is
+/// almost always a forgotten `--model`.
+pub fn model_default_warning(server_url: &str, model: &str) -> Option<String> {
+    if model == DEFAULT_MODEL_PLACEHOLDER && !spec::is_local_url(server_url) {
+        Some(
+            format(
+                "model is the default '{DEFAULT_MODEL_PLACEHOLDER}' but '{server_url}' looks like a hosted provider — run /models to pick a real model.",
+            ),
+        )
+    } else {
+        None
+    }
+}
+
+/// `[provider_kinds]` as the (url, kind) pairs `spec::detect` takes, from the
+/// resolved layers.
+pub fn provider_overrides(s: &Settings) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    if let Some(v) = s.get("provider_kinds") {
+        if let Some(o) = v.as_object() {
+            for (k, val) in o.iter() {
+                if let Some(t) = val.as_str() {
+                    out.push((k.to_string(), t.to_string()))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn declared_kind(s: &Settings, url: &str) -> Option<String> {
+    let key = base_url::normalize_key(url)
+    for (k, v) in provider_overrides(s).iter() {
+        if *k == key {
+            return Some(v.clone())
+        }
+    }
+    None
+}
+
+/// The check that matters: can we actually reach the model server?
+fn provider_check(s: &Settings, probe: bool) -> Check {
+    let url = s.server_url.clone()
+    if !probe {
+        return Check::new(
+            "provider",
+            Status::Info,
+            "not probed (--no-probe); reachability is unknown",
+        )
+    }
+    // An unparseable URL is its own failure; the probe would report it as
+    // "unreachable" and send the user chasing the wrong problem.
+    if let Err(e) = base_url::parse(&url) {
+        return Check::new("provider", Status::Fail, format("{url} — invalid URL: {e}")).with_remedy(
+            "fix `server_url` in config.toml, or pass --server-url",
+        )
+    }
+    // A loopback server rarely needs a key, and the keychain read can block on an
+    // ACL prompt: probe keyless first and consult the store only on a 401.
+    let local = spec::is_local_url(&url)
+    match probe_models(s, local) {
+        Ok(n) => Check::new("provider", Status::Ok, format("{url} — reachable, {n} model(s)"))
+        Err(e) => {
+            if local && e.contains(API_KEY_REQUIRED) {
+                return match probe_models(s, false) {
+                    Ok(n) => {
+                        Check::new(
+                            "provider",
+                            Status::Ok,
+                            format("{url} — reachable, {n} model(s)"),
+                        )
+                    }
+                    Err(e2) => provider_failure(&url, &e2)
+                }
+            }
+            provider_failure(&url, &e)
+        }
+    }
+}
+
+fn provider_failure(url: &str, detail: &str) -> Check {
+    // The transport's own unreachable message already ends with a remedy ("Start
+    // llama-server, or switch providers with /provider <url>"), so appending ours
+    // would print the same advice twice.
+    let already_advises = detail.contains("/provider")
+    let needs_key = detail.contains(API_KEY_REQUIRED)
+    let check = Check::new("provider", Status::Fail, format("{url} — {detail}"))
+    if needs_key {
+        check.with_remedy(key_remedy(url))
+    } else if already_advises {
+        check
+    } else {
+        check.with_remedy(provider_remedy(url))
+    }
+}
+
+/// One `/v1/models` probe: `Ok(model_count)` reachable, `Err(detail)` otherwise.
+fn probe_models(s: &Settings, keyless: bool) -> Result<usize, String> {
+    let url = s.server_url.clone()
+    let key = if keyless {
+        None
+    } else {
+        api_key_for(s, &url)
+    }
+    let overrides = provider_overrides(s)
+    let sp = spec::detect(&url, overrides.as_slice())
+    let tables = catalog::standard_tables()
+    let cancel = CancelToken::new()
+    let clock = Clock::real()
+    // Cancel once the bound
+    // elapses, or the 8-attempt retry schedule holds the doctor for minutes.
+    let limit = probe_limit(s)
+    let done = CancelToken::new()
+    {
+        let (c, d) = (cancel.clone(), done.clone())
+        std::thread::spawn(
+            move fn() {
+                if !d.wait_timeout(limit) {
+                    c.cancel()
+                }
+            },
+        )
+    }
+    let res = catalog::list_models(
+        ctx::default_ctx(),
+        sp,
+        &url,
+        &s.model,
+        key.as_ref().map(fn(k) { k.as_str() }),
+        tables,
+        &cancel,
+        &clock,
+    )
+    done.cancel()
+    match res {
+        Ok(models) => Ok(models.len())
+        Err(e) => {
+            match e.kind {
+                LlmErrorKind::Timeout | LlmErrorKind::Cancelled => {
+                    Err(format("no response within {}s", probe_limit(s).as_secs()))
+                }
+                _ => Err(e.message)
+            }
+        }
+    }
+}
+
+/// The doctor's own probe bound: `timeouts.doctor`, else the built-in default.
+pub fn probe_limit(s: &Settings) -> Duration {
+    Duration::from_secs(s.timeout_secs_of("doctor").unwrap_or(DEFAULT_DOCTOR_PROBE_SECS))
+}
+
+/// Remedy text tuned to *which* provider failed. A localhost failure is almost
+/// always "the server isn't running"; a remote failure is almost always
+/// credentials or connectivity — telling a DeepSeek user to start llama-server
+/// would be the mistake in a new place.
+pub fn provider_remedy(url: &str) -> String {
+    if spec::is_local_url(url) {
+        return "start a model server (e.g. `llama-server -m <model>.gguf --jinja --port 8080`), or switch providers with `/provider <url>`"
+    }
+    format(
+        "check the URL and your network; if this provider needs a key, set it with `/provider` in the TUI, or export {API_KEY_ENV}",
+    )
+}
+
+/// How to supply a missing key, naming the host's own variable when it has one.
+fn key_remedy(url: &str) -> String {
+    // The TUI route is a dead end in CI, which is where this fires most often, and
+    // the vendor's own variable is what a user of that provider already has set.
+    match vendor_env_name_for(url) {
+        Some(vendor) => {
+            format(
+                "export {vendor} (this host's standard variable) or {API_KEY_ENV}, set one with `/provider` in the TUI, or add it under [api_keys] in config.toml",
+            )
+        }
+        None => {
+            format(
+                "set one with `/provider` in the TUI, export {API_KEY_ENV}, or add it under [api_keys] in config.toml",
+            )
+        }
+    }
+}
+
+/// The environment variable the resolver reads for a provider key.
+pub const API_KEY_ENV: &str = "SHIBACODE_API_KEY"
+
+fn api_key_check(s: &Settings) -> Check {
+    let url = s.server_url.clone()
+    if spec::is_local_url(&url) {
+        return Check::new("api key", Status::Info, "not needed for a local provider")
+    }
+    match api_key_for(s, &url) {
+        Some(_) => Check::new("api key", Status::Ok, "present for this provider")
+        None => {
+            Check::new("api key", Status::Warn, format("none stored for {url}")).with_remedy(
+                key_remedy(&url),
+            )
+        }
+    }
+}
+
+/// S-4: flag a provider reachable only over cleartext HTTP, and flag harder when
+/// a credential is attached to it.
+///
+/// Lives here rather than in `front::headless::preflight` because `agent` is the
+/// lower layer: `preflight` delegates to this, not the other way round.
+pub fn transport_check(s: &Settings) -> Check {
+    let url = s.server_url.clone()
+    const BAD_URL: &str = "set a valid http:// or https:// provider URL with `/provider`"
+    let parsed = match base_url::parse(&url) {
+        Ok(u) => u
+        Err(e) => {
+            return Check::new(
+                "transport",
+                Status::Fail,
+                format("`{url}` is not a valid URL: {e}"),
+            ).with_remedy(String::from(BAD_URL))
+        }
+    }
+    if parsed.scheme == "https" {
+        return Check::new("transport", Status::Ok, "provider URL uses https")
+    }
+    if parsed.scheme != "http" {
+        return Check::new(
+            "transport",
+            Status::Fail,
+            format("`{url}` has an unrecognized scheme `{}` — expected http(s)", parsed.scheme),
+        ).with_remedy(String::from(BAD_URL))
+    }
+    if spec::is_local_url(&url) {
+        return Check::new(
+            "transport",
+            Status::Ok,
+            "cleartext to a loopback host — traffic never leaves the machine",
+        )
+    }
+    let has_key = api_key_for(s, &url).is_some()
+    match transport::insecure_credential_warning(&url, has_key) {
+        Some(w) => {
+            Check::new("transport", Status::Warn, w).with_remedy(
+                "switch the provider to https:// with `/provider https://…`",
+            )
+        }
+        None => {
+            Check::new(
+                "transport",
+                Status::Warn,
+                format("{url} sends prompts over cleartext HTTP to a non-local host"),
+            ).with_remedy("switch the provider to https:// with `/provider https://…`")
+        }
+    }
+}
+
+fn git_check(cwd: &str) -> Check {
+    git_check_with(cwd, on_path("git"))
+}
+
+/// `git_check` with the PATH answer handed in, so a test can prove a missing
+/// binary is a finding rather than an error without touching the real PATH.
+pub fn git_check_with(cwd: &str, git_on_path: bool) -> Check {
+    if !git_on_path {
+        return Check::new("git", Status::Warn, "`git` is not on PATH").with_remedy(
+            "install git — /undo, /diff, /commit and /goal all depend on it",
+        )
+    }
+    if pkg::git::query::is_repo(cwd) {
+        Check::new("git", Status::Ok, format("repository at {cwd}"))
+    } else {
+        Check::new("git", Status::Info, format("{cwd} is not a git repository")).with_remedy(
+            "`git init` to enable /undo, /diff, /commit and /goal",
+        )
+    }
+}
+
+/// Whether `name` resolves on `PATH`.
+pub fn on_path(name: &str) -> bool {
+    match std::env::var("PATH") {
+        Ok(p) => find_in_path(name, Some(p.as_str()))
+        Err(_) => find_in_path(name, None)
+    }
+}
+
+/// Locate `binary` in the directories of `path_var` without executing it. Names
+/// containing a path separator are checked directly, matching `execvp`; the rest
+/// go through `exe_lookup`, which applies the host's rules (`;`-separated entries
+/// and `PATHEXT` on Windows, `:`-separated entries and an execute bit on Unix), so
+/// `shibac` finds `shibac.exe`.
+pub fn find_in_path(binary: &str, path_var: Option<&str>) -> bool {
+    if binary.contains('/') || binary.contains('\\') {
+        return std::path::Path::new(binary).is_file()
+    }
+    let Some(p) = path_var else {
+        return false
+    }
+    let pathext = std::env::var("PATHEXT").ok()
+    exe_lookup::find_in(binary, p, pathext.as_deref(), cfg(target_os = "windows")).is_some()
+}
+
+/// Which language servers are present. Reported as one line rather than twelve: a
+/// user who writes Rust does not need eleven lines about languages they will
+/// never use, and a wall of warnings trains people to skip the report entirely.
+pub fn lsp_check() -> Check {
+    let mut installed: Vec<&str> = Vec::new()
+    let mut missing: Vec<&str> = Vec::new()
+    for l in ALL_LANGUAGES.iter() {
+        let b = l.binary()
+        if binary_on_path(b) {
+            installed.push(b)
+        } else {
+            missing.push(b)
+        }
+    }
+    let total = ALL_LANGUAGES.len()
+    if installed.is_empty() {
+        return Check::new("lsp", Status::Info, "no language servers found").with_remedy(
+            "`/lsp` lists every supported language with its install command",
+        )
+    }
+    if missing.is_empty() {
+        return Check::new(
+            "lsp",
+            Status::Ok,
+            format(
+                "{} of {total} installed: {}",
+                installed.len(),
+                join_commas(installed.as_slice()),
+            ),
+        )
+    }
+    Check::new(
+        "lsp",
+        Status::Ok,
+        format(
+            "{} of {total} installed: {}; missing: {}",
+            installed.len(),
+            join_commas(installed.as_slice()),
+            join_commas(missing.as_slice()),
+        ),
+    ).with_remedy("`/lsp` lists the install command for each missing server")
+}
+
+/// MCP server state, from the resolved `mcp_servers` table.
+pub fn mcp_check(s: &Settings) -> Check {
+    let Some(v) = s.get("mcp_servers") else {
+        return Check::new("mcp", Status::Info, "no servers configured")
+    }
+    let table = match v.get("servers") {
+        Some(t) => t
+        None => &v
+    }
+    let Some(o) = table.as_object() else {
+        return Check::new("mcp", Status::Info, "no servers configured")
+    }
+    let mut total = 0
+    let mut enabled = 0
+    for (k, entry) in o.iter() {
+        if k == "skipped" {
+            continue
+        }
+        total += 1
+        let on = entry.get_bool("enabled").unwrap_or(true)
+        if on {
+            enabled += 1
+        }
+    }
+    if total == 0 {
+        return Check::new("mcp", Status::Info, "no servers configured")
+    }
+    // "0 of N enabled" is the same "nothing configured to use" state as no servers
+    // at all and must not read as a green checkmark.
+    let status = if enabled == 0 {
+        Status::Info
+    } else {
+        Status::Ok
+    }
+    Check::new("mcp", status, format("{enabled} of {total} server(s) enabled"))
+}
+
+/// Team policy bundle status. There is no team-policy loader, so this reports
+/// whether one is configured rather than inventing a check that always passes.
+fn team_policy_check(s: &Settings) -> Check {
+    match s.get("team_policy") {
+        None => Check::new("team policy", Status::Info, "no bundle configured")
+        Some(_) => {
+            Check::new(
+                "team policy",
+                Status::Info,
+                "bundle configured; this build does not load team policies",
+            )
+        }
+    }
+}
+
+fn read_opt(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t)
+        Err(_) => None
+    }
+}
+
+fn pad(n: usize) -> String {
+    let mut out = String::new()
+    for i in 0..n {
+        out.push(' ')
+    }
+    out
+}
+
+fn join_with(sep: &str, items: &[String]) -> String {
+    let mut out = String::new()
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep)
+        }
+        out.push_str(s)
+    }
+    out
+}
+
+fn join_commas(items: &[&str]) -> String {
+    let mut out = String::new()
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(s)
+    }
+    out
+}

@@ -1,0 +1,198 @@
+//! Agent: the dispatch seams backed by the `ToolApprover` (deny, decide, edited-value notice).
+//! Falls back to the defaults when `RunCtx.approver` carries no gate (headless/tests).
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::actor::Msg
+use pkg::agent::dispatch_seams::{decide_via_approver, Ask, Decision, GateCall}
+use pkg::agent::run::{emit, RunCtx}
+use pkg::agent::turn_io::{wait_inbox, Approval, ApprovalRequest, Approver, SharedApprover, TurnIo, Woke}
+use pkg::model::event::{Event, ToolApprovalRequest}
+use pkg::model::wire::{arg_str, ApprovalMeta}
+use pkg::tools::approval::approver::{request_tool_approval_in, ApprovalOutcome, Asked, Prompter, ToolApprover}
+use pkg::tools::approval::guards
+use pkg::tools::args::Args
+use pkg::tools::ctx::resolve_path
+use pkg::tools::fs::write_file::canon_for_access
+use pkg::tools::registry::ToolError
+
+/// Deny-rule reason: every target canonicalised and checked, the first refusal
+/// wins; with no target the name/args halves still run.
+pub fn deny(c: &GateCall, ctx: &RunCtx) -> Option<String> {
+    let Some(g) = ctx.approver.gate() else {
+        return pkg::agent::dispatch_defaults::deny(c, ctx)
+    }
+    let name = c.call.name.as_str()
+    // A terminal `send` meets the deny rules joined to the input the shell has not run yet.
+    let joined = pkg::agent::dispatch_defaults::joined_send_args(c, ctx)
+    let args = joined.as_deref().unwrap_or(c.call.arguments.as_str())
+    let targets: Vec<String> = match (c.spec, c.value) {
+        (Some(spec), Some(v)) => {
+            // `git_commit`: its redirect root (`gated_args`).
+            let a = pkg::agent::dispatch_defaults::gated_args(
+                spec,
+                Args::new(v.clone()),
+                &pkg::agent::dispatch_defaults::gate_ctx(ctx, c.cwd),
+            )
+            (spec.targets)(&a).iter().map(
+                fn(t) { canon_for_access(&resolve_path(c.cwd, t)) },
+            ).collect()
+        }
+        _ => Vec::new()
+    }
+    if targets.is_empty() {
+        return g.deny_reason(name, args, None)
+    }
+    for t in &targets {
+        // An inert project `.npmrc` write skips only the agent-mode credential-store half.
+        let inert_npmrc = match c.value {
+            Some(v) => pkg::tools::fs::npmrc::write_ok(name, v, c.cwd, t)
+            None => false
+        }
+        let r = if inert_npmrc {
+            g.deny_reason_rules_only(name, args, Some(t.as_str()))
+        } else {
+            g.deny_reason(name, args, Some(t.as_str()))
+        }
+        if let Some(r) = r {
+            return Some(r)
+        }
+    }
+    None
+}
+
+/// Shows the prompt as an event and waits for the matching `Msg::Approval` on the turn inbox.
+struct TurnPrompter<'a> {
+    ctx: &'a RunCtx
+    io: &'a mut TurnIo
+    cancel: &'a CancelToken
+}
+
+impl<'a> TurnPrompter<'a> {
+    /// The answer to `id` if it arrived (other messages stay deferred).
+    fn take(&mut self, id: &str) -> Option<pkg::model::command::ApprovalDecision> {
+        let k = self.io.deferred.iter().position(
+            fn(m) {
+                match m {
+                    Msg::Approval { id: i, .. } => i == id
+                    _ => false
+                }
+            },
+        )?
+        match self.io.deferred.remove(k) {
+            Msg::Approval { decision, .. } => Some(decision)
+            _ => None
+        }
+    }
+}
+
+impl<'a> Prompter for TurnPrompter<'a> {
+    fn ask(&mut self, req: &ToolApprovalRequest) -> Asked {
+        emit(self.ctx, Event::ToolApprovalRequested(req.clone()))
+        loop {
+            self.io.pump()
+            if let Some(d) = self.take(&req.id) {
+                return Asked::Decision(d)
+            }
+            match wait_inbox(self.io, self.cancel) {
+                Woke::Cancelled => return Asked::Cancelled
+                Woke::Closed => return Asked::Closed
+                _ => {}
+            }
+        }
+    }
+    fn notice(&mut self, text: &str) {
+        emit(self.ctx, Event::System(text.to_string()))
+    }
+    fn cancel(&self) -> Option<CancelToken> {
+        Some(self.cancel.clone())
+    }
+}
+
+/// Ask through the approver (rules, caches, modes, prompt); outcome mapped to the dispatch type.
+/// A `unconfined` ask takes the same path: with a gate, the unconditional auto-denies, the
+/// deny rules, then agent mode approve or refuse it (an agent mode turned off since is an ordinary
+/// prompt); without one (headless) it is the auto-denies, then agent mode.
+pub fn decide(
+    ask: &Ask,
+    c: &GateCall,
+    ctx: &RunCtx,
+    io: &mut TurnIo,
+    cancel: &CancelToken,
+) -> Result<Decision, ToolError> {
+    let Some(g) = ctx.approver.gate() else {
+        let (name, args) = (c.call.name.as_str(), c.call.arguments.as_str())
+        if ask.unconfined {
+            // The deny seam already ran the deny rules; `pre_approved` is skipped for this ask so
+            // dispatch can record the auto-approval.
+            if guards::auto_denied(c.cwd, name, args, ask.scope_key.as_deref()) {
+                return Ok(Decision::Denied)
+            }
+            if ctx.settings.agent_mode {
+                return Ok(Decision::Approved)
+            }
+        }
+        if ctx.headless && !guards::auto_denied(c.cwd, name, args, ask.scope_key.as_deref()) {
+            // Headless denies the pending approval: the front sees the request (`approval_denied`, verdict count).
+            emit(ctx, Event::ToolApprovalRequested(headless_request(ask, c)))
+        }
+        return decide_via_approver(ask, c, ctx, io, cancel)
+    }
+    let mut p = TurnPrompter { ctx, io, cancel }
+    let r = request_tool_approval_in(
+        c.cwd,
+        Some(g),
+        &c.call.name,
+        &c.call.arguments,
+        &ask.reason,
+        ask.scope_key.as_deref(),
+        &mut p,
+    )
+    match r {
+        Ok(ApprovalOutcome::Approved) => Ok(Decision::Approved)
+        Ok(ApprovalOutcome::ApprovedEdited(s)) => Ok(Decision::ApprovedEdited(s))
+        Ok(ApprovalOutcome::ApprovedHunks(sel)) => Ok(Decision::ApprovedHunks(sel))
+        Ok(ApprovalOutcome::Denied) => Ok(Decision::Denied)
+        Err(pkg::tools::approval::approver::ApprovalError::Cancelled) => Err(ToolError::Cancelled)
+        Err(e) => Err(ToolError::Gated(e.message()))
+    }
+}
+
+/// The request headless reports before denying it.
+fn headless_request(ask: &Ask, c: &GateCall) -> ToolApprovalRequest {
+    ToolApprovalRequest {
+        id: c.call.id.clone(),
+        tool_name: c.call.name.clone(),
+        arguments: c.call.arguments.clone(),
+        reason: ask.reason.clone(),
+        subagent_id: None,
+        cacheable: false,
+        directory_cacheable: false,
+        file_cacheable: false,
+        parent_dir_cacheable: false,
+        binary_candidate: None,
+        glob_candidate: None,
+    }
+}
+
+/// The editable field's value in amended arguments (for the "edited before running" notice).
+pub fn edited_value(name: &str, edited: &str) -> Option<String> {
+    let meta = ApprovalMeta::resolve(name, edited, None)
+    let f = meta.editable_field?
+    arg_str(edited, &f)
+}
+
+/// `RunCtx.approver` that carries the gate; the legacy `decide` refuses (dispatch uses `decide` above).
+pub struct GateApprover { pub gate: ToolApprover }
+
+impl Approver for GateApprover {
+    fn decide(&self, _req: &ApprovalRequest, _io: &mut TurnIo, _cancel: &CancelToken) -> Approval {
+        Approval::Denied
+    }
+    fn gate(&self) -> Option<&ToolApprover> {
+        Some(&self.gate)
+    }
+}
+
+pub fn gate_approver(g: ToolApprover) -> SharedApprover {
+    Arc::new(GateApprover { gate: g })
+}

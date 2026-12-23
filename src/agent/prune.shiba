@@ -1,0 +1,1826 @@
+//! Prune: stale/superseded tool-result elision.
+//! One engine, `PruneIndex`: per-message facts (pairing, keys, read windows, units, wire bytes) are computed once
+//! per node and the candidate sets of the six passes are kept per group (cache key, supersession key, read path,
+//! diff path, write path), recomputed only for groups a new message, a rewrite or an aging event touched. A
+//! fresh index over a history is exactly the whole-history pass (`prune_stale_tool_results_reporting`).
+use std::collections::{Map, Set}
+use std::json::Value
+use std::sync::Arc
+
+use pkg::agent::prune_keys as keys
+use pkg::base::limits
+use pkg::model::message::{Content, ContentPart, Message, Role}
+
+pub const STALE_MARKER_PREFIX: &str = "[tool result elided:"
+
+pub const SUPERSEDED_MARKER: &str = "(superseded by later result)"
+
+/// Prefix of the marker for a read elided in favour of an EARLIER one; the kept call's id follows.
+pub const EARLIER_READ_MARKER_PREFIX: &str = "(same lines as an earlier read above — call "
+
+/// The marker for a read whose lines an earlier live result `kept_id` holds.
+pub fn earlier_read_marker(kept_id: &str) -> String {
+    format("{EARLIER_READ_MARKER_PREFIX}{kept_id})")
+}
+
+/// True for either supersession marker.
+pub fn is_superseded_marker(content: &str) -> bool {
+    content == SUPERSEDED_MARKER || content.starts_with(EARLIER_READ_MARKER_PREFIX)
+}
+
+/// A read this few round trips old is never elided in favour of an EARLIER container.
+pub const RECENT_READ_ROUND_TRIPS: usize = 2
+
+pub const ERROR_RESULT_PREFIX: &str = "error: "
+
+pub const DIFF_SUPERSEDED_MARKER: &str = "(git diff omitted — superseded by the newer diff in a later read of this file)"
+
+pub const IMAGE_ELIDED_MARKER: &str = " [image elided — superseded by a newer capture; re-read the source if you still need it]"
+
+pub const WRITE_PAYLOAD_SUPERSEDED_MARKER: &str = "(content omitted — this whole-file write was replaced by a later write to the same path)"
+
+#[derive(Clone, PartialEq)]
+pub struct PruneReport {
+    pub bytes_elided: usize
+    pub min_mutated_index: Option<usize>
+    pub history_len: usize
+    pub deferred_rewrites: usize
+    pub deferred_bytes: usize
+}
+
+impl PruneReport {
+    pub fn empty(history_len: usize) -> PruneReport {
+        PruneReport {
+            bytes_elided: 0,
+            min_mutated_index: None,
+            history_len,
+            deferred_rewrites: 0,
+            deferred_bytes: 0,
+        }
+    }
+}
+
+/// What a pass wrote: the report and the indices whose `Arc` was replaced (for the tree).
+pub struct PruneOutcome {
+    pub report: PruneReport
+    pub changed: Vec<usize>
+    /// The messages `changed` replaced, same order (to find their tree nodes).
+    pub replaced: Vec<Arc<Message>>
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PruneBudget {
+    pub miss_to_hit_ratio: u64
+    /// Uncapped by compaction when `headroom_tokens` is set.
+    pub expected_remaining_round_trips: u64
+    /// Tokens left before autocompaction: each cut's horizon counts its own reclaim, so one deep batch
+    /// beats a shallow cut followed by a deeper one.
+    pub headroom_tokens: Option<u64>
+    pub growth_tokens: u64
+    /// Smaller applied reclaims wait to batch with later ones.
+    pub min_batch_bytes: usize
+}
+
+impl PruneBudget {
+    /// The bare break-even rule: fixed horizon, no batch floor.
+    pub fn flat(ratio: u64, remaining: u64) -> PruneBudget {
+        PruneBudget {
+            miss_to_hit_ratio: ratio,
+            expected_remaining_round_trips: remaining,
+            headroom_tokens: None,
+            growth_tokens: 1,
+            min_batch_bytes: 0,
+        }
+    }
+    /// Horizon capped by autocompaction after the reclaim, batch floor `PRUNE_MIN_BATCH_BYTES`.
+    pub fn horizon(
+        ratio: u64,
+        remaining: u64,
+        usage: Option<u64>,
+        context_length: Option<u64>,
+        threshold_pct: Option<u32>,
+        growth: u64,
+    ) -> PruneBudget {
+        let headroom = match (usage, context_length, threshold_pct) {
+            (Some(u), Some(w), Some(p)) => Some(
+                (w.saturating_mul(u64::from(p)) / 100).saturating_sub(u),
+            )
+            _ => None
+        }
+        PruneBudget {
+            miss_to_hit_ratio: ratio,
+            expected_remaining_round_trips: remaining,
+            headroom_tokens: headroom,
+            growth_tokens: growth.max(1),
+            min_batch_bytes: limits::PRUNE_MIN_BATCH_BYTES,
+        }
+    }
+    /// Round trips a cut reclaiming `saved` bytes amortizes over.
+    pub fn rounds_for(&self, saved: u64) -> u64 {
+        match self.headroom_tokens {
+            Some(h) => self.expected_remaining_round_trips.min(
+                h.saturating_add(saved / limits::BYTES_PER_TOKEN) / self.growth_tokens.max(1),
+            )
+            None => self.expected_remaining_round_trips
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum PrunePolicy {
+    PaysForItself(PruneBudget)
+    /// The prefix is lost anyway, so no break-even trim; the protected window still holds (a rewrite
+    /// that elides a fresh read only buys a re-read).
+    OnBreak
+    Unconditional
+}
+
+/// 75%-confidence lower bound on the round trips a turn `so_far` old has left.
+pub fn expected_remaining_round_trips(so_far: u64) -> u64 {
+    so_far / limits::COPERNICAN_CONFIDENCE_DIVISOR
+}
+
+/// Mean positive prompt growth over the last samples, or the default with fewer than two.
+pub fn growth_per_round_trip(prompts: &[u64]) -> u64 {
+    let from = prompts.len().saturating_sub(limits::GROWTH_SAMPLE_PROMPTS)
+    let tail = &prompts[from..]
+    let mut sum = 0u64
+    let mut n = 0u64
+    for i in 1..tail.len() {
+        if let Some(d) = tail[i].checked_sub(tail[i - 1]) {
+            sum = sum.saturating_add(d)
+            n += 1
+        }
+    }
+    if n == 0 {
+        return limits::DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS
+    }
+    (sum / n).max(1)
+}
+
+/// Round trips until autocompaction at `growth` tokens each, or `None` without a window: a reclaim stops
+/// paying when compaction rewrites history anyway.
+pub fn round_trips_to_compaction(
+    usage: Option<u64>,
+    context_length: Option<u64>,
+    threshold_pct: Option<u32>,
+    growth: u64,
+) -> Option<u64> {
+    let (Some(u), Some(w), Some(p)) = (usage, context_length, threshold_pct) else {
+        return None
+    }
+    let limit = w.saturating_mul(u64::from(p)) / 100
+    Some(limit.saturating_sub(u) / growth.max(1))
+}
+
+/// Whether a threshold prune reclaiming `bytes` brings usage under the threshold with headroom for the
+/// turn's expected remaining round trips. Missing inputs commit.
+pub fn threshold_prune_defers_compaction(
+    usage: Option<u64>,
+    bytes: usize,
+    context_length: Option<u64>,
+    threshold_pct: Option<u32>,
+    round_trips_so_far: u64,
+    growth: u64,
+) -> bool {
+    let (Some(u), Some(w), Some(p)) = (usage, context_length, threshold_pct) else {
+        return true
+    }
+    let (u, window, pct) = (u, w, p)
+    let limit = window.saturating_mul(u64::from(pct)) / 100
+    let post = pkg::llm::tokens::discount_usage(Some(u), bytes).unwrap_or(u)
+    if post >= limit {
+        return false
+    }
+    let deferred = (limit - post) / growth.max(1)
+    deferred >= expected_remaining_round_trips(round_trips_so_far).max(1)
+}
+
+/// Previous real user message: where a boundary break can reach. `None` before a second turn.
+pub fn prior_turn_start(msgs: &[Arc<Message>]) -> Option<usize> {
+    let mut seen = 0
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        if is_real_user(&msgs[i]) {
+            seen += 1
+            if seen == 2 {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+/// Whether the prior turn's reasoning leaves the wire at this boundary anyway.
+pub fn boundary_drops_reasoning(
+    shrink_seen: bool,
+    deepseek_thinking: bool,
+    retain_completed: bool,
+) -> bool {
+    shrink_seen || (deepseek_thinking && !retain_completed)
+}
+
+pub fn is_real_user(m: &Message) -> bool {
+    m.role == Role::User && !m.is_synthetic_turn()
+}
+
+/// Results from the last this-many round trips are never elided (budget: the 20-round-trip large-result
+/// age stays the real horizon; a model re-reads what vanishes within ~8 trips).
+pub const PROTECT_RECENT_ROUND_TRIPS: usize = 8
+
+/// An `in_progress` task protects its results for at most this many round trips (twice the 20-round-trip
+/// large-result horizon: a task longer than that is stuck or forgotten, not worth an ever-growing prefix).
+pub const ACTIVE_PROTECT_MAX_ROUND_TRIPS: usize = 40
+
+/// Chars of a bash command kept in an elision marker.
+const MARKER_CMD_CHARS: usize = 80
+
+/// Chars of a path kept in an elision marker.
+const MARKER_PATH_CHARS: usize = 200
+
+/// `s` for a one-line marker label: whitespace controls become spaces, ANSI escapes and other control chars,
+/// backticks and `]` are dropped; at most `max` chars, `…` when clipped.
+fn clean_label(s: &str, max: usize) -> String {
+    let mut out = String::new()
+    let mut n = 0usize
+    let mut clipped = false
+    let mut it = s.chars()
+    while let Some(c) = it.next() {
+        let u = u32::from(c)
+        let mapped = if c == '\u{1b}' {
+            // CSI: skip to its final byte (@..~); any other escape drops one char.
+            if let Some(nx) = it.next() {
+                if nx == '[' {
+                    while let Some(d) = it.next() {
+                        let du = u32::from(d)
+                        if du >= 0x40 && du <= 0x7e {
+                            break
+                        }
+                    }
+                }
+            }
+            None
+        } else if c == '\n' || c == '\r' || c == '\t' {
+            Some(' ')
+        } else if u < 0x20 || u == 0x7f || c == '`' || c == ']' {
+            None
+        } else {
+            Some(c)
+        }
+        if let Some(m) = mapped {
+            if n >= max {
+                clipped = true
+                break
+            }
+            out.push(m)
+            n += 1
+        }
+    }
+    if clipped {
+        out.push('…')
+    }
+    out
+}
+
+/// What a call asked for, for the elision marker: tool + target (path and line range, or command head).
+pub fn call_label(name: &str, args: &str) -> String {
+    let Some(v) = std::json::parse(args).ok() else {
+        return name.to_string()
+    }
+    if name == "bash" {
+        if let Some(c) = v.get_str("command") {
+            return format("bash `{}`", clean_label(c, MARKER_CMD_CHARS))
+        }
+    } else if let Some(p) = v.get_str("path") {
+        let p = clean_label(p, MARKER_PATH_CHARS)
+        let p = p.as_str()
+        if name == "read_text_file" {
+            let off = v.get("offset").and_then(fn(x) { x.as_u64() })
+            let lim = v.get("limit").and_then(fn(x) { x.as_u64() })
+            if off.is_some() || lim.is_some() {
+                let start = usize::saturating_from(off.unwrap_or(1)).max(1)
+                let end = match lim {
+                    Some(l) => format(
+                        "{}",
+                        start.saturating_add(usize::saturating_from(l)).saturating_sub(1),
+                    )
+                    None => String::new()
+                }
+                return format("{name} {p}:{start}-{end}")
+            }
+        }
+        return format("{name} {p}")
+    }
+    name.to_string()
+}
+
+/// Tasks marked `done` after a result before it is stale.
+pub const TASK_STALE_AFTER_DONES: usize = 2
+
+/// Round trips a `done`'s staleness waits in a break-even pass: a plan's closing `done`s usually precede
+/// the final answer.
+pub const TASK_DONE_SETTLE_ROUND_TRIPS: usize = 3
+
+/// Tasks a tool result reports marked `done` (`update_plan_task`'s line form).
+fn dones_in(content: &str) -> usize {
+    content.lines().filter(
+        fn(l) { l.starts_with("task '") && l.contains("' \u{2192} done") },
+    ).count()
+}
+
+/// `(plan id, task id, status)` of each `update_plan_task` result line.
+fn task_states(content: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new()
+    for l in content.lines() {
+        let Some(rest) = l.strip_prefix("task '") else {
+            continue
+        }
+        let Some(end) = rest.find("' in plan '") else {
+            continue
+        }
+        let Some(arrow) = rest.find(" \u{2192} ") else {
+            continue
+        }
+        let after = &rest[end + 11..]
+        let Some(pend) = after.find('\'') else {
+            continue
+        }
+        let status = rest[arrow + 5..].split_whitespace().next().unwrap_or("")
+        out.push((after[..pend].to_string(), rest[..end].to_string(), status.to_string()))
+    }
+    out
+}
+
+/// The plan id of a `create_plan` result (`plan 'ID' created …`).
+fn created_plan(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("plan '")?
+    let end = rest.find("' created")?
+    Some(rest[..end].to_string())
+}
+
+fn tool_text(m: &Message) -> Option<&str> {
+    if m.role != Role::Tool {
+        return None
+    }
+    match &m.content {
+        Content::Text(s) => Some(s.as_str())
+        _ => None
+    }
+}
+
+fn is_error_result(content: &str) -> bool {
+    content.starts_with(ERROR_RESULT_PREFIX)
+}
+
+/// check/test always describe state; any other failed result stays out of supersession.
+fn excluded_error(name: &str, content: &str) -> bool {
+    // A "NO EDIT was made" result is never superseded.
+    if name == "edit_file" && content.contains("NO EDIT was made") {
+        return true
+    }
+    name != "check" && name != "test" && is_error_result(content)
+}
+
+fn carries_image(m: &Message) -> bool {
+    if m.role != Role::User {
+        return false
+    }
+    match &m.content {
+        Content::Parts(parts) => parts.iter().any(
+            fn(p) {
+                match p {
+                    ContentPart::ImageUrl { url, detail } => true
+                    _ => false
+                }
+            },
+        )
+        _ => false
+    }
+}
+
+/// An elided image injection's text: its own text part (keeps `[read_image]`) plus the marker.
+pub fn elided_image_text(m: &Message) -> Option<String> {
+    if m.role != Role::User {
+        return None
+    }
+    let t = m.content.as_text().unwrap_or("[read_image]")
+    Some(format("{t}{IMAGE_ELIDED_MARKER}"))
+}
+
+/// Bytes a message adds to the request body (the serialized `ChatMessage`).
+pub fn wire_bytes(m: &Message) -> usize {
+    std::json::to_string(&m.to_json()).len()
+}
+
+/// Each call's result index within its own round's block, `None` if dangling.
+pub fn pair_tool_results(msgs: &[Arc<Message>]) -> Vec<Option<usize>> {
+    let mut idx = PruneIndex::new("", limits::STALE_RESULT_AFTER_TURNS as usize)
+    idx.sync(msgs)
+    idx.calls.iter().map(fn(c) { c.result }).collect()
+}
+
+// ---- the index ------------------------------------------------------------------------------------
+struct CallRec {
+    asst: usize
+    pos: usize
+    name: String
+    result: Option<usize>
+    id: String
+    /// `name\0cache_key_args` (orphaned-pointer groups); `None` when the args do not parse.
+    ckey: Option<String>
+    skey: Option<String>
+    /// Read-containment group: canonical path of a single-path read or a bash read window.
+    rpath: Option<String>
+    is_bash: bool
+    claimed_start: usize
+    claimed_end: usize
+    epoch: u32
+    /// Diff group of a `read_text_file` with parseable args.
+    dpath: Option<String>
+    /// Write group of a `write_file` with string `path` and `content`.
+    wpath: Option<String>
+}
+
+struct Fact {
+    arc: Arc<Message>
+    units: u64
+    wire: usize
+    /// Tool: the call that claimed it. Assistant: first call record.
+    call: Option<usize>
+    ncalls: usize
+    /// Tool: real user turns before it, minus one (saturating).
+    owner: usize
+    /// Tool: assistants at or before it.
+    asst_upto: usize
+    diff: bool
+}
+
+/// Fenwick tree over per-message wire bytes (suffix sums for the break-even gate).
+struct Fenwick { t: Vec<u64> }
+
+impl Fenwick {
+    fn add(&mut self, i: usize, delta: i64) {
+        let mut k = i + 1
+        while k <= self.t.len() {
+            if delta >= 0 {
+                self.t[k - 1] = self.t[k - 1].saturating_add(delta as u64)
+            } else {
+                self.t[k - 1] = self.t[k - 1].saturating_sub(u64::saturating_from(-delta))
+            }
+            k += k & k.wrapping_neg()
+        }
+    }
+    fn push(&mut self, v: u64) {
+        // Node k covers (k - lowbit(k), k].
+        let k = self.t.len() + 1
+        let low = k & k.wrapping_neg()
+        let covered = self.prefix(k - 1) - self.prefix(k - low)
+        self.t.push(v.saturating_add(covered))
+    }
+    /// Sum of the first `n` values.
+    fn prefix(&self, n: usize) -> u64 {
+        let mut s = 0u64
+        let mut k = n
+        while k > 0 {
+            s = s.saturating_add(self.t[k - 1])
+            k -= k & k.wrapping_neg()
+        }
+        s
+    }
+}
+
+enum Target {
+    Result
+    CallArgs(usize)
+    ImageParts
+}
+
+struct Replacement {
+    index: usize
+    target: Target
+    content: String
+    saved: usize
+}
+
+/// Incremental prune state over one active path. Feed it with `sync` (appends) and `note_changed`
+/// (any rewrite not made by the index itself); a shrunk or diverged history rebuilds it.
+pub struct PruneIndex {
+    cwd: String
+    stale_after: usize
+    facts: Vec<Fact>
+    calls: Vec<CallRec>
+    users: Vec<usize>
+    asst_total: usize
+    /// Calls of the open round (block closes at the next user/assistant).
+    block: Vec<usize>
+    wire: Fenwick
+    units_total: u64
+    // aging events
+    by_users: Map<usize, Vec<usize>>
+    by_asst: Map<usize, Vec<usize>>
+    /// Read results by the assistant count at which they stop being recent.
+    by_recent: Map<usize, Vec<usize>>
+    /// Read result -> the earlier live result whose copy it defers to.
+    kept_earlier: Map<usize, usize>
+    // groups: key -> call records
+    ogroups: Map<String, Vec<usize>>
+    kgroups: Map<String, Vec<usize>>
+    rgroups: Map<String, Vec<usize>>
+    dgroups: Map<String, Vec<usize>>
+    wgroups: Map<String, Vec<usize>>
+    epochs: Map<String, u32>
+    images: Vec<usize>
+    // candidate sets (result indices), per group for diffing
+    stale: Set<usize>
+    o_of: Map<String, Vec<usize>>
+    k_of: Map<String, Vec<usize>>
+    r_of: Map<String, Vec<usize>>
+    d_of: Map<String, Vec<usize>>
+    o_set: Set<usize>
+    k_set: Set<usize>
+    r_set: Set<usize>
+    d_set: Set<usize>
+    dirty_o: Set<String>
+    dirty_k: Set<String>
+    dirty_r: Set<String>
+    dirty_d: Set<String>
+    dirty_w: Set<String>
+    w_of: Map<String, Vec<(usize, usize, String, usize)>>
+    /// Result indices whose stale/orphan/key/read status moved this pass.
+    moved: Vec<usize>
+    /// Tool results reporting plan tasks `→ done`, as `(index, count)`.
+    done_marks: Vec<(usize, usize)>
+    /// Results below this index were judged against the `done`s after them.
+    task_upto: usize
+    /// Results with at least `TASK_STALE_AFTER_DONES` `done`s after them.
+    t_set: Set<usize>
+    /// Plan task -> result index that set it `in_progress` (cleared on any other status).
+    active: Map<String, usize>
+    /// Plan the latest `create_plan` / task update named; tasks of other plans protect nothing.
+    live_plan: String
+    /// Protection applies only to a cache-preserving (`PaysForItself`) pass.
+    guard: bool
+    /// Recorded-vector mode: no protection, the short marker.
+    legacy: bool
+    /// Work counter (facts built, group members visited, plan items): the per-round cost.
+    pub ops: u64
+}
+
+impl PruneIndex {
+    pub fn new(cwd: &str, stale_after: usize) -> PruneIndex {
+        PruneIndex {
+            cwd: cwd.to_string(),
+            stale_after,
+            facts: Vec::new(),
+            calls: Vec::new(),
+            users: Vec::new(),
+            asst_total: 0,
+            block: Vec::new(),
+            wire: Fenwick { t: Vec::new() },
+            units_total: 0,
+            by_users: Map::new(),
+            by_asst: Map::new(),
+            by_recent: Map::new(),
+            kept_earlier: Map::new(),
+            ogroups: Map::new(),
+            kgroups: Map::new(),
+            rgroups: Map::new(),
+            dgroups: Map::new(),
+            wgroups: Map::new(),
+            epochs: Map::new(),
+            images: Vec::new(),
+            stale: Set::new(),
+            o_of: Map::new(),
+            k_of: Map::new(),
+            r_of: Map::new(),
+            d_of: Map::new(),
+            o_set: Set::new(),
+            k_set: Set::new(),
+            r_set: Set::new(),
+            d_set: Set::new(),
+            dirty_o: Set::new(),
+            dirty_k: Set::new(),
+            dirty_r: Set::new(),
+            dirty_d: Set::new(),
+            dirty_w: Set::new(),
+            w_of: Map::new(),
+            moved: Vec::new(),
+            done_marks: Vec::new(),
+            task_upto: 0,
+            t_set: Set::new(),
+            active: Map::new(),
+            live_plan: String::new(),
+            guard: false,
+            legacy: false,
+            ops: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+    /// Cached token units of the indexed messages (token estimate without tools).
+    pub fn units_total(&self) -> u64 {
+        self.units_total
+    }
+    /// `out[i]` = tokens of `msgs[i..]` from the cached units.
+    /// Replay mode for the recorded vectors: nothing protected, the short marker.
+    pub fn set_legacy(&mut self, on: bool) {
+        self.legacy = on
+    }
+    /// Index the messages appended since the last call; rebuild when the history shrank or diverged.
+    pub fn sync(&mut self, msgs: &[Arc<Message>]) {
+        let n = self.facts.len()
+        let diverged = msgs.len() < n ||
+            (n > 0 && !Arc::ptr_eq(&msgs[n - 1], &self.facts[n - 1].arc))
+        if diverged {
+            let cwd = self.cwd.clone()
+            *self = PruneIndex::new(&cwd, self.stale_after)
+        }
+        for i in self.facts.len()..msgs.len() {
+            self.append(msgs[i].clone())
+            let here = match tool_text(&msgs[i]) {
+                Some(c) => dones_in(c)
+                None => 0
+            }
+            if here > 0 {
+                self.done_marks.push((i, here))
+            }
+            let tool = match self.facts[i].call {
+                Some(ci) if msgs[i].role == Role::Tool => self.calls[ci].name.clone()
+                _ => String::new()
+            }
+            if let Some(c) = tool_text(&msgs[i]) {
+                if tool == "create_plan" {
+                    if let Some(p) = created_plan(c) {
+                        self.live_plan = p
+                    }
+                } else if tool == "update_plan_task" {
+                    for (plan, id, st) in task_states(c) {
+                        let key = format("{plan}\u{1}{id}")
+                        self.live_plan = plan
+                        if st == "in_progress" {
+                            let _ = self.active.insert(key, i)
+                        } else {
+                            let _ = self.active.remove(&key)
+                        }
+                    }
+                }
+            }
+        }
+        self.settle_tasks()
+    }
+    /// Plan-task staleness: a result with
+    /// `TASK_STALE_AFTER_DONES` tasks marked `done` after it is stale, whatever the turn. The cut only
+    /// moves forward, so each result is judged once.
+    fn settle_tasks(&mut self) {
+        let cut = self.task_cut(0)
+        for i in self.task_upto..cut {
+            self.ops += 1
+            if let Some(c) = tool_text(&self.facts[i].arc) {
+                if dones_in(c) == 0 && self.t_set.insert(i) {
+                    self.moved.push(i)
+                }
+            }
+        }
+        self.task_upto = self.task_upto.max(cut)
+    }
+    /// Task-stale cut counting only `done`s at least `min_age` round trips old.
+    fn task_cut(&self, min_age: usize) -> usize {
+        let mut after = 0usize
+        for (i, n) in self.done_marks.iter().rev() {
+            if self.asst_total - self.facts[*i].asst_upto < min_age {
+                continue
+            }
+            after += *n
+            if after >= TASK_STALE_AFTER_DONES {
+                return *i
+            }
+        }
+        0
+    }
+    /// Message `i` was replaced by someone else: re-derive what depends on it.
+    pub fn note_changed(&mut self, msgs: &[Arc<Message>], i: usize) {
+        if i >= self.facts.len() || i >= msgs.len() || Arc::ptr_eq(&msgs[i], &self.facts[i].arc) {
+            return
+        }
+        let m = msgs[i].clone()
+        if m.role != self.facts[i].arc.role ||
+            (m.role == Role::Assistant && m.tool_calls.len() != self.facts[i].ncalls) ||
+            (m.role == Role::Assistant && !same_calls(&m, &self.facts[i].arc)) ||
+            (m.role == Role::User && is_real_user(&m) != is_real_user(&self.facts[i].arc)) {
+            // Structure moved: pairing and turn numbering may differ.
+            let cwd = self.cwd.clone()
+            let all: Vec<Arc<Message>> = msgs.to_vec()
+            *self = PruneIndex::new(&cwd, self.stale_after)
+            self.sync(all.as_slice())
+            return
+        }
+        self.replace_fact(i, m)
+    }
+    fn append(&mut self, m: Arc<Message>) {
+        self.ops += 1
+        let i = self.facts.len()
+        let units = pkg::llm::tokens::message_units(&m)
+        let wire = wire_bytes(&m)
+        self.units_total = self.units_total.saturating_add(units)
+        self.wire.push(wire as u64)
+        let owner = self.users.len().max(1) - 1
+        let mut fact = Fact {
+            arc: m.clone(),
+            units,
+            wire,
+            call: None,
+            ncalls: 0,
+            owner,
+            asst_upto: self.asst_total,
+            diff: false,
+        }
+        match m.role {
+            Role::User => {
+                self.block.clear()
+                if is_real_user(&m) {
+                    self.users.push(i)
+                }
+                if carries_image(&m) {
+                    self.images.push(i)
+                }
+                self.facts.push(fact)
+                if is_real_user(&m) {
+                    if self.users.len() == 1 {
+                        // Ages are measured only once a turn exists: re-check every result so far.
+                        for j in 0..i {
+                            self.register_stale(j)
+                        }
+                    }
+                    let k = self.users.len()
+                    self.fire(true, k)
+                }
+            }
+            Role::Assistant => {
+                self.block.clear()
+                self.asst_total += 1
+                fact.asst_upto = self.asst_total
+                fact.call = Some(self.calls.len())
+                fact.ncalls = m.tool_calls.len()
+                self.facts.push(fact)
+                for (pos, c) in m.tool_calls.iter().enumerate() {
+                    let ci = self.calls.len()
+                    let rec = self.call_rec(i, pos, &c.id, &c.name, &c.arguments)
+                    self.calls.push(rec)
+                    self.block.push(ci)
+                    self.join_groups(ci)
+                }
+                let k = self.asst_total
+                self.fire(false, k)
+            }
+            Role::Tool => {
+                let id = match &m.tool_call_id {
+                    Some(s) => s.clone()
+                    None => String::new()
+                }
+                let mut claimed: Option<usize> = None
+                for ci in &self.block {
+                    let c = &self.calls[*ci]
+                    if c.result.is_none() && c.id == id {
+                        claimed = Some(*ci)
+                        break
+                    }
+                }
+                fact.call = claimed
+                fact.diff = match tool_text(&m) {
+                    Some(t) => keys::has_git_diff_block(t)
+                    None => false
+                }
+                self.facts.push(fact)
+                if let Some(ci) = claimed {
+                    self.calls[ci].result = Some(i)
+                    self.dirty_call(ci)
+                    if self.calls[ci].rpath.is_some() {
+                        push_bucket(
+                            &mut self.by_recent,
+                            self.asst_total + RECENT_READ_ROUND_TRIPS,
+                            i,
+                        )
+                    }
+                }
+                self.register_stale(i)
+            }
+            Role::System => self.facts.push(fact)
+        }
+    }
+    fn call_rec(&mut self, asst: usize, pos: usize, id: &str, name: &str, args: &str) -> CallRec {
+        let parsed = std::json::parse(args).ok()
+        let ckey = match &parsed {
+            Some(v) => Some(format("{name}\0{}", keys::cache_key_args(name, v, &self.cwd)))
+            None => None
+        }
+        let skey = keys::supersession_key(&self.cwd, name, args)
+        let mut rec = CallRec {
+            asst,
+            pos,
+            name: name.to_string(),
+            result: None,
+            id: id.to_string(),
+            ckey,
+            skey,
+            rpath: None,
+            is_bash: false,
+            claimed_start: 1,
+            claimed_end: 0,
+            epoch: 0,
+            dpath: None,
+            wpath: None,
+        }
+        if keys::is_write_tool(name) {
+            for p in keys::raw_arg_paths(args) {
+                let k = keys::canonicalize_path_string(&self.cwd, &p)
+                let e = self.epochs.get(&k).copied().unwrap_or(0)
+                self.epochs.insert(k, e + 1)
+            }
+        }
+        if let Some(v) = &parsed {
+            if name == "read_text_file" {
+                let path = v.get_str("path").unwrap_or("")
+                let key = keys::canonicalize_path_string(&self.cwd, path)
+                // `paths` form: key on its only entry; a multi-file batch has no single path.
+                let dp: Option<String> = match v.get_str("path") {
+                    Some(p) => Some(p.to_string())
+                    None => match v.get("paths").and_then(fn(x) { x.as_array() }) {
+                        Some(a) => if a.len() == 1 {
+                            match a[0].as_str() {
+                                Some(t) => Some(t.to_string())
+                                None => Some(a[0].get_str("path").unwrap_or("").to_string())
+                            }
+                        } else {
+                            None
+                        }
+                        None => None
+                    }
+                }
+                if let Some(p) = dp {
+                    rec.dpath = Some(keys::canonicalize_path_string(&self.cwd, &p))
+                }
+                if v.get("paths").is_none() {
+                    let offset = match v.get("offset").and_then(fn(x) { x.as_u64() }) {
+                        Some(n) => usize::saturating_from(n).max(1)
+                        None => 1
+                    }
+                    let limit = match v.get("limit").and_then(fn(x) { x.as_u64() }) {
+                        Some(n) => usize::saturating_from(n)
+                        None => limits::DEFAULT_LIMIT
+                    }
+                    rec.epoch = self.epochs.get(&key).copied().unwrap_or(0)
+                    rec.claimed_start = offset
+                    rec.claimed_end = offset.saturating_add(limit)
+                    rec.rpath = Some(key)
+                }
+            } else if name == "bash" {
+                if let Some(cmd) = v.get_str("command") {
+                    if let Some((p, a, b)) = keys::bash_read_window(cmd) {
+                        let key = keys::canonicalize_path_string(&self.cwd, &p)
+                        rec.epoch = self.epochs.get(&key).copied().unwrap_or(0)
+                        rec.claimed_start = a
+                        rec.claimed_end = b
+                        rec.is_bash = true
+                        rec.rpath = Some(key)
+                    }
+                }
+            } else if name == "write_file" {
+                if let (Some(p), Some(_)) = (v.get_str("path"), v.get_str("content")) {
+                    rec.wpath = Some(keys::canonicalize_path_string(&self.cwd, p))
+                }
+            }
+        }
+        rec
+    }
+    fn join_groups(&mut self, ci: usize) {
+        let c = &self.calls[ci]
+        let (ck, sk, rp, dp, wp) = (
+            c.ckey.clone(),
+            c.skey.clone(),
+            c.rpath.clone(),
+            c.dpath.clone(),
+            c.wpath.clone(),
+        )
+        if let Some(k) = ck {
+            push_group(&mut self.ogroups, k, ci)
+        }
+        if let Some(k) = sk {
+            push_group(&mut self.kgroups, k, ci)
+        }
+        if let Some(k) = rp {
+            push_group(&mut self.rgroups, k, ci)
+        }
+        if let Some(k) = dp {
+            push_group(&mut self.dgroups, k, ci)
+        }
+        if let Some(k) = wp {
+            let _ = self.dirty_w.insert(k.clone())
+            push_group(&mut self.wgroups, k, ci)
+        }
+    }
+    /// The call's result moved: every pass grouping it re-decides.
+    fn dirty_call(&mut self, ci: usize) {
+        let c = &self.calls[ci]
+        if let Some(k) = &c.ckey {
+            let _ = self.dirty_o.insert(k.clone())
+        }
+        if let Some(k) = &c.skey {
+            let _ = self.dirty_k.insert(k.clone())
+        }
+        if let Some(k) = &c.rpath {
+            let _ = self.dirty_r.insert(k.clone())
+        }
+        if let Some(k) = &c.dpath {
+            let _ = self.dirty_d.insert(k.clone())
+        }
+    }
+    /// Never elided: within the recent round trips, or produced since an `in_progress` task started.
+    fn protected(&self, i: usize) -> bool {
+        if self.legacy || !self.guard {
+            return false
+        }
+        let f = &self.facts[i]
+        if self.asst_total.saturating_sub(f.asst_upto) < PROTECT_RECENT_ROUND_TRIPS {
+            return true
+        }
+        let prefix = format("{}\u{1}", self.live_plan)
+        let mut start: Option<usize> = None
+        for (k, a) in &self.active {
+            let near = self.asst_total.saturating_sub(
+                self.facts[*a].asst_upto,
+            ) <= ACTIVE_PROTECT_MAX_ROUND_TRIPS
+            if near && k.starts_with(prefix.as_str()) && start.map_or(true, fn(s) { *a > s }) {
+                start = Some(*a)
+            }
+        }
+        match start {
+            Some(a) => i >= a
+            None => false
+        }
+    }
+    /// The elision marker for result `i`: tool, target, size.
+    fn elide_marker(&self, i: usize, len: usize) -> String {
+        let id = self.facts[i].arc.tool_call_id.clone().unwrap_or_default()
+        if self.legacy {
+            return format("{STALE_MARKER_PREFIX} {len} bytes, tool_call_id={id}]")
+        }
+        let label = match self.facts[i].call {
+            Some(ci) => {
+                let c = &self.calls[ci]
+                let args = self.facts[c.asst].arc.tool_calls.get(c.pos).map(
+                    fn(t) { t.arguments.clone() },
+                ).unwrap_or_default()
+                call_label(&c.name, &args)
+            }
+            None => String::new()
+        }
+        let lead = if label.is_empty() {
+            String::new()
+        } else {
+            format("{label}, ")
+        }
+        let full = format(
+            "{STALE_MARKER_PREFIX} {lead}{len} bytes, tool_call_id={id} — re-read only if you need it]",
+        )
+        if full.len() >= len {
+            // Never grow a small result: fall back to the short form.
+            return format("{STALE_MARKER_PREFIX} {len} bytes, tool_call_id={id}]")
+        }
+        full
+    }
+    fn content(&self, i: usize) -> Option<&str> {
+        tool_text(&self.facts[i].arc)
+    }
+    fn stale_now(&self, i: usize) -> bool {
+        let Some(c) = self.content(i) else {
+            return false
+        }
+        if self.users.is_empty() || c.starts_with(STALE_MARKER_PREFIX) {
+            return false
+        }
+        let f = &self.facts[i]
+        let large = c.len() > limits::LARGE_RESULT_BYTES
+        let cutoff = if large {
+            self.stale_after.min(limits::LARGE_RESULT_STALE_AFTER_TURNS as usize)
+        } else {
+            self.stale_after
+        }
+        let behind = (self.users.len() - 1).saturating_sub(f.owner)
+        let rts_after = self.asst_total - f.asst_upto
+        behind > cutoff ||
+            (large && rts_after > limits::LARGE_RESULT_STALE_AFTER_ROUND_TRIPS as usize)
+    }
+    /// Put `i` in the stale set now, or schedule the turn / round-trip counts at which it ages.
+    fn register_stale(&mut self, i: usize) {
+        let was = self.stale.contains(&i)
+        let now = self.stale_now(i)
+        if now != was {
+            if now {
+                self.stale.insert(i)
+            } else {
+                self.stale.remove(&i)
+            }
+            self.moved.push(i)
+        }
+        if now || self.content(i).is_none() {
+            return
+        }
+        let len = self.content(i).map_or(0, fn(c) { c.len() })
+        let f = &self.facts[i]
+        let large = len > limits::LARGE_RESULT_BYTES
+        let cutoff = if large {
+            self.stale_after.min(limits::LARGE_RESULT_STALE_AFTER_TURNS as usize)
+        } else {
+            self.stale_after
+        }
+        let at_users = f.owner.saturating_add(cutoff).saturating_add(2)
+        let at_asst = f.asst_upto + limits::LARGE_RESULT_STALE_AFTER_ROUND_TRIPS as usize + 1
+        push_bucket(&mut self.by_users, at_users, i)
+        if large {
+            push_bucket(&mut self.by_asst, at_asst, i)
+        }
+    }
+    fn fire(&mut self, users: bool, k: usize) {
+        let due = if users {
+            self.by_users.remove(&k)
+        } else {
+            self.by_asst.remove(&k)
+        }
+        if let Some(list) = due {
+            for i in list {
+                self.ops += 1
+                if !self.stale.contains(&i) && self.stale_now(i) {
+                    self.stale.insert(i)
+                    self.moved.push(i)
+                }
+            }
+        }
+        if !users {
+            // A read ages out of the recent window: its group re-decides.
+            if let Some(list) = self.by_recent.remove(&k) {
+                for i in list {
+                    self.ops += 1
+                    if let Some(ci) = self.facts[i].call {
+                        if let Some(k) = self.calls[ci].rpath.clone() {
+                            let _ = self.dirty_r.insert(k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn replace_fact(&mut self, i: usize, m: Arc<Message>) {
+        self.ops += 1
+        let units = pkg::llm::tokens::message_units(&m)
+        let wire = wire_bytes(&m)
+        let f = &mut self.facts[i]
+        self.units_total = self.units_total.saturating_sub(f.units).saturating_add(units)
+        let delta = i64::saturating_from(wire) - i64::saturating_from(f.wire)
+        f.units = units
+        f.wire = wire
+        f.arc = m.clone()
+        f.diff = match tool_text(&m) {
+            Some(t) => keys::has_git_diff_block(t)
+            None => false
+        }
+        self.wire.add(i, delta)
+        match m.role {
+            Role::Tool => {
+                if let Some(ci) = self.facts[i].call {
+                    self.dirty_call(ci)
+                }
+                self.register_stale(i)
+                self.moved.push(i)
+            }
+            Role::User => {
+                if !carries_image(&m) {
+                    self.images.retain(fn(x) { *x != i })
+                }
+            }
+            Role::Assistant => {
+                if let Some(first) = self.facts[i].call {
+                    let mut ci = first
+                    while ci < first + self.facts[i].ncalls {
+                        if let Some(k) = &self.calls[ci].wpath {
+                            let _ = self.dirty_w.insert(k.clone())
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // ---- group passes ----
+    fn recompute_o(&mut self, key: &str) {
+        let members = self.ogroups.get(key).cloned().unwrap_or_default()
+        let mut out: Vec<usize> = Vec::new()
+        let mut latest: Option<usize> = None
+        for ci in members {
+            self.ops += 1
+            let Some(idx) = self.calls[ci].result else {
+                continue
+            }
+            let Some(c) = self.content(idx) else {
+                continue
+            }
+            if !keys::is_cache_pointer(c) {
+                latest = Some(idx)
+            } else if !self.stale.contains(&idx) &&
+                latest.map_or(true, fn(r) { self.stale.contains(&r) }) {
+                out.push(idx)
+            }
+        }
+        replace_group(&mut self.o_of, &mut self.o_set, &mut self.moved, key, out)
+    }
+    fn recompute_k(&mut self, key: &str) {
+        let members = self.kgroups.get(key).cloned().unwrap_or_default()
+        let mut entries: Vec<usize> = Vec::new()
+        for ci in members {
+            self.ops += 1
+            let Some(idx) = self.calls[ci].result else {
+                continue
+            }
+            if let Some(c) = self.content(idx) {
+                if excluded_error(&self.calls[ci].name, c) {
+                    continue
+                }
+            }
+            entries.push(idx)
+        }
+        let mut out: Vec<usize> = Vec::new()
+        if entries.len() > 1 {
+            let mut survivor = entries.len() - 1
+            let mut p = entries.len()
+            while p > 0 {
+                p -= 1
+                let is_ptr = match self.content(entries[p]) {
+                    Some(c) => keys::is_cache_pointer(c)
+                    None => false
+                }
+                if !is_ptr {
+                    survivor = p
+                    break
+                }
+            }
+            for (p, idx) in entries.iter().enumerate() {
+                // Already collapsed bodies stay dead without being re-offered.
+                if p != survivor && self.content(*idx) != Some(SUPERSEDED_MARKER) {
+                    out.push(*idx)
+                }
+            }
+        }
+        replace_group(&mut self.k_of, &mut self.k_set, &mut self.moved, key, out)
+    }
+    fn dead(&self, idx: usize) -> bool {
+        if self.stale.contains(&idx) || self.t_set.contains(&idx) || self.o_set.contains(&idx) ||
+            self.k_set.contains(&idx) {
+            return true
+        }
+        match self.content(idx) {
+            Some(c) => c.starts_with(STALE_MARKER_PREFIX) || is_superseded_marker(c)
+            None => false
+        }
+    }
+    fn recompute_r(&mut self, key: &str) {
+        let members = self.rgroups.get(key).cloned().unwrap_or_default()
+        // (idx, epoch, start, end, is_bash, whole_file)
+        let mut reads: Vec<(usize, u32, usize, usize, bool, bool)> = Vec::new()
+        for ci in members {
+            self.ops += 1
+            let c = &self.calls[ci]
+            let Some(idx) = c.result else {
+                continue
+            }
+            let Some(content) = self.content(idx) else {
+                if c.is_bash {
+                    reads.push((idx, c.epoch, c.claimed_start, c.claimed_end, true, false))
+                } else {
+                    reads.push((idx, c.epoch, c.claimed_start, c.claimed_end, false, false))
+                }
+                continue
+            }
+            if excluded_error(&c.name, content) {
+                continue
+            }
+            // A pointer holds no body: as a container it would elide the real read it points at.
+            if keys::is_cache_pointer(content) {
+                continue
+            }
+            if c.is_bash {
+                reads.push((idx, c.epoch, c.claimed_start, c.claimed_end, true, false))
+            } else {
+                let end = keys::read_window_end(content, c.claimed_end)
+                let start = keys::read_window_start(content, c.claimed_start)
+                reads.push(
+                    (
+                        idx,
+                        c.epoch,
+                        start,
+                        end,
+                        false,
+                        !keys::strip_cache_prefix(content).starts_with("[showing lines"),
+                    ),
+                )
+            }
+        }
+        let live: Vec<bool> = reads.iter().map(fn(r) { !self.dead(r.0) }).collect()
+        let mut out: Vec<usize> = Vec::new()
+        let mut kept: Vec<(usize, usize)> = Vec::new()
+        for (p, r) in reads.iter().enumerate() {
+            if !live[p] {
+                continue
+            }
+            let recent = self.asst_total - self.facts[r.0].asst_upto < RECENT_READ_ROUND_TRIPS
+            let mut superseded = false
+            let mut earlier: Option<usize> = None
+            for (q, r2) in reads.iter().enumerate() {
+                self.ops += 1
+                if p == q || r2.1 != r.1 {
+                    continue
+                }
+                let contained = r.2 >= r2.2 && r.3 <= r2.3
+                if !contained {
+                    continue
+                }
+                let strict = r2.2 < r.2 || r2.3 > r.3
+                let equal_later = !strict && q > p
+                let kind_ok = r.4 || !r2.4
+                if !(kind_ok && (strict || equal_later) && live[q]) {
+                    continue
+                }
+                if q > p {
+                    superseded = true
+                    break
+                }
+                if !recent {
+                    earlier = match earlier {
+                        Some(e) => Some(e.max(r2.0))
+                        None => Some(r2.0)
+                    }
+                }
+            }
+            if superseded {
+                out.push(r.0)
+            } else if let Some(e) = earlier {
+                out.push(r.0)
+                kept.push((r.0, e))
+            }
+        }
+        // A later live whole-file read obsoletes every earlier read of the path, any epoch.
+        let mut newest: Option<usize> = None
+        for (p, r) in reads.iter().enumerate() {
+            if r.5 && live[p] && !out.contains(&r.0) {
+                newest = Some(p)
+            }
+        }
+        if let Some(container) = newest {
+            let mut extra: Vec<usize> = Vec::new()
+            for (p, r) in reads.iter().enumerate() {
+                if p >= container || !live[p] || out.contains(&r.0) || r.0 == reads[container].0 {
+                    continue
+                }
+                extra.push(r.0)
+            }
+            // A later whole-file container wins the marker.
+            kept.retain(fn(k) { !extra.contains(&k.0) })
+            out.extend(extra)
+        }
+        out.sort()
+        out.dedup()
+        for i in self.r_of.get(key).cloned().unwrap_or_default() {
+            let _ = self.kept_earlier.remove(&i)
+        }
+        for (i, e) in kept {
+            let _ = self.kept_earlier.insert(i, e)
+        }
+        replace_group(&mut self.r_of, &mut self.r_set, &mut self.moved, key, out)
+    }
+    fn recompute_d(&mut self, key: &str) {
+        let members = self.dgroups.get(key).cloned().unwrap_or_default()
+        let mut with: Vec<usize> = Vec::new()
+        for ci in members {
+            self.ops += 1
+            let Some(idx) = self.calls[ci].result else {
+                continue
+            }
+            if self.dead(idx) || self.r_set.contains(&idx) || !self.facts[idx].diff {
+                continue
+            }
+            if self.facts[idx].arc.role != Role::Tool {
+                continue
+            }
+            with.push(idx)
+        }
+        let mut out: Vec<usize> = Vec::new()
+        if with.len() > 1 {
+            out.extend_from_slice(&with[..with.len() - 1])
+        }
+        replace_group(&mut self.d_of, &mut self.d_set, &mut self.moved, key, out)
+    }
+    /// Superseded `write_file` payloads of one path: (assistant index, call position, new args, old len).
+    fn write_candidates(&mut self, key: &str) -> Vec<(usize, usize, String, usize)> {
+        let members = self.wgroups.get(key).cloned().unwrap_or_default()
+        let mut out: Vec<(usize, usize, String, usize)> = Vec::new()
+        if members.len() < 2 {
+            return out
+        }
+        let last = members[members.len() - 1]
+        for ci in members {
+            self.ops += 1
+            if ci == last {
+                continue
+            }
+            let c = &self.calls[ci]
+            let m = &self.facts[c.asst].arc
+            let Some(tc) = m.tool_calls.get(c.pos) else {
+                continue
+            }
+            let Ok(mut v) = std::json::parse(&tc.arguments) else {
+                continue
+            }
+            let Some(s) = v.get_str("content") else {
+                continue
+            }
+            if s == WRITE_PAYLOAD_SUPERSEDED_MARKER {
+                continue
+            }
+            let content_len = s.len()
+            if content_len < limits::MIN_ELIDABLE_WRITE_PAYLOAD_BYTES {
+                continue
+            }
+            if let Some(o) = v.as_object_mut() {
+                let _ = o.insert(
+                    "content".to_string(),
+                    Value::text(WRITE_PAYLOAD_SUPERSEDED_MARKER),
+                )
+            }
+            v.sort_keys()
+            let new_args = std::json::to_string(&v)
+            if new_args.len() >= tc.arguments.len() {
+                continue
+            }
+            out.push((c.asst, c.pos, new_args, tc.arguments.len()))
+        }
+        out
+    }
+    /// Bring every candidate set up to date with what moved since the last pass.
+    fn settle(&mut self) {
+        // Orphaned pointers depend on the stale set.
+        let mut moved = std::mem::take(&mut self.moved)
+        for i in &moved {
+            if let Some(ci) = self.facts[*i].call {
+                if let Some(k) = &self.calls[ci].ckey {
+                    let _ = self.dirty_o.insert(k.clone())
+                }
+            }
+        }
+        let dirty: Vec<String> = self.dirty_o.iter().cloned().collect()
+        self.dirty_o.clear()
+        for k in dirty {
+            self.recompute_o(&k)
+        }
+        let dirty: Vec<String> = self.dirty_k.iter().cloned().collect()
+        self.dirty_k.clear()
+        for k in dirty {
+            self.recompute_k(&k)
+        }
+        // Reads depend on stale / orphan / key status.
+        moved.extend(std::mem::take(&mut self.moved))
+        for i in &moved {
+            if let Some(ci) = self.facts[*i].call {
+                if let Some(k) = &self.calls[ci].rpath {
+                    let _ = self.dirty_r.insert(k.clone())
+                }
+            }
+        }
+        let dirty: Vec<String> = self.dirty_r.iter().cloned().collect()
+        self.dirty_r.clear()
+        for k in dirty {
+            self.recompute_r(&k)
+        }
+        moved.extend(std::mem::take(&mut self.moved))
+        for i in &moved {
+            if let Some(ci) = self.facts[*i].call {
+                if let Some(k) = &self.calls[ci].dpath {
+                    let _ = self.dirty_d.insert(k.clone())
+                }
+            }
+        }
+        let dirty: Vec<String> = self.dirty_d.iter().cloned().collect()
+        self.dirty_d.clear()
+        for k in dirty {
+            self.recompute_d(&k)
+        }
+        self.moved.clear()
+    }
+    /// One prune pass over `msgs`; rewrites in place.
+    pub fn prune(&mut self, msgs: &mut Vec<Arc<Message>>, policy: &PrunePolicy) -> PruneOutcome {
+        self.sync(msgs.as_slice())
+        self.settle()
+        self.guard = match policy {
+            PrunePolicy::PaysForItself(_) => true
+            PrunePolicy::OnBreak => true
+            PrunePolicy::Unconditional => false
+        }
+        let history_len = msgs.len()
+        let mut plan: Vec<Replacement> = Vec::new()
+        let mut claimed: Set<usize> = Set::new()
+        let mut stale_list: Vec<usize> = self.stale.iter().copied().collect()
+        stale_list.extend(self.o_set.iter().copied())
+        stale_list.extend(self.t_set.iter().copied())
+        stale_list.sort()
+        stale_list.dedup()
+        let young = match policy {
+            PrunePolicy::PaysForItself(_) => self.task_cut(TASK_DONE_SETTLE_ROUND_TRIPS)
+            _ => usize::MAX
+        }
+        for i in stale_list {
+            self.ops += 1
+            if self.protected(i) {
+                continue
+            }
+            if i >= young && !self.stale.contains(&i) && !self.o_set.contains(&i) {
+                continue
+            }
+            let m = &self.facts[i].arc
+            let Some(content) = tool_text(m) else {
+                continue
+            }
+            if claimed.contains(&i) || content.starts_with(STALE_MARKER_PREFIX) {
+                continue
+            }
+            let marker = self.elide_marker(i, content.len())
+            plan_result(&mut plan, &mut claimed, i, content.len(), marker)
+        }
+        let mut ks: Vec<usize> = self.k_set.iter().copied().collect()
+        ks.sort()
+        for i in ks {
+            self.ops += 1
+            let Some(content) = self.content(i) else {
+                continue
+            }
+            if is_superseded_marker(content) || claimed.contains(&i) {
+                continue
+            }
+            let len = content.len()
+            plan_result(&mut plan, &mut claimed, i, len, SUPERSEDED_MARKER.to_string())
+        }
+        let mut rs: Vec<usize> = self.r_set.iter().copied().collect()
+        rs.sort()
+        for i in rs {
+            self.ops += 1
+            let Some(content) = self.content(i) else {
+                continue
+            }
+            if claimed.contains(&i) || is_superseded_marker(content) {
+                continue
+            }
+            let len = content.len()
+            let marker = match self.kept_earlier.get(&i) {
+                Some(k) => match self.facts[*k].arc.tool_call_id.as_deref() {
+                    Some(id) => earlier_read_marker(id)
+                    None => SUPERSEDED_MARKER.to_string()
+                }
+                None => SUPERSEDED_MARKER.to_string()
+            }
+            plan_result(&mut plan, &mut claimed, i, len, marker)
+        }
+        let mut ds: Vec<usize> = self.d_set.iter().copied().collect()
+        ds.sort()
+        for i in ds {
+            self.ops += 1
+            if claimed.contains(&i) {
+                continue
+            }
+            let Some(content) = self.content(i) else {
+                continue
+            }
+            let Some(stripped) = keys::strip_git_diff_block(content, DIFF_SUPERSEDED_MARKER) else {
+                continue
+            }
+            let len = content.len()
+            plan_result(&mut plan, &mut claimed, i, len, stripped)
+        }
+        let keep_from = self.images.len().saturating_sub(limits::KEEP_RECENT_IMAGES)
+        let imgs: Vec<usize> = self.images[..keep_from].to_vec()
+        for i in imgs {
+            self.ops += 1
+            let m = &self.facts[i].arc
+            let Some(text) = elided_image_text(m) else {
+                continue
+            }
+            if text.matches(IMAGE_ELIDED_MARKER).count() > 1 {
+                continue
+            }
+            let saved = self.facts[i].wire.saturating_sub(text.len())
+            plan.push(Replacement { index: i, target: Target::ImageParts, content: text, saved })
+        }
+        let wkeys: Vec<String> = self.dirty_w.iter().cloned().collect()
+        self.dirty_w.clear()
+        for k in wkeys {
+            let c = self.write_candidates(&k)
+            if c.is_empty() {
+                let _ = self.w_of.remove(&k)
+            } else {
+                self.w_of.insert(k, c)
+            }
+        }
+        let mut writes: Vec<(usize, usize, String, usize)> = Vec::new()
+        for v in self.w_of.values() {
+            writes.extend(v.iter().cloned())
+        }
+        writes.sort_by(fn(a, b) { (a.0, a.1).cmp(&(b.0, b.1)) })
+        for (index, pos, new_args, orig) in writes {
+            let saved = orig.saturating_sub(new_args.len())
+            plan.push(
+                Replacement { index, target: Target::CallArgs(pos), content: new_args, saved },
+            )
+        }
+        let mut bytes: usize = 0
+        for r in &plan {
+            bytes = bytes.saturating_add(r.saved)
+        }
+        let (deferred_rewrites, deferred_bytes) = match policy {
+            PrunePolicy::PaysForItself(b) => self.trim_to_break_even(&mut plan, b, history_len)
+            PrunePolicy::OnBreak => (0, 0)
+            PrunePolicy::Unconditional => (0, 0)
+        }
+        bytes = bytes.saturating_sub(deferred_bytes)
+        let (changed, replaced) = self.apply(msgs, plan)
+        PruneOutcome {
+            report: PruneReport {
+                bytes_elided: bytes,
+                min_mutated_index: changed.first().copied(),
+                history_len,
+                deferred_rewrites,
+                deferred_bytes,
+            },
+            changed,
+            replaced,
+        }
+    }
+    /// Keep the deepest cut whose reclaim pays: saved_at_or_after * remaining >= suffix_bytes * ratio.
+    fn trim_to_break_even(&mut self, plan: &mut Vec<Replacement>, b: &PruneBudget, n: usize) -> (
+        usize,
+        usize,
+    ) {
+        if plan.is_empty() {
+            return (0, 0)
+        }
+        plan.sort_by(fn(x, y) { x.index.cmp(&y.index) })
+        let total = self.wire.prefix(n)
+        let mut cut: Option<usize> = None
+        let mut saved_after = 0u64
+        let mut k = plan.len()
+        while k > 0 {
+            k -= 1
+            self.ops += 1
+            let r = &plan[k]
+            saved_after = saved_after.saturating_add(r.saved as u64)
+            let cost = total - self.wire.prefix(r.index)
+            if saved_after.saturating_mul(b.rounds_for(saved_after)) >= cost.saturating_mul(
+                b.miss_to_hit_ratio,
+            ) {
+                cut = Some(r.index)
+            }
+        }
+        // Below the batch floor the break's fixed cost (a lagging re-cache) outweighs the reclaim.
+        if let Some(c) = cut {
+            let mut applied = 0usize
+            for r in plan.iter() {
+                if r.index >= c {
+                    applied = applied.saturating_add(r.saved)
+                }
+            }
+            if applied < b.min_batch_bytes {
+                cut = None
+            }
+        }
+        let before = plan.len()
+        let mut deferred_bytes = 0usize
+        plan.retain(
+            fn(r) {
+                if let Some(c) = cut {
+                    if r.index >= c {
+                        return true
+                    }
+                }
+                deferred_bytes = deferred_bytes.saturating_add(r.saved)
+                false
+            },
+        )
+        (before - plan.len(), deferred_bytes)
+    }
+    /// Write the plan into `msgs` (shared `Arc`s elsewhere); returns changed indices, ascending.
+    fn apply(&mut self, msgs: &mut Vec<Arc<Message>>, plan: Vec<Replacement>) -> (
+        Vec<usize>,
+        Vec<Arc<Message>>,
+    ) {
+        let mut by: Map<usize, Vec<Replacement>> = Map::new()
+        let mut order: Vec<usize> = Vec::new()
+        for r in plan {
+            if !by.contains_key(&r.index) {
+                order.push(r.index)
+                by.insert(r.index, Vec::new())
+            }
+            by.get_mut(&r.index).unwrap().push(r)
+        }
+        order.sort()
+        let mut changed: Vec<usize> = Vec::new()
+        let mut replaced: Vec<Arc<Message>> = Vec::new()
+        for i in order {
+            let mut m = Message::clone(&msgs[i])
+            let mut did = false
+            for r in by.get(&i).unwrap() {
+                match r.target {
+                    Target::Result => {
+                        if m.role == Role::Tool && m.content.flatten_text() != r.content {
+                            m.content = Content::Text(r.content.clone())
+                            did = true
+                        }
+                    }
+                    Target::CallArgs(pos) => {
+                        if m.role == Role::Assistant && pos < m.tool_calls.len() &&
+                            m.tool_calls[pos].name == "write_file" &&
+                            m.tool_calls[pos].arguments != r.content {
+                            m.tool_calls[pos].arguments = r.content.clone()
+                            did = true
+                        }
+                    }
+                    Target::ImageParts => {
+                        if m.role == Role::User && !m.content.is_text() {
+                            m.content = Content::Text(r.content.clone())
+                            did = true
+                        }
+                    }
+                }
+            }
+            if did {
+                let a = Arc::new(m)
+                replaced.push(msgs[i].clone())
+                msgs[i] = a.clone()
+                self.replace_fact(i, a)
+                changed.push(i)
+            }
+        }
+        (changed, replaced)
+    }
+    /// Elide large results between `from` and the live turn (reads kept when that
+    /// span edited nothing).
+    pub fn prune_after_break(&mut self, msgs: &mut Vec<Arc<Message>>, from: usize) -> PruneOutcome {
+        self.sync(msgs.as_slice())
+        let n = msgs.len()
+        let live = match self.users.last() {
+            Some(u) => *u
+            None => n
+        }
+        let mut edit = false
+        for a in from..live {
+            self.ops += 1
+            let f = &self.facts[a]
+            if f.arc.role == Role::Assistant {
+                for c in &f.arc.tool_calls {
+                    if keys::is_edit_tool(&c.name) {
+                        edit = true
+                    }
+                }
+            }
+        }
+        let mut plan: Vec<Replacement> = Vec::new()
+        for i in from..live {
+            self.ops += 1
+            if let Some(content) = self.content(i) {
+                let is_read = match self.facts[i].call {
+                    Some(ci) => self.calls[ci].name == "read_text_file"
+                    None => false
+                }
+                if content.len() > limits::LARGE_RESULT_BYTES &&
+                    !content.starts_with(STALE_MARKER_PREFIX) &&
+                    !(!edit && is_read) {
+                    let marker = self.elide_marker(i, content.len())
+                    let saved = content.len().saturating_sub(marker.len())
+                    plan.push(
+                        Replacement { index: i, target: Target::Result, content: marker, saved },
+                    )
+                }
+            }
+        }
+        let mut bytes = 0usize
+        for r in &plan {
+            bytes = bytes.saturating_add(r.saved)
+        }
+        let (changed, replaced) = self.apply(msgs, plan)
+        PruneOutcome {
+            report: PruneReport {
+                bytes_elided: bytes,
+                min_mutated_index: changed.first().copied(),
+                history_len: n,
+                deferred_rewrites: 0,
+                deferred_bytes: 0,
+            },
+            changed,
+            replaced,
+        }
+    }
+}
+
+fn same_calls(a: &Message, b: &Message) -> bool {
+    if a.tool_calls.len() != b.tool_calls.len() {
+        return false
+    }
+    for (x, y) in a.tool_calls.iter().zip(b.tool_calls.iter()) {
+        if x.id != y.id || x.name != y.name {
+            return false
+        }
+        // Only `write_file` payloads are rewritten in place; other argument edits re-key the call.
+        if x.arguments != y.arguments && x.name != "write_file" {
+            return false
+        }
+    }
+    true
+}
+
+fn push_group(g: &mut Map<String, Vec<usize>>, k: String, ci: usize) {
+    match g.get_mut(&k) {
+        Some(v) => v.push(ci)
+        None => {
+            g.insert(k, vec![ci])
+        }
+    }
+}
+
+fn push_bucket(g: &mut Map<usize, Vec<usize>>, k: usize, i: usize) {
+    match g.get_mut(&k) {
+        Some(v) => v.push(i)
+        None => {
+            g.insert(k, vec![i])
+        }
+    }
+}
+
+/// Swap a group's candidate list, recording which indices entered or left.
+fn replace_group(
+    of: &mut Map<String, Vec<usize>>,
+    set: &mut Set<usize>,
+    moved: &mut Vec<usize>,
+    key: &str,
+    out: Vec<usize>,
+) {
+    let old = of.remove(key).unwrap_or_default()
+    for i in &old {
+        if !out.contains(i) {
+            set.remove(i)
+            moved.push(*i)
+        }
+    }
+    for i in &out {
+        if !old.contains(i) {
+            set.insert(*i)
+            moved.push(*i)
+        }
+    }
+    if !out.is_empty() {
+        of.insert(key.to_string(), out)
+    }
+}
+
+fn plan_result(
+    plan: &mut Vec<Replacement>,
+    claimed: &mut Set<usize>,
+    i: usize,
+    original: usize,
+    content: String,
+) {
+    let saved = original.saturating_sub(content.len())
+    plan.push(Replacement { index: i, target: Target::Result, content, saved })
+    claimed.insert(i)
+}
+
+/// `prune_stale_tool_results_reporting` over a whole history (a fresh index).
+pub fn prune_stale_tool_results_reporting(
+    cwd: &str,
+    msgs: &mut Vec<Arc<Message>>,
+    stale_after_turns: usize,
+    policy: &PrunePolicy,
+) -> PruneOutcome {
+    let mut idx = PruneIndex::new(cwd, stale_after_turns)
+    idx.prune(msgs, policy)
+}
+
+/// Tool results with at least `TASK_STALE_AFTER_DONES` `done`s after them, as the index judges them.
+pub fn collect_task_stale_indices(msgs: &[Arc<Message>]) -> Vec<usize> {
+    let mut idx = PruneIndex::new("/", usize::MAX)
+    idx.sync(msgs)
+    let mut out: Vec<usize> = idx.t_set.iter().copied().collect()
+    out.sort()
+    out
+}
+
+/// `prune_after_break` over a whole history.
+pub fn prune_after_break(cwd: &str, msgs: &mut Vec<Arc<Message>>, from: usize) -> PruneOutcome {
+    let mut idx = PruneIndex::new(cwd, limits::STALE_RESULT_AFTER_TURNS as usize)
+    idx.prune_after_break(msgs, from)
+}

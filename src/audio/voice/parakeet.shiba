@@ -1,0 +1,185 @@
+//! The Parakeet local engine behind the capture seam.
+//!
+//! DECISIONS "Local voice recognition is sherpa-onnx + Parakeet": the engine loads only when
+//! `voice.local_engine = parakeet` AND the install is present, and a broken install fails only voice
+//! — it never stops the app from starting. Nothing here downloads anything; `download` does.
+use std::path::PathBuf
+use std::sync::Arc
+use std::sync::Mutex
+
+use sherpa::OfflineRecognizer
+use sherpa::TransducerConfig
+
+use pkg::audio::voice::download::{EnginePaths, installed}
+use pkg::audio::voice::engine::{EngineHandle, LocalEngine}
+use pkg::audio::voice::vad::WordTiming
+use pkg::base::limits::VOICE_SAMPLE_RATE
+use pkg::base::paths::voice_dir
+use pkg::config::settings::Settings
+
+/// The pinned sherpa-onnx release (`docs/voice.md`): the binding refuses any other
+/// `SherpaOnnxGetVersionStr()`.
+pub const PINNED_VERSION: &str = "2.0.4"
+
+/// The Parakeet model's `model_type` (`docs/voice.md`: loaded as a transducer).
+pub const MODEL_TYPE: &str = "nemo_transducer"
+
+/// The decoder's thread count: 4, or the machine's cores when it has fewer.
+fn num_threads() -> u32 {
+    let cores = std::thread::available_parallelism()
+    if cores < 4 {
+        cores as u32
+    } else {
+        4
+    }
+}
+
+/// The Parakeet recognizer, as the capture seam sees it.
+///
+/// `sherpa::OfflineRecognizer` is `Send` but deliberately NOT `Sync` (the binding opts out until the
+/// C API documents `decode` as thread-safe), while the capture seam needs `LocalEngine: Send + Sync`.
+/// So it is serialised: the recognizer sits behind a `Mutex`, so two takes never decode at
+/// once and the trait bound holds. `decode` is the only lock holder and it never nests.
+pub struct Parakeet { rec: Mutex<OfflineRecognizer> }
+
+impl Parakeet {
+    /// Load the model from an install. `Err` names what failed, because a broken library must fail
+    /// only voice and say why (DECISIONS).
+    pub fn open(paths: &EnginePaths) -> Result<Parakeet, String> {
+        sherpa::load(&paths.lib, PINNED_VERSION).map_err(
+            fn(e) { format("local voice engine: {e}") },
+        )?
+        let cfg = TransducerConfig {
+            encoder: paths.model_dir.join("encoder.int8.onnx"),
+            decoder: paths.model_dir.join("decoder.int8.onnx"),
+            joiner: paths.model_dir.join("joiner.int8.onnx"),
+            tokens: paths.model_dir.join("tokens.txt"),
+            model_type: MODEL_TYPE.to_string(),
+            num_threads: num_threads(),
+        }
+        let rec = OfflineRecognizer::transducer(&cfg).map_err(
+            fn(e) { format("local voice engine: {e}") },
+        )?
+        Ok(Parakeet { rec: Mutex::new(rec) })
+    }
+}
+
+impl LocalEngine for Parakeet {
+    /// Transcribe one take. The model README warns that very quiet input degrades recognition
+    /// (upstream issue #4024), so a take whose peak is below 0.1 is normalised to a -3 dBFS peak
+    /// before decoding; a louder take is passed through untouched.
+    fn decode(&self, samples: &[f32]) -> Result<(String, Vec<WordTiming>), String> {
+        let normalised = normalise_gain(samples)
+        let rec = self.rec.lock().decode(VOICE_SAMPLE_RATE, &normalised).map_err(
+            fn(e) { format("local voice engine: {e}") },
+        )?
+        let words: Vec<WordTiming> = sherpa::words(&rec).iter().map(
+            fn(w) {
+                WordTiming {
+                    word: w.0.clone(),
+                    start_secs: w.1,
+                    end_secs: w.2,
+                }
+            },
+        ).collect()
+        Ok((rec.text.trim().to_string(), words))
+    }
+}
+
+/// Scale `samples` so a quiet take peaks at -3 dBFS (0.7079). A peak of 0.1 or more is left alone:
+/// it is already loud enough for the model, and scaling it would only add clipping risk.
+pub fn normalise_gain(samples: &[f32]) -> Vec<f32> {
+    let peak = samples.iter().fold(0.0f32, fn(a, v) { a.max(v.abs()) })
+    if peak <= 0.0 || peak >= 0.1 {
+        return samples.to_vec()
+    }
+    let target = 0.7079f32
+    let gain = target / peak
+    samples.iter().map(fn(v) { (*v * gain).clamp(-1.0, 1.0) }).collect()
+}
+
+/// The process-wide engine, loaded once.
+///
+/// `None` in the slot means "not loaded yet"; a load failure is remembered too (with the lib dir it
+/// failed in), so a broken install is reported once per process rather than re-attempting `dlopen`
+/// on every key press. A successful install of that dir forgets it (`forget_failed_load`).
+static ENGINE: Mutex<Option<Result<EngineHandle, (PathBuf, String)>>> = Mutex::new(None)
+
+/// The engine `voice.local_engine` selects.
+///
+/// `off` → `Ok(None)`, so the caller opens no microphone. `parakeet` and not installed → `Err` naming
+/// the fix. Installed → load once per process and cache. The lock is never held across a decode: the
+/// returned handle is an `Arc`, and only the load takes the mutex.
+pub fn local_engine(settings: &Settings) -> Result<Option<EngineHandle>, String> {
+    let selected = settings.get_str("voice.local_engine").unwrap_or("off".to_string())
+    if selected != "parakeet" {
+        return Ok(None)
+    }
+    let dir = voice_dir().ok_or_else(
+        fn() {
+            "the local voice engine is selected but there is no data dir to install it in".to_string()
+        },
+    )?
+    let paths = installed(&dir).ok_or_else(
+        fn() {
+            "the local voice engine is selected but not installed; run /voiceprovider local parakeet".to_string()
+        },
+    )?
+    {
+        let guard = ENGINE.lock()
+        match &*guard {
+            Some(Ok(h)) => return Ok(Some(h.clone()))
+            Some(Err((lib, e))) => {
+                if *lib == paths.lib {
+                    return Err(e.clone())
+                }
+            }
+            None => {}
+        }
+    }
+    let loaded = match Parakeet::open(&paths) {
+        Ok(p) => {
+            let h: EngineHandle = Arc::new(p)
+            Ok(h)
+        }
+        Err(e) => Err((paths.lib.clone(), e))
+    }
+    let mut guard = ENGINE.lock()
+    *guard = Some(loaded.clone())
+    match loaded {
+        Ok(h) => Ok(Some(h))
+        Err((_, e)) => Err(e)
+    }
+}
+
+/// Drop a cached load failure for `paths`, so the next `local_engine` retries after a fresh install.
+pub fn forget_failed_load(paths: &EnginePaths) {
+    let mut guard = ENGINE.lock()
+    let stale = match &*guard {
+        Some(Err((lib, _))) => *lib == paths.lib
+        _ => false
+    }
+    if stale {
+        *guard = None
+    }
+}
+
+/// Whether a load failure for `paths` is cached.
+pub fn load_failure_cached(paths: &EnginePaths) -> bool {
+    match &*ENGINE.lock() {
+        Some(Err((lib, _))) => *lib == paths.lib
+        _ => false
+    }
+}
+
+/// Clear the cached engine. Tests only: a process-wide singleton would otherwise carry a failure
+/// from one test into the next.
+pub fn reset_for_tests() {
+    let mut guard = ENGINE.lock()
+    *guard = None
+}
+
+/// The `voice.local_engine` key, for the callers that only need to know whether it is set.
+pub fn engine_selected(settings: &Settings) -> String {
+    settings.get_str("voice.local_engine").unwrap_or("off".to_string())
+}

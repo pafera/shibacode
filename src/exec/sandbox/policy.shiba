@@ -1,0 +1,689 @@
+//! exec::sandbox: what a confined child may do.
+//!
+//! Per-spawn, not per-session: the writable set derives from the spawn's cwd, and a goal worktree
+//! differs from the session's checkout. Every field is derived from a `SandboxPermissions` by
+//! `for_root_with`, so no backend reads the environment at spawn time.
+use std::path::PathBuf
+use std::sync::RwLock
+
+use pkg::base::sensitive_paths::HOME_CREDENTIAL_DENY_RELATIVE
+use pkg::exec::sandbox::detect
+use pkg::model::wire::{NetworkPermission, SandboxPermissions}
+
+/// What a confined child is allowed to do.
+#[derive(Clone, PartialEq)]
+pub struct Policy {
+    /// The spawn root. The container backend's `-w`, whether or not it is writable.
+    pub root: PathBuf
+    /// Absolute roots the child may write beneath. Everything else is read-only.
+    pub writable: Vec<PathBuf>
+    /// Whether IP network egress is permitted. Unix-domain sockets always are.
+    pub network: bool
+    /// Paths whose *reads* are denied — the credential stores, unless granted.
+    pub deny_read: Vec<PathBuf>
+    /// Re-deny `.git/{config,config.worktree,hooks,commondir,modules}` inside the writable roots.
+    pub protect_git: bool
+}
+
+/// The environment a policy derives from: `HOME`, `CARGO_HOME` and `TMPDIR`.
+/// Passed in rather than read per call, so a test never mutates the process environment.
+pub struct SandboxEnv {
+    pub home: Option<PathBuf>
+    pub cargo_home: Option<PathBuf>
+    /// `std::env::temp_dir()` — the caller's `TMPDIR`, or `/tmp`.
+    pub temp_dir: PathBuf
+}
+
+impl SandboxEnv {
+    /// The current process environment.
+    pub fn process() -> SandboxEnv {
+        SandboxEnv {
+            home: std::env::var_os("HOME").map(fn(o) { PathBuf::from_os(o) }),
+            cargo_home: std::env::var_os("CARGO_HOME").map(fn(o) { PathBuf::from_os(o) }),
+            temp_dir: std::env::temp_dir(),
+        }
+    }
+}
+
+/// Package-manager subtrees a confined spawn may write, relative to `$HOME`.
+///
+/// Every entry is a directory of *fetched artifacts*. `~/.cargo/bin` (first on `PATH` under rustup)
+/// and `~/.cargo/config.toml` (`rustc-wrapper`, `target.*.runner`) are deliberately absent: a
+/// confined spawn that rewrote either owned the human's next unconfined build.
+pub const CACHE_SUBTREES: [&str; 11] = [
+    ".cargo/registry/cache",
+    ".cargo/registry/index",
+    ".cargo/git/db",
+    ".rustup/downloads",
+    ".rustup/tmp",
+    ".npm/_cacache",
+    ".yarn/berry/cache",
+    ".pnpm-store",
+    ".gradle/caches",
+    "go/pkg/mod/cache/download",
+    "Library/Caches/Homebrew/downloads",
+]
+
+/// `CONFINED_WHEN_UNSET`: a user who never mentioned the sandbox
+/// gets write confinement — it breaks nothing a coding session legitimately does.
+pub const CONFINED_WHEN_UNSET: bool = true
+
+/// Extra writable roots this session may write (`--add-dir`). Process-global because
+/// there is one session per process; empty means "the project tree only".
+static EXTRA_WRITABLE: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new())
+
+/// The extra writable roots, from `--add-dir`.
+pub fn set_extra_writable_roots(roots: Vec<PathBuf>) {
+    EXTRA_WRITABLE.with_mut(fn(v) { *v = roots })
+}
+
+/// The extra writable roots this session carries.
+pub fn extra_writable_roots() -> Vec<PathBuf> {
+    EXTRA_WRITABLE.with(fn(v) { v.clone() })
+}
+
+/// The root as the kernel sees it; a not-yet-created dir keeps its literal spelling so the policy
+/// is never silently widened.
+fn canonical(p: &PathBuf) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(fn(_) { p.clone() })
+}
+
+fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
+    if !v.contains(&p) {
+        v.push(p)
+    }
+}
+
+/// The model-facing sentence for a `.cargo/config.toml` redirect that was refused for `root`.
+/// The decision lives in `build_cache`.
+pub fn rejected_target_dir(root: &PathBuf) -> Option<(PathBuf, String)> {
+    pkg::exec::build_cache::rejected_target_dir(root.as_str())
+}
+
+/// A `.cargo/config.toml` above the repo can point every project in a tree at one shared
+/// `target-dir` outside any of them; without the allowance no `cargo` command run through `bash`
+/// can take the build lock. `build_cache` decides and memoizes per root.
+pub fn external_target_dirs(root: &PathBuf) -> Vec<PathBuf> {
+    pkg::exec::build_cache::external_cargo_target_dirs(root.as_str())
+}
+
+/// Temp directories a confined spawn may write, canonicalised at use so a symlinked `/tmp` matches
+/// what the kernel sees. The writable set's dedup collapses the macOS aliases.
+fn temp_dirs(env: &SandboxEnv) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new()
+    v.push(canonical(&env.temp_dir))
+    v.push(canonical(&PathBuf::from("/tmp")))
+    v.push(canonical(&PathBuf::from("/var/tmp")))
+    v.push(canonical(&PathBuf::from("/private/tmp")))
+    v.push(canonical(&PathBuf::from("/private/var/tmp")))
+    v
+}
+
+/// The credential stores whose *reads* the sandbox denies. Only paths that exist are
+/// returned, so a generated profile never names a directory this host does not have.
+pub fn credential_read_deny_paths(home: &PathBuf) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new()
+    for rel in HOME_CREDENTIAL_DENY_RELATIVE {
+        let p = home.join(rel)
+        if p.exists() {
+            v.push(p)
+        }
+    }
+    v
+}
+
+/// The git dir holding each writable root's config: its `.git`, or, for the project and
+/// `--add-dir`, the one a `.git` file (linked worktree, submodule) leads to when that is writable too.
+fn git_dirs(policy: &Policy) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new()
+    let own = git_roots(policy)
+    for r in &policy.writable {
+        let g = r.join(".git")
+        if g.is_dir() {
+            push_unique(&mut out, g)
+        } else if own.contains(r) {
+            if let Some(c) = common_git_dir(&g) {
+                // Never outside the writable roots: a planted `.git` file must not widen them.
+                if policy.writable.iter().any(fn(w) { c.starts_with(w) }) {
+                    push_unique(&mut out, c)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The git dir a `.git` file names, canonical.
+fn named_git_dir(file: &PathBuf) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file.as_str()).ok()?
+    std::fs::canonicalize(file.parent()?.join(text.strip_prefix("gitdir: ")?.trim_end())).ok()
+}
+
+/// The common git dir a `.git` file leads to, canonical.
+fn common_git_dir(file: &PathBuf) -> Option<PathBuf> {
+    let dir = named_git_dir(file)?
+    match std::fs::read_to_string(dir.join("commondir").as_str()) {
+        Ok(c) => std::fs::canonicalize(dir.join(c.trim_end())).ok()
+        Err(_) => Some(dir)
+    }
+}
+
+/// The parts of a writable root's `.git` a confined spawn may not write —
+/// `(path, whole_subtree)`. `config` (`gpg.program`, `filter.*`, `core.fsmonitor`) and `hooks/` run
+/// code in the next *unconfined* git; `.git` itself is listed so it cannot be renamed away and rebuilt.
+pub fn git_protected(policy: &Policy) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new()
+    for g in git_dirs(policy) {
+        out.push((g.join("config"), false))
+        out.push((g.join("hooks"), true))
+        // Redirects config/hooks elsewhere.
+        out.push((g.join("commondir"), false))
+        // Read as config once `extensions.worktreeConfig` is on (`git sparse-checkout`).
+        out.push((g.join("config.worktree"), false))
+        out.push((g, false))
+    }
+    for r in &policy.writable {
+        let g = r.join(".git")
+        if g.is_file() {
+            out.push((g, false))
+        }
+    }
+    out
+}
+
+/// What keeps the linked worktrees of a writable repository from being redirected: `(files, dirs)`.
+/// Neither may be created or overwritten, so nothing moved away can be rebuilt, while
+/// `git worktree remove` still works. A file entry is `(path, whole_subtree)`.
+pub fn worktree_protected(policy: &Policy) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>) {
+    let mut files: Vec<(PathBuf, bool)> = Vec::new()
+    let mut dirs: Vec<PathBuf> = Vec::new()
+    for g in git_dirs(policy) {
+        let top = g.join("worktrees")
+        let Ok(rd) = std::fs::read_dir(top.as_str()) else {
+            continue
+        }
+        push_unique(&mut dirs, top.clone())
+        let mut seen: usize = 0
+        for e in rd {
+            let Ok(e) = e else {
+                continue
+            }
+            let w = e.path()
+            if !is_real_dir(&w) {
+                continue
+            }
+            seen += 1
+            if seen > pkg::base::limits::GIT_MODULE_DIRS_MAX {
+                files.push((top.clone(), true))
+                break
+            }
+            for name in ["commondir", "config.worktree", "gitdir"] {
+                files.push((w.join(name), false))
+            }
+            // Without `commondir` (it can be deleted) these would make it a repository of its own.
+            for name in ["config", "hooks", "objects"] {
+                files.push((w.join(name), true))
+            }
+            push_unique(&mut dirs, w.clone())
+            let Ok(link) = std::fs::read_to_string(w.join("gitdir").as_str()) else {
+                continue
+            }
+            let Some(tree) = w.join(link.trim_end()).parent().and_then(
+                fn(t) { std::fs::canonicalize(t).ok() },
+            ) else {
+                continue
+            }
+            for root in &policy.writable {
+                if tree != *root && tree.starts_with(root) {
+                    files.push((tree.join(".git"), false))
+                    for d in dirs_between(root, &tree) {
+                        push_unique(&mut dirs, d)
+                    }
+                }
+            }
+        }
+    }
+    (files, dirs)
+}
+
+/// `inner` and its ancestors strictly below `outer`.
+fn dirs_between(outer: &PathBuf, inner: &PathBuf) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new()
+    let mut d = inner.clone()
+    while d != *outer && d.starts_with(outer) {
+        out.push(d.clone())
+        let Some(up) = d.parent() else {
+            break
+        }
+        d = PathBuf::from(up.as_str())
+    }
+    out
+}
+
+/// What may be neither moved away and rebuilt with a planted config, nor made unreadable: the
+/// project and `--add-dir` roots, every protected git dir (a linked worktree's repository elsewhere)
+/// and the directories between them and a writable root above. A root needs none above it: a rename
+/// into the temp dir is enough.
+pub fn pinned_roots(policy: &Policy) -> Vec<PathBuf> {
+    let mut pinned = git_roots(policy)
+    let mut out: Vec<PathBuf> = Vec::new()
+    for r in &pinned {
+        push_unique(&mut out, r.clone())
+    }
+    // Their parents: the git dir itself is denied by `git_protected`.
+    pinned.extend(
+        git_dirs(policy).iter().filter_map(fn(g) { Some(PathBuf::from(g.parent()?.as_str())) }),
+    )
+    // What leads a worktree project to its repository: removed, the next run would not find, and
+    // so not protect, that repository.
+    for r in git_roots(policy) {
+        if let Some(d) = named_git_dir(&r.join(".git")) {
+            pinned.push(d.join("commondir"))
+        }
+    }
+    for r in pinned {
+        for w in &policy.writable {
+            for d in dirs_between(w, &r) {
+                push_unique(&mut out, d)
+            }
+        }
+    }
+    out
+}
+
+/// Each protected git dir's `modules/`, which is denied whole (absent too), and the submodule git
+/// dirs in it, parents first, to re-allow except for the parts that run code.
+///
+/// A git dir has `HEAD` and `config`. Neither can be planted outside an allowed git dir; inside one
+/// only `modules/`, denied again, is searched.
+pub fn module_git_dirs(policy: &Policy) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut out: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new()
+    let git_dirs = git_dirs(policy)
+    for g in &git_dirs {
+        let top = g.join("modules")
+        let mut dirs: Vec<PathBuf> = Vec::new()
+        let mut todo: Vec<PathBuf> = Vec::new()
+        if is_real_dir(&top) {
+            todo.push(top.clone())
+        }
+        let mut seen: usize = 0
+        while let Some(d) = todo.pop() {
+            seen += 1
+            if seen > pkg::base::limits::GIT_MODULE_DIRS_MAX {
+                break
+            }
+            // Allowing a directory that holds a writable root would reopen that root's `.git`.
+            // As would one that holds a protected git dir, other than in the `modules/` denied below.
+            let inner = d.join("modules")
+            let holds_root = policy.writable.iter().any(fn(r) { r.starts_with(&d) }) ||
+                git_dirs.iter().any(
+                    fn(o) { *o != d && o.starts_with(&d) && !o.starts_with(&inner) },
+                )
+            if d != top && !holds_root && d.join("HEAD").exists() && d.join("config").exists() {
+                if is_real_dir(&d.join("modules")) {
+                    todo.push(d.join("modules"))
+                }
+                dirs.push(d)
+                continue
+            }
+            let Ok(rd) = std::fs::read_dir(d.as_str()) else {
+                continue
+            }
+            for e in rd {
+                let Ok(e) = e else {
+                    continue
+                }
+                if is_real_dir(&e.path()) {
+                    todo.push(e.path())
+                }
+            }
+        }
+        out.push((top, dirs))
+    }
+    out
+}
+
+/// A directory, not a symlink to one.
+fn is_real_dir(p: &PathBuf) -> bool {
+    match std::fs::symlink_metadata(p.as_str()) {
+        Ok(m) => m.is_dir()
+        Err(_) => false
+    }
+}
+
+/// The writable roots whose `.git` a mounting backend protects: the project and `--add-dir`. Never
+/// temp or cache roots, where another command could swap `.git` for a symlink before the mount.
+fn git_roots(policy: &Policy) -> Vec<PathBuf> {
+    let extra: Vec<PathBuf> = extra_writable_roots().iter().map(canonical).collect()
+    policy.writable.iter().filter(
+        fn(r) { **r == policy.root || extra.contains(*r) },
+    ).cloned().collect()
+}
+
+/// The project and `--add-dir` roots below another writable root, outermost first: bwrap binds them
+/// again, since that root's own bind covered them. Before any of [`git_mounts`], which it would cover.
+pub fn nested_roots(policy: &Policy) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = git_roots(policy).into_iter().filter(
+        fn(r) { policy.writable.iter().any(fn(w) { *w != *r && r.starts_with(w) }) },
+    ).collect()
+    out.sort_by_key(fn(r) { r.to_string_lossy().len() })
+    out
+}
+
+/// What a mounting backend re-binds inside the writable roots, parents first: `(path, read_only)`.
+/// Symlinks are never listed: a bind follows them, out of the sandbox.
+///
+/// `.git/modules` is read-only whole, so no path inside it is mounted. A project with no `.git` yet
+/// keeps one race: a concurrent command can swap a new `.git` between `guard_git` and the mount.
+pub fn git_mounts(policy: &Policy) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new()
+    for r in git_roots(policy) {
+        let g = r.join(".git")
+        if g.is_file() && !is_link(&g) {
+            out.push((g, true))
+            continue
+        }
+        if !is_real_dir(&g) {
+            continue
+        }
+        out.push((g.clone(), false))
+        for name in ["modules", "config.worktree", "commondir", "hooks", "config"] {
+            let p = g.join(name)
+            if p.exists() && !is_link(&p) {
+                out.push((p, true))
+            }
+        }
+    }
+    out
+}
+
+fn is_link(p: &PathBuf) -> bool {
+    match std::fs::symlink_metadata(p.as_str()) {
+        Ok(m) => m.is_symlink()
+        Err(_) => false
+    }
+}
+
+/// Create what [`git_mounts`] can only bind read-only when it exists: anything absent could be
+/// planted by the command. Each is git's own default (`commondir` = `.`, empty config) and stays:
+/// removing it would unmount it from another running sandbox.
+pub fn guard_git(policy: &Policy) -> Result<(), String> {
+    if !policy.protect_git {
+        return Ok(())
+    }
+    guard_readable(policy)?
+    for r in git_roots(policy) {
+        let g = r.join(".git")
+        refuse_link(&g)?
+        if !g.is_dir() {
+            continue
+        }
+        for (name, text) in [
+            ("hooks", None),
+            ("modules", None),
+            ("commondir", Some(".\n")),
+            ("config", Some("")),
+            ("config.worktree", Some("")),
+        ] {
+            let p = g.join(name)
+            refuse_link(&p)?
+            if p.exists() {
+                continue
+            }
+            let made = match text {
+                Some(t) => std::fs::write(&p, t)
+                None => std::fs::create_dir_all(&p)
+            }
+            made.map_err(fn(e) { format("sandbox: cannot protect {}: {e}", p.to_string_lossy()) })?
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when a root's git state exists but cannot be read (`chmod 000` by an earlier command): the
+/// rules built from it would leave the repository unprotected.
+pub fn guard_readable(policy: &Policy) -> Result<(), String> {
+    if !policy.protect_git {
+        return Ok(())
+    }
+    for r in git_roots(policy) {
+        let g = r.join(".git")
+        let Some(m) = present(&g, std::fs::metadata(g.as_str()))? else {
+            continue
+        }
+        let common = if m.is_dir() {
+            g
+        } else {
+            let text = present(&g, std::fs::read_to_string(g.as_str()))?.unwrap_or(String::new())
+            let Some(rel) = text.strip_prefix("gitdir: ") else {
+                continue
+            }
+            let named = r.join(rel.trim_end())
+            let Some(dir) = present(&named, std::fs::canonicalize(&named))? else {
+                continue
+            }
+            let link = dir.join("commondir")
+            match present(&link, std::fs::read_to_string(link.as_str()))? {
+                Some(c) => {
+                    let to = dir.join(c.trim_end())
+                    let Some(c) = present(&to, std::fs::canonicalize(&to))? else {
+                        continue
+                    }
+                    c
+                }
+                None => dir
+            }
+        }
+        for name in ["config", "worktrees", "modules"] {
+            let p = common.join(name)
+            if let Some(m) = present(&p, std::fs::metadata(p.as_str()))? {
+                if m.is_dir() {
+                    let _ = present(&p, std::fs::read_dir(p.as_str()))?
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `None` when `p` does not exist; any other failure is an error.
+fn present<T>(p: &PathBuf, r: Result<T, std::io::Error>) -> Result<Option<T>, String> {
+    match r {
+        Ok(v) => Ok(Some(v))
+        Err(e) => if e.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(
+                format(
+                    "sandbox: refusing to run: {} cannot be read ({e}), so git's config cannot be protected; restore its permissions",
+                    p.to_string_lossy(),
+                ),
+            )
+        }
+    }
+}
+
+/// The guard's write, or the bind, would land wherever the link points.
+fn refuse_link(p: &PathBuf) -> Result<(), String> {
+    if is_link(p) {
+        return Err(
+            format(
+                "sandbox: refusing to run: {} is a symlink, so it cannot be protected; replace it, or allow \"Change git config & hooks\" in the sandbox menu",
+                p.to_string_lossy(),
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// The standard policy for a spawn rooted at `root`, under the built-in defaults.
+pub fn for_root(root: &PathBuf, network: bool) -> Policy {
+    let perms = SandboxPermissions::default_policy()
+    let env = SandboxEnv::process()
+    for_root_in(root, &perms, network, &env)
+}
+
+/// `for_root` under an explicit permission set — what the sandbox menu produces.
+pub fn for_root_with(root: &PathBuf, perms: &SandboxPermissions, network: bool) -> Policy {
+    let env = SandboxEnv::process()
+    for_root_in(root, perms, network, &env)
+}
+
+/// `for_root_with` over an explicit environment: the one place a permission set becomes the
+/// concrete writable / deny-read / protect-git triple the backends consume.
+pub fn for_root_in(
+    root: &PathBuf,
+    perms: &SandboxPermissions,
+    network: bool,
+    env: &SandboxEnv,
+) -> Policy {
+    let root_c = canonical(root)
+    let mut writable: Vec<PathBuf> = Vec::new()
+    if perms.project_write {
+        push_unique(&mut writable, root_c.clone())
+        for extra in extra_writable_roots() {
+            push_unique(&mut writable, canonical(&extra))
+        }
+        // `<data_dir>/build-cache` is NOT writable: it is the seed every new worktree clones, so a
+        // spawn writing there could plant artifacts in later goals.
+        for dir in external_target_dirs(&root_c) {
+            push_unique(&mut writable, canonical(&dir))
+        }
+    }
+    if perms.temp_write {
+        for tmp in temp_dirs(env) {
+            push_unique(&mut writable, tmp)
+        }
+    }
+    if perms.cache_write {
+        if let Some(home) = &env.home {
+            for cache in CACHE_SUBTREES {
+                push_unique(&mut writable, home.join(cache))
+            }
+        }
+        if let Some(cargo_home) = &env.cargo_home {
+            // The download caches, never `bin/`, `config.toml` or the unpacked sources.
+            push_unique(&mut writable, cargo_home.join("registry/cache"))
+            push_unique(&mut writable, cargo_home.join("registry/index"))
+            push_unique(&mut writable, cargo_home.join("git/db"))
+        }
+    }
+    let deny_read = if perms.credential_read {
+        Vec::new()
+    } else {
+        match &env.home {
+            Some(home) => credential_read_deny_paths(home)
+            None => Vec::new()
+        }
+    }
+    Policy {
+        root: root_c,
+        writable,
+        network,
+        deny_read,
+        protect_git: !perms.git_metadata_write,
+    }
+}
+
+/// Policy for an **acceptance-gate** spawn: confined whenever a backend exists, because a gate
+/// script is model-authored, runs unattended with no approval prompt, and never needs egress.
+pub fn gate_policy(root: &PathBuf) -> Option<Policy> {
+    if detect::available() {
+        return Some(for_root(root, false))
+    }
+    None
+}
+
+/// Policy for an ordinary `bash` spawn when the session's sandbox flag is on. `None` when the host
+/// has no backend, so a caller cannot report confinement that is not happening.
+pub fn bash_policy(
+    root: &PathBuf,
+    approvals_bypassed: bool,
+    perms: &SandboxPermissions,
+    network_grant: Option<bool>,
+) -> Option<Policy> {
+    // `Ask` means "deny until this session says otherwise" — an unset preference used to
+    // mean "allow egress whenever a human is present", which left a prompt-injected
+    // `curl -d @~/.ssh/id_rsa` fully functional inside the sandbox.
+    let allow_net = match perms.network {
+        NetworkPermission::Allow => true
+        NetworkPermission::Deny => false
+        NetworkPermission::Ask => !approvals_bypassed && network_grant.unwrap_or(false)
+    }
+    if !detect::available() {
+        return None
+    }
+    Some(for_root_with(root, perms, allow_net))
+}
+
+/// Resolve the egress policy from the user's (possibly absent) preference and whether this spawn
+/// happens with approvals bypassed. An explicit setting always wins, both ways; an *unset* one
+/// resolves to allow with a human present and to deny when approvals are bypassed.
+pub fn resolve_deny_network(explicit: Option<bool>, approvals_bypassed: bool) -> bool {
+    explicit.unwrap_or(approvals_bypassed)
+}
+
+/// Map a stated preference (or its absence) onto `(active, explicit)`.
+pub fn resolve_preference(stated: Option<bool>) -> (bool, bool) {
+    match stated {
+        Some(v) => (v, true)
+        None => (CONFINED_WHEN_UNSET, false)
+    }
+}
+
+/// Names of permissions wider than the default, for the startup note.
+pub fn widened(perms: &SandboxPermissions) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new()
+    if perms.network == NetworkPermission::Allow {
+        v.push("network".to_string())
+    }
+    if perms.credential_read {
+        v.push("credential reads".to_string())
+    }
+    if perms.git_metadata_write {
+        v.push("git config/hooks writes".to_string())
+    }
+    v
+}
+
+/// Lock-free encoding for `SandboxMode` (bits 0-1 network, 2.. flags).
+pub fn to_bits(perms: &SandboxPermissions) -> u16 {
+    let net: u16 = match perms.network {
+        NetworkPermission::Ask => 0
+        NetworkPermission::Allow => 1
+        NetworkPermission::Deny => 2
+    }
+    let mut flags: u16 = 0
+    if perms.project_write {
+        flags |= 4
+    }
+    if perms.temp_write {
+        flags |= 8
+    }
+    if perms.cache_write {
+        flags |= 16
+    }
+    if perms.credential_read {
+        flags |= 32
+    }
+    if perms.git_metadata_write {
+        flags |= 64
+    }
+    net | flags
+}
+
+/// The inverse of `to_bits`.
+pub fn from_bits(b: u16) -> SandboxPermissions {
+    SandboxPermissions {
+        network: match b & 3 {
+            1 => NetworkPermission::Allow
+            2 => NetworkPermission::Deny
+            _ => NetworkPermission::Ask
+        },
+        project_write: (b & 4) != 0,
+        temp_write: (b & 8) != 0,
+        cache_write: (b & 16) != 0,
+        credential_read: (b & 32) != 0,
+        git_metadata_write: (b & 64) != 0,
+    }
+}

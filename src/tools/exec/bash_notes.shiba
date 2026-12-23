@@ -1,0 +1,687 @@
+//! Model-facing advisory notes for bash results. Pure string functions:
+//! the caller (`bash.shiba`) owns every latch, ctx read and clock. Gate-dependent notes take the pending
+//! write count (`CheckGate::unverified_writes().len()`) as an argument and stay silent at 0.
+use std::sync::LazyLock
+
+use pkg::base::limits::BASH_SLOW_COMMAND_FLOOR_MS
+use pkg::exec::sandbox::notes as sandbox_notes
+use pkg::model::wire::SandboxPermissions
+use pkg::shell::api
+use pkg::tools::exec::bash::{cmd_snippet, uses_process_substitution}
+use pkg::tools::exec::bash_words
+use pkg::tools::exec::egress
+
+static BASH_ON_PATH: LazyLock<bool> = LazyLock::new(
+    fn() {
+        if cfg(target_os = "windows") {
+            return pkg::exec::host_shell::git_bash().is_some()
+        }
+        let Ok(path) = std::env::var("PATH") else {
+            return false
+        }
+        for dir in path.split(':') {
+            if !dir.is_empty() && std::path::Path::new(format("{dir}/bash").as_str()).is_file() {
+                return true
+            }
+        }
+        false
+    },
+)
+
+/// The shell a command runs under: `bash` for process substitution outside quotes when `bash` is on
+/// `PATH`, else `sh`.
+pub fn shell_for(command: &str) -> String {
+    if uses_process_substitution(command) && *BASH_ON_PATH.force() {
+        "bash".to_string()
+    } else {
+        "sh".to_string()
+    }
+}
+
+/// The shell rejected the script at parse time, before running any of it.
+pub fn shell_syntax_note(command: &str, stderr: &str) -> String {
+    let syntax_error = stderr.contains("unexpected EOF while looking for matching") ||
+        stderr.contains("syntax error: unexpected end of file") ||
+        stderr.contains("syntax error near unexpected token")
+    if !syntax_error {
+        return String::new()
+    }
+    if (command.contains("<(") || command.contains(">(")) && !stderr.starts_with("bash:") {
+        return "[note: the shell could not PARSE this command, so none of it ran. Process substitution (`<(…)`, `>(…)`) is disabled when bash runs as `sh`, which is how this tool invokes it. Write the side to a temp file first (`git … > /tmp/a; git … > /tmp/b; comm -12 /tmp/a /tmp/b`), or wrap just that command as `bash -c '…'`.]\n\n".to_string()
+    }
+    let heredoc_in_subst = match command.find("$(") {
+        Some(at) => command[at..].contains("<<")
+        None => false
+    }
+    if heredoc_in_subst {
+        return "[note: the shell could not PARSE this command, so none of it ran. A heredoc inside `$( )` does not parse under `sh -c` here (macOS ships bash 3.2 as both `sh` and `bash`). For a multi-paragraph commit message use `git commit -F <file>` after writing the message with write_file, or repeat `-m` once per paragraph.]\n\n".to_string()
+    }
+    "[note: the shell could not PARSE this command, so none of it ran — no part of it took effect. Fix the quoting/syntax and re-run the whole command.]\n\n".to_string()
+}
+
+/// GNU coreutils names absent on stock macOS, with the portable spelling.
+pub const MISSING_UTILITY_HINTS: [(&str, &str); 2] = [
+    (
+        "timeout",
+        "`timeout` is GNU coreutils and is not installed on stock macOS. Use this tool's own `timeout_seconds` argument to bound a command, or `perl -e 'alarm N; exec @ARGV' <cmd> …` if you need it inside the shell. (`gtimeout` exists only with Homebrew coreutils.)",
+    ),
+    (
+        "gtimeout",
+        "`gtimeout` needs Homebrew coreutils. Use this tool's own `timeout_seconds` argument, or `perl -e 'alarm N; exec @ARGV' <cmd> …`.",
+    ),
+]
+
+/// The shell reported a missing utility this platform is known not to ship.
+pub fn missing_utility_note(stderr: &str) -> String {
+    if !stderr.contains("command not found") {
+        return String::new()
+    }
+    for (name, hint) in MISSING_UTILITY_HINTS {
+        let post = format("{name}: command not found")
+        let pre = format("command not found: {name}")
+        if stderr.contains(post.as_str()) || stderr.contains(pre.as_str()) {
+            return format("[note: {hint}]\n\n")
+        }
+    }
+    String::new()
+}
+
+/// A `--option` reported as a missing file: it came after `--`.
+pub fn option_after_dashdash_note(stderr: &str) -> String {
+    for l in stderr.lines() {
+        // Windows grep words the same failure `The system cannot find the file specified`.
+        let rest = match l.strip_suffix(": No such file or directory") {
+            Some(r) => r
+            None => match l.strip_suffix(": The system cannot find the file specified.") {
+                Some(r) => r
+                None => continue
+            }
+        }
+        let rest = rest
+        let Some((_, arg)) = rest.split_once(": ") else {
+            continue
+        }
+        if arg.starts_with("--") {
+            return format(
+                "[note: `{arg}` came after `--`, which ends option parsing, so it was read as a file name and filtered nothing. Put options before `--`.]\n\n",
+            )
+        }
+    }
+    String::new()
+}
+
+/// A failing command spawned with egress denied that looks like it wanted the network.
+/// `askable`: re-running would actually produce the prompt.
+pub fn sandbox_network_note(command: &str, exit_code: i32, denied: bool, askable: bool) -> String {
+    if exit_code == 0 || !denied || !egress::may_egress(command) {
+        return String::new()
+    }
+    if askable {
+        return "[note: sandbox mode denied this command's network access. Network access is `ask` here, so egress stays closed until the prompt is answered: re-run to be asked, or ask the user to set \"Network access\" to Allow in the sandbox menu (🛡) / `/sandbox allow network`.]\n\n".to_string()
+    }
+    "[note: sandbox mode denied this command's network access, and egress is already settled for this session — re-running will be denied again, identically. Do the work without the network (a locally installed binary, a vendored dependency, a cached artifact), or ask the user to set \"Network access\" to Allow in the sandbox menu (🛡) / `/sandbox allow network`: under bypassed approvals `ask` can never prompt, so `Ask` is a deny there and `Allow` grants egress.]\n\n".to_string()
+}
+
+/// A refused `.cargo/config.toml` target-dir redirect, after a failing command.
+pub fn sandbox_target_dir_note(cwd: &str, exit_code: i32) -> String {
+    if exit_code == 0 {
+        return String::new()
+    }
+    match sandbox_notes::target_dir_note(&std::path::PathBuf::from(cwd)) {
+        Some(why) => format("[note: {why}]\n\n")
+        None => String::new()
+    }
+}
+
+/// A confined write that failed on a cache kept read-only. `home`/`cargo_home`
+/// are `$HOME`/`$CARGO_HOME`, passed in.
+pub fn sandbox_readonly_cache_note(
+    confined: bool,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    home: Option<&str>,
+    cargo_home: Option<&str>,
+) -> String {
+    if exit_code == 0 {
+        return String::new()
+    }
+    if confined &&
+        (sandbox_notes::git_protected_hit(stderr) || sandbox_notes::git_protected_hit(stdout)) {
+        return "[note: sandbox: `.git/config`, `.git/hooks` and submodules' git config are read-only when confined (they run code in the next unconfined git). Ask the user to enable \"Change git config & hooks\" in the sandbox menu (🛡), or to make this change themselves.]\n\n".to_string()
+    }
+    // A denied sccache; its cache stays read-only (objects are linked into later
+    // unconfined builds). Unconfined, the same error is a stale server (its per-tree state refuses
+    // every write while a raw write to the same path works) and `--stop-server` is the fix.
+    let sccache_denied = (stdout.contains("sccache") || stderr.contains("sccache")) &&
+        (stdout.contains("Operation not permitted") || stderr.contains("Operation not permitted"))
+    if sccache_denied {
+        if confined {
+            return "[note: sandbox: sccache cannot write its cache when confined (its objects are linked into later unconfined builds). Re-run with `RUSTC_WRAPPER=` to build without it, or ask the user to toggle `/sandbox` off once.]\n\n".to_string()
+        }
+        return "[note: sccache's server went stale for this tree — it refuses every write with `Operation not permitted` while a plain write to the same path works. Run `sccache --stop-server` and rebuild: the next compile starts a fresh server.]\n\n".to_string()
+    }
+    if !confined {
+        return String::new()
+    }
+    let hit = match sandbox_notes::readonly_cache_hit(stderr, home, cargo_home) {
+        Some(p) => Some(p)
+        None => sandbox_notes::readonly_cache_hit(stdout, home, cargo_home)
+    }
+    match hit {
+        Some(p) => format(
+            "[note: sandbox: {p} is read-only when confined — run the build once unconfined (toggle `/sandbox` off) to populate the cache. Do not point CARGO_HOME elsewhere to get around it: that rebuilds every dependency cold. Try `--offline` first; otherwise stop and ask the user.]\n\n",
+        )
+        None => String::new()
+    }
+}
+
+/// A command that points `CARGO_HOME` somewhere.
+pub fn cargo_home_redirect_note(command: &str) -> String {
+    let mut redirected = false
+    for (i, _) in command.match_indices("CARGO_HOME=") {
+        let before = match command[..i].chars().last() {
+            Some(c) => c.is_whitespace() || ";&|(".contains(c)
+            None => true
+        }
+        if before {
+            redirected = true
+            break
+        }
+    }
+    if !redirected {
+        return String::new()
+    }
+    "[note: a new CARGO_HOME starts with an empty registry, so cargo re-fetches and rebuilds every dependency from cold — minutes per run. If the default one is read-only under the sandbox, try `--offline`, or stop and ask the user to run one unconfined build.]\n\n".to_string()
+}
+
+/// A confined write failed and the permission covering it is off.
+pub fn permission_off_note(perms: &SandboxPermissions, output: &str) -> Option<&'static str> {
+    let mut denied = false
+    for d in ["Read-only file system", "Operation not permitted", "Permission denied"] {
+        if output.contains(d) {
+            denied = true
+        }
+    }
+    if !denied {
+        return None
+    }
+    if perms.project_write {
+        return None
+    }
+    Some(
+        "sandbox: 'Edit files in the project' is off for this session, so shell commands cannot write the project tree. Do not retry; ask the user to enable it in the sandbox menu (🛡) or with `/sandbox allow project_write`.",
+    )
+}
+
+/// [`permission_off_note`] as an appended block, for a failing command.
+pub fn sandbox_permission_off_note(
+    perms: &Option<SandboxPermissions>,
+    exit_code: i32,
+    stderr: &str,
+) -> String {
+    if exit_code == 0 {
+        return String::new()
+    }
+    let Some(p) = perms else {
+        return String::new()
+    }
+    match permission_off_note(p, stderr) {
+        Some(n) => format("[note: {n}]\n\n")
+        None => String::new()
+    }
+}
+
+/// A green pipeline hid a verification the done-gate would have credited unpiped.
+/// `stage` is `words::verification_masked_by_pipe` and `pending` the gate's unverified writes.
+pub fn masked_verification_note(exit_code: i32, pending: usize, stage: Option<&str>) -> String {
+    if exit_code != 0 || pending == 0 {
+        return String::new()
+    }
+    let Some(stage) = stage else {
+        return String::new()
+    }
+    format(
+        "[note] Exit 0 here is the LAST stage of the pipeline, not `{stage}`'s, so this run did not clear the {pending} unverified file write(s) the done-gate is holding — `update_plan_task` will still refuse `done`. Re-run it without the pipe, or call the `check` / `test` tool: both credit the gate, and both already summarize and truncate their output, so the pipe was buying nothing.\n",
+    )
+}
+
+/// Count a narrowed or piped project verification for the turn's gate events, note or not.
+/// `status_is_real`: the exit is the pipeline's true status.
+pub fn count_verification_shape(
+    ctx: &pkg::tools::ctx::ToolCtx,
+    command: &str,
+    status_is_real: bool,
+) {
+    let Some(signals) = &ctx.signals else {
+        return
+    }
+    if let Some(event) = verification_shape_event(&ctx.cwd, command, status_is_real) {
+        signals.add_gate_event(event)
+    }
+}
+
+/// The event [`count_verification_shape`] records; a pipe under real `pipefail` masks nothing.
+pub fn verification_shape_event(
+    cwd: &str,
+    command: &str,
+    status_is_real: bool,
+) -> Option<&'static str> {
+    if bash_words::narrowed_verification_reason(cwd, command).is_some() {
+        Some("bash.narrowed_verification")
+    } else if !status_is_real && bash_words::verification_masked_by_pipe(cwd, command).is_some() {
+        Some("bash.piped_verification")
+    } else {
+        None
+    }
+}
+
+/// Lines a test runner prints only when the run failed.
+const TEST_FAILURE_MARKERS: [&str; 3] = [
+    "test result: FAILED",
+    "error: test failed",
+    "error: test run failed",
+]
+
+fn reports_failed_tests(out: &str) -> bool {
+    for l in out.lines() {
+        let t = l.trim_start()
+        for m in TEST_FAILURE_MARKERS {
+            if t.starts_with(m) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Exit 0 whose output reports a failed test run.
+pub fn swallowed_test_failure_note(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    command: &str,
+) -> String {
+    // A `grep 'test result:' log` reads an old run; nothing was swallowed.
+    if exit_code != 0 || !(reports_failed_tests(stdout) || reports_failed_tests(stderr)) ||
+        api::command_is_lookup_only(command) {
+        return String::new()
+    }
+    let commit = api::runs_git(command, "commit")
+    let push = api::runs_git(command, "push")
+    let after = if commit && push {
+        " The `git commit` and `git push` in this script ran on a red tree."
+    } else if commit {
+        " The `git commit` in this script ran on a red tree."
+    } else if push {
+        " The `git push` in this script ran on a red tree."
+    } else {
+        ""
+    }
+    format(
+        "[note] Exit 0, but the output reports a FAILED test run: the status is a later pipe stage's or command's, not the test run's.{after} Chain a verification to what depends on it with `&&`, or start the script with `set -eo pipefail`.\n",
+    )
+}
+
+/// A green verification refused done-gate credit because it compiled part of the tree.
+/// `reason` is `words::narrowed_verification_reason`; `pending` as [`masked_verification_note`].
+pub fn narrowed_verification_note(exit_code: i32, pending: usize, reason: Option<&str>) -> String {
+    if exit_code != 0 || pending == 0 {
+        return String::new()
+    }
+    let Some(reason) = reason else {
+        return String::new()
+    }
+    format(
+        "[note] This run was green, but {reason} — so it did not clear the {pending} unverified file write(s) the done-gate is holding, and `update_plan_task` will still refuse `done`. Re-run it with `--workspace`, or call the `check` / `test` tool, which add the flag themselves.\n",
+    )
+}
+
+/// Runners whose name filter is a flag and whose file selector is positional.
+const NAME_FILTER_FLAGS: [(&str, [&str; 2]); 4] = [
+    ("vitest", ["-t", "--testNamePattern"]),
+    ("jest", ["-t", "--testNamePattern"]),
+    ("mocha", ["-g", "--grep"]),
+    ("pytest", ["-k", "-k"]),
+]
+
+/// A test run narrowed by NAME but given no file.
+pub fn slow_test_filter_note(command: &str) -> String {
+    for argv in api::extract_commands(command) {
+        let mut found = false
+        let mut runner = ""
+        let mut flags = ["", ""]
+        for (r, f) in NAME_FILTER_FLAGS {
+            if !found && argv.iter().any(fn(t) { t == r || t.ends_with(format("/{r}").as_str()) }) {
+                found = true
+                runner = r
+                flags = f
+            }
+        }
+        if !found {
+            continue
+        }
+        let by_name = argv.iter().any(
+            fn(t) { flags.iter().any(fn(f) { t == f || t.starts_with(format("{f}=").as_str()) }) },
+        )
+        if !by_name {
+            continue
+        }
+        let has_path = argv.iter().any(
+            fn(t) {
+                !t.starts_with('-') && t != runner &&
+                    (t.contains('/') || t.ends_with(".ts") || t.ends_with(".tsx") ||
+                        t.ends_with(".js") ||
+                        t.ends_with(".jsx") ||
+                        t.ends_with(".mjs") ||
+                        t.ends_with(".py"))
+            },
+        )
+        if has_path {
+            continue
+        }
+        return format(
+            "[note] `{runner}` was filtered by test NAME with no file named, so it still imported every test file in the suite to find the match — the filter saved execution time, not load time. Pass the file too (`{runner} … path/to/file.test.ts -t \"name\"`) to skip the rest of the import.\n",
+        )
+    }
+    String::new()
+}
+
+/// Search then cap with `head`/`tail -N`, and the output reached N lines.
+pub fn capped_filter_note(command: &str, stdout: &str) -> String {
+    let lines: Vec<&str> = command.lines().collect()
+    let mut line = ""
+    let mut i = lines.len()
+    while i > 0 {
+        i -= 1
+        if !lines[i].trim().is_empty() {
+            line = lines[i]
+            break
+        }
+    }
+    if line.is_empty() {
+        return String::new()
+    }
+    let tail = line.rsplit(';').next().unwrap_or(line)
+    let tail = tail.rsplit("&&").next().unwrap_or(tail)
+    let tail = tail.rsplit("||").next().unwrap_or(tail)
+    let mut stages: Vec<Vec<String>> = Vec::new()
+    for s in tail.split('|') {
+        if let Some(a) = api::extract_commands(s).into_iter().next() {
+            stages.push(a)
+        }
+    }
+    let Some(last) = stages.last() else {
+        return String::new()
+    }
+    let Some(cap) = line_cap(last) else {
+        return String::new()
+    }
+    let mut searched = false
+    for a in &stages[..stages.len() - 1] {
+        let prog = match a.first() {
+            Some(p) => p.rsplit('/').next().unwrap_or("")
+            None => ""
+        }
+        if (prog == "grep" || prog == "egrep" || prog == "rg") &&
+            !a.iter().any(fn(x) { x == "-c" || x == "-l" || x == "--count" }) {
+            searched = true
+        }
+    }
+    if !searched || stdout.lines().count() < cap {
+        return String::new()
+    }
+    format(
+        "[note: `{}` capped the search at {cap} lines; matches past the cap were dropped — narrow the pattern or re-run without the cap.]\n",
+        last.join(" "),
+    )
+}
+
+/// N for `head`/`tail` keeping N lines (default 10); `None` for bytes, `tail -n +K`, `tail -f`, or
+/// anything else.
+pub fn line_cap(argv: &Vec<String>) -> Option<usize> {
+    let first = argv.first()?
+    if first != "head" && first != "tail" {
+        return None
+    }
+    let mut n = 10usize
+    let mut i = 1usize
+    while i < argv.len() {
+        let a = argv[i].as_str()
+        i += 1
+        let mut v = String::new()
+        if a == "-n" || a == "--lines" {
+            if i >= argv.len() {
+                return None
+            }
+            v = argv[i].clone()
+            i += 1
+        } else if a.starts_with("--lines=") {
+            v = a[8..].to_string()
+        } else if a.starts_with("-n") {
+            v = a[2..].to_string()
+        } else if a.starts_with('-') && a.len() > 1 &&
+            a[1..].bytes().all(fn(b) { b >= b'0' && b <= b'9' }) {
+            v = a[1..].to_string()
+        } else if a.starts_with('-') {
+            return None
+        } else {
+            continue
+        }
+        if v.starts_with('+') {
+            return None
+        }
+        n = v.parse::<usize>().ok()?
+    }
+    Some(n)
+}
+
+/// Appended to a timeout when the command backgrounded a job with `&`
+/// (`cd x && nohup gate > log &` hung the call and the kill took the gate with it).
+pub fn backgrounded_kill_note(command: &str) -> String {
+    if !pkg::shell::api::backgrounds_a_job(command) {
+        return String::new()
+    }
+    "\n[note: this call backgrounded a job with `&`; it shared this call's process group, so the timeout killed it too. `a && b &` backgrounds the whole chain, and that chain's shell keeps this call's output open until the job ends, so the call cannot return. Start a long job with `run_in_background: true` instead.]".to_string()
+}
+
+/// Banner for a command that left the working directory. `first`: the first
+/// escape to `to` this turn (the latch; true when there is none). `foreign` is
+/// `foreign_context::foreign_instructions_gated` for a first escape, `""` otherwise.
+pub fn cd_escape_note(
+    spawn_cwd: &str,
+    escaped_to: Option<&str>,
+    first: bool,
+    foreign: &str,
+) -> String {
+    let Some(to) = escaped_to else {
+        return String::new()
+    }
+    // A deliberate `cd` into a sibling worktree read as a cwd reset.
+    if same_repo(spawn_cwd, to) {
+        return format("[note: ran in {to}]\n\n")
+    }
+    if !first {
+        return format("[note: ran in {to}]\n\n")
+    }
+    format(
+        "[note: this command changed directory to {to} — the output below describes THAT tree, not this tool's working directory ({spawn_cwd}). If you meant to inspect the working directory, re-run without the `cd`.]\n\n{foreign}",
+    )
+}
+
+/// Git common dir of the checkout containing `p`, read from `.git` without spawning git: a `.git`
+/// dir is its own; a linked worktree's `.git` file says `gitdir: <common>/worktrees/<name>`.
+fn git_common_dir(p: &str) -> Option<String> {
+    let p = pkg::base::path_access::slashed(&std::fs::canonicalize(p).ok()?.to_string_lossy())
+    let mut cur = p.clone()
+    loop {
+        let dot = format("{}/.git", cur.trim_end_matches('/'))
+        if std::fs::metadata(dot.as_str()).map(fn(m) { m.is_dir() }).unwrap_or(false) {
+            return std::fs::canonicalize(dot.as_str()).ok().map(
+                fn(c) { pkg::base::path_access::slashed(&c.to_string_lossy()) },
+            )
+        }
+        if std::fs::metadata(dot.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false) {
+            let text = std::fs::read_to_string(dot.as_str()).ok()?
+            let g = text.split("\n").next()?.strip_prefix("gitdir:")?.trim().to_string()
+            let g = if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(&g)) {
+                pkg::base::path_access::slashed(&g)
+            } else {
+                format("{}/{g}", cur.trim_end_matches('/'))
+            }
+            let g = pkg::base::path_access::slashed(
+                &std::fs::canonicalize(g.as_str()).ok()?.to_string_lossy(),
+            )
+            let Some((h, _)) = g.rsplit_once("/") else {
+                return None
+            }
+            let parent = h.to_string()
+            // A `.git` file is a linked worktree only when its gitdir's parent is `worktrees`.
+            let named = match parent.rsplit_once("/") {
+                Some((_, n)) => n.to_string()
+                None => parent.clone()
+            }
+            if named != "worktrees" {
+                return None
+            }
+            return match parent.rsplit_once("/") {
+                Some((h, _)) => Some(h.to_string())
+                None => None
+            }
+        }
+        let Some((h, _)) = cur.trim_end_matches('/').rsplit_once("/") else {
+            return None
+        }
+        cur = h.to_string()
+    }
+}
+
+/// Both paths sit in checkouts of one repository. Any failure is `false`.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    match (git_common_dir(a), git_common_dir(b)) {
+        (Some(x), Some(y)) => x == y
+        _ => false
+    }
+}
+
+/// A `sleep` that polled beside a running background job.
+pub fn sleep_poll_note(command: &str, running: &Vec<u64>) -> String {
+    let stages = api::extract_commands(command)
+    let sleeps = match stages.first() {
+        Some(argv) => match argv.first() {
+            Some(p) => p.rsplit('/').next() == Some("sleep")
+            None => false
+        }
+        None => false
+    }
+    match running.first() {
+        Some(id) => if sleeps {
+            format(
+                "[note] this `sleep` polled while background job [{id}] was running. Call the `bash_job` tool with {{\"action\": \"wait\", \"id\": {id}}} instead: it returns the moment the job ends, with its exit status and output tail.\n",
+            )
+        } else {
+            String::new()
+        }
+        None => String::new()
+    }
+}
+
+/// A foreground command that held the turn for real time. `history` is this
+/// command's earlier runs, newest first. `leaves` is the package-script leaf list
+/// (`subsumption::Expansion::leaf_list`) and `has_gate` is `words::contains_project_verification`.
+pub fn slow_foreground_command_note(
+    command: &str,
+    exit_code: i32,
+    duration_ms: u64,
+    history: &Vec<u64>,
+    leaves: Option<&str>,
+    has_gate: bool,
+) -> String {
+    if exit_code != 0 || duration_ms < BASH_SLOW_COMMAND_FLOOR_MS {
+        return String::new()
+    }
+    let seen = if history.is_empty() {
+        String::new()
+    } else {
+        let mut sorted = history.clone()
+        sorted.sort()
+        format(
+            " It has run here {} time(s) before, median {:.0}s.",
+            sorted.len(),
+            sorted[sorted.len() / 2] as f64 / 1000.0,
+        )
+    }
+    let advice = if let Some(l) = leaves {
+        format(
+            " It ran: {l}. Those are done for this tree — running any of them again repeats work already paid for.",
+        )
+    } else if has_gate {
+        String::new()
+    } else {
+        " If the next run has independent work beside it (edits, reads, other files), pass `run_in_background: true`: the call returns immediately with a job id and the exit status arrives as a finish notice, so the wait overlaps the work instead of serializing behind it.".to_string()
+    }
+    format(
+        "[note] `{}` held this turn for {:.0}s in the foreground.{seen}{advice}\n",
+        cmd_snippet(command),
+        duration_ms as f64 / 1000.0,
+    )
+}
+
+/// macOS sed rejected GNU syntax.
+pub fn bsd_sed_note(exit_code: i32, stderr: &str) -> String {
+    if exit_code == 0 || !stderr.contains("sed:") || !stderr.contains("invalid command code") {
+        return String::new()
+    }
+    "[note: macOS BSD sed has no `addr,+N` / GNU extensions; use `sed -n 'a,bp'` with absolute line numbers.]\n"
+}
+
+/// `shibac` failed with E1014 (no sandbox backend, as on Windows) because the command lacked the flag.
+pub fn unsandboxed_build_note(command: &str, output: &str) -> String {
+    if !output.contains("\"code\":\"E1014\"") &&
+        !output.contains("needs a sandbox and this machine has neither") {
+        return String::new()
+    }
+    let runs_shibac = api::extract_commands(command).iter().any(
+        fn(a) {
+            a.iter().any(
+                fn(t) { t == "shibac" || t.ends_with("/shibac") || t.ends_with("/shibac.exe") },
+            )
+        },
+    )
+    if !runs_shibac || command.contains("--allow-unsandboxed-build") {
+        return String::new()
+    }
+    "[note: this machine has no sandbox backend; re-run shibac with `--allow-unsandboxed-build` (for `test` also prefix `TMPDIR=\"$TEMP\"`).]\n"
+}
+
+/// `git commit … && sh scripts/gate.sh` committed, then the gate failed.
+pub fn commit_before_verify_note(command: &str, exit_code: i32) -> String {
+    if exit_code == 0 {
+        return String::new()
+    }
+    let stages = api::extract_commands(command)
+    let mut at: Option<usize> = None
+    for (k, a) in stages.iter().enumerate() {
+        let is_git = match a.first() {
+            Some(p) => p == "git"
+            None => false
+        }
+        if is_git && a.iter().any(fn(w) { w == "commit" }) {
+            at = Some(k)
+            break
+        }
+    }
+    let Some(at) = at else {
+        return String::new()
+    }
+    for a in &stages[at + 1..] {
+        for w in a {
+            let base = w.rsplit('/').next().unwrap_or(w.as_str())
+            let stem = base.split('.').next().unwrap_or(base)
+            if ["test", "tests", "gate", "check", "verify", "nextest", "ci"].contains(&stem) {
+                return "[note: this command committed BEFORE its verification ran, and it exited non-zero — the commit landed whatever that verification said. Check the result; amend if it was red. Verify first, then commit.]\n".to_string()
+            }
+        }
+    }
+    String::new()
+}

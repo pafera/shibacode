@@ -1,0 +1,480 @@
+//! tools::lsp: `symbols`, semantic lookup through the language server.
+use std::json::Value
+
+use regex::Regex
+use regex::regex::escape
+
+use pkg::base::limits::{CHECK_MAX_OUTPUT_LINES, SYMBOLS_DIAGNOSTICS_POLL_MS, SYMBOLS_DIAGNOSTICS_WAIT_SECS, SYMBOLS_MAX_CALLER_DEPTH, SYMBOLS_MAX_RESULTS}
+use pkg::base::path_access as pa
+use pkg::lang::Severity
+use pkg::lsp::install_hints
+use pkg::lsp::language::detect_for_path
+use pkg::lsp::registry::{SessionResult, session_for}
+use pkg::lsp::session::LspSession
+use pkg::lsp::uri::{file_uri, uri_to_path}
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard
+use pkg::tools::lsp::document_symbols::symbol_kind_name
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// `Args`: `op` and `name` required, the rest optional.
+pub struct SymArgs {
+    pub op: String
+    pub name: String
+    pub path: Option<String>
+    pub line: Option<u32>
+    pub character: Option<u32>
+    pub depth: Option<u32>
+}
+
+fn str_field(args: &Args, key: &str, required: bool) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None => if required {
+            Err(ToolError::BadArguments(pkg::tools::args::missing_field(key)))
+        } else {
+            Ok(None)
+        }
+        Some(v) => if v.is_null() && !required {
+            Ok(None)
+        } else {
+            match v.as_str() {
+                Some(s) => Ok(Some(s.to_string()))
+                None => Err(ToolError::BadArguments("invalid type: expected a string".to_string()))
+            }
+        }
+    }
+}
+
+fn u32_field(args: &Args, key: &str) -> Result<Option<u32>, ToolError> {
+    match args.get(key) {
+        None => Ok(None)
+        Some(v) => if v.is_null() {
+            Ok(None)
+        } else {
+            match v.as_u64() {
+                Some(n) if n <= 4294967295 => Ok(Some(u32::saturating_from(n)))
+                _ => Err(ToolError::BadArguments(format("invalid value for `{key}`, expected u32")))
+            }
+        }
+    }
+}
+
+pub fn parse_args(args: &Args) -> Result<SymArgs, ToolError> {
+    Ok(
+        SymArgs {
+            op: str_field(args, "op", true)?.unwrap(),
+            name: str_field(args, "name", true)?.unwrap(),
+            path: str_field(args, "path", false)?,
+            line: u32_field(args, "line")?,
+            character: u32_field(args, "character")?,
+            depth: u32_field(args, "depth")?,
+        },
+    )
+}
+
+/// Approval: only a `path` outside the project asks; scope = canonical path.
+pub fn approval(args: &Args, cwd: &str) -> Result<Option<guard::Approval>, ToolError> {
+    let a = parse_args(args)?
+    let Some(path) = a.path else {
+        return Ok(None)
+    }
+    let Some(reason) = guard::outside_path_reason(cwd, &path) else {
+        return Ok(None)
+    }
+    Ok(
+        Some(
+            guard::Approval {
+                reason,
+                scope_key: Some(guard::canon_for_access(&pa::resolve(cwd, &path))),
+            },
+        ),
+    )
+}
+
+const OPS: [&str; 6] = [
+    "definition",
+    "diagnostics",
+    "references",
+    "hover",
+    "workspace_symbols",
+    "callers",
+]
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let a = parse_args(args)?
+    if !OPS.contains(&a.op.as_str()) {
+        return Err(
+            ToolError::Other(
+                format(
+                    "symbols: unknown op `{}`. Supported: `definition`, `diagnostics`, `references`, `hover`, `workspace_symbols`, `callers`.",
+                    a.op,
+                ),
+            ),
+        )
+    }
+    let target = if a.op == "workspace_symbols" {
+        if a.name.is_empty() {
+            return Err(
+                ToolError::Other(
+                    "symbols workspace_symbols: `name` (query string) is required".to_string(),
+                ),
+            )
+        }
+        None
+    } else {
+        Some(file_target(&a, &ctx.cwd).map_err(fn(e) { ToolError::Other(e) })?)
+    }
+    let found = session_for(&ctx.cwd, target.as_deref()).map_err(fn(e) { ToolError::Other(e) })?
+    let s = match found {
+        SessionResult::Ok(s) => s
+        SessionResult::NotInstalled(lang) => return Ok(
+            ToolResult {
+                text: install_hints::render(lang),
+                attachments: Vec::new(),
+                display: None,
+            },
+        )
+    }
+    let text = run_on_session(&a, &ctx.cwd, &s).map_err(fn(e) { ToolError::Other(e) })?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// The resolved file a file op works on; `path` required and the file must exist.
+fn file_target(a: &SymArgs, cwd: &str) -> Result<String, String> {
+    let Some(p) = a.path.as_deref() else {
+        return Err(format("symbols {}: `path` is required", a.op))
+    }
+    let path = pa::resolve(cwd, p)
+    if !std::path::Path::new(path.as_str()).is_file() {
+        return Err(format("symbols {}: file not found: {path}", a.op))
+    }
+    Ok(path)
+}
+
+/// Everything after the session is in hand (also the unit-test seam, with a mock server).
+pub fn run_on_session(a: &SymArgs, cwd: &str, s: &LspSession) -> Result<String, String> {
+    if a.op == "workspace_symbols" {
+        return workspace_symbols(&a.name, s)
+    }
+    let path = file_target(a, cwd)?
+    let Some(d) = detect_for_path(cwd, &path) else {
+        return Err(format("could not detect language for {path}"))
+    }
+    let uri = s.ensure_document_open(&path, d.language.language_id())?
+    if a.op == "diagnostics" {
+        return diagnostics(s, &uri, &path)
+    }
+    let (line0, char0, uri) = match (a.line, a.character) {
+        (Some(l), Some(c)) => (l.saturating_sub(1), c.saturating_sub(1), uri)
+        _ => resolve_via_workspace_symbol(s, &a.name, &path)?
+    }
+    let at = format("{path}:{}:{}", line0 + 1, char0 + 1)
+    match a.op {
+        "definition" => {
+            let locs = definition_locations(&s.definition(&uri, line0, char0)?)
+            if locs.is_empty() {
+                return Ok(
+                    format(
+                        "no definition found for `{}` at {at}\n(rust-analyzer may still be indexing — try again in a few seconds)",
+                        a.name,
+                    ),
+                )
+            }
+            Ok(format_locations(&locs, SYMBOLS_MAX_RESULTS))
+        }
+        "references" => {
+            let locs = array_of(&s.references_for(&uri, line0, char0)?)
+            if locs.is_empty() {
+                return Ok(format("no references found for `{}` at {at}", a.name))
+            }
+            Ok(format_locations(&locs, SYMBOLS_MAX_RESULTS))
+        }
+        "hover" => {
+            let hover = s.hover_at(&uri, line0, char0)?
+            let rendered = match hover.get("contents") {
+                Some(c) => hover_contents_to_string(c)
+                None => String::new()
+            }
+            if rendered.is_empty() {
+                return Ok(format("no hover info for `{}` at {at}", a.name))
+            }
+            Ok(format("hover for `{}` at {at}:\n{rendered}", a.name))
+        }
+        _ => callers(a, s, &uri, line0, char0, &at)
+    }
+}
+
+fn array_of(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// A `Location`, a `Location` array or a `LocationLink` array, as `Location`s.
+/// `null` reads as no locations.
+fn definition_locations(v: &Value) -> Vec<Value> {
+    if v.is_object() {
+        return vec![v.clone()]
+    }
+    let mut out = Vec::new()
+    for item in array_of(v) {
+        match item.get_str("targetUri") {
+            Some(u) => out.push(
+                json!({
+                    "uri": u,
+                    "range": item.get("targetSelectionRange").cloned().unwrap_or(json!({})),
+                }),
+            )
+            None => out.push(item)
+        }
+    }
+    out
+}
+
+/// 0-based `(line, character)` of a range's start.
+fn start_of(range: Option<&Value>) -> (u32, u32) {
+    let start = range.and_then(fn(r) { r.get("start") })
+    (
+        u32::saturating_from(start.and_then(fn(p) { p.get_u64("line") }).unwrap_or(0)),
+        u32::saturating_from(start.and_then(fn(p) { p.get_u64("character") }).unwrap_or(0)),
+    )
+}
+
+/// `path:line:col` per location, 1-based, capped with a footer.
+pub fn format_locations(locs: &[Value], max: usize) -> String {
+    let mut out = String::new()
+    for loc in locs.iter().take(max) {
+        let (line, ch) = start_of(loc.get("range"))
+        let path = uri_to_path(loc.get_str("uri").unwrap_or(""))
+        out.push_str(&format("{path}:{}:{}\n", line + 1, ch + 1))
+    }
+    if locs.len() > max {
+        out.push_str(&format("[truncated, {} more locations hidden]\n", locs.len() - max))
+    }
+    out.trim_end().to_string()
+}
+
+fn diagnostics(s: &LspSession, uri: &str, path: &str) -> Result<String, String> {
+    let start = std::time::Instant::now()
+    let mut diags = s.diagnostics_for(uri)
+    let mut tick = std::sync::Mutex::new(())
+    while diags.is_empty() && start.elapsed().as_secs() < SYMBOLS_DIAGNOSTICS_WAIT_SECS {
+        std::sync::Condvar::new().wait_timeout(
+            &mut tick.lock(),
+            std::time::Duration::from_millis(SYMBOLS_DIAGNOSTICS_POLL_MS),
+        )
+        diags = s.diagnostics_for(uri)
+    }
+    if diags.is_empty() {
+        return Ok(
+            format(
+                "no diagnostics for {path} (rust-analyzer may still be indexing — retry in a few seconds)",
+            ),
+        )
+    }
+    let mut out = String::new()
+    for d in diags.iter().take(CHECK_MAX_OUTPUT_LINES) {
+        let header = match (d.severity, &d.code) {
+            (Severity::Error, Some(c)) => format("error[{c}]: {}\n", d.message)
+            (Severity::Error, None) => format("error: {}\n", d.message)
+            (Severity::Warning, Some(c)) => format("warning[{c}]: {}\n", d.message)
+            (Severity::Warning, None) => format("warning: {}\n", d.message)
+            (Severity::Note, _) => format("note: {}\n", d.message)
+        }
+        out.push_str(&header)
+        out.push_str(&format("  {}:{}:{}\n\n", d.path, d.line, d.character))
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// One `callers` hit: the calling item, its first call site, and the hop it was found at.
+pub struct CallerHit {
+    pub hop: u32
+    pub name: String
+    pub path: String
+    pub line: u32
+    pub character: u32
+    pub extra_sites: usize
+}
+
+pub fn format_callers(name: &str, depth: u32, hits: &[CallerHit], truncated: bool) -> String {
+    let mut out = format("callers of `{name}` (depth {depth}):\n")
+    for h in hits {
+        out.push_str(&format("[{}] {}  {}:{}:{}", h.hop, h.name, h.path, h.line, h.character))
+        if h.extra_sites > 0 {
+            out.push_str(&format(" (+{} more sites)", h.extra_sites))
+        }
+        out.push_str("\n")
+    }
+    if truncated {
+        out.push_str(&format("[truncated at {SYMBOLS_MAX_RESULTS} callers; lower `depth`]\n"))
+    }
+    out.trim_end().to_string()
+}
+
+/// Identity of a call-hierarchy item: uri and selection start.
+fn item_key(item: &Value) -> (String, u32, u32) {
+    let (l, c) = start_of(item.get("selectionRange"))
+    (item.get_str("uri").unwrap_or("").to_string(), l, c)
+}
+
+/// A call-hierarchy item's name and file path.
+fn item_label(item: &Value) -> (String, String) {
+    (item.get_str("name").unwrap_or("").to_string(), uri_to_path(item.get_str("uri").unwrap_or("")))
+}
+
+/// Breadth-first reverse traversal of `callHierarchy/incomingCalls`.
+fn callers(a: &SymArgs, s: &LspSession, uri: &str, line0: u32, char0: u32, at: &str) -> Result<
+    String,
+    String,
+> {
+    let depth = a.depth.unwrap_or(1).clamp(1, SYMBOLS_MAX_CALLER_DEPTH)
+    let roots = array_of(&s.prepare_call_hierarchy(uri, line0, char0)?)
+    if roots.is_empty() {
+        return Ok(
+            format(
+                "no call hierarchy for `{}` at {at} (not a function, or the server is still indexing)",
+                a.name,
+            ),
+        )
+    }
+    let mut seen: Vec<(String, u32, u32)> = roots.iter().map(item_key).collect()
+    let mut frontier = roots
+    let mut hits: Vec<CallerHit> = Vec::new()
+    let mut truncated = false
+    let mut hop = 1
+    while hop <= depth && !truncated {
+        let mut next: Vec<Value> = Vec::new()
+        for item in &frontier {
+            if truncated {
+                break
+            }
+            for call in array_of(&s.incoming_calls(item)?) {
+                let Some(from) = call.get("from") else {
+                    continue
+                }
+                let key = item_key(from)
+                if seen.contains(&key) {
+                    continue
+                }
+                seen.push(key)
+                if hits.len() >= SYMBOLS_MAX_RESULTS {
+                    truncated = true
+                    break
+                }
+                let ranges = call.get_array("fromRanges").cloned().unwrap_or_default()
+                let (line, ch) = match ranges.first() {
+                    Some(r) => start_of(Some(r))
+                    None => start_of(from.get("selectionRange"))
+                }
+                let (name, path) = item_label(from)
+                hits.push(
+                    CallerHit {
+                        hop,
+                        name,
+                        path,
+                        line: line + 1,
+                        character: ch + 1,
+                        extra_sites: ranges.len().saturating_sub(1),
+                    },
+                )
+                next.push(from.clone())
+            }
+        }
+        if next.is_empty() {
+            break
+        }
+        frontier = next
+        hop += 1
+    }
+    if hits.is_empty() {
+        return Ok(format("no callers found for `{}`", a.name))
+    }
+    Ok(format_callers(&a.name, depth, &hits, truncated))
+}
+
+/// MarkedString (`String` or `{language, value}`) as text.
+fn marked_string(v: &Value) -> String {
+    match v.as_str() {
+        Some(s) => s.to_string()
+        None => format(
+            "```{}\n{}\n```",
+            v.get_str("language").unwrap_or(""),
+            v.get_str("value").unwrap_or(""),
+        )
+    }
+}
+
+fn hover_contents_to_string(c: &Value) -> String {
+    if let Some(arr) = c.as_array() {
+        return arr.iter().map(marked_string).collect::<Vec<String>>().join("\n")
+    }
+    if c.get_str("language").is_some() || c.is_string() {
+        return marked_string(c)
+    }
+    c.get_str("value").unwrap_or("").to_string()
+}
+
+/// `workspace/symbol` search; no `path` needed.
+fn workspace_symbols(query: &str, s: &LspSession) -> Result<String, String> {
+    let symbols = array_of(&s.workspace_symbols(query)?)
+    if symbols.is_empty() {
+        return Ok(format("workspace_symbols: no results for `{query}`"))
+    }
+    let mut out = String::new()
+    for sym in symbols.iter().take(SYMBOLS_MAX_RESULTS) {
+        let kind = symbol_kind_name(sym.get_i64("kind").unwrap_or(0))
+        let name = sym.get_str("name").unwrap_or("")
+        let loc = sym.get("location")
+        let path = uri_to_path(loc.and_then(fn(l) { l.get_str("uri") }).unwrap_or(""))
+        let (line, ch) = start_of(loc.and_then(fn(l) { l.get("range") }))
+        match sym.get_str("containerName") {
+            Some(c) if !c.is_empty() => out.push_str(
+                &format("{kind} {name} — {c}  {path}:{}:{}\n", line + 1, ch + 1),
+            )
+            _ => out.push_str(&format("{kind} {name}  {path}:{}:{}\n", line + 1, ch + 1))
+        }
+    }
+    if symbols.len() > SYMBOLS_MAX_RESULTS {
+        out.push_str(
+            &format("[truncated, {} more symbols hidden]\n", symbols.len() - SYMBOLS_MAX_RESULTS),
+        )
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// `name` via `workspace/symbol` to 0-based `(line, character, uri)`; no exact match falls back to the
+/// first `\bname\b` in the file.
+fn resolve_via_workspace_symbol(s: &LspSession, name: &str, path: &str) -> Result<
+    (u32, u32, String),
+    String,
+> {
+    for sym in array_of(&s.workspace_symbols(name)?) {
+        if sym.get_str("name") == Some(name) {
+            let loc = sym.get("location")
+            let (l, c) = start_of(loc.and_then(fn(x) { x.get("range") }))
+            return Ok((l, c, loc.and_then(fn(x) { x.get_str("uri") }).unwrap_or("").to_string()))
+        }
+    }
+    let (l, c) = find_symbol_position(path, name)?
+    Ok((l, c, file_uri(path)))
+}
+
+/// First `\bname\b` in `path`: 0-based line and UTF-16 column.
+pub fn find_symbol_position(path: &str, name: &str) -> Result<(u32, u32), String> {
+    let text = std::fs::read_to_string(path).map_err(fn(e) { e.to_string() })?
+    let pattern = Regex::new(&format("\\b{}\\b", escape(name))).map_err(
+        fn(e) { format("invalid identifier regex: {}", e.message()) },
+    )?
+    let mut idx: u32 = 0
+    for line in text.lines() {
+        if let Some(m) = pattern.find(line) {
+            let mut col: u32 = 0
+            for c in line[..m.start].chars() {
+                col += u32::saturating_from(c.len_utf16())
+            }
+            return Ok((idx, col))
+        }
+        idx += 1
+    }
+    Err(format("symbols: identifier `{name}` not found in {path}"))
+}

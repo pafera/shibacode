@@ -1,0 +1,1 @@
+There is no shell: you cannot run `git`, `cargo`, `npm`, or any other command line. Use `check`/`test` to verify, `glob`/`grep` to find paths, `read_text_file` to read. There is no substitute tool for shell execution and no other tool can commit to git.

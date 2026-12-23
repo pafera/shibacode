@@ -1,0 +1,306 @@
+//! Memo for `hardened_git_env`'s `git config` probe: an entry is served while every
+//! file git could have read config from, or whose appearance would change which repo it finds, stats
+//! identical to when it was filled. Anything git might resolve differently is not cached.
+use std::collections::Map
+use std::path::Path
+use std::sync::{LazyLock, Mutex}
+
+use pkg::git::hardened::Rec
+
+const MAX_ENTRIES: usize = pkg::base::limits::GIT_PROBE_CACHE_MAX_ENTRIES
+
+/// A write this close before the probe may carry a ctime that reads older than it is.
+const RACY_MARGIN_NS: u64 = pkg::base::limits::GIT_PROBE_RACY_MARGIN_MS * 1_000_000
+
+/// Any of these changes what git reads or which repo it finds.
+///
+/// `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` used to bypass too, which left the cache dead
+/// wherever they are set — `tests/e2e/run.py` sets `/dev/null`, and so do CI, nix and dotfile
+/// managers. Their value and the file it names are now part of the key instead, so the probe is
+/// reused exactly as long as git would read the same config.
+const BYPASS_VARS: [&str; 8] = [
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+]
+
+/// The two config-path variables whose value and target file join the key rather than bypassing it.
+const CONFIG_PATH_VARS: [&str; 2] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]
+
+struct Entry {
+    stamps: Vec<(String, String)>
+    env: Vec<(String, String)>
+}
+
+static CACHE: LazyLock<Mutex<Map<String, Entry>>> = LazyLock::new(new_cache)
+
+fn new_cache() -> Mutex<Map<String, Entry>> {
+    Mutex::new(Map::new())
+}
+
+pub struct Key {
+    dir: String
+    home: Option<String>
+    xdg: Option<String>
+    /// `(variable, value)` for each of [`CONFIG_PATH_VARS`] that is set, in that fixed order so the
+    /// id is stable across calls.
+    config_paths: Vec<(String, String)>
+    id: String
+}
+
+/// `None` = do not cache this call.
+pub fn key(dir: &str) -> Option<Key> {
+    for v in &BYPASS_VARS {
+        if std::env::var(v).is_ok() {
+            return None
+        }
+    }
+    let canon = std::fs::canonicalize(dir).ok()?.to_string_lossy()
+    let home = std::env::var("HOME").ok()
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok()
+    let mut config_paths: Vec<(String, String)> = Vec::new()
+    for v in &CONFIG_PATH_VARS {
+        if let Ok(val) = std::env::var(v) {
+            config_paths.push((v.to_string(), val))
+        }
+    }
+    let id = format(
+        "{canon}\0{}\0{}\0{}",
+        home.clone().unwrap_or(String::new()),
+        xdg.clone().unwrap_or(String::new()),
+        id_suffix(&config_paths),
+    )
+    Some(
+        Key {
+            dir: canon,
+            home,
+            xdg,
+            config_paths,
+            id,
+        },
+    )
+}
+
+/// The `config_paths` half of the key: `var=value` joined by NULs, so a different value — or a
+/// variable that was unset before — is a different key.
+fn id_suffix(config_paths: &Vec<(String, String)>) -> String {
+    let mut s = String::new()
+    for (k, v) in config_paths {
+        s.push_str(k)
+        s.push('=')
+        s.push_str(v)
+        s.push('\0')
+    }
+    s
+}
+
+/// The file a `GIT_CONFIG_*` variable points at, resolved the way git resolves it: `~/` expands, a
+/// relative path is relative to the dir the probe runs in, and the empty value means git's own
+/// default (already covered by `watched`).
+fn config_path_target(k: &Key, val: &str) -> Option<String> {
+    if val.is_empty() {
+        return None
+    }
+    if let Some(rest) = val.strip_prefix("~/") {
+        return Some(join(k.home.as_ref()?, rest))
+    }
+    if val.starts_with('~') {
+        return None
+    }
+    if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(val)) {
+        return Some(val.to_string())
+    }
+    Some(join(&k.dir, val))
+}
+
+/// `absent`, `dir` (kind only: a `.git` dir's mtime moves on every lockfile) or a file identity.
+fn stamp(p: &str) -> String {
+    match std::fs::metadata(p) {
+        Err(_) => "absent".to_string()
+        Ok(m) => if m.is_dir() {
+            "dir".to_string()
+        } else {
+            format(
+                "f:{}:{}:{}:{}:{}",
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.modified().duration_since_epoch().saturating_nanos(),
+                m.changed().duration_since_epoch().saturating_nanos(),
+            )
+        }
+    }
+}
+
+fn ctime_ns(p: &str) -> Option<u64> {
+    let m = std::fs::metadata(p).ok()?
+    if m.is_dir() {
+        return None
+    }
+    Some(m.changed().duration_since_epoch().saturating_nanos())
+}
+
+pub fn get(k: &Key) -> Option<Vec<(String, String)>> {
+    let id = k.id.clone()
+    CACHE.force().with(
+        fn(c) {
+            match c.get(&id) {
+                Some(e) => {
+                    for (p, s) in &e.stamps {
+                        if stamp(p) != *s {
+                            return None
+                        }
+                    }
+                    Some(e.env.clone())
+                }
+                None => None
+            }
+        },
+    )
+}
+
+/// Cache `env` if every watched file predates `start_ns` (the probe's spawn, epoch ns).
+pub fn put(k: &Key, recs: &[Rec], start_ns: u64, env: &Vec<(String, String)>) {
+    let Some(paths) = watched(k, recs) else {
+        return
+    }
+    let mut stamps: Vec<(String, String)> = Vec::new()
+    for p in paths {
+        if let Some(ct) = ctime_ns(&p) {
+            // Whole-second ctime (coarse clocks) gets a one-second margin.
+            let margin = if ct % 1_000_000_000 == 0 {
+                1_000_000_000
+            } else {
+                RACY_MARGIN_NS
+            }
+            if ct + margin >= start_ns {
+                return
+            }
+        }
+        let s = stamp(&p)
+        stamps.push((p, s))
+    }
+    let id = k.id.clone()
+    let env = env.clone()
+    CACHE.force().with_mut(
+        fn(c) {
+            if c.len() >= MAX_ENTRIES {
+                c.clear()
+            }
+            let _ = c.insert(
+                id.clone(),
+                Entry {
+                    stamps: stamps.clone(),
+                    env: env.clone(),
+                },
+            )
+        },
+    )
+}
+
+pub fn is_include(key: &str) -> bool {
+    key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))
+}
+
+fn join(base: &str, rel: &str) -> String {
+    Path::new(base).join(rel).to_string_lossy()
+}
+
+/// Every path whose change could change the probe's output; `None` when git's view cannot be
+/// reproduced with confidence.
+fn watched(k: &Key, recs: &[Rec]) -> Option<Vec<String>> {
+    let mut w: Vec<String> = Vec::new()
+    if let Some(h) = &k.home {
+        w.push(join(h, ".gitconfig"))
+    }
+    match (&k.xdg, &k.home) {
+        (Some(x), _) if !x.is_empty() => w.push(join(x, "git/config"))
+        (_, Some(h)) => w.push(join(h, ".config/git/config"))
+        _ => {}
+    }
+    // A set `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` replaces the file git would
+    // otherwise read, so the file it names is watched instead of the default one. Its *value* is
+    // already in the key, so a change of value is a different entry; this watches the contents.
+    for (_var, val) in &k.config_paths {
+        match config_path_target(k, val) {
+            Some(p) => w.push(p)
+            // A `~user/...` form this cannot expand is not worth guessing about.
+            None if !val.is_empty() => return None
+            None => {}
+        }
+    }
+    let (top, gitdir) = discover(&k.dir, &mut w)?
+    let common = match std::fs::read_to_string(join(&gitdir, "commondir")) {
+        Ok(c) => join(&gitdir, c.trim_end())
+        Err(_) => gitdir.clone()
+    }
+    for f in ["commondir", "HEAD", "config.worktree"] {
+        w.push(join(&gitdir, f))
+    }
+    let cfg = join(&common, "config")
+    w.push(cfg.clone())
+    // Git must have read the config we think it did.
+    let mut local: Option<&Rec> = None
+    for r in recs {
+        if r.scope == "local" && r.key == "core.repositoryformatversion" {
+            local = Some(r)
+            break
+        }
+    }
+    let local = local?
+    let origin = join(&top, local.origin.strip_prefix("file:")?)
+    if std::fs::canonicalize(&origin).ok()?.to_string_lossy() != std::fs::canonicalize(
+        &cfg,
+    ).ok()?.to_string_lossy() {
+        return None
+    }
+    for r in recs {
+        if !is_include(&r.key) {
+            continue
+        }
+        let from = join(&top, r.origin.strip_prefix("file:")?)
+        let t = if let Some(rest) = r.val.strip_prefix("~/") {
+            join(k.home.as_ref()?, rest)
+        } else if r.val.starts_with('~') || r.val.starts_with('%') {
+            return None
+        } else {
+            let parent = Path::new(from.as_str()).parent()?.to_string_lossy()
+            join(&parent, &r.val)
+        }
+        w.push(t)
+    }
+    Some(w)
+}
+
+/// Git's upward `.git` search from `dir`, pushing each level's `.git` and `HEAD` (a bare-repo
+/// marker) so their appearance invalidates. Returns (toplevel, gitdir).
+fn discover(dir: &str, w: &mut Vec<String>) -> Option<(String, String)> {
+    let mut cur = dir.to_string()
+    loop {
+        let dg = join(&cur, ".git")
+        let s = stamp(&dg)
+        w.push(dg.clone())
+        if s == "dir" {
+            return Some((cur, dg))
+        }
+        if s != "absent" {
+            let txt = std::fs::read_to_string(&dg).ok()?
+            let rel = txt.strip_prefix("gitdir: ")?.trim_end()
+            return Some((cur.clone(), join(&cur, rel)))
+        }
+        let head = join(&cur, "HEAD")
+        if stamp(&head) != "absent" {
+            return None
+        }
+        w.push(head)
+        let Some(p) = Path::new(cur.as_str()).parent() else {
+            return None
+        }
+        cur = p.to_string_lossy()
+    }
+}

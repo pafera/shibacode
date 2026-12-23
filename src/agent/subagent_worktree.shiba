@@ -1,0 +1,487 @@
+//! Agent: `spawn_subagent isolation:"worktree"` — the worker runs in a private git worktree
+//! cut from HEAD, and its diff is applied back onto the parent's working tree when it returns.
+//!
+//! Six workers shared the checkout the parent was editing. A half-finished parent
+//! edit broke the build under three of them, each blamed "another session's WIP" and worked around
+//! it, and one committed to the parent's branch mid-run. A worktree from HEAD compiles, and nothing
+//! a worker does lands until the parent's tree accepts the patch.
+use std::path::PathBuf
+use std::sync::atomic::AtomicBool
+use std::sync::{LazyLock, Mutex}
+
+use pkg::base::paths::worktree_path_for
+use pkg::git::branch::delete_branch
+use pkg::git::hardened::{git_hardened, git_hardened_stdin}
+use pkg::git::worktree::{worktree_add, worktree_remove}
+
+/// One worker's private checkout.
+pub struct SubagentWorktree {
+    root: String
+    path: String
+    branch: String
+    base: String
+    /// Session id of the parent that spawned it; only its main-turn end prunes.
+    owner: String
+    /// A WIP commit sits on `branch`: `remove` keeps it.
+    kept: AtomicBool
+}
+
+/// (owner session id, path, failed removals).
+static KEPT: LazyLock<Mutex<Vec<(String, String, u8)>>> = LazyLock::new(new_kept)
+
+fn new_kept() -> Mutex<Vec<(String, String, u8)>> {
+    Mutex::new(Vec::new())
+}
+
+const PRUNE_TRIES: u8 = 3
+
+/// `owner`'s main-turn end: remove each of its kept worktrees with no changes since the WIP commit
+/// (the parent's post-commit writes keep it); the branch stays. A failed removal retries up to
+/// `PRUNE_TRIES` turns, then is dropped with a log.
+pub fn prune_kept(owner: &str) {
+    let mine = KEPT.with_mut(
+        fn(v) {
+            let all = std::mem::take(v)
+            let mut mine = Vec::new()
+            for e in all {
+                if e.0.as_str() == owner {
+                    mine.push(e)
+                } else {
+                    v.push(e)
+                }
+            }
+            mine
+        },
+    )
+    for (o, p, tries) in mine {
+        if !std::fs::exists(p.as_str()) {
+            continue
+        }
+        match git_out(&p, &["status", "--porcelain"]) {
+            Ok(st) => {
+                if !st.is_empty() {
+                    KEPT.with_mut(fn(v) { v.push((o.clone(), p.clone(), tries)) })
+                    continue
+                }
+            }
+            Err(e) => {
+                if tries + 1 >= PRUNE_TRIES {
+                    pkg::base::log::warn("subagent_worktree", &format("prune of {p} gave up: {e}"))
+                } else {
+                    KEPT.with_mut(fn(v) { v.push((o.clone(), p.clone(), tries + 1)) })
+                }
+                continue
+            }
+        }
+        if let Err(e) = worktree_remove(&p) {
+            if tries + 1 >= PRUNE_TRIES {
+                pkg::base::log::warn(
+                    "subagent_worktree",
+                    &format("prune of {p} failed, giving up: {e}"),
+                )
+            } else {
+                KEPT.with_mut(fn(v) { v.push((o.clone(), p.clone(), tries + 1)) })
+            }
+        }
+    }
+}
+
+/// `git <args>` in `dir`, trimmed stdout; `git {args} failed: {stderr}` otherwise.
+fn git_out(dir: &str, args: &[&str]) -> Result<String, String> {
+    let o = git_hardened(dir, args)?
+    if o.status != 0 {
+        return Err(format("git {} failed: {}", args.join(" "), o.stderr.trim()))
+    }
+    Ok(o.stdout.trim().to_string())
+}
+
+impl SubagentWorktree {
+    /// A fresh `subagent-<id>-<hex>` worktree of the repo holding `cwd`.
+    ///
+    /// Not `goal-*`: the goal janitor and the worktree write guard key on that prefix.
+    pub fn create(cwd: &str, id: u64, owner: &str) -> Result<SubagentWorktree, String> {
+        let root = git_out(cwd, &["rev-parse", "--show-toplevel"]).map_err(
+            fn(e) { format("isolation \"worktree\" needs a git repository (git said: {e})") },
+        )?
+        let base = git_out(&root, &["rev-parse", "HEAD"])?
+        let millis = std::time::SystemTime::now().duration_since_epoch().as_millis()
+        let branch = format("subagent-{id}-{millis:x}")
+        // Forward-slashed: the worktree path is shown to the model (envelope, brief, finish).
+        let path = pkg::base::path_access::slashed(
+            &worktree_path_for(&root, &branch).to_string_lossy(),
+        )
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            let _ = std::fs::create_dir_all(parent.to_string_lossy().as_str())
+        }
+        let seed = pkg::goal::lifecycle::resolve_goal_worktree_seed(&root)
+        worktree_add(&root, &path, &branch, &seed)?
+        Ok(
+            SubagentWorktree {
+                root,
+                path,
+                branch,
+                base,
+                owner: owner.to_string(),
+                kept: AtomicBool::new(false),
+            },
+        )
+    }
+    /// `dir` (inside the parent's repo) as the same place inside the worktree.
+    pub fn map(&self, dir: &str) -> String {
+        let canon_root = pkg::exec::pgroups::canonical(&self.root)
+        let canon_dir = pkg::exec::pgroups::canonical(dir)
+        match canon_dir.strip_prefix(canon_root.as_str()) {
+            Some(rel) => {
+                // The canonical rel is Windows-spelled (`\sub\dir`): slash it so the mapped
+                // path never mixes separators.
+                let r = pkg::base::path_access::slashed(rel).trim_start_matches('/').to_string()
+                // `PathBuf::join("")` keeps the separator, so the worktree
+                // root maps to `{path}/`, not `{path}`. The envelope line is compared byte-exactly.
+                if r.is_empty() {
+                    format("{}/", self.path)
+                } else {
+                    format("{}/{r}", self.path)
+                }
+            }
+            None => match canon_dir.strip_prefix(self.root.as_str()) {
+                Some(rel) => {
+                    let r = pkg::base::path_access::slashed(rel).trim_start_matches('/').to_string()
+                    if r.is_empty() {
+                        format("{}/", self.path)
+                    } else {
+                        format("{}/{r}", self.path)
+                    }
+                }
+                None => self.path.clone()
+            }
+        }
+    }
+    /// Prepended to the brief: the parent wrote it against its own checkout.
+    pub fn brief(&self) -> String {
+        format(
+            "[isolation: you are in a private git worktree at {}, a copy of {} at HEAD. Edit files ONLY under {} — a path under {} in this brief means the same relative path here. Your changes are applied to the parent's tree when you finish; do not commit or push.]\n\n",
+            self.path,
+            self.root,
+            self.path,
+            self.root,
+        )
+    }
+    /// A run cut off by its tool-call or time cap: commit its uncommitted work on the branch (never
+    /// in the main checkout). `None` when there is nothing to commit; the note names the commit.
+    pub fn salvage_commit(&self, task: &str) -> Option<String> {
+        pkg::exec::pgroups::kill_under_all(&self.path)
+        let task = task.strip_prefix(self.brief().as_str()).unwrap_or(task)
+        let (note, committed) = wip_commit(&self.path, task, &self.branch)?
+        if committed {
+            self.kept.store(true)
+        }
+        Some(note)
+    }
+    /// Apply the worker's changes to the parent's tree and remove the worktree; on a conflict, keep
+    /// both and say where they are.
+    pub fn finish(&self) -> String {
+        match self.try_finish() {
+            Ok(note) => note
+            Err(e) => {
+                format(
+                    "[isolation: could not bring the worktree back ({e}); it is kept at {} on branch `{}`]",
+                    self.path,
+                    self.branch,
+                )
+            }
+        }
+    }
+    fn try_finish(&self) -> Result<String, String> {
+        // Kills adopted groups and every registered hook's work under the worktree (jobs,
+        // terminals), so nothing is still writing when the diff is taken.
+        pkg::exec::pgroups::kill_under_all(&self.path)
+        git_out(&self.path, &["add", "-A"])?
+        // Index vs the fork point: covers the worker's commits, edits and new files alike.
+        let files = git_out(&self.path, &["diff", "--cached", "--name-only", self.base.as_str()])?
+        if files.is_empty() {
+            self.remove()
+            return Ok("[isolation: the subagent changed no files]")
+        }
+        // `--binary` output is base85 over printable ASCII, so carrying it as a `String` is
+        // byte-exact; the stdin seam takes its bytes unchanged.
+        let patch = git_hardened(&self.path, &["diff", "--cached", "--binary", self.base.as_str()])?
+        if patch.status != 0 {
+            return Err(format("git diff --cached failed: {}", patch.stderr.trim()))
+        }
+        let applied = git_hardened_stdin(
+            &self.root,
+            &["apply", "--binary", "--whitespace=nowarn", "-"],
+            patch.stdout.as_bytes(),
+        )?
+        let list = files.replace('\n', ", ")
+        if applied.status == 0 {
+            self.remove()
+            return Ok(
+                format(
+                    "[isolation: applied the subagent's changes to your working tree, uncommitted: {list}]",
+                ),
+            )
+        }
+        // Kept on the branch, so committing here is what preserves them.
+        git_out(
+            &self.path,
+            &[
+                "-c",
+                "user.name=shibacode-subagent",
+                "-c",
+                "user.email=subagent@shibacode.invalid",
+                "commit",
+                "-q",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "subagent work",
+            ],
+        )?
+        KEPT.with_mut(fn(v) { v.push((self.owner.clone(), self.path.clone(), 0)) })
+        let mut why_lines: Vec<&str> = Vec::new()
+        for l in applied.stderr.lines() {
+            if why_lines.len() >= 3 {
+                break
+            }
+            why_lines.push(l)
+        }
+        let short = pkg::base::text::head(&self.base, 12)
+        Ok(
+            format(
+                "[isolation: the subagent's changes ({list}) did NOT apply to your working tree — {}. They are on branch `{}` (worktree {}, removed at turn end; the branch stays). Review with `git diff {short}..{}` and bring over what you want; after the turn ends, `git branch -D {}`, or `git worktree remove --force {}` first to delete it now]",
+                why_lines.join("; "),
+                self.branch,
+                self.path,
+                self.branch,
+                self.branch,
+                self.path,
+            ),
+        )
+    }
+    /// Both failures are logged and nothing more: a leaked worktree is a cleanup problem, not a lost
+    /// result.
+    fn remove(&self) {
+        if let Err(e) = worktree_remove(&self.path) {
+            pkg::base::log::warn(
+                "subagent_worktree",
+                &format("removal of {} failed: {e}", self.path),
+            )
+        }
+        if self.kept.load() {
+            return
+        }
+        if let Err(e) = delete_branch(&self.root, &self.branch) {
+            pkg::base::log::warn(
+                "subagent_worktree",
+                &format("branch deletion of {} failed: {e}", self.branch),
+            )
+        }
+    }
+    /// The worktree path, for a caller that wants to report it.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+    /// The branch the work is kept on when the patch does not apply.
+    pub fn branch(&self) -> &str {
+        self.branch.as_str()
+    }
+}
+
+/// `WIP(subagent): <first line of the task, at most 60 bytes>`.
+// Unsalvaged work is committed as WIP(subagent): <task line>.
+pub fn wip_message(task: &str) -> String {
+    let line = task.lines().map(fn(l) { l.trim() }).find(fn(l) { !l.is_empty() }).unwrap_or("")
+    format("WIP(subagent): {}", pkg::base::text::head(line, 60))
+}
+
+/// WIP-commit `path`'s uncommitted work on `branch`: `(note, committed)`; `None` when clean.
+fn wip_commit(path: &str, task: &str, branch: &str) -> Option<(String, bool)> {
+    let dirty = match git_out(path, &["status", "--porcelain"]) {
+        Ok(s) => !s.is_empty()
+        Err(e) => return Some((format("[WIP commit failed: {e}]"), false))
+    }
+    if !dirty {
+        return None
+    }
+    let msg = wip_message(task)
+    let done = git_out(path, &["add", "-A"]).and_then(
+        fn(_) {
+            git_out(
+                path,
+                &[
+                    "-c",
+                    "user.name=shibacode-subagent",
+                    "-c",
+                    "user.email=subagent@shibacode.invalid",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    msg.as_str(),
+                ],
+            )
+        },
+    ).and_then(fn(_) { git_out(path, &["rev-parse", "--short", "HEAD"]) })
+    match done {
+        Ok(hash) => Some((format("[uncommitted work saved as {hash} on {branch}]"), true))
+        Err(e) => Some(
+            (
+                format("[WIP commit failed: {e}; the uncommitted work is in the worktree {path}]"),
+                false,
+            ),
+        )
+    }
+}
+
+/// A capped run in a worktree the parent made itself (`cwd`): WIP-commit it on its named branch.
+/// `None` when `cwd` is the parent's checkout, not a repo, on a detached HEAD, or clean.
+pub fn salvage_external(cwd: &str, parent_cwd: &str, task: &str) -> Option<String> {
+    let top = git_out(cwd, &["rev-parse", "--show-toplevel"]).ok()?
+    let parent_top = git_out(parent_cwd, &["rev-parse", "--show-toplevel"]).ok()
+    let canon = pkg::exec::pgroups::canonical(&top)
+    if parent_top.map_or(false, fn(p) { pkg::exec::pgroups::canonical(&p) == canon }) {
+        return None
+    }
+    let branch = git_out(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?
+    if branch.is_empty() {
+        return None
+    }
+    let (note, _) = wip_commit(&top, task, &branch)?
+    Some(note)
+}
+
+/// (path, branch) per worktree in `git worktree list --porcelain` output; branch empty when detached.
+pub fn parse_worktrees(porcelain: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    for l in porcelain.lines() {
+        if let Some(p) = l.strip_prefix("worktree ") {
+            out.push((p.to_string(), String::new()))
+        } else if let Some(b) = l.strip_prefix("branch refs/heads/") {
+            if let Some(last) = out.last_mut() {
+                last.1 = b.to_string()
+            }
+        }
+    }
+    out
+}
+
+/// A harness-managed worktree (`subagent-*`, `goal-*`), by branch or last path component.
+pub fn is_managed_worktree(path: &str, branch: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or("")
+    ["subagent-", "goal-"].iter().any(fn(p) { branch.starts_with(p) || leaf.starts_with(p) })
+}
+
+/// Worktrees of the repo at `cwd` (empty when not a repo or git is slow).
+pub fn list_worktrees(cwd: &str) -> Vec<(String, String)> {
+    match pkg::git::hardened::run_with_timeout(
+        cwd,
+        &["worktree", "list", "--porcelain"],
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(o) if o.status == 0 => parse_worktrees(&o.stdout)
+        _ => Vec::new()
+    }
+}
+
+fn toplevel(d: &str) -> Option<String> {
+    pkg::git::hardened::run_with_timeout(
+        d,
+        &["rev-parse", "--show-toplevel"],
+        std::time::Duration::from_secs(3),
+    ).ok().filter(fn(o) { o.status == 0 }).map(fn(o) { o.stdout.trim().to_string() })
+}
+
+/// Worktrees of the parent's repo and, when it differs, of the subagent's cwd repo.
+pub fn snapshot_worktrees(cwd: &str, parent_cwd: &str) -> Vec<(String, String)> {
+    let mut all = list_worktrees(parent_cwd)
+    if cwd != parent_cwd {
+        if toplevel(cwd) != toplevel(parent_cwd) {
+            for w in list_worktrees(cwd) {
+                if !all.contains(&w) {
+                    all.push(w)
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Paths already reported this session.
+static REPORTED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(fn() { Mutex::new(Vec::new()) })
+
+/// True the first time `path` is claimed.
+pub fn claim_report(path: &str) -> bool {
+    let mut g = REPORTED.force().lock()
+    if g.iter().any(fn(p) { p == path }) {
+        return false
+    }
+    g.push(path.to_string())
+    true
+}
+
+/// The note for one worktree given its `git status --porcelain` result.
+pub fn status_note(
+    path: &str,
+    branch: &str,
+    st: Result<pkg::git::hardened::GitOutput, String>,
+) -> Option<String> {
+    let at = if branch.is_empty() {
+        format("worktree {path}")
+    } else {
+        format("worktree {path} (branch {branch})")
+    }
+    match st {
+        Err(_) => Some(format("[{at}: status check timed out; it may have uncommitted changes]"))
+        Ok(o) if o.status != 0 => Some(
+            format("[{at}: status check failed; it may have uncommitted changes]"),
+        )
+        Ok(o) if o.stdout.trim().is_empty() => None
+        Ok(_) => {
+            let merge = if branch.is_empty() {
+                String::from("then merge it")
+            } else {
+                format("then `git merge {branch}`")
+            }
+            Some(
+                format(
+                    "[{at} has UNCOMMITTED changes; commit them there with tests passing, {merge}; do not copy them as a patch]",
+                ),
+            )
+        }
+    }
+}
+
+/// Whether a returned run gets the worktree note: not isolated (that has its own), and succeeded.
+pub fn wants_worktree_note(isolated: bool, ok: bool) -> bool {
+    !isolated && ok
+}
+
+/// Notes for new unmanaged worktrees (not in `before`, first report only) with uncommitted changes.
+pub fn uncommitted_worktree_note(
+    cwd: &str,
+    parent_cwd: &str,
+    before: &[(String, String)],
+) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new()
+    for (p, b) in snapshot_worktrees(cwd, parent_cwd) {
+        if before.contains(&(p.clone(), b.clone())) || is_managed_worktree(&p, &b) {
+            continue
+        }
+        let st = pkg::git::hardened::run_with_timeout(
+            &p,
+            &["status", "--porcelain"],
+            std::time::Duration::from_secs(3),
+        )
+        if let Some(n) = status_note(&p, &b, st) {
+            if claim_report(&p) {
+                lines.push(n)
+            }
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}

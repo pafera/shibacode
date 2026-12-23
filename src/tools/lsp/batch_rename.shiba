@@ -1,0 +1,359 @@
+//! tools::lsp: `batch_rename`, several `textDocument/rename` calls in one tool call with
+//! per-entry error reports.
+use std::time::{Duration, Instant}
+
+use pkg::lsp::install_hints
+use pkg::lsp::language::detect_for_path
+use pkg::lsp::registry::{SessionResult, session_for}
+use pkg::tools::args::{Args, missing_field}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::file_ops
+use pkg::tools::fs::guard
+use pkg::tools::fs::guard::{Approval, canon_for_access, check_toctou, outside_write_path_reason}
+use pkg::tools::lsp::workspace_edit::{apply_edits_to_text, is_valid_rename_identifier, parse_workspace_edit}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+#[derive(Deserialize)]
+pub struct Entry {
+    pub path: String
+    pub line: u32
+    pub character: u32
+    pub new_name: String
+}
+
+pub struct Parsed {
+    pub renames: Vec<Entry>
+    pub rename_files: bool
+}
+
+pub fn parse(args: &Args) -> Result<Parsed, ToolError> {
+    let Some(items) = args.get("renames").and_then(fn(v) { v.as_array() }) else {
+        return Err(ToolError::BadArguments(missing_field("renames")))
+    }
+    let mut renames: Vec<Entry> = Vec::new()
+    for it in items {
+        match std::json::from_value::<Entry>(it) {
+            Ok(e) => renames.push(e)
+            Err(e) => return Err(ToolError::BadArguments(format("{e}")))
+        }
+    }
+    Ok(Parsed { renames, rename_files: args.bool("rename_files").unwrap_or(true) })
+}
+
+/// The full write gate per entry, not just outside-project; one prompt aggregating
+/// every entry that needs approval.
+pub fn approval(args: &Args, cwd: &str) -> Result<Option<Approval>, ToolError> {
+    let p = parse(args)?
+    let mut needing: Vec<String> = Vec::new()
+    for e in &p.renames {
+        if file_ops::file_write_approval(cwd, &e.path).is_some() {
+            needing.push(e.path.clone())
+        }
+    }
+    if needing.is_empty() {
+        return Ok(None)
+    }
+    if needing.len() == 1 {
+        return Ok(file_ops::file_write_approval(cwd, &needing[0]))
+    }
+    Ok(
+        Some(
+            Approval {
+                reason: format(
+                    "renaming symbols in {} files that each require approval: {}",
+                    needing.len(),
+                    needing.join(", "),
+                ),
+                scope_key: None,
+            },
+        ),
+    )
+}
+
+/// The identifier touching `(line, character)`, both 0-based.
+pub fn ident_at(text: &str, line: usize, character: usize) -> Option<String> {
+    let src = text.lines().nth(line)?
+    let chars: Vec<char> = src.chars().collect()
+    let at = character.min(chars.len())
+    let mut start = at
+    while start > 0 && is_id(chars[start - 1]) {
+        start -= 1
+    }
+    let mut end = at
+    while end < chars.len() && is_id(chars[end]) {
+        end += 1
+    }
+    if start < end {
+        Some(chars[start..end].iter().collect::<String>())
+    } else {
+        None
+    }
+}
+
+fn is_id(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Only a file named after the symbol moves, and only to a sibling: a `new_name`
+/// with a separator or dot-prefix is refused. `Some(new_path)` when the new path
+/// differs, the old file exists and the new one doesn't.
+pub fn should_rename_file(path: &str, old_name: &str, new_name: &str) -> Option<String> {
+    let p = std::path::Path::new(path)
+    if p.file_stem()? != old_name {
+        return None
+    }
+    if new_name.is_empty() || new_name.starts_with(".") || new_name.contains("/") ||
+        new_name.contains("\\") {
+        return None
+    }
+    let dir = match path.rfind('/') {
+        Some(i) => path[..i + 1].to_string()
+        None => String::new()
+    }
+    let ext = match p.extension() {
+        Some(e) => format(".{e}")
+        None => String::new()
+    }
+    let new_path = format("{dir}{new_name}{ext}")
+    if new_path != path && std::fs::exists(path) && !std::fs::exists(new_path.as_str()) {
+        Some(new_path)
+    } else {
+        None
+    }
+}
+
+struct Acc {
+    errors: Vec<String>
+    changed: Vec<String>
+    skipped: Vec<String>
+    renamed: Vec<String>
+}
+
+fn error_text(e: ToolError) -> String {
+    match e {
+        ToolError::Other(m) => m
+        other => format("{other:?}")
+    }
+}
+
+/// One entry; `true` when it counts as completed.
+fn run_entry(i: usize, entry: &Entry, rename_files: bool, ctx: &ToolCtx, acc: &mut Acc) -> bool {
+    let label = format(
+        "entry {i} ({}@{}:{}:{})",
+        entry.new_name,
+        entry.path,
+        entry.line,
+        entry.character,
+    )
+    if !is_valid_rename_identifier(&entry.new_name) {
+        acc.errors.push(
+            format("  {label}: `new_name` {:?} is not a valid identifier", entry.new_name),
+        )
+        return false
+    }
+    let path = ctx.resolve(&entry.path)
+    if !std::fs::metadata(path.as_str()).map(fn(m) { m.is_file() }).unwrap_or(false) {
+        acc.errors.push(format("  {label}: file not found: {path}"))
+        return false
+    }
+    // Only this entry's own target was covered by `approval`; collateral edits are checked below.
+    let primary_canon = canon_for_access(&path)
+    let session = match session_for(&ctx.cwd, Some(&path)) {
+        Ok(SessionResult::Ok(s)) => s
+        Ok(SessionResult::NotInstalled(lang)) => {
+            acc.errors.push(format("  {label}: {}", install_hints::render(lang)))
+            return false
+        }
+        Err(e) => {
+            acc.errors.push(format("  {label}: failed to get LSP session: {e}"))
+            return false
+        }
+    }
+    let Some(detected) = detect_for_path(&ctx.cwd, &path) else {
+        acc.errors.push(format("  {label}: could not detect language for {path}"))
+        return false
+    }
+    let uri = match session.ensure_document_open(&path, detected.language.language_id()) {
+        Ok(u) => u
+        Err(e) => {
+            acc.errors.push(format("  {label}: failed to open document: {e}"))
+            return false
+        }
+    }
+    let line0 = entry.line.saturating_sub(1)
+    let char0 = entry.character.saturating_sub(1)
+    // Read before the edits land: the file move keys on the symbol's old name.
+    let old_name = match std::fs::read_to_string(path.as_str()) {
+        Ok(t) => ident_at(&t, line0 as usize, char0 as usize)
+        Err(_) => None
+    }
+    let params = std::json::parse(
+        &format(
+            "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line0},\"character\":{char0}}},\"newName\":{}}}",
+            std::json::to_string(&uri),
+            std::json::to_string(&entry.new_name),
+        ),
+    ).unwrap()
+    let poll_start = Instant::now()
+    let response = loop {
+        match session.request("textDocument/rename", params.clone()) {
+            Ok(r) if !r.is_null() => break r
+            // Null/error while warming up: retry until the 3 s budget is spent.
+            Ok(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Err(_) if poll_start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Ok(_) => {
+                acc.errors.push(
+                    format(
+                        "  {label}: no rename available (cursor not on a renameable identifier?)",
+                    ),
+                )
+                return false
+            }
+            Err(e) => {
+                acc.errors.push(format("  {label}: LSP rename request failed: {e}"))
+                return false
+            }
+        }
+    }
+    let file_edits = match parse_workspace_edit(&response) {
+        Ok(e) => e
+        Err(e) => {
+            acc.errors.push(format("  {label}: failed to parse WorkspaceEdit: {e}"))
+            return false
+        }
+    }
+    if file_edits.is_empty() {
+        acc.errors.push(format("  {label}: no edits returned"))
+        return false
+    }
+    let mut changed_files: Vec<String> = Vec::new()
+    let mut skipped_files: Vec<String> = Vec::new()
+    let project_root = std::fs::canonicalize(ctx.cwd.as_str()).map(fn(p) { p.to_string_lossy() })
+    for fe in &file_edits {
+        if let Some(reason) = outside_write_path_reason(&ctx.cwd, &fe.path) {
+            skipped_files.push(format("  {} ({reason})", fe.path))
+            continue
+        }
+        let fe_canon = canon_for_access(&fe.path)
+        if fe_canon != primary_canon {
+            if let Ok(root) = &project_root {
+                if let Some(reason) = file_ops::sensitive_inproject_write_reason(root, &fe_canon) {
+                    skipped_files.push(format("  {} ({reason})", fe.path))
+                    continue
+                }
+            }
+        }
+        // By-path validation above, kernel-level walk here (same pair as `rename`).
+        if let Err(e) = check_toctou(&fe.path, &ctx.cwd, "write") {
+            skipped_files.push(format("  {} ({})", fe.path, error_text(e)))
+            continue
+        }
+        let before = match std::fs::read_to_string(fe.path.as_str()) {
+            Ok(t) => t
+            Err(e) => {
+                acc.errors.push(format("  {label}: could not read {}: {}", fe.path, e.message()))
+                continue
+            }
+        }
+        let after = match apply_edits_to_text(&before, &fe.edits) {
+            Ok(a) => a
+            Err(e) => {
+                acc.errors.push(format("  {label}: failed to apply edits to {}: {e}", fe.path))
+                continue
+            }
+        }
+        if let Err(e) = guard::guarded_write(ctx, &fe.path, &after, "write") {
+            acc.errors.push(format("  {label}: could not write {}: {}", fe.path, error_text(e)))
+            continue
+        }
+        {
+            let mut g = ctx.files_changed.lock()
+            g.push(fe.path.clone())
+        }
+        if let Some(u) = &ctx.undo {
+            u.record(fe.path.clone(), before, after)
+        }
+        changed_files.push(fe.path.clone())
+    }
+    if rename_files {
+        if let Some(old) = &old_name {
+            if let Some(new_path) = should_rename_file(&path, old, &entry.new_name) {
+                // The on-disk move is a write like any other: walk the destination chain first.
+                if let Err(e) = check_toctou(&new_path, &ctx.cwd, "rename") {
+                    acc.errors.push(format("  {label}: {}", error_text(e)))
+                    return false
+                }
+                match std::fs::rename(path.as_str(), new_path.as_str()) {
+                    Ok(_) => acc.renamed.push(format("  {path} -> {new_path}"))
+                    Err(e) => acc.errors.push(
+                        format("  {label}: failed to rename {path} to {new_path}: {}", e.message()),
+                    )
+                }
+            }
+        }
+    }
+    for c in changed_files {
+        if !acc.changed.contains(&c) {
+            acc.changed.push(c)
+        }
+    }
+    for s in skipped_files {
+        if !acc.skipped.contains(&s) {
+            acc.skipped.push(s)
+        }
+    }
+    true
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let p = parse(args)?
+    if p.renames.is_empty() {
+        return Ok(text("batch_rename: no rename entries provided".to_string()))
+    }
+    let mut acc = Acc {
+        errors: Vec::new(),
+        changed: Vec::new(),
+        skipped: Vec::new(),
+        renamed: Vec::new(),
+    }
+    let mut ok = 0u32
+    for (i, entry) in p.renames.iter().enumerate() {
+        if run_entry(i, entry, p.rename_files, ctx, &mut acc) {
+            ok += 1
+        }
+    }
+    let mut out = format("batch_rename: completed {ok}/{} rename(s)", p.renames.len())
+    if !acc.changed.is_empty() {
+        out.push_str("\nchanged files:")
+        for c in &acc.changed {
+            out.push_str(&format("\n  {c}"))
+        }
+    }
+    if !acc.renamed.is_empty() {
+        out.push_str("\nrenamed files:")
+        for r in &acc.renamed {
+            out.push_str(&format("\n{r}"))
+        }
+    }
+    if !acc.skipped.is_empty() {
+        out.push_str("\nskipped (outside project tree):")
+        for s in &acc.skipped {
+            out.push_str(&format("\n{s}"))
+        }
+    }
+    if !acc.errors.is_empty() {
+        out.push_str("\nerrors:")
+        for e in &acc.errors {
+            out.push_str(&format("\n{e}"))
+        }
+    }
+    Ok(text(out))
+}
+
+fn text(s: String) -> ToolResult {
+    ToolResult { text: s, attachments: Vec::new(), display: None }
+}

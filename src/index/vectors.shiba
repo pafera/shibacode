@@ -1,0 +1,263 @@
+//! Embedding storage, brute-force cosine search and rank fusion.
+//! `embeddings` is content-addressed (`hash`, `model`): chunk ids are recreated on every re-upsert of a file, so keying by
+//! id alone would re-embed a whole file for a one-line edit. `chunk_vectors` links a live chunk to its vector.
+use std::collections::{Map, Set}
+use std::hash::fnv1a
+
+use sqlite::Value
+
+use pkg::base::limits::{RRF_K, RRF_SCALE}
+use pkg::index::store::{ChunkHit, Store}
+
+/// A chunk with no vector for the current model yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingChunk {
+    pub chunk_id: i64
+    pub rel_path: String
+    pub symbol_name: Option<String>
+    pub start_line: u32
+    pub end_line: u32
+}
+
+fn err(e: sqlite::Error, what: &str) -> String {
+    format("{what}: {}", e.message)
+}
+
+/// Little-endian f32s (the shared index DB blob format).
+pub fn encode(v: &[f32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(v.len() * 4)
+    for x in v {
+        for b in x.to_bits().to_le_bytes().iter() {
+            out.push(*b)
+        }
+    }
+    out
+}
+
+/// Inverse of `encode`; a trailing partial float is dropped.
+pub fn decode(b: &[u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(b.len() / 4)
+    let mut i = 0usize
+    while i + 4 <= b.len() {
+        out.push(f32::from_bits(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
+        i += 4
+    }
+    out
+}
+
+/// Cosine similarity; `f32::MIN` on a length mismatch or empty input, 0 on a zero norm.
+pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::MIN
+    }
+    let mut dot = 0.0f32
+    let mut na = 0.0f32
+    let mut nb = 0.0f32
+    for (i, &item) in a.iter().enumerate() {
+        dot += item * b[i]
+        na += item * item
+        nb += b[i] * b[i]
+    }
+    if na == 0.0f32 || nb == 0.0f32 {
+        return 0.0f32
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+/// Content hash of the exact text sent to the embedder: `{fnv1a:016x}-{byte len}`.
+pub fn content_hash(text: &str) -> String {
+    format("{:016x}-{}", fnv1a(text.as_bytes()), text.len())
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(String::from(s))
+}
+
+impl Store {
+    /// Drop every vector not produced by `model` (a model switch invalidates all).
+    pub fn drop_other_models(&mut self, model: &str) -> Result<(), String> {
+        self.conn.transaction(
+            fn(c) {
+                let p = vec![text(model)]
+                c.execute("DELETE FROM chunk_vectors WHERE model != ?1", p.as_slice())?
+                c.execute("DELETE FROM embeddings WHERE model != ?1", p.as_slice())?
+                Ok(())
+            },
+        ).map_err(fn(e) { err(e, "dropping other models' vectors") })
+    }
+    /// Chunks with no linked vector for `model`.
+    pub fn pending_chunks(&self, model: &str) -> Result<Vec<PendingChunk>, String> {
+        let p = vec![text(model)]
+        pkg::base::sqlite_rows::or_err(
+            self.conn.query_map_rows(
+                "SELECT c.id, f.path, c.symbol_name, c.start_line, c.end_line
+             FROM chunks c
+             JOIN files f ON f.id = c.file_id
+             LEFT JOIN chunk_vectors v ON v.chunk_id = c.id AND v.model = ?1
+             WHERE v.chunk_id IS NULL
+             ORDER BY f.path, c.start_line",
+                p.as_slice(),
+                fn(r) -> sqlite::Result<PendingChunk> {
+                    Ok(
+                        PendingChunk {
+                            chunk_id: r.i64(0),
+                            rel_path: r.text(1)?,
+                            symbol_name: if r.is_null(2) {
+                                None
+                            } else {
+                                Some(r.text(2)?)
+                            },
+                            start_line: u32::saturating_from(r.i64(3)),
+                            end_line: u32::saturating_from(r.i64(4)),
+                        },
+                    )
+                },
+            ),
+            "reading pending chunks",
+        )
+    }
+    /// Which of `hashes` already have a vector for `model`.
+    pub fn known_hashes(&self, model: &str, hashes: &[String]) -> Result<Set<String>, String> {
+        let mut out: Set<String> = Set::new()
+        for h in hashes {
+            let p = vec![text(h), text(model)]
+            let rows = pkg::base::sqlite_rows::or_err(
+                self.conn.query_map_rows(
+                    "SELECT 1 FROM embeddings WHERE hash = ?1 AND model = ?2",
+                    p.as_slice(),
+                    fn(r) -> sqlite::Result<i64> { Ok(r.i64(0)) },
+                ),
+                "reading known hashes",
+            )?
+            if !rows.is_empty() {
+                let _ = out.insert(h.clone())
+            }
+        }
+        Ok(out)
+    }
+    /// Store new vectors (`hash -> vec`) and link chunks to hashes in one transaction. Links to chunks deleted meanwhile are skipped.
+    pub fn put_vectors(
+        &mut self,
+        model: &str,
+        vectors: &[(String, Vec<f32>)],
+        links: &[(i64, String)],
+    ) -> Result<(), String> {
+        self.conn.transaction(
+            fn(c) {
+                for (hash, v) in vectors {
+                    c.execute(
+                        "INSERT OR REPLACE INTO embeddings (hash, model, dims, vec) VALUES (?1, ?2, ?3, ?4)",
+                        &[
+                            text(hash),
+                            text(model),
+                            Value::Integer(i64::saturating_from(v.len())),
+                            Value::Blob(encode(v)),
+                        ],
+                    )?
+                }
+                for (chunk_id, hash) in links {
+                    c.execute(
+                        "INSERT OR REPLACE INTO chunk_vectors (chunk_id, model, hash)
+                         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
+                        &[Value::Integer(*chunk_id), text(model), text(hash)],
+                    )?
+                }
+                Ok(())
+            },
+        ).map_err(fn(e) { err(e, "storing vectors") })
+    }
+    /// Delete vectors no live chunk links to.
+    pub fn gc_vectors(&mut self, model: &str) -> Result<(), String> {
+        self.conn.execute(
+            "DELETE FROM embeddings WHERE model = ?1
+               AND hash NOT IN (SELECT hash FROM chunk_vectors WHERE model = ?1)",
+            &[text(model)],
+        ).map_err(fn(e) { err(e, "collecting vectors") })?
+        Ok(())
+    }
+    /// Number of stored vectors for `model` (tests, diagnostics).
+    pub fn vector_count(&self, model: &str) -> Result<usize, String> {
+        let n = self.conn.query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE model = ?1",
+            &[text(model)],
+            fn(r) -> sqlite::Result<i64> { Ok(r.i64(0)) },
+        ).map_err(fn(e) { err(e, "counting vectors") })?
+        Ok(usize::saturating_from(n))
+    }
+    /// Brute-force cosine top-`k` over every linked chunk. `bm25` carries `-cosine` so best sorts first.
+    pub fn vector_search(&self, model: &str, query: &[f32], k: usize) -> Result<
+        Vec<ChunkHit>,
+        String,
+    > {
+        let p = vec![text(model), Value::Integer(i64::saturating_from(query.len()))]
+        let mut hits = pkg::base::sqlite_rows::or_err(
+            self.conn.query_map_rows(
+                "SELECT c.id, f.path, c.symbol_name, c.kind, c.start_line, c.end_line,
+                    c.sel_line, c.sel_char, fts.snippet, e.vec
+             FROM chunk_vectors v
+             JOIN embeddings e ON e.hash = v.hash AND e.model = v.model
+             JOIN chunks c ON c.id = v.chunk_id
+             JOIN files f ON f.id = c.file_id
+             JOIN chunks_fts fts ON fts.rowid = c.id
+             WHERE v.model = ?1 AND e.dims = ?2",
+                p.as_slice(),
+                fn(r) -> sqlite::Result<ChunkHit> {
+                    let score = cosine(query, &decode(&r.blob(9)))
+                    Ok(
+                        ChunkHit {
+                            chunk_id: r.i64(0),
+                            rel_path: r.text(1)?,
+                            symbol_name: if r.is_null(2) {
+                                None
+                            } else {
+                                Some(r.text(2)?)
+                            },
+                            kind: r.text(3)?,
+                            start_line: u32::saturating_from(r.i64(4)),
+                            end_line: u32::saturating_from(r.i64(5)),
+                            sel_line: u32::saturating_from(r.i64(6)),
+                            sel_char: u32::saturating_from(r.i64(7)),
+                            snippet: r.text(8)?,
+                            bm25: -f64::from(score),
+                        },
+                    )
+                },
+            ),
+            "searching vectors",
+        )?
+        hits.sort_by(fn(a, b) { a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal) })
+        hits.truncate(k)
+        Ok(hits)
+    }
+}
+
+/// Reciprocal rank fusion of two best-first lists keyed by chunk id. Output is best-first with
+/// `bm25 = -(scaled RRF score)` for `rank::aggregate`; the lexical copy wins, ties break by chunk id.
+pub fn rrf_fuse(lexical: Vec<ChunkHit>, semantic: Vec<ChunkHit>) -> Vec<ChunkHit> {
+    let mut score: Map<i64, f64> = Map::new()
+    let mut hit: Map<i64, ChunkHit> = Map::new()
+    for list in vec![lexical, semantic] {
+        let mut rank = 0usize
+        for h in list {
+            let add = 1.0 / (RRF_K + rank as f64 + 1.0)
+            *score.entry(h.chunk_id).or_insert(0.0) += add
+            if !hit.contains_key(&h.chunk_id) {
+                let _ = hit.insert(h.chunk_id, h)
+            }
+            rank += 1
+        }
+    }
+    let mut out: Vec<ChunkHit> = Vec::new()
+    for (id, mut h) in hit.into_iter() {
+        h.bm25 = -score[&id] * RRF_SCALE
+        out.push(h)
+    }
+    out.sort_by(
+        fn(a, b) {
+            a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal).then_with(
+                fn() { a.chunk_id.cmp(&b.chunk_id) },
+            )
+        },
+    )
+    out
+}

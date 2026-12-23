@@ -1,0 +1,574 @@
+//! Llm copilot: GitHub Copilot device-code OAuth, token mint/refresh, URL and header contracts.
+//! Only the long-lived GitHub token is persisted (through `Keys`); the minted bearer lives in `LlmContext`.
+use std::json::Value
+use std::sync::CancelToken
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::base::redact::{redact_secrets, register_secret}
+use pkg::llm::aux_http
+use pkg::llm::aux_http::{Call}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::error::{LlmError, LlmErrorKind}
+use pkg::llm::errtext
+
+pub const COPILOT_BASE_URL: &str = "https://api.githubcopilot.com"
+
+/// Public client id of VSCode's Copilot Chat (device flow has no secret).
+pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98"
+
+pub const SCOPE: &str = "read:user"
+
+pub const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0"
+
+pub const COPILOT_EDITOR_VERSION: &str = "vscode/1.107.0"
+
+pub const COPILOT_EDITOR_PLUGIN_VERSION: &str = "copilot-chat/0.35.0"
+
+pub const COPILOT_INTEGRATION_ID: &str = "vscode-chat"
+
+pub const COPILOT_INTENT: &str = "conversation-edits"
+
+const BREAKER_KEY: &str = "copilot_auth"
+
+// ---- secret-store seam (config/secrets): the GitHub token keyed by the Copilot base URL ----
+pub type KeyGetFn = fn(&str) -> Option<String>
+
+pub type KeySaveFn = fn(&str, &str) -> Result<(), String>
+
+pub type KeyRemoveFn = fn(&str) -> Result<(), String>
+
+/// `get` = `api_key_for(url)`, `save` = `save_api_key(url, token)`, `remove` = `remove_api_key(url)`.
+pub struct Keys {
+    pub get: KeyGetFn
+    pub save: KeySaveFn
+    pub remove: KeyRemoveFn
+}
+
+// ---- pure helpers ----
+/// Copilot data plane: `api.githubcopilot.com` or a GHE `copilot-api.<host>`; matched on the host only.
+pub fn is_copilot(url: &str) -> bool {
+    match pkg::base::url::parse(url) {
+        Ok(u) => u.host == "api.githubcopilot.com" || u.host.starts_with("copilot-api.")
+        Err(_) => false
+    }
+}
+
+/// OpenAI path -> Copilot path.
+pub fn translate_path(path: &str) -> &str {
+    match path {
+        "/v1/chat/completions" => "/chat/completions"
+        "/v1/models" => "/models"
+        other => other
+    }
+}
+
+/// Editor-identity headers every data-plane call carries.
+pub fn required_headers() -> Vec<(String, String)> {
+    vec![
+        ("User-Agent".to_string(), COPILOT_USER_AGENT.to_string()),
+        ("Editor-Version".to_string(), COPILOT_EDITOR_VERSION.to_string()),
+        ("Editor-Plugin-Version".to_string(), COPILOT_EDITOR_PLUGIN_VERSION.to_string()),
+        ("Copilot-Integration-Id".to_string(), COPILOT_INTEGRATION_ID.to_string()),
+        ("Openai-Intent".to_string(), COPILOT_INTENT.to_string()),
+    ]
+}
+
+/// GitHub authorization host for a data-plane URL (`github.com` unless `copilot-api.<host>`), from the parsed,
+/// lowercased host `is_copilot` matched on (so a mixed-case GHE URL is not minted at github.com).
+pub fn auth_host_for_copilot(url: &str) -> String {
+    if let Ok(u) = pkg::base::url::parse(url) {
+        return match u.host.strip_prefix("copilot-api.") {
+            Some(rest) => rest.to_string()
+            None => "github.com".to_string()
+        }
+    }
+    // Not a URL we parse (no scheme): match the raw text.
+    match url.strip_prefix("copilot-api.") {
+        Some(rest) => {
+            let end = rest.find(fn(c: char) -> bool { c == '/' || c == ':' || c == '?' }).unwrap_or(
+                rest.len(),
+            )
+            rest[..end].to_string()
+        }
+        None => "github.com".to_string()
+    }
+}
+
+pub fn mint_url_for(copilot_url: &str) -> String {
+    format("https://api.{}/copilot_internal/v2/token", auth_host_for_copilot(copilot_url))
+}
+
+pub fn device_code_url_for(copilot_url: &str) -> String {
+    format("https://{}/login/device/code", auth_host_for_copilot(copilot_url))
+}
+
+pub fn access_token_url_for(copilot_url: &str) -> String {
+    format("https://{}/login/oauth/access_token", auth_host_for_copilot(copilot_url))
+}
+
+/// `X-GitHub-SSO: required; url=...` -> the authorization URL (none for `partial-results`/`pending`).
+pub fn parse_sso_url(header: &str) -> Option<String> {
+    for seg in header.split(';') {
+        if let Some(u) = seg.trim().strip_prefix("url=") {
+            let u = u.trim().trim_matches('"')
+            if !u.is_empty() {
+                return Some(u.to_string())
+            }
+        }
+    }
+    None
+}
+
+/// One poll answer.
+#[derive(Clone, PartialEq)]
+pub enum PollState {
+    Pending
+    SlowDown
+    Expired
+    Failed(String)
+    Success(String)
+}
+
+pub fn classify(resp: &Value) -> PollState {
+    if let Some(t) = resp.get_str("access_token") {
+        return PollState::Success(t.to_string())
+    }
+    let err = resp.get_str("error").unwrap_or("unknown")
+    match err {
+        "authorization_pending" => PollState::Pending
+        "slow_down" => PollState::SlowDown
+        "expired_token" => PollState::Expired
+        other => PollState::Failed(format("device-flow error: {other}"))
+    }
+}
+
+/// `application/x-www-form-urlencoded` body (reqwest's `.form`): unreserved bytes kept, the rest `%XX`.
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new()
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&')
+        }
+        encode_into(&mut out, k)
+        out.push('=')
+        encode_into(&mut out, v)
+    }
+    out
+}
+
+fn encode_into(out: &mut String, s: &str) {
+    for b in s.bytes() {
+        let keep = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+            (b >= b'0' && b <= b'9') ||
+            b == b'*' ||
+            b == b'-' ||
+            b == b'.' ||
+            b == b'_'
+        if keep {
+            out.push(b as char)
+        } else if b == b' ' {
+            out.push('+')
+        } else {
+            out.push_str(&format("%{b:02X}"))
+        }
+    }
+}
+
+// ---- errors ----
+#[derive(Clone, Debug)]
+pub enum CopilotError {
+    NeedsLogin
+    DeviceFlowExpired
+    SubscriptionInactive
+    /// The GitHub token is fine but the org enforces SAML SSO; visit the URL once.
+    SamlSsoRequired { pub authorization_url: Option<String> }
+    Other(String)
+}
+
+impl CopilotError {
+    pub fn message(&self) -> String {
+        match self {
+            CopilotError::NeedsLogin => "not logged in to GitHub Copilot".to_string()
+            CopilotError::DeviceFlowExpired => "device-flow code expired before user completed login".to_string()
+            CopilotError::SubscriptionInactive => "GitHub Copilot subscription is inactive for this account".to_string()
+            CopilotError::SamlSsoRequired { authorization_url: _ } => "GitHub SAML SSO authorization required for this organization".to_string()
+            CopilotError::Other(m) => m.clone()
+        }
+    }
+}
+
+// ---- device flow ----
+/// What the user is shown, then polled against.
+#[derive(Clone, Deserialize)]
+pub struct DeviceFlow {
+    pub user_code: String
+    pub verification_uri: String
+    #[json(rename = "interval")]
+    pub interval_secs: u64
+    #[json(rename = "expires_in")]
+    pub expires_in_secs: u64
+    pub device_code: String
+}
+
+fn auth_timeouts(c: &mut Call) {
+    c.connect = Some(Duration::from_secs(limits::COPILOT_CONNECT_TIMEOUT_SECS))
+}
+
+fn auth_call_get(url: &str, headers: Vec<(String, String)>) -> Call {
+    let mut c = Call::get(
+        url,
+        headers,
+        Duration::from_secs(limits::COPILOT_REQUEST_TIMEOUT_SECS),
+        limits::CATALOG_BODY_MAX_BYTES,
+    )
+    auth_timeouts(&mut c)
+    c
+}
+
+fn auth_call_form(url: &str, body: String) -> Call {
+    let mut c = Call::post(
+        url,
+        vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("User-Agent".to_string(), COPILOT_USER_AGENT.to_string()),
+            ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+        ],
+        body.into_bytes(),
+        Duration::from_secs(limits::COPILOT_REQUEST_TIMEOUT_SECS),
+        limits::CATALOG_BODY_MAX_BYTES,
+    )
+    auth_timeouts(&mut c)
+    c
+}
+
+fn breaker_open(e: &str) -> String {
+    format("copilot auth circuit breaker open: {e}")
+}
+
+fn send_auth(
+    ctx: &LlmContext,
+    c: &Call,
+    label: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<aux_http::Reply, String> {
+    let b = ctx.named_breaker(
+        BREAKER_KEY,
+        limits::COPILOT_BREAKER_FAILURES,
+        limits::COPILOT_BREAKER_COOLDOWN_SECS * 1000,
+    )
+    if let Err(e) = b.allow_request(clock) {
+        return Err(breaker_open(&e))
+    }
+    match aux_http::with_retry(
+        ctx,
+        c,
+        &b,
+        label,
+        limits::RETRY_MAX_ATTEMPTS,
+        limits::RETRY_BASE_DELAY_MS,
+        limits::RETRY_MAX_DELAY_MS,
+        cancel,
+        clock,
+    ) {
+        Ok(r) => Ok(r)
+        Err(e) => if e.is_cancelled() {
+            Err("cancelled".to_string())
+        } else {
+            Err(format("{label}: {}", e.message))
+        }
+    }
+}
+
+/// POST `url` (the device-code endpoint) and parse the answer.
+pub fn start_device_flow_at(
+    ctx: &LlmContext,
+    url: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<DeviceFlow, String> {
+    let body = form_body(&[("client_id", COPILOT_CLIENT_ID), ("scope", SCOPE)])
+    let r = send_auth(ctx, &auth_call_form(url, body), "copilot_device_flow", cancel, clock)?
+    if r.status < 200 || r.status >= 300 {
+        return Err(
+            format(
+                "device-code request failed: {} {}",
+                errtext::status_line(r.status),
+                redact_secrets(&r.body),
+            ),
+        )
+    }
+    ctx.named_breaker(
+        BREAKER_KEY,
+        limits::COPILOT_BREAKER_FAILURES,
+        limits::COPILOT_BREAKER_COOLDOWN_SECS * 1000,
+    ).record_success()
+    let v = std::json::parse(&r.body).map_err(fn(_) { "error decoding response body".to_string() })?
+    std::json::from_value::<DeviceFlow>(&v).map_err(
+        fn(_) { "error decoding response body".to_string() },
+    )
+}
+
+pub fn start_device_flow(
+    ctx: &LlmContext,
+    copilot_url: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<DeviceFlow, String> {
+    start_device_flow_at(ctx, &device_code_url_for(copilot_url), cancel, clock)
+}
+
+/// Poll `url` (the access-token endpoint) until the user confirms or the code expires. The token is
+/// registered with the redactor on arrival. Waits go through `ctx.pause` (cancel-aware, no polling loop).
+pub fn poll_for_gh_token_at(
+    ctx: &LlmContext,
+    flow: &DeviceFlow,
+    url: &str,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<String, String> {
+    let mut interval_ms = flow.interval_secs.max(1).saturating_mul(1000)
+    let deadline = clock.mono_ms().saturating_add(flow.expires_in_secs.saturating_mul(1000))
+    let body = form_body(
+        &[
+            ("client_id", COPILOT_CLIENT_ID),
+            ("device_code", flow.device_code.as_str()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ],
+    )
+    loop {
+        if clock.mono_ms() >= deadline {
+            return Err("device-flow code expired before user completed login".to_string())
+        }
+        // interval 0 (tests) skips the wait.
+        if flow.interval_secs > 0 {
+            if !ctx.pause(cancel, clock, interval_ms) {
+                return Err("cancelled".to_string())
+            }
+        }
+        let r = send_auth(ctx, &auth_call_form(url, body.clone()), "copilot_poll", cancel, clock)?
+        let v = std::json::parse(&r.body).map_err(
+            fn(_) { "error decoding response body".to_string() },
+        )?
+        match classify(&v) {
+            PollState::Pending => continue
+            PollState::SlowDown => {
+                interval_ms = interval_ms.saturating_add(limits::COPILOT_SLOW_DOWN_SECS * 1000)
+                continue
+            }
+            PollState::Expired => return Err("device-flow code expired".to_string())
+            PollState::Failed(m) => return Err(m)
+            PollState::Success(t) => {
+                register_secret(&t)
+                ctx.named_breaker(
+                    BREAKER_KEY,
+                    limits::COPILOT_BREAKER_FAILURES,
+                    limits::COPILOT_BREAKER_COOLDOWN_SECS * 1000,
+                ).record_success()
+                return Ok(t)
+            }
+        }
+    }
+}
+
+/// Poll, then persist the GitHub token under `copilot_url`.
+pub fn poll_for_gh_token(
+    ctx: &LlmContext,
+    flow: &DeviceFlow,
+    copilot_url: &str,
+    keys: &Keys,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<String, CopilotError> {
+    let t = poll_for_gh_token_at(
+        ctx,
+        flow,
+        &access_token_url_for(copilot_url),
+        cancel,
+        clock,
+    ).map_err(CopilotError::Other)?
+    if let Err(e) = (keys.save)(copilot_url, &t) {
+        return Err(CopilotError::Other(e))
+    }
+    Ok(t)
+}
+
+// ---- token mint ----
+/// Cache key: the host a bearer was minted for (never served to another host).
+fn host_key(url: &str) -> String {
+    match pkg::base::url::parse(url) {
+        Ok(u) => u.host
+        Err(_) => url.to_string()
+    }
+}
+
+/// A fresh or cached Copilot bearer for `copilot_url`, minted at `mint_url` from the stored GitHub token.
+pub fn current_token_with(
+    ctx: &LlmContext,
+    copilot_url: &str,
+    mint_url: &str,
+    keys: &Keys,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<String, CopilotError> {
+    let host = host_key(copilot_url)
+    if let Some((t, exp)) = ctx.token_get(&host) {
+        if exp > clock.now_unix_ms() + limits::COPILOT_TOKEN_MARGIN_SECS * 1000 {
+            return Ok(t)
+        }
+    }
+    let gh = (keys.get)(copilot_url).ok_or(CopilotError::NeedsLogin)?
+    register_secret(&gh)
+    let headers = vec![
+        ("Authorization".to_string(), format("Bearer {gh}")),
+        ("User-Agent".to_string(), COPILOT_USER_AGENT.to_string()),
+        ("Editor-Version".to_string(), COPILOT_EDITOR_VERSION.to_string()),
+        ("Editor-Plugin-Version".to_string(), COPILOT_EDITOR_PLUGIN_VERSION.to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+    ]
+    let mut call = auth_call_get(mint_url, headers)
+    call.keep.push("x-github-sso".to_string())
+    let r = match send_auth(ctx, &call, "copilot_token", cancel, clock) {
+        Ok(r) => r
+        Err(e) => if e.starts_with("copilot auth circuit breaker open") {
+            return Err(CopilotError::Other(e))
+        } else {
+            return Err(CopilotError::Other("POST /copilot_internal/v2/token".to_string()))
+        }
+    }
+    let status = r.status
+    if status == 401 {
+        // GitHub token revoked: forget it.
+        if let Err(e) = (keys.remove)(copilot_url) {
+            pkg::base::log::warn(
+                "copilot",
+                &format("could not remove the revoked Copilot token: {e}"),
+            )
+        }
+        ctx.token_clear()
+        return Err(CopilotError::NeedsLogin)
+    }
+    if status == 403 {
+        if let Some(h) = r.header("x-github-sso") {
+            if h.starts_with("required") {
+                return Err(CopilotError::SamlSsoRequired { authorization_url: parse_sso_url(h) })
+            }
+        }
+        let lower = r.body.to_lowercase()
+        if lower.contains("not authorized") || lower.contains("not entitled") {
+            return Err(CopilotError::SubscriptionInactive)
+        }
+        return Err(
+            CopilotError::Other(
+                format("403 from /copilot_internal/v2/token: {}", redact_secrets(&r.body)),
+            ),
+        )
+    }
+    if status == 404 {
+        // Valid GitHub token, no Copilot entitlement.
+        return Err(CopilotError::SubscriptionInactive)
+    }
+    if status < 200 || status >= 300 {
+        return Err(
+            CopilotError::Other(
+                format(
+                    "POST {mint_url} failed: {} {}",
+                    errtext::status_line(status),
+                    redact_secrets(&r.body),
+                ),
+            ),
+        )
+    }
+    let v = std::json::parse(&r.body).map_err(
+        fn(_) { CopilotError::Other("parsing mint response".to_string()) },
+    )?
+    let Some(t) = v.get_str("token") else {
+        return Err(CopilotError::Other("parsing mint response".to_string()))
+    }
+    let token = t.to_string()
+    let expires_at = v.get_i64("expires_at").ok_or_else(
+        fn() { CopilotError::Other("parsing mint response".to_string()) },
+    )?
+    register_secret(&token)
+    let now = i64::saturating_from(clock.now_unix())
+    let remaining = if expires_at > now {
+        u64::saturating_from(expires_at.saturating_sub(now))
+    } else {
+        0
+    }
+    ctx.token_set(&host, &token, clock.now_unix_ms().saturating_add(remaining.saturating_mul(1000)))
+    ctx.named_breaker(
+        BREAKER_KEY,
+        limits::COPILOT_BREAKER_FAILURES,
+        limits::COPILOT_BREAKER_COOLDOWN_SECS * 1000,
+    ).record_success()
+    Ok(token)
+}
+
+pub fn current_token(
+    ctx: &LlmContext,
+    copilot_url: &str,
+    keys: &Keys,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<String, CopilotError> {
+    current_token_with(ctx, copilot_url, &mint_url_for(copilot_url), keys, cancel, clock)
+}
+
+/// Forces the next call to mint (mid-stream 401 path).
+pub fn invalidate_cache(ctx: &LlmContext) {
+    ctx.token_clear()
+}
+
+/// On a rejected bearer, a Copilot route's 401/403 is worth one re-mint.
+pub fn is_refreshable_auth(url: &str, e: &LlmError) -> bool {
+    match e.kind {
+        LlmErrorKind::Auth { status: _, key_sent: _ } => is_copilot(url)
+        _ => false
+    }
+}
+
+/// The re-mint after a rejected bearer: drop the cached token, then resolve a new one.
+pub fn refresh_token(
+    ctx: &LlmContext,
+    server_url: &str,
+    keys: &Keys,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<Option<String>, CopilotError> {
+    invalidate_cache(ctx)
+    resolve_token(ctx, server_url, keys, cancel, clock)
+}
+
+/// Logout: wipe the minted bearers and the stored GitHub token.
+pub fn forget(ctx: &LlmContext, copilot_url: &str, keys: &Keys) {
+    ctx.token_clear()
+    if let Err(e) = (keys.remove)(copilot_url) {
+        pkg::base::log::warn(
+            "copilot",
+            &format("could not remove the Copilot token on logout: {e}"),
+        )
+    }
+}
+
+/// Bearer for a request: Copilot URLs mint, others read the stored key; the credential is registered
+/// with the redactor.
+pub fn resolve_token(
+    ctx: &LlmContext,
+    server_url: &str,
+    keys: &Keys,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> Result<Option<String>, CopilotError> {
+    let token = if is_copilot(server_url) {
+        Some(current_token(ctx, server_url, keys, cancel, clock)?)
+    } else {
+        (keys.get)(server_url)
+    }
+    if let Some(t) = &token {
+        register_secret(t)
+    }
+    Ok(token)
+}

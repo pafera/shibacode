@@ -1,0 +1,269 @@
+//! Llm probe: llama.cpp `/props` (context window) and `/tokenize`, plus the model-facts learner.
+//! Answers are memoized per session in `LlmContext` (a refusal is sticky); never an error, always a fallback.
+use std::json::Value
+use std::sync::CancelToken
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::aux_http
+use pkg::llm::aux_http::{Call}
+use pkg::llm::catalog::{ModelInfo, Pricing, Tables, list_models}
+use pkg::llm::ctx::LlmContext
+use pkg::llm::spec::{ProviderKind, ProviderSpec}
+
+/// llama.cpp serves `/props` and `/tokenize` beside `/v1`, so a trailing `/v1` is shed (and only a suffix).
+pub fn root_url(base_url: &str, path: &str) -> String {
+    let b = base_url.trim_end_matches('/')
+    let b = b.strip_suffix("/v1").unwrap_or_else(fn() { b })
+    format("{b}{path}")
+}
+
+fn flag_key(base_url: &str) -> String {
+    format("props:{base_url}")
+}
+
+fn known_unsupported(ctx: &LlmContext, base_url: &str) -> bool {
+    ctx.flag(&flag_key(base_url)) == Some(false)
+}
+
+fn remember(ctx: &LlmContext, base_url: &str, supported: bool) {
+    ctx.set_flag(&flag_key(base_url), supported)
+}
+
+fn call_timeout() -> Duration {
+    Duration::from_secs(limits::PROBE_TIMEOUT_SECS)
+}
+
+/// `n_ctx` at the top level or under `default_generation_settings` (top level wins); zero is unknown.
+/// `None` = body not a props object (wrong shape or types).
+pub fn props_context_length(body: &str) -> Option<Option<u64>> {
+    let v: Value = std::json::parse(body).ok()?
+    if !v.is_object() {
+        return None
+    }
+    let top = match v.get("n_ctx") {
+        None => None
+        Some(x) => if x.is_null() {
+            None
+        } else {
+            Some(x.as_u64()?)
+        }
+    }
+    let nested = match v.get("default_generation_settings") {
+        None => None
+        Some(g) => if g.is_null() {
+            None
+        } else if g.is_object() {
+            match g.get("n_ctx") {
+                None => None
+                Some(x) => if x.is_null() {
+                    None
+                } else {
+                    Some(x.as_u64()?)
+                }
+            }
+        } else {
+            return None
+        }
+    }
+    Some(top.or(nested).filter(fn(n) { *n > 0 }))
+}
+
+/// The window a llama.cpp server was launched with, or `None` for anything else. Standard kind only.
+pub fn probe_context_length(
+    ctx: &LlmContext,
+    base_url: &str,
+    kind: ProviderKind,
+    cancel: &CancelToken,
+) -> Option<u64> {
+    if kind != ProviderKind::Standard || known_unsupported(ctx, base_url) {
+        return None
+    }
+    let url = root_url(base_url, "/props")
+    let c = Call::get(&url, Vec::new(), call_timeout(), limits::CATALOG_BODY_MAX_BYTES)
+    let r = aux_http::once(ctx, &c, cancel).ok()?
+    if r.status < 200 || r.status >= 300 {
+        remember(ctx, base_url, false)
+        return None
+    }
+    let n = props_context_length(&r.body)?
+    // Only a parsed answer proves support.
+    remember(ctx, base_url, n.is_some())
+    n
+}
+
+/// Exact token count under the server's own tokenizer (calibration only).
+pub fn exact_token_count(
+    ctx: &LlmContext,
+    base_url: &str,
+    kind: ProviderKind,
+    text: &str,
+    cancel: &CancelToken,
+) -> Option<u64> {
+    if kind != ProviderKind::Standard || known_unsupported(ctx, base_url) {
+        return None
+    }
+    let url = root_url(base_url, "/tokenize")
+    let body = std::json::to_string(
+        &{
+            let mut o = std::json::Object::new()
+            let _ = o.insert("content".to_string(), Value::text(text))
+            Value::object(o)
+        },
+    )
+    let headers = vec![("content-type".to_string(), "application/json".to_string())]
+    let c = Call::post(
+        &url,
+        headers,
+        body.into_bytes(),
+        call_timeout(),
+        limits::CATALOG_BODY_MAX_BYTES,
+    )
+    let r = aux_http::once(ctx, &c, cancel).ok()?
+    if r.status < 200 || r.status >= 300 {
+        remember(ctx, base_url, false)
+        return None
+    }
+    let v: Value = std::json::parse(&r.body).ok()?
+    let n = v.get("tokens")?.as_array()?.len() as u64
+    remember(ctx, base_url, true)
+    Some(n)
+}
+
+/// Host-based loopback test (a path or port cannot smuggle a remote provider past it).
+pub fn is_loopback(server_url: &str) -> bool {
+    let rest = match server_url.split_once("://") {
+        Some((_, r)) => r
+        None => server_url
+    }
+    let authority = rest.split('/').next().unwrap_or("")
+    let authority = match authority.rsplit_once('@') {
+        Some((_, a)) => a
+        None => authority
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or("")
+        None => authority.split(':').next().unwrap_or("")
+    }
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0"
+}
+
+/// What a probe learned; `None` = unknown (never a default).
+#[derive(Clone, PartialEq)]
+pub struct ModelFacts {
+    pub context_length: Option<u64>
+    /// `prompt / input_cache_read`, truncated, at least 1.
+    pub cache_price_ratio: Option<u32>
+}
+
+/// Uncached over cached input price; zero/absent cache rate is unknown.
+pub fn price_ratio(p: &Pricing) -> Option<u32> {
+    let prompt = p.prompt.as_ref()?.parse::<f64>().ok()?
+    let cached = p.input_cache_read.as_ref()?.parse::<f64>().ok()?
+    if !(prompt.is_finite() && cached.is_finite()) || prompt <= 0.0 || cached <= 0.0 {
+        return None
+    }
+    let r = prompt / cached * (1.0 + 1e-9)
+    let n = r as u32
+    Some(
+        if n < 1 {
+            1
+        } else {
+            n
+        },
+    )
+}
+
+pub type SaveContextFn = fn(&str, &str, u64) -> Result<(), String>
+
+pub type SaveRatioFn = fn(&str, &str, u32) -> Result<(), String>
+
+/// Config-backed persistence of learned facts (the `(server_url, model)` maps); the caller supplies it.
+pub struct FactsStore {
+    pub cached_context: Option<u64>
+    pub cached_ratio: Option<u32>
+    pub save_context: SaveContextFn
+    pub save_ratio: SaveRatioFn
+}
+
+/// Cached facts first; then `/props` for a local server or one `/v1/models` per `(url, model)` per session.
+/// Never fails. A provider default window applies last and is not saved.
+pub fn learn_model_facts(
+    ctx: &LlmContext,
+    spec: &ProviderSpec,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    store: &FactsStore,
+    tables: &Tables,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> ModelFacts {
+    let mut f = probe_facts(ctx, spec, base_url, model, api_key, store, tables, cancel, clock)
+    if f.context_length.is_none() {
+        f.context_length = spec.caps.default_context_length
+    }
+    f
+}
+
+fn probe_facts(
+    ctx: &LlmContext,
+    spec: &ProviderSpec,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    store: &FactsStore,
+    tables: &Tables,
+    cancel: &CancelToken,
+    clock: &Clock,
+) -> ModelFacts {
+    let mut facts = ModelFacts {
+        context_length: store.cached_context,
+        cache_price_ratio: store.cached_ratio,
+    }
+    if facts.context_length.is_some() && facts.cache_price_ratio.is_some() {
+        return facts
+    }
+    if is_loopback(base_url) {
+        // Not saved: the server can be relaunched with a different `-c`.
+        if facts.context_length.is_none() {
+            facts.context_length = probe_context_length(ctx, base_url, spec.kind, cancel)
+        }
+        return facts
+    }
+    // An absent price is a durable fact: one list per pair per session.
+    if !ctx.claim_flag(&format("probed:{base_url}\u{1}{model}")) {
+        return facts
+    }
+    let Ok(models) = list_models(ctx, spec, base_url, model, api_key, tables, cancel, clock) else {
+        return facts
+    }
+    let catalog = (tables.or_catalog_id)(model)
+    let row: Option<&ModelInfo> = models.iter().find(
+        fn(m) { m.id == model || catalog.as_ref().map(fn(c) { c.as_str() }) == Some(m.id.as_str()) },
+    )
+    let Some(row) = row else {
+        return facts
+    }
+    if facts.context_length.is_none() {
+        if let Some(n) = row.context_length.filter(fn(n) { *n > 0 }) {
+            facts.context_length = Some(n)
+            if let Err(e) = (store.save_context)(base_url, model, n) {
+                pkg::base::log::warn("probe", &format("failed to cache context length: {e}"))
+            }
+        }
+    }
+    if facts.cache_price_ratio.is_none() {
+        if let Some(r) = row.pricing.as_ref().and_then(price_ratio) {
+            facts.cache_price_ratio = Some(r)
+            if let Err(e) = (store.save_ratio)(base_url, model, r) {
+                pkg::base::log::warn(
+                    "probe",
+                    &format("failed to cache prefix-cache price ratio: {e}"),
+                )
+            }
+        }
+    }
+    facts
+}

@@ -1,0 +1,310 @@
+//! Model: History view, atomic push_round, tool-pair reconciliation.
+use std::collections::Map
+use std::sync::Arc
+
+use pkg::model::message::{Message, Role}
+use pkg::model::tree::MessageTree
+
+/// Call never dispatched; retry is safe.
+pub const TOOL_NOT_STARTED: &str = "The tool call was interrupted before it started. Nothing ran. Retry it if it is still needed."
+
+/// Call dispatched, result lost; the outcome is unknowable.
+pub const TOOL_OUTCOME_UNKNOWN: &str = "The tool call was interrupted after it started, and no result was recorded. Its outcome is UNKNOWN. Decide from the tool's semantics: retry only if the operation is read-only or idempotent; if it may have had side effects (writes, commits, network, spawned work), verify the current state first or ask the user. Do not retry blindly."
+
+/// Linear view of the active branch. Bodies are shared `Arc`s; `bytes` is kept incrementally.
+/// Mutate through the methods (they keep `bytes` in step).
+#[derive(Clone)]
+pub struct History {
+    pub messages: Vec<Arc<Message>>
+    /// Sum of `Message::byte_len` over `messages`.
+    pub bytes: usize
+}
+
+impl History {
+    pub fn new() -> History {
+        History {
+            messages: Vec::new(),
+            bytes: 0,
+        }
+    }
+    pub fn from_messages(messages: Vec<Arc<Message>>) -> History {
+        let mut h = History {
+            messages,
+            bytes: 0,
+        }
+        h.recount()
+        h
+    }
+    pub fn from_tree(t: &MessageTree) -> History {
+        History::from_messages(t.linearize())
+    }
+    fn recount(&mut self) {
+        let mut n = 0
+        for m in &self.messages {
+            n += m.byte_len()
+        }
+        self.bytes = n
+    }
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+    pub fn messages(&self) -> &[Arc<Message>] {
+        self.messages.as_slice()
+    }
+    /// O(1).
+    pub fn push(&mut self, m: Arc<Message>) {
+        self.bytes += m.byte_len()
+        self.messages.push(m)
+    }
+    pub fn push_message(&mut self, m: Message) {
+        self.push(Arc::new(m))
+    }
+    /// Push an assistant message and its tool results as one unit.
+    pub fn push_round(&mut self, assistant: Message, results: Vec<Message>) {
+        self.push(Arc::new(assistant))
+        for r in results {
+            self.push(Arc::new(r))
+        }
+    }
+    /// Total reasoning bytes (what `strip_completed_reasoning` would reclaim).
+    pub fn reasoning_bytes(&self) -> usize {
+        let mut n = 0
+        for m in &self.messages {
+            if m.role == Role::Assistant {
+                if let Some(r) = &m.reasoning {
+                    n += r.len()
+                }
+            }
+        }
+        n
+    }
+    /// Mutate messages at `indices` (copy-on-write); `f` returns whether it changed the message.
+    /// Returns the indices actually changed; out-of-range indices are skipped.
+    pub fn mutate_messages_at<F>(
+        &mut self,
+        indices: &[usize],
+        f: F,
+    ) -> Vec<usize> where F: Fn(usize, &mut Message) -> bool {
+        let mut changed: Vec<usize> = Vec::new()
+        for i in indices {
+            let at = *i
+            if at >= self.messages.len() {
+                continue
+            }
+            let mut copy = Message::clone(&self.messages[at])
+            if f(at, &mut copy) {
+                self.bytes = self.bytes - self.messages[at].byte_len() + copy.byte_len()
+                self.messages[at] = Arc::new(copy)
+                changed.push(at)
+            }
+        }
+        changed
+    }
+    /// Drop reasoning from every assistant message; returns the changed indices.
+    pub fn strip_completed_reasoning(&mut self) -> Vec<usize> {
+        let mut idx: Vec<usize> = Vec::new()
+        for (i, m) in self.messages.iter().enumerate() {
+            if m.role == Role::Assistant && m.reasoning.is_some() {
+                idx.push(i)
+            }
+        }
+        self.mutate_messages_at(
+            &idx,
+            fn(i, m) {
+                m.reasoning = None
+                true
+            },
+        )
+    }
+    /// Keep the first `len` messages (0 is a no-op).
+    pub fn truncate(&mut self, len: usize) {
+        if len == 0 || len >= self.messages.len() {
+            return
+        }
+        self.messages.truncate(len)
+        self.recount()
+    }
+    /// Drop the last non-synthetic user message and everything after it; returns its index.
+    pub fn pop_last_user(&mut self) -> Option<usize> {
+        let mut i = self.messages.len()
+        while i > 0 {
+            i -= 1
+            let m = &self.messages[i]
+            if m.role == Role::User && !m.is_synthetic_turn() {
+                self.messages.truncate(i)
+                self.recount()
+                return Some(i)
+            }
+        }
+        None
+    }
+    /// Send-time repair without touching the stored view: `None` when already valid, else
+    /// the repaired list. `started(id)` tells whether a dangling call was dispatched
+    /// (`true` when unknown).
+    pub fn reconciled_with<F>(
+        &self,
+        started: F,
+    ) -> Option<Vec<Arc<Message>>> where F: Fn(&str) -> bool {
+        match repair(&self.messages, &started) {
+            Some((out, _)) => Some(out)
+            None => None
+        }
+    }
+    /// Drop orphan tool results, synthesise missing ones (invariant), in place.
+    /// Returns the number of messages dropped plus synthesised.
+    pub fn reconcile_tool_pairs(&mut self) -> usize {
+        match repair(&self.messages, &fn(id: &str) -> bool { true }) {
+            Some((out, n)) => {
+                self.messages = out
+                self.recount()
+                n
+            }
+            None => 0
+        }
+    }
+    /// Call ids dangling at the tail (assistant tool calls without results), when only the
+    /// tail is damaged; empty when intact or when the damage is mid-history.
+    pub fn dangling_tail_ids(&self) -> Vec<String> {
+        let mut none: Vec<String> = Vec::new()
+        if tool_pairs_intact(&self.messages) || self.messages.is_empty() {
+            return none
+        }
+        let mut head_end = self.messages.len() - 1
+        while head_end > 0 && self.messages[head_end].role == Role::Tool {
+            head_end -= 1
+        }
+        let a = &self.messages[head_end]
+        if a.role != Role::Assistant || a.tool_calls.is_empty() {
+            return none
+        }
+        if !tool_pairs_intact(&self.messages[..head_end]) {
+            return none
+        }
+        let mut have: Vec<String> = Vec::new()
+        for m in &self.messages[head_end + 1..] {
+            if let Some(id) = &m.tool_call_id {
+                have.push(id.clone())
+            }
+        }
+        for c in &a.tool_calls {
+            if !have.contains(&c.id) {
+                none.push(c.id.clone())
+            }
+        }
+        none
+    }
+    /// Repair a stored tail after a crash: append `TOOL_OUTCOME_UNKNOWN` results for calls
+    /// dangling at the tail. Mid-history damage is left to the send-time repair (returns 0).
+    /// The caller mirrors `messages[old_len..]` into the tree.
+    pub fn reconcile_tail(&mut self) -> usize {
+        let missing = self.dangling_tail_ids()
+        for id in &missing {
+            self.push(Arc::new(Message::tool_result(id, TOOL_OUTCOME_UNKNOWN)))
+        }
+        missing.len()
+    }
+}
+
+/// Every assistant `tool_calls` is followed by one `tool` per call, in order; no orphans.
+pub fn tool_pairs_intact(msgs: &[Arc<Message>]) -> bool {
+    let mut i = 0
+    while i < msgs.len() {
+        let m = &msgs[i]
+        if m.role == Role::Tool {
+            return false
+        }
+        if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+            for (k, tc) in m.tool_calls.iter().enumerate() {
+                let Some(r) = msgs.get(i + 1 + k) else {
+                    return false
+                }
+                if r.role != Role::Tool || r.tool_call_id.as_ref() != Some(&tc.id) {
+                    return false
+                }
+            }
+            i += 1 + m.tool_calls.len()
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+/// `None` when intact; else the repaired list and the dropped + synthesised count.
+fn repair(msgs: &[Arc<Message>], started: &dyn Fn(&str) -> bool) -> Option<(
+    Vec<Arc<Message>>,
+    usize,
+)> {
+    if tool_pairs_intact(msgs) {
+        return None
+    }
+    let mut out: Vec<Arc<Message>> = Vec::with_capacity(msgs.len() + 2)
+    let mut changes = 0
+    let mut i = 0
+    while i < msgs.len() {
+        let m = &msgs[i]
+        if m.role == Role::Tool {
+            changes += 1
+            i += 1
+        } else if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+            out.push(m.clone())
+            let mut present: Map<String, Arc<Message>> = Map::new()
+            let mut j = i + 1
+            while j < msgs.len() && msgs[j].role == Role::Tool {
+                if let Some(id) = &msgs[j].tool_call_id {
+                    if !present.contains_key(id.as_str()) {
+                        present.insert(id.clone(), msgs[j].clone())
+                    }
+                }
+                j += 1
+            }
+            let mut kept = 0
+            for tc in &m.tool_calls {
+                match present.get(tc.id.as_str()) {
+                    Some(r) => {
+                        out.push(r.clone())
+                        kept += 1
+                    }
+                    None => {
+                        let text = if started(&tc.id) {
+                            TOOL_OUTCOME_UNKNOWN
+                        } else {
+                            TOOL_NOT_STARTED
+                        }
+                        out.push(Arc::new(Message::tool_result(&tc.id, text)))
+                        changes += 1
+                    }
+                }
+            }
+            // Results in the run that no call claimed (duplicates, strangers) are dropped.
+            changes += j - i - 1 - kept
+            i = j
+        } else {
+            out.push(m.clone())
+            i += 1
+        }
+    }
+    Some((out, changes))
+}
+
+/// Send-time repair with every dangling call treated as outcome-unknown.
+pub fn reconcile_tool_pairs(msgs: &[Arc<Message>]) -> Option<Vec<Arc<Message>>> {
+    match repair(msgs, &fn(id: &str) -> bool { true }) {
+        Some((out, _)) => Some(out)
+        None => None
+    }
+}
+
+/// As `reconcile_tool_pairs`, choosing the placeholder from `started`.
+pub fn reconcile_tool_pairs_with<F>(
+    msgs: &[Arc<Message>],
+    started: F,
+) -> Option<Vec<Arc<Message>>> where F: Fn(&str) -> bool {
+    match repair(msgs, &started) {
+        Some((out, _)) => Some(out)
+        None => None
+    }
+}

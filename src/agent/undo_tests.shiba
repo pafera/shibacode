@@ -1,0 +1,751 @@
+//! Tests: undo/redo apply, anchors, failed-turn bookkeeping, the undo/redo commands and
+//! `finalize` capture.
+use std::collections::Set
+use std::fs::TempDir
+use std::sync::Arc
+
+use pkg::agent::undo::{apply_redo, apply_undo, capture_turn, detach_failed_prompt, diffs_newest_first, drain_orphaned, handle_redo, handle_undo, record_abnormal, remap_anchors, stash, tail_anchor_map, undo_depth_note, TurnUndo, UndoState}
+use pkg::model::event::Event
+use pkg::model::message::Message
+use pkg::model::turn::TurnRecord
+use pkg::session::Session
+use pkg::session::tests::test_settings
+use pkg::session::undo::{StoredDiff, UndoRecord, UndoSink, bounded_for_persist}
+use pkg::testing::try_symlink
+
+fn tmp() -> (TempDir, String) {
+    let td = TempDir::new().unwrap()
+    let d = std::fs::canonicalize(td.path().to_string_lossy()).unwrap().to_string_lossy()
+    (td, d)
+}
+
+fn meta() -> Arc<TurnRecord> {
+    Arc::new(TurnRecord::from_json(&std::json::parse("{}").unwrap()).unwrap())
+}
+
+fn meta_prompt(p: &str) -> Arc<TurnRecord> {
+    let mut m = TurnRecord::from_json(&std::json::parse("{}").unwrap()).unwrap()
+    m.prompt = p.to_string()
+    Arc::new(m)
+}
+
+fn diff(path: &str, before: &str, after: &str) -> StoredDiff {
+    StoredDiff {
+        path: path.to_string(),
+        before: before.to_string(),
+        after: after.to_string(),
+        created: false,
+        mode: None,
+    }
+}
+
+fn record(pre: &str, post: &str, ds: Vec<StoredDiff>) -> Arc<UndoRecord> {
+    Arc::new(
+        UndoRecord {
+            pre_turn_node: pre.to_string(),
+            post_turn_node: post.to_string(),
+            diffs: ds,
+            turn_meta: meta(),
+            omitted_paths: Vec::new(),
+        },
+    )
+}
+
+fn refs(ds: &[StoredDiff]) -> Vec<&StoredDiff> {
+    ds.iter().collect()
+}
+
+fn on_branch(ids: &[&str]) -> Set<String> {
+    let mut s: Set<String> = Set::new()
+    for i in ids {
+        let _ = s.insert(i.to_string())
+    }
+    s
+}
+
+/// `[sys, q1, a1, q2, a2]` with one recorded edit of `path` per turn; the file holds "v2\n".
+/// Returns the session and each turn's post node.
+pub fn two_recorded_turns(path: &str) -> (Session, String, String) {
+    let mut s = Session::new(test_settings("/work/proj", None, true), None)
+    let root = s.append(Message::system("system"), None)
+    let _ = s.append(Message::user("q1"), None)
+    let post1 = s.append(Message::assistant_text("a1"), None)
+    let _ = s.append(Message::user("q2"), None)
+    let post2 = s.append(Message::assistant_text("a2"), None)
+    s.undo_stack = vec![
+        record(&root, &post1, vec![diff(path, "v0\n", "v1\n")]),
+        record(&post1, &post2, vec![diff(path, "v1\n", "v2\n")]),
+    ]
+    s.push_turn(TurnRecord::clone(&meta()))
+    s.push_turn(TurnRecord::clone(&meta()))
+    std::fs::write(path, "v2\n").unwrap()
+    (s, post1, post2)
+}
+
+fn text_of(e: &Event) -> String {
+    match e {
+        Event::UndoDone { report } => report.clone()
+        Event::RedoDone { report } => report.clone()
+        Event::Error(m) => m.clone()
+        Event::System(m) => m.clone()
+        _ => String::new()
+    }
+}
+
+// ---- apply ----
+#[test]
+fn reverts_a_normal_edit() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    std::fs::write(&p, "after\n").unwrap()
+    let ds = vec![diff(&p, "before\n", "after\n")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "before\n")
+    assert_eq(r.reverted, vec![p.clone()])
+}
+
+#[test]
+fn undo_and_redo_never_write_through_a_symlink() {
+    let (_t, d) = tmp()
+    let target = format("{d}/secret.txt")
+    std::fs::write(&target, "after\n").unwrap()
+    let link = format("{d}/link.txt")
+    // No symlink privilege on this Windows host: the symlink cases cannot be built.
+    if !try_symlink(&target, &link) {
+        return
+    }
+    let ds = vec![diff(&link, "", "after\n")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.reverted.is_empty(), "nothing reverted")
+    assert_eq(r.skipped.len(), 1)
+    assert(r.skipped[0].contains("symlink"), r.skipped[0].as_str())
+    assert_eq(std::fs::read_to_string(&target).unwrap(), "after\n")
+    let ds2 = vec![diff(&link, "after\n", "new\n")]
+    let r2 = apply_redo(refs(&ds2).as_slice())
+    assert(r2.restored.is_empty(), "nothing restored")
+    assert_eq(std::fs::read_to_string(&target).unwrap(), "after\n")
+    assert(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "still a link")
+}
+
+#[test]
+fn restores_a_file_that_was_deleted_that_turn() {
+    let (_t, d) = tmp()
+    let p = format("{d}/gone.txt")
+    let ds = vec![diff(&p, "precious\n", "")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(r.reverted, vec![format("{p} (restored — deleted that turn)")])
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "precious\n")
+}
+
+#[test]
+fn undo_of_a_created_file_deletes_it() {
+    let (_t, d) = tmp()
+    let p = format("{d}/created.txt")
+    std::fs::write(&p, "new\n").unwrap()
+    let mut df = diff(&p, "", "new\n")
+    df.created = true
+    let ds = vec![df]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), format("{:?}", r.skipped).as_str())
+    assert(!std::fs::exists(&p), "undo of a creation left a file behind")
+    let r = apply_redo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), format("{:?}", r.skipped).as_str())
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "new\n")
+}
+
+/// A pre-existing empty file (`__init__.py`) is emptied, not deleted.
+#[test]
+fn undo_of_an_overwritten_empty_file_keeps_it() {
+    let (_t, d) = tmp()
+    let p = format("{d}/__init__.py")
+    std::fs::write(&p, "x = 1\n").unwrap()
+    let ds = vec![diff(&p, "", "x = 1\n")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "")
+}
+
+#[test]
+fn redo_of_a_deletion_removes_the_file() {
+    let (_t, d) = tmp()
+    let p = format("{d}/gone.txt")
+    let ds = vec![diff(&p, "x\n", "")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "x\n")
+    let r = apply_redo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert(!std::fs::exists(&p), "redo of a deletion left a file behind")
+}
+
+#[test]
+fn recreates_missing_parent_directories() {
+    let (_t, d) = tmp()
+    let p = format("{d}/nested/deep/gone.txt")
+    let ds = vec![diff(&p, "content\n", "")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "content\n")
+}
+
+#[test]
+fn still_skips_a_vanished_file_whose_recorded_state_was_not_a_deletion() {
+    let (_t, d) = tmp()
+    let p = format("{d}/missing.txt")
+    let ds = vec![diff(&p, "old\n", "agent wrote this\n")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.reverted.is_empty(), "nothing reverted")
+    assert_eq(r.skipped, vec![format("{p}: file no longer exists")])
+    assert(!std::fs::exists(&p), "a mismatched entry must not create the file")
+}
+
+#[test]
+fn skips_a_file_modified_since_the_agent_touched_it() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    std::fs::write(&p, "someone else's edit\n").unwrap()
+    let ds = vec![diff(&p, "original\n", "agent's version\n")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert(r.reverted.is_empty(), "nothing reverted")
+    assert_eq(r.skipped, vec![format("{p}: modified since the agent's edit")])
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "someone else's edit\n")
+}
+
+#[test]
+fn an_empty_after_is_restored_to_empty_with_the_created_note() {
+    let (_t, d) = tmp()
+    let p = format("{d}/new.txt")
+    std::fs::write(&p, "").unwrap()
+    let ds = vec![diff(&p, "", "")]
+    let r = apply_undo(refs(&ds).as_slice())
+    assert_eq(r.reverted, vec![format("{p} (restored to empty — created that turn)")])
+}
+
+#[test]
+fn redo_reapplies_only_over_the_recorded_before() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    std::fs::write(&p, "v1\n").unwrap()
+    let ds = vec![diff(&p, "v1\n", "v2\n")]
+    let r = apply_redo(refs(&ds).as_slice())
+    assert_eq(r.restored, vec![p.clone()])
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v2\n")
+    std::fs::write(&p, "other\n").unwrap()
+    let r = apply_redo(refs(&ds).as_slice())
+    assert_eq(r.skipped, vec![format("{p}: modified since undo")])
+    std::fs::remove_file(&p).unwrap()
+    let r = apply_redo(refs(&ds).as_slice())
+    assert_eq(r.skipped, vec![format("{p}: file no longer exists")])
+}
+
+#[test]
+fn diffs_newest_first_unwinds_across_records() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    std::fs::write(&p, "v2\n").unwrap()
+    let recs = vec![
+        record("pre-0", "post-0", vec![diff(&p, "v0\n", "v1\n")]),
+        record("pre-1", "post-1", vec![diff(&p, "v1\n", "v2\n")]),
+    ]
+    let r = apply_undo(diffs_newest_first(recs.as_slice()).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v0\n")
+}
+
+#[test]
+fn diffs_within_a_record_unwind_newest_first() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    std::fs::write(&p, "v2\n").unwrap()
+    let recs = vec![record("a", "b", vec![diff(&p, "v0\n", "v1\n"), diff(&p, "v1\n", "v2\n")])]
+    let r = apply_undo(diffs_newest_first(recs.as_slice()).as_slice())
+    assert(r.skipped.is_empty(), "no skips")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v0\n")
+}
+
+// ---- drain_orphaned ----
+fn stack3() -> Vec<Arc<UndoRecord>> {
+    vec![
+        record("pre-t0", "post-t0", Vec::new()),
+        record("pre-t1", "post-t1", Vec::new()),
+        record("pre-t2", "post-t2", Vec::new()),
+    ]
+}
+
+#[test]
+fn drain_orphaned_keeps_surviving_turns_and_returns_the_truncated_ones() {
+    let mut st = stack3()
+    let orphans = drain_orphaned(&mut st, &on_branch(&["post-t0"]))
+    assert_eq(st.len(), 1)
+    assert_eq(st[0].post_turn_node.as_str(), "post-t0")
+    let got: Vec<String> = orphans.iter().map(fn(r) { r.post_turn_node.clone() }).collect()
+    assert_eq(got, vec![String::from("post-t1"), "post-t2"])
+}
+
+#[test]
+fn drain_orphaned_is_a_no_op_when_every_anchor_survives() {
+    let mut st = stack3()
+    let orphans = drain_orphaned(&mut st, &on_branch(&["post-t0", "post-t1", "post-t2"]))
+    assert(orphans.is_empty(), "no orphans")
+    assert_eq(st.len(), 3)
+}
+
+#[test]
+fn drain_orphaned_empties_a_stack_with_no_surviving_anchor() {
+    let mut st = stack3()
+    let orphans = drain_orphaned(&mut st, &on_branch(&["root"]))
+    assert(st.is_empty(), "emptied")
+    assert_eq(orphans.len(), 3)
+}
+
+#[test]
+fn drain_orphaned_splits_at_the_first_orphan_rather_than_filtering() {
+    let mut st = stack3()
+    let orphans = drain_orphaned(&mut st, &on_branch(&["post-t0", "post-t2"]))
+    assert_eq(st.len(), 1)
+    assert_eq(orphans.len(), 2)
+}
+
+// ---- anchors across a history rebuild (compaction) ----
+#[test]
+fn compaction_keeps_undo_for_turns_in_the_kept_tail() {
+    let (_t, d) = tmp()
+    let (mut s, _p1, _p2) = two_recorded_turns(&format("{d}/f.txt"))
+    let old_ids = s.tree.active_path_ids()
+    let old = s.tree.linearize()
+    // Rebuilt: [system, summary, q2, a2] with fresh ids.
+    let new_msgs = vec![
+        Arc::new(Message::system("system")),
+        Arc::new(Message::user("summary of q1")),
+        old[3].clone(),
+        old[4].clone(),
+    ]
+    let new_ids = vec![String::from("n0"), "n1", "n2", "n3"]
+    let map = tail_anchor_map(
+        old_ids.as_slice(),
+        old.as_slice(),
+        new_ids.as_slice(),
+        new_msgs.as_slice(),
+    )
+    remap_anchors(&mut s.undo_stack, &map)
+    assert_eq(s.undo_stack.len(), 1)
+    assert_eq(s.undo_stack[0].pre_turn_node.as_str(), "n1")
+    assert_eq(s.undo_stack[0].post_turn_node.as_str(), "n3")
+    assert_eq(s.undo_stack[0].diffs[0].after.as_str(), "v2\n")
+}
+
+#[test]
+fn remap_clones_a_shared_record_and_edits_an_unshared_one_in_place() {
+    let mut st = vec![record("a", "b", vec![diff("/f", "x", "y")])]
+    let keep = st[0].clone()
+    let mut map: std::collections::Map<String, String> = std::collections::Map::new()
+    let _ = map.insert("a", "A")
+    let _ = map.insert("b", "B")
+    remap_anchors(&mut st, &map)
+    assert_eq(keep.pre_turn_node.as_str(), "a")
+    assert_eq(st[0].pre_turn_node.as_str(), "A")
+    assert_eq(st[0].post_turn_node.as_str(), "B")
+}
+
+#[test]
+fn remap_drops_from_the_first_record_whose_anchor_is_gone() {
+    let mut st = vec![
+        record("a", "b", Vec::new()),
+        record("c", "d", Vec::new()),
+        record("e", "f", Vec::new()),
+    ]
+    let mut map: std::collections::Map<String, String> = std::collections::Map::new()
+    let _ = map.insert("e", "E")
+    let _ = map.insert("f", "F")
+    let _ = map.insert("a", "A")
+    let _ = map.insert("b", "B")
+    remap_anchors(&mut st, &map)
+    assert_eq(st.len(), 1)
+    assert_eq(st[0].pre_turn_node.as_str(), "E")
+}
+
+// ---- /undo and /redo ----
+#[test]
+fn undo_reverts_files_rolls_back_the_turn_and_feeds_redo() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, p2) = two_recorded_turns(&p)
+    let r = handle_undo(&mut s)
+    assert(r.save, "saves")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v1\n")
+    assert_eq(s.turns.len(), 1)
+    assert_eq(s.undo_stack.len(), 1)
+    assert_eq(s.redo_stack.len(), 1)
+    assert_eq(s.tree.active_leaf.clone().unwrap(), s.redo_stack[0].pre_turn_node.clone())
+    assert_eq(r.events.len(), 1)
+    assert_eq(
+        text_of(&r.events[0]),
+        format("reverted 1 file change(s):\n  {p}\n(1 turn left to undo)"),
+    )
+    // /redo rolls forward.
+    let r = handle_redo(&mut s)
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v2\n")
+    assert_eq(s.tree.active_leaf.clone().unwrap(), p2)
+    assert_eq(s.turns.len(), 2)
+    assert_eq(s.undo_stack.len(), 2)
+    assert_eq(
+        text_of(&r.events[0]),
+        format("restored 1 file change(s):\n  {p}\n(no further redo available)"),
+    )
+}
+
+#[test]
+fn undo_with_nothing_says_so_and_does_not_save() {
+    let mut s = Session::new(test_settings("/work/proj", None, true), None)
+    let r = handle_undo(&mut s)
+    assert(!r.save, "no save")
+    assert_eq(text_of(&r.events[0]), "nothing to undo")
+    let r = handle_redo(&mut s)
+    assert_eq(text_of(&r.events[0]), "nothing to redo")
+}
+
+#[test]
+fn undo_with_a_dead_anchor_discards_the_record_and_changes_no_files() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, _p2) = two_recorded_turns(&p)
+    s.undo_stack.push(record("gone", "gone2", vec![diff(&p, "v2\n", "v3\n")]))
+    let r = handle_undo(&mut s)
+    assert(!r.save, "no save")
+    assert_eq(
+        text_of(&r.events[0]),
+        "undo failed: node gone not found; record discarded, no files changed",
+    )
+    assert_eq(s.undo_stack.len(), 2)
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v2\n")
+}
+
+#[test]
+fn undo_with_no_files_and_an_empty_turn_pops_the_last_turn_when_unmatched() {
+    let mut s = Session::new(test_settings("/work/proj", None, true), None)
+    let root = s.append(Message::system("system"), None)
+    let _ = s.append(Message::user("q"), None)
+    let post = s.append(Message::assistant_text("a"), None)
+    s.push_turn(TurnRecord::clone(&meta_prompt("earlier")))
+    s.push_turn(TurnRecord::clone(&meta_prompt("later")))
+    // A record read back from disk: its meta matches no live turn (different prompt).
+    s.undo_stack.push(
+        Arc::new(
+            UndoRecord {
+                pre_turn_node: root,
+                post_turn_node: post,
+                diffs: Vec::new(),
+                turn_meta: meta_prompt("elsewhere"),
+                omitted_paths: Vec::new(),
+            },
+        ),
+    )
+    let r = handle_undo(&mut s)
+    assert_eq(
+        text_of(&r.events[0]),
+        "undo: no files to revert, history rolled back\n(no further undo available)",
+    )
+    assert_eq(s.turns.len(), 1)
+    assert_eq(s.turns[0].prompt.as_str(), "earlier")
+}
+
+#[test]
+fn undo_truncates_at_the_matching_turn_not_the_last() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, _p2) = two_recorded_turns(&p)
+    // Distinguish the turns; the record of turn 1 now names turn 1 only.
+    let mut ts: Vec<Arc<TurnRecord>> = Vec::new()
+    ts.push(meta_prompt("one"))
+    ts.push(meta_prompt("two"))
+    ts.push(meta_prompt("three"))
+    s.turns = Arc::new(ts)
+    let first = s.undo_stack[0].clone()
+    let mut r0 = UndoRecord::clone(&first)
+    r0.turn_meta = meta_prompt("one")
+    s.undo_stack[0] = Arc::new(r0)
+    let mut r1 = UndoRecord::clone(&s.undo_stack[1])
+    r1.turn_meta = meta_prompt("two")
+    s.undo_stack[1] = Arc::new(r1)
+    let _ = handle_undo(&mut s)
+    assert_eq(s.turns.len(), 1)
+    assert_eq(s.turns[0].prompt.as_str(), "one")
+}
+
+#[test]
+fn undo_names_files_it_could_not_restore_after_a_resume() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, _p2) = two_recorded_turns(&p)
+    let mut r1 = UndoRecord::clone(&s.undo_stack[1])
+    r1.omitted_paths.push("/big/Cargo.lock")
+    s.undo_stack[1] = Arc::new(r1)
+    let r = handle_undo(&mut s)
+    let t = text_of(&r.events[0])
+    assert(
+        t.contains(
+            "not restorable (1 file(s) too large to persist; their text was dropped when this session was saved):\n  /big/Cargo.lock",
+        ),
+        "omitted named",
+    )
+}
+
+#[test]
+fn undo_reports_skipped_files_and_leaves_them() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, _p2) = two_recorded_turns(&p)
+    std::fs::write(&p, "edited by hand\n").unwrap()
+    let r = handle_undo(&mut s)
+    assert_eq(
+        text_of(&r.events[0]),
+        format("skipped 1:\n  {p}: modified since the agent's edit\n(1 turn left to undo)"),
+    )
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "edited by hand\n")
+}
+
+#[test]
+fn depth_note_texts() {
+    assert_eq(undo_depth_note(0, "undo"), "\n(no further undo available)")
+    assert_eq(undo_depth_note(1, "undo"), "\n(1 turn left to undo)")
+    assert_eq(undo_depth_note(7, "redo"), "\n(7 turns left to redo)")
+}
+
+// ---- capture ----
+fn pending() -> UndoState {
+    UndoState::new()
+}
+
+/// A session whose user message is in: returns it with the pre-turn node.
+fn started() -> (Session, String) {
+    let mut s = Session::new(test_settings("/work/proj", None, true), None)
+    let _ = s.append(Message::system("system"), None)
+    let pre = s.append(Message::user("do it"), None)
+    (s, pre)
+}
+
+#[test]
+fn a_finished_turn_with_edits_pushes_one_record_and_clears_redo() {
+    let (mut s, pre) = started()
+    s.redo_stack.push(record("x", "y", Vec::new()))
+    let u = TurnUndo::begin(pre.clone(), &pending())
+    u.sink.record("/a", String::new(), "A")
+    u.sink.record("/b", "b0", "b1")
+    let post = s.append(Message::assistant_text("done"), None)
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &u, &m)
+    assert_eq(s.undo_stack.len(), 1)
+    assert(s.redo_stack.is_empty(), "redo cleared")
+    let r = &s.undo_stack[0]
+    assert_eq(r.pre_turn_node, pre)
+    assert_eq(r.post_turn_node, post)
+    assert_eq(r.diffs.len(), 2)
+    assert_eq(r.diffs[1].before.as_str(), "b0")
+    assert(Arc::ptr_eq(&r.turn_meta, &m), "turn record shared, not copied")
+    assert_eq(u.edits(), 0)
+}
+
+#[test]
+fn a_turn_without_edits_leaves_the_stacks_alone() {
+    let (mut s, pre) = started()
+    s.redo_stack.push(record("x", "y", Vec::new()))
+    let u = TurnUndo::begin(pre, &pending())
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &u, &m)
+    assert(s.undo_stack.is_empty(), "no record")
+    assert_eq(s.redo_stack.len(), 1)
+}
+
+#[test]
+fn a_dead_pre_turn_anchor_skips_the_record() {
+    let (mut s, _pre) = started()
+    let u = TurnUndo::begin("minted-away", &pending())
+    u.sink.record("/a", String::new(), "A")
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &u, &m)
+    assert(s.undo_stack.is_empty(), "skipped")
+}
+
+#[test]
+fn a_failed_turns_edits_are_recorded_so_undo_reverts_that_turn() {
+    let (_t, d) = tmp()
+    let p = format("{d}/out.txt")
+    let (mut s, pre) = started()
+    let u = TurnUndo::begin(pre.clone(), &pending())
+    std::fs::write(&p, "hi\n").unwrap()
+    u.sink.record(p.clone(), String::new(), "hi\n")
+    let _ = s.append(Message::assistant_text("partial"), None)
+    let _ = s.push_turn(TurnRecord::clone(&meta()))
+    record_abnormal(&mut s, &u)
+    assert_eq(s.undo_stack.len(), 1)
+    let r = handle_undo(&mut s)
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "")
+    assert_eq(s.tree.active_leaf.clone().unwrap(), pre)
+    assert(
+        text_of(&r.events[0]).contains("(restored to empty — created that turn)"),
+        "created note",
+    )
+}
+
+#[test]
+fn an_abnormal_turn_without_edits_records_nothing() {
+    let (mut s, pre) = started()
+    let u = TurnUndo::begin(pre, &pending())
+    let _ = s.push_turn(TurnRecord::clone(&meta()))
+    record_abnormal(&mut s, &u)
+    assert(s.undo_stack.is_empty(), "nothing")
+}
+
+#[test]
+fn a_retry_folds_earlier_attempts_under_the_first_anchor() {
+    let (mut s, pre) = started()
+    let pend = pending()
+    // Attempt 1 fails after one edit.
+    let u1 = TurnUndo::begin(pre.clone(), &pend)
+    u1.sink.record("/a", "a0", "a1")
+    stash(&u1)
+    // Attempt 2 (anchored later) succeeds with another edit.
+    let later = s.append(Message::user("[loop-retry] try again"), None)
+    let u2 = TurnUndo::begin(later, &pend)
+    u2.sink.record("/b", "b0", "b1")
+    let _ = s.append(Message::assistant_text("done"), None)
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &u2, &m)
+    assert_eq(s.undo_stack.len(), 1)
+    assert_eq(s.undo_stack[0].pre_turn_node, pre)
+    let paths: Vec<String> = s.undo_stack[0].diffs.iter().map(fn(d) { d.path.clone() }).collect()
+    assert_eq(paths, vec![String::from("/a"), "/b"])
+}
+
+#[test]
+fn pending_survives_a_popped_prompt_and_joins_the_next_turn() {
+    // Auth failure that pops the user message: stash only, no record; the next turn folds it.
+    let (mut s, pre) = started()
+    let pend = pending()
+    let u1 = TurnUndo::begin(pre.clone(), &pend)
+    u1.sink.record("/a", String::new(), "A")
+    stash(&u1)
+    assert(s.undo_stack.is_empty(), "not recorded yet")
+    let u2 = TurnUndo::begin(pre.clone(), &pend)
+    let _ = s.append(Message::assistant_text("ok"), None)
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &u2, &m)
+    assert_eq(s.undo_stack.len(), 1)
+    assert_eq(s.undo_stack[0].diffs[0].path.as_str(), "/a")
+}
+
+#[test]
+fn a_subagent_view_shares_the_sink_but_records_nothing() {
+    let (mut s, pre) = started()
+    let parent = TurnUndo::begin(pre, &pending())
+    let sub = parent.shared()
+    sub.sink.record("/a", String::new(), "A")
+    assert_eq(parent.edits(), 1)
+    let m = s.push_turn(TurnRecord::clone(&meta()))
+    capture_turn(&mut s, &sub, &m)
+    record_abnormal(&mut s, &sub)
+    assert(s.undo_stack.is_empty(), "the parent records")
+    assert_eq(parent.edits(), 1)
+    capture_turn(&mut s, &parent, &m)
+    assert_eq(s.undo_stack.len(), 1)
+}
+
+#[test]
+fn the_sink_truncates_a_rolled_back_batch_and_moves_texts() {
+    let sink = UndoSink::new()
+    let other = sink.clone()
+    sink.record("/a", "1", "2")
+    let n = other.len()
+    other.record("/b", "1", "2")
+    other.record("/c", "1", "2")
+    sink.truncate(n)
+    let all = other.take()
+    assert_eq(all.len(), 1)
+    assert_eq(all[0].path.as_str(), "/a")
+    assert_eq(sink.len(), 0)
+}
+
+#[test]
+fn detach_failed_prompt_drops_only_the_exact_last_prompt() {
+    let (mut s, _pre) = started()
+    s.push_turn(TurnRecord::clone(&meta()))
+    detach_failed_prompt(&mut s, "something else")
+    assert_eq(s.tree.linearize().len(), 2)
+    assert_eq(s.turns.len(), 1)
+    detach_failed_prompt(&mut s, "do it")
+    assert_eq(s.tree.linearize().len(), 1)
+    assert_eq(s.turns.len(), 0)
+}
+
+// ---- persisted bounds: the live stack is untouched ----
+#[test]
+fn persisting_trims_the_copy_not_the_live_stack() {
+    let huge = "x".repeat(pkg::base::limits::MAX_PERSISTED_DIFF_BYTES + 1)
+    let rec = record(
+        "a",
+        "b",
+        vec![diff("Cargo.lock", &huge, &huge), diff("src/a.rs", "small\n", "smaller\n")],
+    )
+    let kept = bounded_for_persist(vec![rec.clone()].as_slice())
+    assert_eq(kept[0].diffs.len(), 1)
+    assert_eq(kept[0].diffs[0].path.as_str(), "src/a.rs")
+    assert_eq(kept[0].omitted_paths, vec![String::from("Cargo.lock")])
+    assert_eq(rec.diffs.len(), 2)
+    assert(rec.omitted_paths.is_empty(), "live record untouched")
+    assert(bounded_for_persist(&[]).is_empty(), "empty stack")
+}
+
+// ---- resume: records written to disk are undone after a reload ----
+#[test]
+fn a_reloaded_session_undoes_its_persisted_records() {
+    let (_t, d) = tmp()
+    let p = format("{d}/a.txt")
+    let (mut s, _p1, _p2) = two_recorded_turns(&p)
+    let sess = format("{d}/s.json")
+    s.path = Some(sess.clone())
+    s.save_async()
+    let _ = s.flush_saves(std::time::Duration::from_secs(30))
+    drop(s)
+    let mut back = pkg::session::store::load(
+        &sess,
+        test_settings("/work/proj", None, true),
+    ).unwrap()
+    assert_eq(back.undo_stack.len(), 2)
+    let r = handle_undo(&mut back)
+    assert(r.save, "undone")
+    assert_eq(std::fs::read_to_string(&p).unwrap(), "v1\n")
+    assert_eq(back.redo_stack.len(), 1)
+}
+
+/// An errored/cancelled turn still lists the turn's unverified commits.
+#[test]
+fn an_abnormal_end_reports_unverified_commits() {
+    let (tx, rx) = std::sync::channel::<Event>()
+    let mut ctx = pkg::agent::run::test_ctx(
+        test_settings("/work/proj", None, true).as_ref().clone(),
+        tx,
+    )
+    let sig = Arc::new(pkg::tools::signals::ToolSignals::new())
+    sig.push_unverified_commit("abc1234 risky")
+    ctx.signals = Some(sig)
+    let mut s = Session::new(test_settings("/work/proj", None, true), None)
+    pkg::agent::finalize::record_abnormal(
+        &mut s,
+        &ctx,
+        "p",
+        &pkg::agent::outcome::TurnCarry::new(),
+        pkg::model::turn::TurnEndReason::Error,
+        Some("boom".to_string()),
+        "t",
+        1,
+    )
+    let mut seen = false
+    while let Ok(e) = rx.try_recv() {
+        if let Event::Warning(w) = e {
+            seen = seen || w.contains("abc1234 risky")
+        }
+    }
+    assert(seen, "warning emitted")
+}

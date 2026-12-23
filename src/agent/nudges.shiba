@@ -1,0 +1,471 @@
+//! Mechanical nudges and their per-turn latches: one-shot `Notice:`
+//! system hints, pushed only AFTER a round's tool results (keeps each tool_call -> tool pairing intact).
+use std::collections::VecDeque
+
+use pkg::base::limits::{EXISTENCE_BATCH_NUDGE_THRESHOLD, READ_BATCH_NUDGE_COOLDOWN_ROUNDS, READ_BATCH_NUDGE_THRESHOLD, GREP_BATCH_NUDGE_THRESHOLD, NEAR_CAP_PCT, NO_PROGRESS_NUDGE_THRESHOLD, NO_PROGRESS_WINDOW_ROUNDS}
+use pkg::model::message::ToolCall
+
+pub const EXISTENCE_BATCH_NUDGE_HINT: &str = "Notice: you've spent several consecutive rounds each issuing one wildcard-free glob to check a single file's existence. To check many files, batch: emit MANY glob calls in ONE round (they run in parallel), or run one `bash` `ls` over the whole list — instead of one glob per round."
+
+pub const GREP_BATCH_NUDGE_HINT: &str = "Notice: you've spent several consecutive rounds on one single-pattern `grep` each, and every round re-sends the whole conversation. `grep` takes ARRAYS: `pattern`, `path` and `glob` each accept a list, one call searches them all in a single pass, and the result names any pattern that matched nothing. Put the next several searches you were going to run into ONE grep call instead of one per round."
+
+// A Notice after 6 rounds of single read-only calls.
+pub const READ_BATCH_NUDGE_HINT: &str = "Notice: your last several rounds each issued one read-only call (read, grep, glob or a read-only bash command), and every round re-sends the whole conversation. Batch independent reads into ONE message: emit all the calls you can already name together, and only sequence calls that depend on a previous result."
+
+pub const NO_PROGRESS_NUDGE_HINT: &str = "Notice: three recent round-trips have produced only tool errors, with no usable output. Stop and reconsider rather than varying the same call again: check whether the failure is in your approach or in the environment (a missing utility, a wrong path, a loaded machine), and if the cause is not clear from the errors themselves, say so and ask the user."
+
+pub const STALE_READ_NUDGE_HINT: &str = "Notice: your last three round trips only re-read file ranges already in your context, unchanged since you read them. You have everything you need: apply the pending edit now, quoting anchors from those reads, instead of reading again."
+
+pub const RESTATE_NUDGE_HINT: &str = "Notice: your last three round trips restated the same intent in your text while only re-reading files already in your context, and changed nothing. Stop restating and stop re-reading: act on what you have already read (apply the edit, run the check, or give the answer)."
+
+const STOPWORDS: [&str; 24] = [
+    "this", "that", "file", "files", "with", "from", "then", "next", "now", "have", "been", "will",
+    "into", "about", "just", "also", "again", "still", "what", "they", "them", "were", "here",
+    "there",
+]
+
+/// `path|offset|limit` per file a `read_text_file` call names (entries inherit the top-level window).
+pub fn read_keys(args: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(v) = std::json::parse(args) else {
+        return out
+    }
+    let win = fn(o: &std::json::Value) -> String {
+        let f = fn(k: &str) -> String {
+            match o.get(k) {
+                Some(x) => x.as_u64().map_or(String::new(), fn(n) { n.to_string() })
+                None => String::new()
+            }
+        }
+        format("{}|{}", f("offset"), f("limit"))
+    }
+    let top = win(&v)
+    if let Some(p) = v.get_str("path") {
+        out.push(format("{p}|{top}"))
+    }
+    if let Some(a) = v.get("paths").and_then(fn(x) { x.as_array() }) {
+        for e in a.iter() {
+            match e.as_str() {
+                Some(s) => out.push(format("{s}|{top}"))
+                None => if let Some(p) = e.get_str("path") {
+                    out.push(format("{p}|{}", win(e)))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lowercased 3-char stems of the words of 4+ chars in `text` (cheap intent fingerprint).
+pub fn intent_stems(text: &str) -> Set<String> {
+    let mut out: Set<String> = Set::new()
+    let mut w = String::new()
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            w.push(c.to_lowercase().next().unwrap_or(c))
+        } else {
+            flush_stem(&mut w, &mut out)
+        }
+    }
+    flush_stem(&mut w, &mut out)
+    out
+}
+
+fn flush_stem(w: &mut String, out: &mut Set<String>) {
+    if w.chars().count() >= 4 && !STOPWORDS.contains(&w.as_str()) {
+        let _ = out.insert(w.chars().take(3).collect::<String>())
+    }
+    w.clear()
+}
+
+/// Two intents overlap: each has 3+ stems and the shared ones are half of the smaller set.
+pub fn intents_overlap(a: &Set<String>, b: &Set<String>) -> bool {
+    let small = a.len().min(b.len())
+    if small < 3 {
+        return false
+    }
+    let shared = a.iter().filter(fn(s) { b.contains(*s) }).count()
+    shared * 2 >= small
+}
+
+/// Consecutive re-read-only rounds before the nudge.
+pub const STALE_READ_NUDGE_ROUNDS: u32 = 3
+
+/// A call's part in a re-read-only round: `Some(0)` a within-turn cache hit of a range read,
+/// `Some(n)` a range read the tracker must observe `n` times (read_text_file entries, bash
+/// sed/head/tail/cat ranges), None anything else.
+pub fn reread_kind(tool: &str, args: &str, output: &str) -> Option<u32> {
+    let v = std::json::parse(args).ok()?
+    let n: usize = if tool == "read_text_file" {
+        let one = if v.get_str("path").is_some() {
+            1
+        } else {
+            0
+        }
+        let many = match v.get("paths") {
+            Some(p) => p.as_array().map(fn(a) { a.len() }).unwrap_or(0)
+            None => 0
+        }
+        one + many
+    } else if tool == "bash" {
+        pkg::tools::fs::reread::bash_reads(&v.get_str("command")?)?.len()
+    } else {
+        return None
+    }
+    if output.starts_with(pkg::tools::fs::reread::CACHED_PREFIX) {
+        return Some(0)
+    }
+    if n == 0 {
+        return None
+    }
+    Some(u32::saturating_from(n))
+}
+
+/// Every call was a range read or cache hit, the tracker observed each read, and none was new.
+pub fn is_stale_read_round(
+    all_reads: bool,
+    cached: u32,
+    expected: u32,
+    fresh: u32,
+    repeats: u32,
+) -> bool {
+    all_reads && fresh == 0 && repeats == expected && repeats + cached > 0
+}
+
+/// A `glob` whose pattern has no `*?[{`: it can only match one literal path.
+pub fn is_bare_existence_glob(tool: &str, args: &str) -> bool {
+    if tool != "glob" {
+        return false
+    }
+    match std::json::parse(args) {
+        Ok(v) => match v.get_str("pattern") {
+            Some(p) => !(p.contains('*') || p.contains('?') || p.contains('[') || p.contains('{'))
+            None => false
+        }
+        Err(_) => false
+    }
+}
+
+/// A `grep` carrying one string pattern (an array is already batched).
+pub fn is_single_pattern_grep(tool: &str, args: &str) -> bool {
+    if tool != "grep" {
+        return false
+    }
+    match std::json::parse(args) {
+        Ok(v) => match v.get("pattern") {
+            Some(p) => p.is_string()
+            None => false
+        }
+        Err(_) => false
+    }
+}
+
+/// One call that only reads: a read/search tool, or bash that `command_is_read_only`.
+pub fn is_read_only_call(tool: &str, args: &str) -> bool {
+    match tool {
+        "read_text_file" | "grep" | "glob" => true
+        "bash" => match std::json::parse(args) {
+            Ok(v) => match v.get_str("command") {
+                Some(c) => pkg::shell::api::command_is_read_only(&c)
+                None => false
+            }
+            Err(_) => false
+        }
+        _ => false
+    }
+}
+
+/// Fires on a long-enough run, not within the cooldown of the last fire (`since` is `None` before one).
+pub fn should_nudge_read_batch(
+    run: usize,
+    since: Option<u32>,
+    threshold: usize,
+    cooldown: u32,
+) -> bool {
+    run >= threshold &&
+        match since {
+            Some(n) => n >= cooldown
+            None => true
+        }
+}
+
+pub fn should_nudge_existence_batch(consecutive: usize, already: bool, threshold: usize) -> bool {
+    !already && consecutive >= threshold
+}
+
+pub fn should_nudge_grep_batch(consecutive: usize, already: bool, threshold: usize) -> bool {
+    !already && consecutive >= threshold
+}
+
+pub fn should_nudge_no_progress(rounds: usize, already: bool, threshold: usize) -> bool {
+    !already && rounds >= threshold
+}
+
+/// The near-cap notice: the one thing the model can still do with the rounds it has left.
+pub fn near_cap_notice(round_trips: u32, cap: u32) -> String {
+    pkg::agent::outcome::near_cap_notice(round_trips, cap)
+}
+
+/// The per-turn latches and counters (the nudge half of the turn round). One per user turn, per attempt.
+pub struct TurnNudges {
+    single_glob_run: usize
+    existence_nudged: bool
+    single_grep_run: usize
+    grep_nudged: bool
+    read_run: usize
+    /// Rounds since the batch nudge last fired.
+    read_since: Option<u32>
+    near_cap_notified: bool
+    no_progress_nudged: bool
+    /// Round index of each recent fully-failed round (bounded by the window).
+    np_rounds: VecDeque<u32>
+    np_seen: u32
+    np_round: u32
+    stale_nudged: bool
+    prev_intent: Set<String>
+    read_seen: Set<String>
+    restate_run: u32
+    restate_nudged: bool
+    compactions: u32
+}
+
+impl TurnNudges {
+    pub fn new() -> TurnNudges {
+        TurnNudges {
+            single_glob_run: 0,
+            existence_nudged: false,
+            single_grep_run: 0,
+            grep_nudged: false,
+            read_run: 0,
+            read_since: None,
+            near_cap_notified: false,
+            no_progress_nudged: false,
+            np_rounds: VecDeque::new(),
+            np_seen: 0,
+            np_round: 0,
+            stale_nudged: false,
+            prev_intent: Set::new(),
+            read_seen: Set::new(),
+            restate_run: 0,
+            restate_nudged: false,
+            compactions: 0,
+        }
+    }
+    /// Tally the round just issued: exactly one bare glob / one single-pattern grep extends that run; any
+    /// other shape (including an empty round) resets it. Call before dispatch.
+    pub fn observe_round_shape(&mut self, calls: &[ToolCall]) {
+        let lone = if calls.len() == 1 {
+            Some(&calls[0])
+        } else {
+            None
+        }
+        let glob = match lone {
+            Some(c) => is_bare_existence_glob(&c.name, &c.arguments)
+            None => false
+        }
+        self.single_glob_run = if glob {
+            self.single_glob_run.saturating_add(1)
+        } else {
+            0
+        }
+        let grep = match lone {
+            Some(c) => is_single_pattern_grep(&c.name, &c.arguments)
+            None => false
+        }
+        self.single_grep_run = if grep {
+            self.single_grep_run.saturating_add(1)
+        } else {
+            0
+        }
+        let read = match lone {
+            Some(c) => is_read_only_call(&c.name, &c.arguments)
+            None => false
+        }
+        self.read_run = if read {
+            self.read_run.saturating_add(1)
+        } else {
+            0
+        }
+        if let Some(n) = self.read_since {
+            self.read_since = Some(n.saturating_add(1))
+        }
+    }
+    pub fn take_read_batch_nudge(&mut self) -> bool {
+        let fire = should_nudge_read_batch(
+            self.read_run,
+            self.read_since,
+            READ_BATCH_NUDGE_THRESHOLD,
+            READ_BATCH_NUDGE_COOLDOWN_ROUNDS,
+        )
+        if fire {
+            self.read_since = Some(0)
+            self.read_run = 0
+        }
+        fire
+    }
+    pub fn take_existence_batch_nudge(&mut self) -> bool {
+        let fire = should_nudge_existence_batch(
+            self.single_glob_run,
+            self.existence_nudged,
+            EXISTENCE_BATCH_NUDGE_THRESHOLD,
+        )
+        if fire {
+            self.existence_nudged = true
+        }
+        fire
+    }
+    pub fn take_grep_batch_nudge(&mut self) -> bool {
+        let fire = should_nudge_grep_batch(
+            self.single_grep_run,
+            self.grep_nudged,
+            GREP_BATCH_NUDGE_THRESHOLD,
+        )
+        if fire {
+            self.grep_nudged = true
+        }
+        fire
+    }
+    /// Once per turn, at `NEAR_CAP_PCT` of the round-trip ceiling.
+    pub fn take_near_cap_notice(&mut self, round_trips: u32, cap: u32) -> bool {
+        if self.near_cap_notified || round_trips < cap.saturating_mul(NEAR_CAP_PCT) / 100 {
+            return false
+        }
+        self.near_cap_notified = true
+        true
+    }
+    /// An extended ceiling re-arms the notice (open-plan cap extension).
+    pub fn rearm_near_cap(&mut self) {
+        self.near_cap_notified = false
+    }
+    /// Treat the turn's error-only rounds so far as already seen
+    /// (a loop retry replayed nine old ones as a fresh streak).
+    pub fn resume_no_progress(&mut self, count: u32) {
+        self.np_seen = count
+    }
+    /// Call once per round with the turn's running count of fully-failed rounds; only those within the
+    /// last `NO_PROGRESS_WINDOW_ROUNDS` rounds count. Latches.
+    pub fn take_no_progress_nudge(&mut self, no_progress_round_trips: u32) -> bool {
+        self.np_round = self.np_round.saturating_add(1)
+        let now = self.np_round
+        for _ in self.np_seen..no_progress_round_trips {
+            self.np_rounds.push_back(now)
+        }
+        self.np_seen = self.np_seen.max(no_progress_round_trips)
+        loop {
+            let old = match self.np_rounds.front() {
+                Some(r) => now - *r >= u32::saturating_from(NO_PROGRESS_WINDOW_ROUNDS)
+                None => false
+            }
+            if !old {
+                break
+            }
+            let _ = self.np_rounds.pop_front()
+        }
+        let fire = should_nudge_no_progress(
+            self.np_rounds.len(),
+            self.no_progress_nudged,
+            NO_PROGRESS_NUDGE_THRESHOLD,
+        )
+        if fire {
+            self.no_progress_nudged = true
+        }
+        fire
+    }
+    /// Once per streak of `run` consecutive re-read-only rounds, at `STALE_READ_NUDGE_ROUNDS`.
+    pub fn take_stale_read_nudge(&mut self, run: u32) -> bool {
+        if run == 0 {
+            self.stale_nudged = false
+            return false
+        }
+        if self.stale_nudged || run < STALE_READ_NUDGE_ROUNDS {
+            return false
+        }
+        self.stale_nudged = true
+        true
+    }
+    /// Call per round before dispatch: true when the text restates the previous round's intent and
+    /// the round only reads files already read since the last state change.
+    pub fn restating_round(
+        &mut self,
+        text: Option<&str>,
+        calls: &[ToolCall],
+        compactions: u32,
+    ) -> bool {
+        if compactions != self.compactions {
+            self.compactions = compactions
+            self.read_seen.clear()
+        }
+        let stems = match text {
+            Some(t) => intent_stems(t)
+            None => Set::new()
+        }
+        let mut writes = false
+        let mut seen = true
+        let mut paths: Vec<String> = Vec::new()
+        for c in calls.iter() {
+            if !is_read_only_call(&c.name, &c.arguments) {
+                writes = true
+            } else if c.name == "read_text_file" {
+                let ps = read_keys(&c.arguments)
+                if ps.is_empty() {
+                    seen = false
+                }
+                for p in ps {
+                    if !self.read_seen.contains(&p) {
+                        seen = false
+                    }
+                    paths.push(p)
+                }
+            } else {
+                seen = false
+            }
+        }
+        if writes {
+            self.read_seen.clear()
+        } else {
+            for p in paths {
+                let _ = self.read_seen.insert(p)
+            }
+        }
+        let hit = !calls.is_empty() && !writes && seen && intents_overlap(&self.prev_intent, &stems)
+        self.prev_intent = stems
+        if hit {
+            self.restate_run += 1
+        } else {
+            self.restate_run = 0
+        }
+        hit
+    }
+    /// Once per streak of `restating_round` hits, at `STALE_READ_NUDGE_ROUNDS`.
+    /// Pass `suppress` when the stale-read nudge fired this round (the latch still advances).
+    pub fn take_restate_nudge(&mut self, suppress: bool) -> bool {
+        if self.restate_run == 0 {
+            self.restate_nudged = false
+            return false
+        }
+        if self.restate_nudged || self.restate_run < STALE_READ_NUDGE_ROUNDS {
+            return false
+        }
+        self.restate_nudged = true
+        !suppress
+    }
+    /// The post-dispatch `system` pushes in order (existence, grep, no-progress). Push each
+    /// after the round's tool results and before background-job notices and steering.
+    pub fn after_results(&mut self, no_progress_round_trips: u32) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new()
+        if self.take_existence_batch_nudge() {
+            out.push(EXISTENCE_BATCH_NUDGE_HINT.to_string())
+        }
+        if self.take_grep_batch_nudge() {
+            out.push(GREP_BATCH_NUDGE_HINT.to_string())
+        }
+        // The nudge is one more history node, shifting every later node label.
+        if self.take_read_batch_nudge() {
+            out.push(READ_BATCH_NUDGE_HINT.to_string())
+        }
+        if self.take_no_progress_nudge(no_progress_round_trips) {
+            out.push(NO_PROGRESS_NUDGE_HINT.to_string())
+        }
+        out
+    }
+}

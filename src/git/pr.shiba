@@ -1,0 +1,477 @@
+//! Git: pull requests. `gather_against` is last, because it reads
+//! `review::working_tree_changes` and `query::rev_parse`.
+use pkg::base::limits::{PR_MAX_BODY_CHARS, PR_MAX_COMMITS, PR_MAX_STAT_LINES, PR_MAX_TITLE_CHARS}
+use pkg::git::gh
+pub use pkg::git::gh::GhStatus
+use pkg::git::hardened::git_hardened
+use pkg::git::query::{current_branch, rev_parse}
+use pkg::git::review::working_tree_changes
+
+/// A pull request that already exists for the current branch.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+pub struct ExistingPr {
+    pub number: u64
+    pub url: String
+    #[json(lenient)]
+    pub title: String
+    #[json(lenient, default = "unknown_state")]
+    pub state: String
+    #[json(rename = "isDraft", lenient)]
+    pub is_draft: bool
+}
+
+fn unknown_state() -> String {
+    "UNKNOWN".to_string()
+}
+
+/// Everything `/pr` needs to know before it proposes anything.
+#[derive(Clone, Debug)]
+pub struct PrContext {
+    /// Branch the PR would be opened from.
+    pub head: String
+    /// Branch it would target — the repository's default branch.
+    pub base: String
+    /// Remote the head branch would be pushed to.
+    pub remote: String
+    /// `owner/name`, for the confirmation line.
+    pub repo: String
+    /// Subject lines of the commits on `head` that are not on `base`, newest first.
+    pub commits: Vec<String>
+    /// `git diff --stat base...head`, truncated.
+    pub stat: String
+    /// Head commit SHA. The cache key that ties a `/pr` preview to the `/pr create` that follows it.
+    pub head_sha: String
+    /// True when the branch has no upstream, or has commits the upstream does not — either way a
+    /// push is required before a PR can see them.
+    pub needs_push: bool
+    /// Uncommitted changes in the working tree. Not an error: a PR is made of commits, and leaving
+    /// work uncommitted is a choice. It is *reported*, because "my change isn't in the PR" is the
+    /// mistake this prevents.
+    pub uncommitted: usize
+    pub existing: Option<ExistingPr>
+    /// Set when the `existing_pr` lookup itself failed (auth expiry mid-session,
+    /// network, ...) rather than cleanly answering "no PR". `existing` is `None` in this case too, so
+    /// a caller that only checked `existing` would risk opening a duplicate.
+    pub existing_lookup_error: Option<String>
+}
+
+impl PrContext {
+    /// Why this branch cannot become a pull request, if it cannot.
+    pub fn blocker(&self) -> Option<String> {
+        if self.head == self.base {
+            return Some(
+                format(
+                    "`{}` is the base branch — create a branch before opening a pull request (`git switch -c my-change`)",
+                    self.head,
+                ),
+            )
+        }
+        if self.commits.is_empty() {
+            return Some(
+                format(
+                    "`{}` has no commits that `{}` does not — commit something first",
+                    self.head,
+                    self.base,
+                ),
+            )
+        }
+        if let Some(e) = &self.existing_lookup_error {
+            return Some(
+                format(
+                    "could not check for an existing pull request on `{}` ({e}) — refusing to risk opening a duplicate; run `gh pr view` by hand to check",
+                    self.head,
+                ),
+            )
+        }
+        None
+    }
+}
+
+/// Title and body for a pull request.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PrDraft {
+    pub title: String
+    pub body: String
+}
+
+/// First `max` CHARS, then `trim_end`.
+///
+/// Chars, not bytes: a title is model-visible prose and cutting mid-codepoint would corrupt it.
+fn head_chars_trimmed(s: &str, max: usize) -> String {
+    let mut out = String::new()
+    for c in s.chars() {
+        if out.chars().count() >= max {
+            break
+        }
+        out.push(c)
+    }
+    out.trim_end().to_string()
+}
+
+/// The draft for a `/goal` auto-PR: title/body rendered from the run's own
+/// `docs/plan-<slug>.md` plus the diffstat — no model call, so it never blocks on a compact provider
+/// being configured and never touches the network.
+///
+/// The plan is the run's own account of what it set out to do and its `## Acceptance` section
+/// already proves it, which is a better source than commit subjects for a run driven end-to-end by
+/// the loop. The title is the plan's first Markdown heading, falling back to the head branch name
+/// when the plan has none.
+pub fn draft_from_plan(plan_text: &str, ctx: &PrContext) -> PrDraft {
+    let mut title = ctx.head.clone()
+    for l in plan_text.lines() {
+        let t = l.trim()
+        if t.starts_with('#') {
+            let stripped = head_chars_trimmed(t.trim_start_matches('#').trim(), PR_MAX_TITLE_CHARS)
+            if !stripped.is_empty() {
+                title = stripped
+            }
+            break
+        }
+    }
+    let mut body = String::new()
+    body.push_str(plan_text.trim())
+    if !ctx.stat.is_empty() {
+        body.push_str("\n\n## Diffstat\n\n```\n")
+        body.push_str(ctx.stat.trim_end())
+        body.push_str("\n```\n")
+    }
+    PrDraft { title, body: head_chars_trimmed(&body, PR_MAX_BODY_CHARS) }
+}
+
+/// Gather the branch/base/commit picture for `cwd`, against the repository's default branch.
+pub fn gather(cwd: &str) -> Result<PrContext, String> {
+    let (default_branch, name_with_owner) = repo_view(cwd)?
+    gather_against(cwd, default_branch, name_with_owner)
+}
+
+/// `gh repo view --json defaultBranchRef,nameWithOwner`.
+fn repo_view(cwd: &str) -> Result<(String, String), String> {
+    let out = gh::output(cwd, &["repo", "view", "--json", "defaultBranchRef,nameWithOwner"])?
+    if out.status != 0 {
+        return Err(
+            format(
+                "`gh repo view` failed — is this a GitHub repository with a remote? {}",
+                out.stderr.trim(),
+            ),
+        )
+    }
+    let v = std::json::parse(&out.stdout).map_err(
+        fn(e) { format("parsing `gh repo view --json` output: {e}") },
+    )?
+    let default_branch = match v.get("defaultBranchRef") {
+        Some(d) => match d.get("name") {
+            Some(n) => match n.as_str() {
+                Some(s) => s.to_string()
+                None => "main"
+            }
+            None => "main"
+        }
+        None => "main"
+    }
+    let name_with_owner = match v.get("nameWithOwner") {
+        Some(n) => match n.as_str() {
+            Some(s) => s.to_string()
+            None => String::new()
+        }
+        None => String::new()
+    }
+    Ok((default_branch, name_with_owner))
+}
+
+/// The branch/base/commit picture measured against an explicit base.
+pub fn gather_against(cwd: &str, base: String, repo_name: String) -> Result<PrContext, String> {
+    gather_against_with(&gh::program(), cwd, base, repo_name)
+}
+
+/// [`gather_against`] against an explicit `gh` program, so a test can point at a fake script without
+/// touching `PATH`.
+pub fn gather_against_with(program: &str, cwd: &str, base: String, repo_name: String) -> Result<
+    PrContext,
+    String,
+> {
+    let head = current_branch(cwd).ok_or_else(
+        fn() { "not on a branch (detached HEAD) — check one out first" },
+    )?
+    let remote = remote_for(cwd, &head)
+    // Compare against the *remote's* copy of the base when we have one. The local `main` is
+    // routinely months behind, and a stale local base makes "commits on this branch" include
+    // everything the branch was created after — which is how a PR description ends up describing
+    // other people's work.
+    let remote_base = format("{remote}/{base}")
+    let base_ref = if rev_exists(cwd, &remote_base) {
+        remote_base
+    } else {
+        base.clone()
+    }
+    let commits = commit_subjects(cwd, &base_ref)
+    let stat = diff_stat(cwd, &base_ref)
+    let head_sha = match rev_parse(cwd, "HEAD") {
+        Ok(Some(s)) => s
+        Ok(None) => "HEAD"
+        Err(_) => "HEAD"
+    }
+    let needs_push = needs_push(cwd, &remote, &head)
+    let uncommitted = match working_tree_changes(cwd) {
+        Ok(Some(c)) => c.len()
+        _ => 0
+    }
+    let (existing, existing_lookup_error) = match existing_pr_with(program, cwd, &head) {
+        Ok(pr) => (pr, None)
+        Err(e) => (None, Some(e))
+    }
+    Ok(
+        PrContext {
+            head,
+            base,
+            remote,
+            repo: repo_name,
+            commits,
+            stat,
+            head_sha,
+            needs_push,
+            uncommitted,
+            existing,
+            existing_lookup_error,
+        },
+    )
+}
+
+/// The remote `head` tracks, or `origin`.
+fn remote_for(cwd: &str, head: &str) -> String {
+    let key = format("branch.{head}.remote")
+    match git_hardened(cwd, &["config", "--get", key.as_str()]) {
+        Ok(o) => {
+            if o.status == 0 {
+                let s = o.stdout.trim().to_string()
+                if s.is_empty() {
+                    "origin"
+                } else {
+                    s
+                }
+            } else {
+                "origin"
+            }
+        }
+        Err(_) => "origin"
+    }
+}
+
+/// Whether `rev` resolves to a commit.
+fn rev_exists(cwd: &str, rev: &str) -> bool {
+    match git_hardened(cwd, &["rev-parse", "--verify", "--quiet", rev]) {
+        Ok(o) => o.status == 0
+        Err(_) => false
+    }
+}
+
+/// Subject lines of `base..HEAD`, newest first.
+///
+/// An unknown base ref is not fatal here — `blocker()` reports the empty commit list, which is the
+/// actionable half.
+fn commit_subjects(cwd: &str, base_ref: &str) -> Vec<String> {
+    let range = format("{base_ref}..HEAD")
+    let max = format("--max-count={PR_MAX_COMMITS}")
+    let Ok(out) = git_hardened(
+        cwd,
+        &["log", "--no-merges", "--format=%s", max.as_str(), range.as_str()],
+    ) else {
+        return Vec::new()
+    }
+    if out.status != 0 {
+        return Vec::new()
+    }
+    let mut out_lines: Vec<String> = Vec::new()
+    for l in out.stdout.lines() {
+        let t = l.trim()
+        if !t.is_empty() {
+            out_lines.push(t.to_string())
+        }
+    }
+    out_lines
+}
+
+/// `git diff --stat base...HEAD`, truncated to `PR_MAX_STAT_LINES`.
+///
+/// Three dots, not two: the two-dot form diffs against the tip of `base`, so every commit landed on
+/// `base` since the branch started shows up as a *reversal* in this branch's stat.
+fn diff_stat(cwd: &str, base_ref: &str) -> String {
+    let range = format("{base_ref}...HEAD")
+    let width = "--stat-width=80"
+    let Ok(out) = git_hardened(
+        cwd,
+        &["diff", "--no-ext-diff", "--no-textconv", "--stat", width, range.as_str()],
+    ) else {
+        return String::new()
+    }
+    if out.status != 0 {
+        return String::new()
+    }
+    let mut lines: Vec<String> = Vec::new()
+    for l in out.stdout.lines() {
+        lines.push(l.to_string())
+    }
+    let truncated = lines.len() > PR_MAX_STAT_LINES
+    if truncated {
+        lines.truncate(PR_MAX_STAT_LINES)
+    }
+    let mut s = lines.join("\n")
+    if truncated {
+        s.push_str("\n… (further files omitted)")
+    }
+    s
+}
+
+/// True when the branch has no upstream, or has local commits the upstream does not.
+fn needs_push(cwd: &str, remote: &str, head: &str) -> bool {
+    let upstream = format("{remote}/{head}")
+    if !rev_exists(cwd, &upstream) {
+        return true
+    }
+    let range = format("{upstream}..HEAD")
+    match git_hardened(cwd, &["rev-list", "--count", range.as_str()]) {
+        Ok(o) => {
+            if o.status == 0 {
+                o.stdout.trim() != "0"
+            } else {
+                // Unknown: assume a push is needed. Pushing an up-to-date branch is a no-op;
+                // skipping a needed one opens a PR missing its own commits.
+                true
+            }
+        }
+        Err(_) => true
+    }
+}
+
+/// The open or merged PR for `head`, if `gh` knows one.
+///
+/// `Err` means the lookup itself failed (auth expired mid-session, network, ...) —
+/// distinct from `Ok(None)`, "gh ran fine and there is no PR". A caller that would otherwise open a
+/// duplicate PR must not treat the two the same: `gh`'s documented exit code for "authentication
+/// required" is 4, vs. 1 for the expected "no pull requests found".
+pub fn existing_pr(cwd: &str, head: &str) -> Result<Option<ExistingPr>, String> {
+    existing_pr_with(&gh::program(), cwd, head)
+}
+
+/// [`existing_pr`] against an explicit `program`.
+pub fn existing_pr_with(program: &str, cwd: &str, head: &str) -> Result<
+    Option<ExistingPr>,
+    String,
+> {
+    // `--` before the branch positional so an option-shaped local branch name
+    // (`gh pr view -w`) cannot be parsed as a flag. Flags must precede it — `--` ends flag parsing
+    // for everything after.
+    let out = gh::output_with(
+        program,
+        cwd,
+        &["pr", "view", "--json", "number,url,title,state,isDraft", "--", head],
+    )?
+    if out.status != 0 {
+        if out.status == 4 {
+            let msg = out.stderr
+            return Err(
+                if msg.trim().is_empty() {
+                    "gh: authentication required"
+                } else {
+                    msg
+                },
+            )
+        }
+        return Ok(None)
+    }
+    let Ok(v) = std::json::parse(&out.stdout) else {
+        return Ok(None)
+    }
+    Ok(parse_existing_pr(&v))
+}
+
+/// `number` and `url` are required; the rest default.
+pub fn parse_existing_pr(v: &std::json::Value) -> Option<ExistingPr> {
+    std::json::from_value::<ExistingPr>(v).ok()
+}
+
+/// Push `head` to `remote`, setting upstream.
+///
+/// Never `--force`: a pull request is a shared artifact, and the one command in this flow that can
+/// destroy someone else's commits is not one an agent should be able to reach.
+pub fn push(cwd: &str, remote: &str, head: &str) -> Result<String, String> {
+    let out = git_hardened(cwd, &["push", "--set-upstream", remote, head]).map_err(
+        fn(e) { format("running `git push`: {e}") },
+    )?
+    let combined = format("{}{}", out.stdout, out.stderr)
+    if out.status != 0 {
+        return Err(format("git push failed: {}", combined.trim()))
+    }
+    Ok(combined.trim().to_string())
+}
+
+/// Create the pull request; returns its URL.
+pub fn create(cwd: &str, ctx: &PrContext, draft: &PrDraft, as_draft: bool) -> Result<
+    String,
+    String,
+> {
+    create_with(&gh::program(), cwd, ctx, draft, as_draft)
+}
+
+/// [`create`] against an explicit `program`.
+pub fn create_with(
+    program: &str,
+    cwd: &str,
+    ctx: &PrContext,
+    draft: &PrDraft,
+    as_draft: bool,
+) -> Result<String, String> {
+    // The body file is held in this local for the whole call, so it is removed on every path —
+    // success, failure, and spawn error alike.
+    let body_file = write_body_file(&draft.body)?
+    let path = body_file.path().to_string_lossy()
+    let mut args: Vec<&str> = vec![
+        "pr",
+        "create",
+        "--base",
+        ctx.base.as_str(),
+        "--head",
+        ctx.head.as_str(),
+        "--title",
+        draft.title.as_str(),
+        "--body-file",
+        path.as_str(),
+    ]
+    if as_draft {
+        args.push("--draft")
+    }
+    let out = gh::output_with(program, cwd, args.as_slice())?
+    if out.status != 0 {
+        return Err(format("`gh pr create` failed: {}", out.stderr.trim()))
+    }
+    // `gh` prints the URL on stdout, sometimes after a banner line: the LAST `https://` line wins.
+    let stdout = out.stdout
+    let mut url = String::new()
+    for l in stdout.lines() {
+        let t = l.trim()
+        if t.starts_with("https://") {
+            url = t.to_string()
+        }
+    }
+    if url.is_empty() {
+        url = stdout.trim().to_string()
+    }
+    Ok(url)
+}
+
+/// The body, written to a temp file `gh` reads.
+///
+/// A temp file rather than a path under the repository: the body is not part of the change set, and
+/// a stray `PR_BODY.md` left behind by a failed run would end up in the *next* commit. `pub` so a
+/// test can prove the body lands and the file is gone after the call.
+pub fn write_body_file(body: &str) -> Result<std::fs::NamedTempFile, String> {
+    let mut f = std::fs::NamedTempFile::new().map_err(
+        fn(e) { format("creating the pull-request body file: {e}") },
+    )?
+    if let Err(e) = f.file().write_all(body.as_bytes()) {
+        return Err(format("writing the pull-request body: {e}"))
+    }
+    if let Err(e) = f.file().flush() {
+        return Err(format("{e}"))
+    }
+    Ok(f)
+}

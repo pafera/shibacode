@@ -1,0 +1,420 @@
+//! The host's end of the native window.
+//!
+//! The helper (`webview/`, binary `shibacode-webview`) owns the WKWebView and
+//! says what happens in it over the JSON line protocol; this module finds it,
+//! starts it, and turns its lines into the events the page already understands.
+//!
+//! The window is a child process, so a drop or a focus request arrives as a
+//! line on a pipe -- and a child that dies, or closes its window, ends the host.
+//!
+//! The protocol is decoded here rather than imported from `webview/`: a
+//! `[dependencies.c]` entry links into every binary of its package, so
+//! depending on that package would put WebKit into the CLI, which is the whole
+//! reason the window is a second package. The two decoders are
+//! kept honest by the same test names on both sides.
+use std::io
+use std::io::Write
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::Ordering
+use std::thread
+
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::ctx::HelperLink
+use pkg::front::gui::drops::DropSet
+use pkg::front::gui::emit::Emitter
+
+/// The helper's file name: it sits beside `shibacode` once installed, and in
+/// `webview/target/shiba/release/` in a development tree.
+#[cfg(target_os = "windows")]
+pub const HELPER_NAME: &str = "shibacode-webview.exe"
+
+#[cfg(not(target_os = "windows"))]
+pub const HELPER_NAME: &str = "shibacode-webview"
+
+/// One line the helper wrote, as the host understands it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The window is up and the page is loading.
+    Ready
+    /// A drag moved over the page: `kind` is `enter`, `over` or `leave`.
+    Drag {
+        kind: String
+        x: i32
+        y: i32
+    }
+    /// The user dropped files, at `(x, y)` in the page's coordinates.
+    Drop {
+        paths: Vec<String>
+        x: i32
+        y: i32
+    }
+    /// A navigation or a popup was refused, and nothing opened.
+    Blocked { url: String }
+    /// The window closed, or the run loop ended.
+    Closed
+}
+
+/// Decode one line from the helper.
+///
+/// A line this build does not know -- a future helper's new event, or a stray
+/// write to stdout -- is `None` rather than a fatal error: a working window is
+/// worth more than a strict protocol.
+pub fn decode(text: &str) -> Option<Event> {
+    let line = text.trim()
+    if line.is_empty() {
+        return None
+    }
+    let value = std::json::parse(line).ok()?
+    let name = value.get_str("event")?
+    match name {
+        "ready" => Some(Event::Ready)
+        "closed" => Some(Event::Closed)
+        "drag" => {
+            let kind = value.get_str("type")?
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(
+                Event::Drag {
+                    kind: String::from(kind),
+                    x: i32::saturating_from(x),
+                    y: i32::saturating_from(y),
+                },
+            )
+        }
+        "drop" => {
+            let mut paths: Vec<String> = Vec::new()
+            for item in value.get_array("paths")?.iter() {
+                paths.push(String::from(item.as_str()?))
+            }
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(Event::Drop { paths, x: i32::saturating_from(x), y: i32::saturating_from(y) })
+        }
+        "blocked" => Some(Event::Blocked { url: String::from(value.get_str("url")?) })
+        _ => None
+    }
+}
+
+/// The helper beside `shibacode`, else the development build's path.
+///
+/// `None` means the launch says so and continues as
+/// `--gui-browser` rather than refusing to start.
+pub fn find(exe_dir: &str) -> Option<String> {
+    let beside = format("{exe_dir}/{HELPER_NAME}")
+    if is_executable(&beside) {
+        return Some(beside)
+    }
+    let dev = format("{exe_dir}/../../../webview/target/shiba/release/{HELPER_NAME}")
+    let Ok(real) = std::fs::canonicalize(dev.as_str()) else {
+        return None
+    }
+    let text = real.to_string_lossy()
+    if is_executable(&text) {
+        return Some(text)
+    }
+    None
+}
+
+fn is_executable(path: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false
+    }
+    if cfg(target_os = "windows") {
+        return meta.is_file() && path.to_ascii_lowercase().ends_with(".exe")
+    }
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+/// The helper's argv. The URL carries the launch token and any local process can read argv, so it
+/// goes down stdin as the first line instead.
+pub fn argv(helper: &str, allow_origin: &str, state: &str) -> Vec<String> {
+    vec![
+        String::from(helper),
+        "--url-stdin".to_string(),
+        "--allow-origin".to_string(),
+        String::from(allow_origin),
+        "--state".to_string(),
+        String::from(state),
+    ]
+}
+
+/// Where the window's frame is saved, under the data dir.
+pub fn state_path() -> Option<String> {
+    let dir = pkg::base::paths::data_dir()?
+    Some(pkg::base::path_access::slashed(&dir.join("gui-window-state.json").to_string_lossy()))
+}
+
+/// The last line the helper wrote on stderr, for a launch whose helper died before `ready`.
+///
+/// The helper's stderr is otherwise invisible: `App::new`/`Window::new` failures ("the Microsoft Edge
+/// WebView2 Runtime is not installed") and argument errors went to `/dev/null`, so `--gui` showed a
+/// missing window and nothing said why.
+static LAST_STDERR: LazyLock<Mutex<Option<String>>> = LazyLock::new(new_last)
+
+/// Whether the attached helper has printed `ready`: before that line the window is not up.
+static SAW_READY: LazyLock<Mutex<bool>> = LazyLock::new(new_flag)
+
+fn new_last() -> Mutex<Option<String>> {
+    Mutex::new(None)
+}
+
+fn new_flag() -> Mutex<bool> {
+    Mutex::new(false)
+}
+
+/// Copy one helper stderr line into the diagnostics log under `webview:`, and keep it as the
+/// last line a failed launch reports.
+pub fn record_stderr(line: &str) {
+    let text = line.trim()
+    if text.is_empty() {
+        return
+    }
+    pkg::base::log::info("webview", text)
+    LAST_STDERR.with_mut(fn(s) { *s = Some(text.to_string()) })
+}
+
+/// The last line the helper wrote on stderr since `start`, if any.
+pub fn last_stderr() -> Option<String> {
+    LAST_STDERR.lock().clone()
+}
+
+/// Whether the helper has printed `ready` since `start`.
+pub fn saw_ready() -> bool {
+    *SAW_READY.lock()
+}
+
+/// Forget the previous helper's stderr and readiness: a second launch starts clean.
+fn reset_state() {
+    LAST_STDERR.with_mut(fn(s) { *s = None })
+    SAW_READY.with_mut(fn(r) { *r = false })
+}
+
+/// The longest stderr line kept: a helper that writes endlessly with no newline must not grow the
+/// pump's buffer without bound.
+pub const STDERR_LINE_MAX: usize = 4096
+
+/// Splits the helper's stderr bytes into lines, keeping at most `STDERR_LINE_MAX` bytes of each:
+/// past the cap the rest of the line is discarded up to its newline.
+pub struct StderrLines { buffer: Vec<u8> }
+
+impl StderrLines {
+    pub fn new() -> StderrLines {
+        StderrLines { buffer: Vec::new() }
+    }
+    /// Feed one read's bytes; every completed line is appended to `out`.
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<String>) {
+        for &byte in bytes {
+            if byte == 10 {
+                out.push(self.take())
+            } else if self.buffer.len() < STDERR_LINE_MAX {
+                self.buffer.push(byte)
+            }
+        }
+    }
+    /// The unterminated last line, if any.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.buffer.is_empty() {
+            None
+        } else {
+            Some(self.take())
+        }
+    }
+    fn take(&mut self) -> String {
+        let text = std::str::from_utf8(self.buffer.as_slice()).unwrap_or("").to_string()
+        self.buffer.clear()
+        text
+    }
+}
+
+/// Start the helper and pump its lines into `ctx`.
+///
+/// The child's stdout is read on its own thread: a blocking read cannot happen
+/// on the thread that has to keep serving IPC. The thread holds the descriptor
+/// rather than the `ChildStdout`, which is not `Send`.
+///
+/// Returns the link to its stdin and the `Child` the launch polls to notice the
+/// window closing.
+pub fn start(ctx: &GuiCtx, helper: &str, url: &str, allow_origin: &str) -> Result<
+    (HelperLink, std::process::Child),
+    String,
+> {
+    let null = if cfg(target_os = "windows") {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+    let state = state_path().unwrap_or(null.to_string())
+    let mut cmd = std::process::Command::new(helper)
+    for arg in argv(helper, allow_origin, &state).iter().skip(1) {
+        cmd.arg(arg)
+    }
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    // Piped, not null: what the helper reports on stderr is the only account of a window that
+    // never opened (`App::new`/`Window::new` failures, argument errors).
+    cmd.stderr(std::process::Stdio::piped())
+    pkg::exec::env::scrub_env(&mut cmd)
+    let mut child = cmd.spawn().map_err(fn(e) { format("{helper}: {}", e.message()) })?
+    reset_state()
+    let Some(out) = child.stdout.take() else {
+        return Err(format("{helper}: its stdout could not be read"))
+    }
+    // As with stdout, the pump reads the bare descriptor and the owner stays in `child`: dropping
+    // `ChildStderr` would close the pipe before the first read.
+    let Some(err) = child.stderr.as_ref() else {
+        return Err(format("{helper}: its stderr could not be read"))
+    }
+    let err_fd = err.fd()
+    // `out` is moved into the link, which keeps its descriptor open for the
+    // pump thread. The thread reads the bare fd because `ChildStdout` is not
+    // `Send`; if the owner dropped here instead, the fd would close before the
+    // first read and the pump would see EOF immediately.
+    let link = match child.stdin.take() {
+        Some(mut pipe) => {
+            // A helper that already exited is reported through its stderr.
+            let _ = pipe.write_all(format("{url}\n").as_bytes())
+            let _ = pipe.flush()
+            HelperLink::with_stdout(pipe, out)
+        }
+        None => HelperLink::new()
+    }
+    let reader = link.reader().ok_or_else(
+        fn() { format("{helper}: its stdout could not be read") },
+    )?
+    let emitter = ctx.events.clone()
+    let drops = ctx.drops.clone()
+    // The pane protocol shares this pipe with the window protocol, so the pump offers each
+    // line to the link first. The clone is essential: every field of `HelperLink` is an `Arc`, so
+    // the pending map and the pane sink the pump writes are the ones the requester reads.
+    let pane = link.clone()
+    let pump = thread::spawn(
+        move fn() {
+            let mut buffer: Vec<u8> = Vec::new()
+            let mut chunk = [0u8; 4096]
+            loop {
+                let count = io::read(reader, &mut chunk)
+                if count == 0 {
+                    break
+                }
+                for at in 0..count {
+                    if chunk[at] == 10 {
+                        let text = std::str::from_utf8(buffer.as_slice()).unwrap_or("")
+                        // A reply or a pane event belongs to the pane protocol; anything else is
+                        // the window's.
+                        if !pane.deliver(text) {
+                            handle_line(&emitter, &drops, &buffer)
+                        }
+                        buffer.clear()
+                    } else {
+                        buffer.push(chunk[at])
+                    }
+                }
+            }
+            // A last line with no newline is still a line: a helper killed
+            // mid-write leaves one.
+            if !buffer.is_empty() {
+                let text = std::str::from_utf8(buffer.as_slice()).unwrap_or("")
+                if !pane.deliver(text) {
+                    handle_line(&emitter, &drops, &buffer)
+                }
+            }
+            // The helper is gone: fail whatever is still waiting rather than letting each request
+            // wait out its deadline (see `HelperLink::abandon`).
+            pane.abandon()
+            emitter.emit("host:window-closed", std::json::Value::Null)
+        },
+    )
+    let _ = pump
+    // The stderr pump: every line the helper writes goes into the diagnostics log with a
+    // `webview:` prefix, and the last one is kept for the launch's fallback message.
+    let err_pump = thread::spawn(
+        move fn() {
+            let mut feed = StderrLines::new()
+            let mut chunk = [0u8; 4096]
+            let mut lines: Vec<String> = Vec::new()
+            loop {
+                let count = io::read(err_fd, &mut chunk)
+                if count == 0 {
+                    break
+                }
+                feed.push(&chunk[0..count], &mut lines)
+                for line in lines.iter() {
+                    record_stderr(line)
+                }
+                lines.clear()
+            }
+            // A last line with no newline is still a line.
+            if let Some(rest) = feed.finish() {
+                record_stderr(&rest)
+            }
+        },
+    )
+    let _ = err_pump
+    Ok((link, child))
+}
+
+/// One line from the helper, as the event the page expects.
+///
+/// The names are the shim's (`gui/src/host/webview.ts` listens for Tauri's
+/// `host:drag-drop`), so a page cannot tell a native window from a browser one.
+pub fn handle_line(emitter: &Emitter, drops: &Arc<Mutex<DropSet>>, line: &[u8]) {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return
+    }
+    match decode(text) {
+        Some(Event::Ready) => {
+            SAW_READY.with_mut(fn(r) { *r = true })
+            let mut payload = std::json::Object::new()
+            let _ = payload.insert("native".to_string(), std::json::Value::boolean(true))
+            emitter.emit("host:ready", std::json::Value::object(payload))
+        }
+        Some(Event::Drop { paths, x, y }) => {
+            // The set is the whole trust boundary of `read_dropped_image`: IPC
+            // can name any path, and only a path the user really dropped is
+            // readable. So the drop is recorded before the page is told.
+            drops.lock().record_drop(paths.as_slice())
+            emitter.emit("host:drag-drop", drag_payload("drop", paths.as_slice(), x, y))
+        }
+        Some(Event::Drag { kind, x, y }) => {
+            let none: Vec<String> = Vec::new()
+            let name = if kind == "enter" || kind == "over" {
+                kind
+            } else {
+                "leave"
+            }
+            emitter.emit("host:drag-drop", drag_payload(&name, none.as_slice(), x, y))
+        }
+        Some(Event::Blocked { url }) => {
+            let mut payload = std::json::Object::new()
+            let _ = payload.insert("url".to_string(), std::json::Value::text(&url))
+            emitter.emit("host:navigation-blocked", std::json::Value::object(payload))
+        }
+        Some(Event::Closed) | None => {}
+    }
+}
+
+/// Tauri's `DragDropEvent` payload: `{"type":…,"paths":[…],"position":{x,y}}`.
+fn drag_payload(kind: &str, paths: &[String], x: i32, y: i32) -> std::json::Value {
+    let mut listed: Vec<std::json::Value> = Vec::new()
+    for path in paths.iter() {
+        listed.push(std::json::Value::text(path))
+    }
+    let mut position = std::json::Object::new()
+    let _ = position.insert("x".to_string(), x.to_json())
+    let _ = position.insert("y".to_string(), y.to_json())
+    let mut out = std::json::Object::new()
+    let _ = out.insert("type".to_string(), std::json::Value::text(kind))
+    let _ = out.insert("paths".to_string(), std::json::Value::array(listed))
+    let _ = out.insert("position".to_string(), std::json::Value::object(position))
+    std::json::Value::object(out)
+}
+
+/// Attach `link` as the live window, which is what `host:ready` reports.
+pub fn attach(ctx: &GuiCtx, link: HelperLink) {
+    *ctx.helper.lock() = Some(link)
+}

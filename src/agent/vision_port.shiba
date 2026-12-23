@@ -1,0 +1,201 @@
+//! Agent: the vision proxy over the session gateway (`Describe`), the per-turn `VisionCtx`, the
+//! pending-image drain and the pasted-image path.
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::run::{emit, RunCtx}
+use pkg::base::limits
+use pkg::llm::outbound::{Outbound, RequestOpts, ToolForce}
+use pkg::llm::stream::{start_round_with, StreamEvent, StreamItem}
+use pkg::model::event::Event
+use pkg::model::message::{infer_origin, ContentPart, Message}
+use pkg::tools::fs::path_guard::debug_str
+use pkg::tools::media::image_prep
+use pkg::tools::media::vision::{Describe, VisionCtx}
+use pkg::tools::media::vision_proxy::{compose_proxied_message, wants_vision_proxy}
+
+pub const VISION_SYSTEM_PROMPT: &str = "You are a vision transcription proxy for a text-only coding assistant. The assistant cannot see images — your description is the ONLY information it will receive about this image. Describe the image completely and precisely. Transcribe verbatim any code, terminal output, error messages, stack traces, UI labels, or text that appears. Note colors, layout, arrows, and diagram structure when relevant. Do not add commentary, do not speculate about intent, and do not offer to help — output only the description."
+
+/// One secondary route `(server_url, model)` driven through the session's gateway.
+pub struct VisionPort {
+    pub ctx: RunCtx
+    pub url: String
+    pub model: String
+}
+
+/// `describe_image`'s user instruction (`:114-118`).
+pub fn instruction(user_text: &str) -> String {
+    if user_text.trim().is_empty() {
+        "Describe this image."
+    } else {
+        format(
+            "Describe this image. The user's request that accompanies it is: {}",
+            debug_str(user_text),
+        )
+    }
+}
+
+impl Describe for VisionPort {
+    fn describe(&self, data_url: &str, user_text: &str) -> Result<String, String> {
+        let ctx = &self.ctx
+        let mut cfg = ctx.llm_cfg.clone()
+        cfg.server_url = self.url.clone()
+        let spec = pkg::llm::spec::detect(&self.url, &cfg.provider_kinds)
+        let resolved = pkg::llm::catalog::resolve_model_for(
+            spec.kind,
+            &self.model,
+            pkg::llm::catalog::standard_tables(),
+        )
+        // The session's policy AND the per-model narrowing.
+        let up = pkg::llm::gateway::secondary(
+            &ctx.llm,
+            &self.url,
+            &resolved,
+            spec.kind,
+            ctx.llm.gateway.session_policy(),
+            None,
+            &ctx.cancel,
+            &ctx.clock,
+        )
+        if let Some(block) = up.data_policy_block() {
+            return Err(format("data policy refuses this backend: {block}"))
+        }
+        cfg.api_key = if pkg::llm::copilot::is_copilot(&self.url) {
+            pkg::llm::copilot::resolve_token(
+                &ctx.llm,
+                &self.url,
+                &pkg::config::service::copilot_keys(),
+                &ctx.cancel,
+                &ctx.clock,
+            ).unwrap_or(None)
+        } else {
+            pkg::config::settings::api_key_for(&ctx.settings, &self.url)
+        }
+        // A fresh client's built-in sampling: Qwen-tuned defaults, no reasoning.
+        let mut opts = RequestOpts::new(&self.model, &pkg::base::url::normalize(&self.url))
+        opts.temperature = Some(0.7)
+        opts.top_p = Some(0.8)
+        opts.top_k = Some(20)
+        let user = Message::user_parts(
+            vec![ContentPart::text(&instruction(user_text)), ContentPart::image(data_url)],
+        )
+        let mut req = Outbound {
+            system: Some(VISION_SYSTEM_PROMPT.to_string()),
+            messages: vec![Arc::new(user)],
+            notes: Vec::new(),
+            tools: None,
+            opts,
+        }
+        let rx = start_round_with(&ctx.llm, &mut req, &cfg, &ctx.cancel, &ctx.clock).map_err(
+            fn(e) { format("vision proxy request failed: {}", e.message) },
+        )?
+        // Only `delta.content` counts (reasoning and tool deltas are dropped).
+        let mut out = String::new()
+        loop {
+            match rx.recv() {
+                Ok(StreamItem::Event(StreamEvent::Text(t))) => out.push_str(&t)
+                Ok(StreamItem::Event(_)) => {}
+                Ok(StreamItem::End(Ok(()))) => break
+                Ok(StreamItem::End(Err(e))) => return Err(e.message)
+                Err(_) => return Err("stream ended without a terminator")
+            }
+        }
+        let desc = out.trim().to_string()
+        if desc.is_empty() {
+            return Err("vision proxy returned an empty description")
+        }
+        Ok(desc)
+    }
+}
+
+/// `AgentConfig::vision_proxy_pair`: both halves set and non-empty.
+pub fn proxy_pair(ctx: &RunCtx) -> Option<(String, String)> {
+    let u = ctx.settings.get_str("vision_proxy_server_url").unwrap_or_default()
+    let m = ctx.settings.get_str("vision_proxy_model").unwrap_or_default()
+    if u.is_empty() || m.is_empty() {
+        None
+    } else {
+        Some((u, m))
+    }
+}
+
+/// `Agent::effective_model_supports_vision`.
+pub fn supports_vision(ctx: &RunCtx) -> bool {
+    let g = pkg::config::persist::global_path().unwrap_or_default()
+    pkg::config::model_options::vision_supported(
+        &g,
+        &ctx.settings.server_url,
+        &ctx.settings.model,
+        ctx.settings.get_bool("model_supports_vision"),
+    )
+}
+
+/// The turn's channel; `ctx` is cloned into the proxy port.
+pub fn build_vision(ctx: &RunCtx) -> Arc<VisionCtx> {
+    let proxy = proxy_pair(ctx)
+    let describer: Option<Arc<Box<dyn Describe + Send + Sync>>> = match &proxy {
+        Some((u, m)) => {
+            let port: Box<dyn Describe + Send + Sync> = Box::new(
+                VisionPort { ctx: ctx.clone(), url: u.clone(), model: m.clone() },
+            )
+            Some(Arc::new(port))
+        }
+        None => None
+    }
+    Arc::new(
+        VisionCtx::new(&ctx.settings.model, supports_vision(ctx), proxy, describer).with_down(
+            ctx.vision_down.clone(),
+        ),
+    )
+}
+
+/// `drain_pending_vision`: each queued result as one user message, queue order.
+pub fn pending_messages(v: &VisionCtx) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::new()
+    for (caption, urls) in v.take_pending() {
+        let mut parts = vec![ContentPart::text(&caption)]
+        for u in urls.iter() {
+            parts.push(ContentPart::image(u))
+        }
+        // The caption opens with the marker: the origin is the inferred synthetic one (no node field).
+        let mut m = Message::user_parts(parts)
+        m.origin = infer_origin(&m)
+        out.push(m)
+    }
+    out
+}
+
+/// `push_image_user_message`: normalise the paste, then transcribe it through the
+/// proxy (text-only main model) or attach it. `text` carries the steer marker when mid-turn.
+pub fn pasted_message(ctx: &RunCtx, text: &str, data_url: &str) -> Message {
+    // A paste must never block: failure keeps the original URL.
+    let url = match image_prep::prepare_from_data_url(data_url, limits::IMAGE_MAX_LONG_EDGE) {
+        Ok(p) => p.data_url
+        Err(_) => data_url.to_string()
+    }
+    let raw = fn() -> Message {
+        Message::user_parts(vec![ContentPart::text(text), ContentPart::image(&url)])
+    }
+    let Some((vp_url, vp_model)) = wants_vision_proxy(supports_vision(ctx), proxy_pair(ctx)) else {
+        return raw()
+    }
+    emit(ctx, Event::System(format("vision proxy: transcribing image with {vp_model}…")))
+    let port = VisionPort { ctx: ctx.clone(), url: vp_url, model: vp_model.clone() }
+    match port.describe(&url, text) {
+        Ok(d) => Message::user(&compose_proxied_message(text, &vp_model, &d))
+        Err(e) => {
+            // The proxy only engages when the main model is text-only; sending
+            // the raw image would fail the next request, so drop it and say why.
+            let note = format(
+                "vision proxy failed ({e}); the image was not sent — fix the vision proxy (/visionproxy, or the vision-proxy panel in the GUI), or set `model_supports_vision = true` if the main model accepts images.",
+            )
+            emit(ctx, Event::Warning(note.clone()))
+            let mut body = String::new()
+            if !text.trim().is_empty() {
+                body.push_str(text.trim())
+                body.push_str("\n\n")
+            }
+            body.push_str(&format("[image not sent: {note}]"))
+            Message::user(&body)
+        }
+    }
+}

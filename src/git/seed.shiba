@@ -1,0 +1,409 @@
+//! Git: what a fresh worktree needs that git does not carry.
+//!
+//! A `/goal` worktree is a checkout, so it gets exactly what is committed. A build or test run
+//! there also needs the gitignored inputs the origin checkout has — vendored dependencies, a
+//! sub-project's `node_modules` — and, for a workspace whose members live in sibling checkouts,
+//! the `path` dependencies those manifests reach for. Both are symlinks: cheap, and writes
+//! through them land in the origin, which is the same trade `third_party` already makes.
+use pkg::base::log
+use pkg::base::path_access::lexical_normalize
+use pkg::git::hardened::{git_hardened, git_hardened_env_untimed}
+
+/// Paths a build or test suite needs that git does not carry, by default.
+const DEFAULT_WORKTREE_SEED: [&str; 2] = ["third_party", "node_modules"]
+
+/// Dependency-directory basenames also looked for one level down.
+///
+/// Discovered rather than configured: a workspace keeps one per sub-project (`gui/node_modules`),
+/// and that is exactly the case that must work with no configuration at all.
+const NESTED_SEED_BASENAMES: [&str; 1] = ["node_modules"]
+
+/// How deep under the repo root a `Cargo.toml` is looked for.
+///
+/// A workspace keeps its members one level down, sometimes two; past that it is vendored code.
+const PATH_DEP_SCAN_DEPTH: usize = 3
+
+/// Depth-1 seeds: `<child>/<basename>` for every immediate subdirectory of the repo root that has
+/// one. Dotted directories are skipped (`.git` above all).
+fn nested_seed_paths(main_repo_path: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new()
+    let Ok(entries) = std::fs::read_dir(main_repo_path) else {
+        return found
+    }
+    for entry in entries {
+        let Ok(e) = entry else {
+            continue
+        }
+        let name = e.file_name().to_string_lossy()
+        if name.starts_with(".") || !e.path().is_dir() {
+            continue
+        }
+        for base in NESTED_SEED_BASENAMES {
+            if e.path().join(base).exists() {
+                found.push(format("{name}/{base}"))
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// Whether a seed entry is a safe repo-relative path.
+///
+/// Nested entries are allowed — a sub-project's dependency directory has no other spelling — so
+/// the check is containment, not "no separators": every component must be a real name, which
+/// rules out an absolute path, a `..` escape, and a `//` or trailing-slash oddity.
+pub fn is_safe_seed_path(name: &str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.contains("\\") {
+        return false
+    }
+    for c in name.split("/") {
+        if c.is_empty() || c == "." || c == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// The defaults git can discover for itself, plus whatever the caller resolved from settings.
+///
+/// Configured entries are added to the defaults, never replace them; the per-project-over-global
+/// choice among them was made by `config::goal_worktree_seed` before this is called.
+pub fn worktree_seed_paths(main_repo_path: &str, seed_extra: &Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    for s in DEFAULT_WORKTREE_SEED {
+        names.push(s.to_string())
+    }
+    for n in nested_seed_paths(main_repo_path) {
+        names.push(n)
+    }
+    for raw in seed_extra {
+        let name = raw.trim().trim_end_matches("/").to_string()
+        if !is_safe_seed_path(&name) {
+            log::warn(
+                "git::seed",
+                &format("ignoring goal_worktree_seed entry {name}: not a repo-relative path"),
+            )
+            continue
+        }
+        if !names.iter().any(fn(n) { n.as_str() == name.as_str() }) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Symlink the main checkout's untracked `names` into a goal worktree, so a goal that names one (a
+/// plan file) sees it without anyone committing it to the origin branch.
+///
+/// Returns every name now linked, including links an earlier call made. A checkpoint leaves them
+/// out: [`untracked_links_into`].
+pub fn link_untracked(
+    main_repo_path: &str,
+    worktree_path: &str,
+    names: &Vec<String>,
+) -> Vec<String> {
+    let mut linked: Vec<String> = Vec::new()
+    for name in names {
+        if !is_safe_seed_path(name) {
+            continue
+        }
+        let src = format("{main_repo_path}/{name}")
+        let dst = format("{worktree_path}/{name}")
+        // An existing symlink counts as linked (a dangling one `exists()` misses).
+        if let Ok(m) = std::fs::symlink_metadata(dst.as_str()) {
+            if m.file_type().is_symlink() {
+                linked.push(name.clone())
+            }
+            continue
+        }
+        if !std::fs::exists(src.as_str()) {
+            continue
+        }
+        if let Some(p) = std::path::Path::new(dst.as_str()).parent() {
+            if !p.exists() && std::fs::create_dir_all(p).is_err() {
+                continue
+            }
+        }
+        if std::fs::symlink(src.as_str(), dst.as_str()).is_ok() {
+            linked.push(name.clone())
+        }
+    }
+    linked
+}
+
+/// Untracked symlinks in `worktree_path` that point into `main_repo_path` — what
+/// [`link_untracked`] made — as repo-relative paths.
+pub fn untracked_links_into(worktree_path: &str, main_repo_path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(o) = git_hardened(
+        worktree_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ) else {
+        return out
+    }
+    for p in o.stdout.split("\u{0}") {
+        if p.is_empty() {
+            continue
+        }
+        // not a gate: lexical filter on links this module made
+        if let Ok(t) = std::fs::read_link(format("{worktree_path}/{p}")) {
+            if t.starts_with(main_repo_path) {
+                out.push(p.to_string())
+            }
+        }
+    }
+    out
+}
+
+/// A dir-only ignore rule (`node_modules/`) does not match a symlink, so a seed
+/// link reads as untracked and `git add -A` commits it.
+///
+/// Anchored, slash-less entries in `info/exclude` match the link itself. That file is shared with
+/// the origin checkout, where every seed path is already ignored (checked above), so the entries
+/// change nothing there.
+fn exclude_seed_links(worktree_path: &str, linked: &Vec<String>) {
+    const MARKER: &str = "# shibacode goal worktree seed links"
+    let Ok(out) = git_hardened(
+        worktree_path,
+        &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+    ) else {
+        log::warn(
+            "git::seed",
+            &format("could not locate info/exclude for seed links in {worktree_path}"),
+        )
+        return
+    }
+    if out.status != 0 {
+        log::warn(
+            "git::seed",
+            &format("could not locate info/exclude for seed links in {worktree_path}"),
+        )
+        return
+    }
+    let path = out.stdout.trim().to_string()
+    let existing = std::fs::read_to_string(path.as_str()).unwrap_or_default()
+    let mut add = String::new()
+    if !existing.split("\n").any(fn(l) { l == MARKER }) {
+        add.push_str(MARKER)
+        add.push_str("\n")
+    }
+    for name in linked {
+        let entry = format("/{name}")
+        if !existing.split("\n").any(fn(l) { l.trim() == entry }) {
+            add.push_str(&entry)
+            add.push_str("\n")
+        }
+    }
+    let mut only_marker = true
+    for l in add.split("\n") {
+        if !l.is_empty() && l != MARKER {
+            only_marker = false
+        }
+    }
+    if only_marker {
+        return
+    }
+    let sep = if existing.is_empty() || existing.ends_with("\n") {
+        ""
+    } else {
+        "\n"
+    }
+    if let Some(d) = std::path::Path::new(path.as_str()).parent() {
+        let _ = std::fs::create_dir_all(d)
+    }
+    if std::fs::write(path.as_str(), format("{existing}{sep}{add}").as_str()).is_err() {
+        log::warn(
+            "git::seed",
+            &format("could not exclude seed links in {path}; a checkpoint may commit them"),
+        )
+    }
+}
+
+/// Symlink seed paths from main to worktree (best-effort, non-fatal).
+///
+/// The gitignore probe is the safety rule: a tracked path must never be shadowed by a link.
+fn seed_untracked_build_inputs(
+    main_repo_path: &str,
+    worktree_path: &str,
+    seed_extra: &Vec<String>,
+) {
+    let mut linked: Vec<String> = Vec::new()
+    for name in worktree_seed_paths(main_repo_path, seed_extra) {
+        let src = format("{main_repo_path}/{name}")
+        let dst = format("{worktree_path}/{name}")
+        if !std::fs::exists(src.as_str()) || std::fs::exists(dst.as_str()) {
+            continue
+        }
+        let ignored = match git_hardened(
+            main_repo_path,
+            &["check-ignore", "-q", "--", name.as_str()],
+        ) {
+            Ok(o) => o.status == 0
+            Err(_) => false
+        }
+        if !ignored {
+            log::warn(
+                "git::seed",
+                &format(
+                    "skipping worktree seed {name}: the path is tracked in the origin checkout, so git already carries it into the worktree",
+                ),
+            )
+            continue
+        }
+        // A nested seed's parent is normally tracked, so `worktree add` already made it — but not
+        // when the whole subdirectory is gitignored.
+        if let Some(p) = std::path::Path::new(dst.as_str()).parent() {
+            if !p.exists() && std::fs::create_dir_all(p).is_err() {
+                continue
+            }
+        }
+        match std::fs::symlink(src.as_str(), dst.as_str()) {
+            Ok(_) => linked.push(name)
+            Err(e) => {
+                log::warn(
+                    "git::seed",
+                    &format(
+                        "could not seed untracked build input {name} into {worktree_path} ({e}); a build or test run there may fail on a missing vendored dependency",
+                    ),
+                )
+            }
+        }
+    }
+    if !linked.is_empty() {
+        exclude_seed_links(worktree_path, &linked)
+    }
+}
+
+/// Every `Cargo.toml` at or under `root`, to [`PATH_DEP_SCAN_DEPTH`].
+///
+/// `target/` and dotted directories are skipped — the first is enormous and full of vendored
+/// manifests, the second is `.git`. `read_dir` order, not sorted.
+fn cargo_manifests(root: &str, depth: usize, out: &mut Vec<String>) {
+    let manifest = format("{root}/Cargo.toml")
+    if std::path::Path::new(manifest.as_str()).is_file() {
+        out.push(manifest)
+    }
+    if depth == 0 {
+        return
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return
+    }
+    for entry in entries {
+        let Ok(e) = entry else {
+            continue
+        }
+        let name = e.file_name().to_string_lossy()
+        if name.starts_with(".") || name == "target" || !e.path().is_dir() {
+            continue
+        }
+        cargo_manifests(&e.path().to_string_lossy(), depth - 1, out)
+    }
+}
+
+/// The `path = "…"` values in one manifest, in source order.
+///
+/// A line scan rather than a TOML parse: the answer is only ever fed to `exists()` and a symlink
+/// whose destination is bounded below, so a false positive costs nothing and a dependency on a
+/// TOML crate's idea of an inline table is not worth taking for it.
+pub fn path_dep_values(manifest: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Ok(src) = std::fs::read_to_string(manifest) else {
+        return out
+    }
+    for line in src.split("\n") {
+        let mut rest = line
+        loop {
+            let Some(i) = rest.find("path") else {
+                break
+            }
+            rest = &rest[i + 4..]
+            let after = rest.trim_start()
+            let Some(after) = after.strip_prefix("=") else {
+                continue
+            }
+            let after = after.trim_start()
+            let Some(after) = after.strip_prefix("\"") else {
+                continue
+            }
+            let Some(end) = after.find("\"") else {
+                continue
+            }
+            out.push(after[..end].to_string())
+            rest = &after[end + 1..]
+        }
+    }
+    out
+}
+
+/// Symlink the sibling checkouts a `path = "…"` dependency reaches outside the repo root into the
+/// equivalent place beside the worktree.
+///
+/// A goal worktree is cut at `<root>/<repo-key>/<branch>`, so a member manifest saying
+/// `shibacode = { path = "../../shibacode-old" }` resolves to a neighbour of the *worktree*, which
+/// does not exist. Cargo fails on that while loading the manifest — before it compiles anything,
+/// before it emits one JSON diagnostic — so the run is poisoned in a way that reads back as a
+/// green typecheck.
+///
+/// The link is deliberately left behind on `worktree_remove`: it sits in the per-repo key
+/// directory, costs nothing, and the next run reuses it.
+fn link_escaping_path_deps(main_repo_path: &str, worktree_path: &str) {
+    let root = lexical_normalize(main_repo_path)
+    // Nothing may be written above the per-repo key directory that holds this worktree — a deep
+    // enough `../../../..` would otherwise reach the data dir, or the home directory.
+    let Some(p) = std::path::Path::new(worktree_path).parent() else {
+        return
+    }
+    let key_dir = lexical_normalize(&p.to_string_lossy())
+    let mut manifests: Vec<String> = Vec::new()
+    cargo_manifests(main_repo_path, PATH_DEP_SCAN_DEPTH, &mut manifests)
+    let mut linked: Vec<String> = Vec::new()
+    for manifest in &manifests {
+        let Some(d) = std::path::Path::new(manifest.as_str()).parent() else {
+            continue
+        }
+        let dir = d.to_string_lossy()
+        let Some(rel_dir) = std::path::Path::new(dir.as_str()).strip_prefix(main_repo_path) else {
+            continue
+        }
+        for value in path_dep_values(manifest) {
+            let src = lexical_normalize(&format("{dir}/{value}"))
+            // An in-repo path dependency travels with the worktree already.
+            // not a gate: lexical bound on a link we create
+            if src.starts_with(&root) || !std::fs::exists(src.as_str()) {
+                continue
+            }
+            let dst = lexical_normalize(&format("{worktree_path}/{rel_dir}/{value}"))
+            // not a gate: lexical bound on a link we create
+            if !dst.starts_with(&key_dir) || std::fs::exists(dst.as_str()) ||
+                linked.iter().any(fn(d) { d.as_str() == dst.as_str() }) {
+                continue
+            }
+            if let Some(p) = std::path::Path::new(dst.as_str()).parent() {
+                if !p.exists() && std::fs::create_dir_all(p).is_err() {
+                    continue
+                }
+            }
+            match std::fs::symlink(src.as_str(), dst.as_str()) {
+                Ok(_) => linked.push(dst)
+                Err(e) => {
+                    log::warn(
+                        "git::seed",
+                        &format(
+                            "could not link the out-of-repo `path` dependency {src} beside the worktree ({e}); cargo there will fail to load the manifest",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Link the seed inputs and the escaping path dependencies into a checked-out worktree.
+///
+/// Both helpers take no lock, so this runs after the worktree lock is released.
+pub fn seed_worktree(main_repo_path: &str, worktree_path: &str, seed_extra: &Vec<String>) {
+    seed_untracked_build_inputs(main_repo_path, worktree_path, seed_extra)
+    link_escaping_path_deps(main_repo_path, worktree_path)
+}

@@ -1,0 +1,193 @@
+//! The pre-existing-diagnostic baseline of the `check` done-gate.
+use std::collections::Map
+use std::sync::{Arc, Sender}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits::CHECK_BASELINE_TIMEOUT_SECS
+use pkg::config::settings::Settings
+use pkg::exec::build::build_permit
+use pkg::lang::checkable::write_is_checkable
+use pkg::lang::command::LangCommand
+use pkg::lang::{Backend, Diagnostic, Severity}
+use pkg::model::event::Event
+use pkg::tools::approval::approver::ToolApprover
+use pkg::tools::check::confine::{build_check_command, confine_build, run_build}
+use pkg::tools::check::render::dedupe_diagnostics
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::gate::check_gate::{CheckGate, DiagKey}
+
+/// A diagnostic's baseline identity (no line/column).
+pub fn baseline_key(d: &Diagnostic) -> DiagKey {
+    (d.path.clone(), d.code.clone(), d.message.clone())
+}
+
+/// Split diags into (new, inherited) against the baseline, multiset semantics.
+/// `baseline == None` attributes everything to this change (fail-safe).
+pub fn split_baseline(diags: Vec<Diagnostic>, baseline: Option<&Map<DiagKey, usize>>) -> (
+    Vec<Diagnostic>,
+    Vec<Diagnostic>,
+) {
+    let Some(baseline) = baseline else {
+        return (diags, Vec::new())
+    }
+    let mut remaining = baseline.clone()
+    let mut new: Vec<Diagnostic> = Vec::new()
+    let mut inherited: Vec<Diagnostic> = Vec::new()
+    for d in diags {
+        let key = baseline_key(&d)
+        let hit = match remaining.get_mut(&key) {
+            Some(n) => if *n > 0 {
+                *n -= 1
+                true
+            } else {
+                false
+            }
+            None => false
+        }
+        if hit {
+            inherited.push(d)
+        } else {
+            new.push(d)
+        }
+    }
+    (new, inherited)
+}
+
+/// Seam: records a goal branch's base error count (`goal_registry::record_base_errors`).
+pub type RecordBaseErrors = fn(&str, usize)
+
+/// The minimal context a baseline build is confined under:
+/// `target` as cwd, the session's sandbox setting and approver.
+pub fn baseline_ctx(
+    target: &str,
+    settings: &Arc<Settings>,
+    approver: Option<ToolApprover>,
+) -> ToolCtx {
+    let mut c = ToolCtx::for_test(target)
+    c.settings = settings.clone()
+    c.clock = Clock::real()
+    c.approver = approver
+    c
+}
+
+/// The baseline's check command, or `None` on a host with no `shibac` sandbox (`host_can_sandbox`
+/// false): its build scripts would run unsandboxed and silently, so no baseline is taken.
+pub fn baseline_command(backend: &Backend, host_can_sandbox: bool) -> Option<LangCommand> {
+    let lc = build_check_command(backend)
+    if pkg::lang::command::has_unsandboxed_flag(&lc) {
+        return None
+    }
+    if !host_can_sandbox && lc.program == "shibac" {
+        return None
+    }
+    Some(lc)
+}
+
+/// Run the primary backend's check and return deduped diagnostics; `None` when no
+/// backend, the run fails, or it times out.
+pub fn collect_primary_diagnostics(
+    target: &str,
+    timeout_s: u64,
+    settings: &Arc<Settings>,
+    approver: Option<ToolApprover>,
+) -> Option<Vec<Diagnostic>> {
+    let backend = pkg::lang::detect(target)?
+    let _permit = if backend.name() == "rust" {
+        build_permit()
+    } else {
+        None
+    }
+    let ctx = baseline_ctx(target, settings, approver)
+    let lc = baseline_command(&backend, pkg::lang::command::shibac_can_sandbox())?
+    let out = run_build(
+        confine_build(&lc, &ctx),
+        &lc.cwd,
+        Duration::from_secs(timeout_s),
+        &ctx,
+        None,
+    ).ok()?
+    if out.timed_out || out.cancelled {
+        return None
+    }
+    Some(dedupe_diagnostics(backend.parse_check_output(&out.stdout, &out.stderr)))
+}
+
+pub fn spawn_baseline_capture_with(
+    cwd: &str,
+    gate: &Arc<CheckGate>,
+    events: Option<Sender<Event>>,
+    goal_branch: Option<String>,
+    record: Option<RecordBaseErrors>,
+    settings: &Arc<Settings>,
+    approver: Option<ToolApprover>,
+) {
+    if !gate.begin_baseline() {
+        return
+    }
+    let gate = gate.clone()
+    let cwd = cwd.to_string()
+    let settings = settings.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            capture_baseline(
+                &cwd,
+                &gate,
+                events,
+                goal_branch,
+                record,
+                &settings,
+                approver,
+                CHECK_BASELINE_TIMEOUT_SECS,
+            )
+        },
+    )
+}
+
+/// The body of the spawned capture, synchronous. The caller already holds the `begin_baseline` claim.
+pub fn capture_baseline(
+    cwd: &str,
+    gate: &Arc<CheckGate>,
+    events: Option<Sender<Event>>,
+    goal_branch: Option<String>,
+    record: Option<RecordBaseErrors>,
+    settings: &Arc<Settings>,
+    approver: Option<ToolApprover>,
+    timeout_s: u64,
+) {
+    let captured = collect_primary_diagnostics(cwd, timeout_s, settings, approver)
+    if let Some(ds) = &captured {
+        if let (Some(branch), Some(rec)) = (&goal_branch, record) {
+            rec(branch.as_str(), error_count(ds.as_slice()))
+        }
+        if let Some(tx) = &events {
+            if let Some(msg) = red_base_tree_warning(ds.as_slice()) {
+                let _ = tx.try_send(Event::System(msg))
+            }
+        }
+    }
+    let keys: Option<Vec<DiagKey>> = match &captured {
+        Some(ds) => Some(ds.iter().map(baseline_key).collect())
+        None => None
+    }
+    gate.finish_baseline_ignoring(keys, fn(p) { !write_is_checkable(cwd, p) })
+}
+
+/// Errors only; warnings don't block the done-gate.
+pub fn error_count(diags: &[Diagnostic]) -> usize {
+    diags.iter().filter(fn(d) { d.severity == Severity::Error }).count()
+}
+
+/// Up-front warning for a goal on an already-broken tree (an acceptance script
+/// may fail from pre-existing breakage).
+pub fn red_base_tree_warning(diags: &[Diagnostic]) -> Option<String> {
+    let errors = error_count(diags)
+    if errors == 0 {
+        return None
+    }
+    Some(
+        format(
+            "goal: this tree already had {errors} error(s) before the run started. They are recorded as pre-existing — they will not block marking tasks done, and are not this goal's to fix. Note that a plan's `## Acceptance` script builds or tests the whole project, so it may fail because of them; consider fixing the base tree separately if this run cannot complete.",
+        ),
+    )
+}

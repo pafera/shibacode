@@ -1,0 +1,274 @@
+//! Goal: the task branches a run cuts, and the notices its git machinery reports.
+//!
+//! Split out of `state.shiba` because it is the one part of the state machine that touches the
+//! filesystem: `advance` is otherwise pure over `TurnOutcome`, while these methods shell out to git
+//! between stages. Keeping them here also makes them directly testable — `branches_tests.shiba`
+//! drives them against real repositories instead of reconstructing the surrounding stage
+//! preconditions.
+use pkg::git::branch::{create_branch, merge_branch, switch_branch, SanitizedBranch}
+use pkg::git::commit::add_and_commit_excluding
+use pkg::git::query::{current_branch, diff_name_only, rev_parse}
+use pkg::git::seed::untracked_links_into
+use pkg::goal::review_diff::{materialize, materialize_range, rel_of, FULL_PATCH_REL, INCREMENTAL_PATCH_REL, TRUNCATED_REL}
+use pkg::goal::review_ledger::{append, digest, LedgerEntry, LEDGER_REL}
+use pkg::goal::state::GoalSession
+
+impl GoalSession {
+    /// Cut and check out this run's next task branch inside the worktree, just before the
+    /// Implementing stage.
+    ///
+    /// The name is namespaced by the goal branch. A bare `task-N` collides across runs:
+    /// `task_branches` starts empty every run, so every goal in a repo begins at `task-0`, and a
+    /// leftover `task-0` from an earlier run makes `create_branch` fail while `switch_branch` happily
+    /// succeeds — landing the worktree on an unrelated line of work. In one session that stale
+    /// branch was then merged into the goal branch at the next transition: 12 conflicted files, an
+    /// unparseable `Cargo.toml`, and a failed acceptance gate that cost an extra review pass.
+    ///
+    /// Failures are non-fatal but never silent, and never leave the worktree somewhere unintended: on
+    /// any error the run implements on the goal branch instead, which `consolidate_task_branch`
+    /// handles by checkpointing there directly.
+    pub fn begin_task_branch(&mut self) {
+        let Some(wt_path) = self.worktree_path.clone() else {
+            return
+        }
+        let task_branch = format("{}-task-{}", self.goal_branch, self.task_branches.len())
+        match create_branch(&wt_path, &task_branch, &self.goal_branch) {
+            Ok(_) => {
+                let switched = match SanitizedBranch::try_new(&task_branch) {
+                    Ok(sb) => switch_branch(&wt_path, &sb)
+                    Err(e) => Err(e)
+                }
+                match switched {
+                    Err(e) => {
+                        self.note(
+                            format(
+                                "could not switch to task branch `{task_branch}` ({e}); implementing directly on `{}` instead",
+                                self.goal_branch,
+                            ),
+                        )
+                    }
+                    Ok(_) => {
+                        // Recorded only on success, so `consolidate_task_branch` never merges a
+                        // branch we are not actually on.
+                        self.task_branches.push(task_branch)
+                    }
+                }
+            }
+            Err(e) => {
+                // Never switch onto a branch we failed to create: it either does not exist or
+                // belongs to another run.
+                self.note(
+                    format(
+                        "could not create task branch `{task_branch}` ({e}); implementing directly on `{}` instead",
+                        self.goal_branch,
+                    ),
+                )
+            }
+        }
+    }
+    /// Commit everything in the worktree except the main checkout's untracked files linked in at
+    /// start.
+    fn checkpoint_commit(&self, wt: &str, msg: &str) -> Result<String, String> {
+        let mut excl = untracked_links_into(wt, &self.main_repo_path)
+        // Review scratch files are excluded rather than gitignored: appending `/.shibacode/` to the
+        // tracked `.gitignore` put an unrequested change on the very branch the user is asked to
+        // merge.
+        if self.review_mode {
+            for r in [FULL_PATCH_REL, INCREMENTAL_PATCH_REL, TRUNCATED_REL, LEDGER_REL] {
+                excl.push(r.to_string())
+            }
+        }
+        add_and_commit_excluding(wt, msg, excl.as_slice())
+    }
+    /// Consolidate the task branch back onto the goal branch at the end of the Implementing stage,
+    /// so the whole-diff review sees the whole implementation.
+    pub fn consolidate_task_branch(&mut self) {
+        let Some(wt_path) = self.worktree_path.clone() else {
+            return
+        }
+        // Where the loop *believes* the implementation landed, and where it actually did. These can
+        // differ: an agent that recovered from a bad tree may have switched branches itself. Read
+        // HEAD once, use it twice.
+        let expected: Option<String> = self.task_branches.last().cloned()
+        let head: Option<String> = match current_branch(&wt_path) {
+            Some(h) => Some(h)
+            None => {
+                self.note("could not read the worktree's branch")
+                None
+            }
+        }
+        // Checkpoint unconditionally, even with no task branch. The review diffs
+        // `base_commit..HEAD`, so leaving the work uncommitted hands the critic an empty diff and it
+        // reviews whatever else is in the tree. A clean tree errors with "nothing to commit" —
+        // expected, and the one failure here that is genuinely uninteresting.
+        let label = match &head {
+            Some(h) => h.clone()
+            None => self.goal_branch.clone()
+        }
+        if let Err(e) = self.checkpoint_commit(&wt_path, &format("goal: {label} checkpoint")) {
+            eprintln("goal: checkpoint commit skipped for {label}: {e}")
+        }
+        // Merge back only when the worktree is on the branch we think it is. Merging from an
+        // unverified HEAD is how an unrelated line of work reaches the goal branch — see
+        // `begin_task_branch`. With no task branch there is nothing to merge: the work was just
+        // committed onto the goal branch directly.
+        let Some(task_branch) = expected else {
+            return
+        }
+        if head.as_deref() != Some(task_branch.as_str()) {
+            let found = match &head {
+                Some(h) => h.as_str()
+                None => "an unknown branch"
+            }
+            self.note(
+                format(
+                    "expected the worktree on task branch `{task_branch}` but found `{found}`; skipping the checkpoint merge and reviewing the tree as it stands",
+                ),
+            )
+            return
+        }
+        let switched_to_goal = match SanitizedBranch::try_new(&self.goal_branch) {
+            Ok(sb) => switch_branch(&wt_path, &sb)
+            Err(e) => Err(e)
+        }
+        match switched_to_goal {
+            Err(e) => self.note(
+                format(
+                    "could not switch back to `{}` ({e}); reviewing on `{task_branch}` instead",
+                    self.goal_branch,
+                ),
+            )
+            Ok(_) => {
+                if let Err(e) = merge_branch(&wt_path, &task_branch) {
+                    self.note(
+                        format("could not merge `{task_branch}` into `{}` ({e})", self.goal_branch),
+                    )
+                    // The merge failed but we already left the task branch, so the goal branch
+                    // is missing the task's committed edits. Switch back so the review still
+                    // sees the implemented work.
+                    let back = match SanitizedBranch::try_new(&task_branch) {
+                        Ok(sb) => switch_branch(&wt_path, &sb)
+                        Err(e2) => Err(e2)
+                    }
+                    if let Err(e2) = back {
+                        self.note(
+                            format(
+                                "could not return to `{task_branch}` ({e2}) — the worktree may not hold this run's edits",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    /// Checkpoint whatever the review pass that just finished changed, then refresh the materialized
+    /// diff, the cross-pass ledger and the fixer-commit trail the next pass reads.
+    ///
+    /// `consolidate_task_branch` checkpoints the *implementation*; this is the same step for a
+    /// review pass's fixer. Everything after the commit is `/autoreview` bookkeeping and best-effort:
+    /// a failed `rev-parse` or an unwritable patch costs the next pass its scope hint, never the run.
+    ///
+    /// Returns whether the checkpoint moved HEAD — in `/autoreview`, the pass's edits by any means,
+    /// `bash` included. Always `false` outside review mode.
+    pub fn checkpoint_review_pass(&mut self, iter: u32) -> bool {
+        let Some(wt_path) = self.worktree_path.clone() else {
+            return false
+        }
+        // HEAD before the commit, so the incremental patch is exactly this pass's fixer work and not
+        // the whole run's.
+        let before = rev_parse(&wt_path, "HEAD").ok().flatten()
+        let msg = format("goal: {} review pass {} checkpoint", self.goal_branch, iter + 1)
+        // A pass that found nothing changed nothing, so "nothing to commit" is the expected
+        // outcome of a clean review — stderr only, not a `note()` the model must reason about.
+        if let Err(e) = self.checkpoint_commit(&wt_path, &msg) {
+            eprintln("goal: review checkpoint skipped: {e}")
+        }
+        if !self.review_mode {
+            return false
+        }
+        let after = rev_parse(&wt_path, "HEAD").ok().flatten()
+        let moved = match (&before, &after) {
+            (Some(b), Some(a)) => a != b
+            _ => false
+        }
+        let mut touched: Vec<String> = Vec::new()
+        if moved {
+            let b = match &before {
+                Some(v) => v.clone()
+                None => String::new()
+            }
+            let a = match &after {
+                Some(v) => v.clone()
+                None => String::new()
+            }
+            touched = diff_name_only(&wt_path, &format("{b}..{a}")).unwrap_or_default()
+        }
+        if moved {
+            if let Some(a) = &after {
+                self.review_fixer_commits.push(a.clone())
+            }
+        }
+        // Ledger first, digest second, so this pass's own row is written before the block the NEXT
+        // pass reads is rendered.
+        let entry = LedgerEntry { iter, findings: self.review_findings, touched }
+        if let Err(e) = append(&wt_path, &entry) {
+            eprintln("goal: review ledger append failed: {e}")
+        }
+        self.review_ledger_digest = digest(&wt_path)
+        // Both scopes are re-materialized: the full range stays the reference, and the incremental
+        // file is what the next pass reviews first.
+        if let Some(base) = self.base_commit.clone() {
+            if let Err(e) = materialize(&wt_path, &base) {
+                eprintln("goal: review diff re-materialize failed: {e}")
+            }
+        }
+        if moved {
+            let b = match &before {
+                Some(v) => v.clone()
+                None => String::new()
+            }
+            let a = match &after {
+                Some(v) => v.clone()
+                None => String::new()
+            }
+            match materialize_range(&wt_path, &format("{b}..{a}"), INCREMENTAL_PATCH_REL) {
+                Ok(p) => self.review_diff_incremental = Some(rel_of(&wt_path, &p))
+                Err(e) => {
+                    eprintln("goal: incremental review diff failed: {e}")
+                    self.review_diff_incremental = None
+                }
+            }
+        } else {
+            self.review_diff_incremental = None
+        }
+        moved
+    }
+    /// Record a non-fatal driver failure.
+    ///
+    /// Goes to stderr as before *and* into `driver_notices`, so the next injected prompt carries it:
+    /// a step that failed silently left a run implementing on the wrong branch with nobody told.
+    pub fn note(&mut self, msg: String) {
+        eprintln("goal: {msg}")
+        self.driver_notices.push(msg)
+    }
+    /// Prepend any notices collected during this transition to the prompt about to be injected,
+    /// draining them.
+    ///
+    /// Framed as a system notice because the model has to react to it: the working tree may not be
+    /// where the run expects.
+    pub fn with_notices(&mut self, body: String) -> String {
+        if self.driver_notices.is_empty() {
+            return body
+        }
+        let mut notices = String::new()
+        for n in self.driver_notices.drain(..) {
+            if !notices.is_empty() {
+                notices.push_str("\n")
+            }
+            notices.push_str(&format("- {n}"))
+        }
+        format(
+            "SYSTEM NOTICE — the goal loop's own git machinery did not complete cleanly:\n{notices}\n\nThe working tree may not be where this run expects. Confirm the branch, the checked-out files and the diff range before you rely on any of them, and report what you find.\n\n{body}",
+        )
+    }
+}

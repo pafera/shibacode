@@ -1,0 +1,460 @@
+//! Session: turn journal (`<stem>.journal`, one JSON record per line) replay and record writer.
+//! Replay works on `Value`s before the tree is built, so a
+//! bad record is rolled back by an undo log and the model never sees a half-applied tree.
+use std::json::{Object, Value, Writer}
+
+/// Decoded snapshot state a journal is folded onto.
+pub struct State {
+    pub nodes: Object
+    pub root_id: String
+    pub active_leaf: String
+    pub leaves: Vec<Value>
+    pub turns: Vec<Value>
+    pub cache: Option<Value>
+    pub undo: Vec<Value>
+    pub redo: Vec<Value>
+    pub updated_unix: u64
+}
+
+/// Outcome of a replay, for diagnostics.
+pub struct Replayed {
+    pub applied: usize
+    /// Records of a superseded snapshot (inert).
+    pub stale: usize
+    /// Replay stopped on an unparseable last line (crash mid-append).
+    pub truncated: bool
+    /// Unparseable lines that were not the last one (skipped).
+    pub corrupt: usize
+    /// A skipped record broke the chain; replay was rolled back and stopped.
+    pub gap: bool
+}
+
+struct Checkpoint {
+    root_id: String
+    active_leaf: String
+    leaves: Vec<Value>
+    turns: Vec<Value>
+    cache: Option<Value>
+    undo: Vec<Value>
+    redo: Vec<Value>
+    updated_unix: u64
+}
+
+fn take(st: &State) -> Checkpoint {
+    Checkpoint {
+        root_id: st.root_id.clone(),
+        active_leaf: st.active_leaf.clone(),
+        leaves: st.leaves.clone(),
+        turns: st.turns.clone(),
+        cache: st.cache.clone(),
+        undo: st.undo.clone(),
+        redo: st.redo.clone(),
+        updated_unix: st.updated_unix,
+    }
+}
+
+/// Active leaf reaches the root through parent links (bounded, cycle-safe).
+pub fn connected(st: &State) -> bool {
+    let mut cur: Option<String> = Some(st.active_leaf.clone())
+    let mut steps = 0
+    while steps <= st.nodes.len() {
+        let Some(id) = cur else {
+            return false
+        }
+        let Some(node) = st.nodes.get(&id) else {
+            return false
+        }
+        if id == st.root_id {
+            return true
+        }
+        cur = match node.get_str("parent_id") {
+            Some(p) => Some(p.to_string())
+            None => None
+        }
+        steps += 1
+    }
+    false
+}
+
+fn strings_of(v: &Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(a) = v.get_array(key) {
+        for x in a {
+            if let Some(s) = x.as_str() {
+                out.push(s.to_string())
+            }
+        }
+    }
+    out
+}
+
+/// Required fields of a journal record; a line without them is unparseable.
+fn valid_record(v: &Value) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    if v.get_str("snapshot_id").is_none() || v.get_u64("updated_unix").is_none() {
+        return false
+    }
+    if v.get_str("root_id").is_none() || v.get_str("active_leaf").is_none() {
+        return false
+    }
+    if v.get_array("leaves").is_none() {
+        return false
+    }
+    if let Some(a) = v.get_array("upserted") {
+        for n in a {
+            if n.get_str("id").is_none() || n.get("message").is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn tail_from(st_list: &mut Vec<Value>, from: usize, rec: &Value, key: &str) {
+    st_list.truncate(from)
+    if let Some(a) = rec.get_array(key) {
+        for x in a {
+            st_list.push(x.clone())
+        }
+    }
+}
+
+fn entry_key(e: &Value) -> (String, String) {
+    (
+        e.get_str("name").unwrap_or("").to_string(),
+        e.get_str("canonical_args").unwrap_or("").to_string(),
+    )
+}
+
+/// Apply a cache delta on the JSON form.
+fn apply_cache_delta(cache: &mut Option<Value>, d: &Value) {
+    let mut obj = match cache.take() {
+        Some(Value::Object(o)) => o
+        _ => {
+            let mut o = Object::new()
+            let _ = o.insert("entries".to_string(), Value::array(Vec::new()))
+            let _ = o.insert("edit_epochs".to_string(), json!({}))
+            let _ = o.insert("current_turn".to_string(), Value::uint(0))
+            let _ = o.insert("generation".to_string(), Value::uint(0))
+            o
+        }
+    }
+    let mut removed: Vec<(String, String)> = Vec::new()
+    if let Some(r) = d.get_array("removed") {
+        for p in r {
+            let name = p.at(0).and_then(fn(x) { x.as_str() }).unwrap_or("").to_string()
+            let args = p.at(1).and_then(fn(x) { x.as_str() }).unwrap_or("").to_string()
+            removed.push((name, args))
+        }
+    }
+    let mut entries: Vec<Value> = Vec::new()
+    if let Some(Value::Array(a)) = obj.get("entries") {
+        for e in a {
+            if !removed.contains(&entry_key(e)) {
+                entries.push(e.clone())
+            }
+        }
+    }
+    if let Some(ups) = d.get_array("upserted") {
+        for u in ups {
+            let k = entry_key(u)
+            let mut at: Option<usize> = None
+            for (i, entry) in entries.iter().enumerate() {
+                if entry_key(entry) == k {
+                    at = Some(i)
+                    break
+                }
+            }
+            match at {
+                Some(i) => entries[i] = u.clone()
+                None => entries.push(u.clone())
+            }
+        }
+    }
+    let _ = obj.insert("entries".to_string(), Value::array(entries))
+    if let Some(e) = d.get("edit_epochs") {
+        let _ = obj.insert("edit_epochs".to_string(), e.clone())
+    }
+    if let Some(c) = d.get("counters") {
+        if let Some(t) = c.at(0) {
+            let _ = obj.insert("current_turn".to_string(), t.clone())
+        }
+        if let Some(g) = c.at(1) {
+            let _ = obj.insert("generation".to_string(), g.clone())
+        }
+    }
+    *cache = Some(Value::object(obj))
+}
+
+/// An offset past the current length means a record this one builds on was skipped.
+fn offsets_fit(rec: &Value, st: &State) -> bool {
+    let at = fn(k: &str) -> usize { usize::saturating_from(rec.get_u64(k).unwrap_or(0)) }
+    if at("turns_from") > st.turns.len() {
+        return false
+    }
+    if rec.get_bool("stacks_delta").unwrap_or(false) {
+        if rec.get_array("undo_stack").is_some() && at("undo_from") > st.undo.len() {
+            return false
+        }
+        if rec.get_array("redo_stack").is_some() && at("redo_from") > st.redo.len() {
+            return false
+        }
+    }
+    true
+}
+
+/// Apply one record; pushes the prior value of every touched node onto `log`. False (nothing
+/// touched) when an offset is past the list it extends.
+fn apply(rec: &Value, st: &mut State, log: &mut Vec<(String, Option<Value>)>) -> bool {
+    if !offsets_fit(rec, st) {
+        return false
+    }
+    for id in strings_of(rec, "removed") {
+        let old = st.nodes.remove(&id)
+        log.push((id, old))
+    }
+    if let Some(ups) = rec.get_array("upserted") {
+        for n in ups {
+            let id = n.get_str("id").unwrap_or("").to_string()
+            let old = st.nodes.insert(id.clone(), n.clone())
+            log.push((id, old))
+        }
+    }
+    st.root_id = rec.get_str("root_id").unwrap_or("").to_string()
+    st.active_leaf = rec.get_str("active_leaf").unwrap_or("").to_string()
+    st.leaves = match rec.get_array("leaves") {
+        Some(a) => a.clone()
+        None => Vec::new()
+    }
+    let from = usize::saturating_from(rec.get_u64("turns_from").unwrap_or(0))
+    tail_from(&mut st.turns, from, rec, "turns")
+    if rec.get_bool("stacks_delta").unwrap_or(false) {
+        if let Some(d) = rec.get("cache_delta") {
+            if !d.is_null() {
+                apply_cache_delta(&mut st.cache, d)
+            }
+        } else if let Some(c) = rec.get("cross_turn_cache") {
+            st.cache = if c.is_null() {
+                None
+            } else {
+                Some(c.clone())
+            }
+        }
+        if rec.get_array("undo_stack").is_some() {
+            let f = usize::saturating_from(rec.get_u64("undo_from").unwrap_or(0))
+            tail_from(&mut st.undo, f, rec, "undo_stack")
+        }
+        if rec.get_array("redo_stack").is_some() {
+            let f = usize::saturating_from(rec.get_u64("redo_from").unwrap_or(0))
+            tail_from(&mut st.redo, f, rec, "redo_stack")
+        }
+    } else {
+        st.cache = match rec.get("cross_turn_cache") {
+            Some(c) if !c.is_null() => Some(c.clone())
+            _ => None
+        }
+        st.undo = match rec.get_array("undo_stack") {
+            Some(a) => a.clone()
+            None => Vec::new()
+        }
+        st.redo = match rec.get_array("redo_stack") {
+            Some(a) => a.clone()
+            None => Vec::new()
+        }
+    }
+    st.updated_unix = rec.get_u64("updated_unix").unwrap_or(0)
+    true
+}
+
+fn rollback(st: &mut State, cp: Checkpoint, log: &mut Vec<(String, Option<Value>)>) {
+    while let Some((id, old)) = log.pop() {
+        match old {
+            Some(v) => {
+                let _ = st.nodes.insert(id, v)
+            }
+            None => {
+                let _ = st.nodes.remove(&id)
+            }
+        }
+    }
+    st.root_id = cp.root_id
+    st.active_leaf = cp.active_leaf
+    st.leaves = cp.leaves
+    st.turns = cp.turns
+    st.cache = cp.cache
+    st.undo = cp.undo
+    st.redo = cp.redo
+    st.updated_unix = cp.updated_unix
+}
+
+/// Fold journal `bytes` onto `st`. Records of another `snapshot_id` are inert; a torn last line
+/// is dropped; a record that leaves the tree disconnected is undone and replay stops (gap).
+pub fn replay(bytes: &[u8], snapshot_id: Option<&str>, st: &mut State) -> Replayed {
+    let mut out = Replayed {
+        applied: 0,
+        stale: 0,
+        truncated: false,
+        corrupt: 0,
+        gap: false,
+    }
+    // Lossy decode: a torn append can cut a multibyte char.
+    let text = String::from_utf8_lossy(bytes)
+    let lines: Vec<&str> = text.lines().collect()
+    if lines.is_empty() {
+        return out
+    }
+    let mut fallback = take(st)
+    let mut log: Vec<(String, Option<Value>)> = Vec::new()
+    let mut since = 0usize
+    let mut chained = connected(st)
+    let mut i = 0usize
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.trim().is_empty() {
+            continue
+        }
+        let mut is_last = true
+        for j in i..lines.len() {
+            if !lines[j].trim().is_empty() {
+                is_last = false
+                break
+            }
+        }
+        let parsed = match std::json::parse(line) {
+            Ok(v) if valid_record(&v) => Some(v)
+            _ => None
+        }
+        let rec = match parsed {
+            None => {
+                if is_last {
+                    out.truncated = true
+                    break
+                }
+                out.corrupt += 1
+                None
+            }
+            Some(v) => {
+                if snapshot_id != v.get_str("snapshot_id") {
+                    out.stale += 1
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+        }
+        let Some(rec) = rec else {
+            if since > 0 {
+                fallback = take(st)
+                log.clear()
+                since = 0
+            }
+            continue
+        }
+        let fits = apply(&rec, st, &mut log)
+        let still = connected(st)
+        if !fits || (chained && !still) {
+            rollback(st, fallback, &mut log)
+            out.applied -= since
+            out.gap = true
+            break
+        }
+        chained = still
+        out.applied += 1
+        since += 1
+    }
+    out
+}
+
+/// Inputs of one appended record (the write side).
+pub struct Record<'a> {
+    pub snapshot_id: &'a str
+    pub updated_unix: u64
+    pub upserted: &'a [Value]
+    pub root_id: &'a str
+    pub active_leaf: &'a str
+    pub leaves: &'a [String]
+    pub turns_tail: &'a [Value]
+    pub turns_from: usize
+    /// `Some(None)` clears the cache; `None` leaves it as it was.
+    pub cache: Option<Option<&'a Value>>
+    pub undo: Option<(&'a [Value], usize)>
+    pub redo: Option<(&'a [Value], usize)>
+}
+
+/// One record as a JSON line body (no newline), fixed field order.
+pub fn record_line(r: &Record) -> String {
+    let mut w = Writer::with_capacity(256)
+    w.begin_object()
+    w.key("snapshot_id")
+    w.string(r.snapshot_id)
+    w.key("updated_unix")
+    w.value(&r.updated_unix)
+    if !r.upserted.is_empty() {
+        w.key("upserted")
+        w.begin_array()
+        for n in r.upserted {
+            w.value(n)
+        }
+        w.end_array()
+    }
+    w.key("root_id")
+    w.string(r.root_id)
+    w.key("active_leaf")
+    w.string(r.active_leaf)
+    w.key("leaves")
+    w.begin_array()
+    for l in r.leaves {
+        w.string(l)
+    }
+    w.end_array()
+    if !r.turns_tail.is_empty() {
+        w.key("turns")
+        w.begin_array()
+        for t in r.turns_tail {
+            w.value(t)
+        }
+        w.end_array()
+    }
+    w.key("turns_from")
+    w.value(&r.turns_from)
+    w.key("stacks_delta")
+    w.value(&true)
+    if let Some(c) = &r.cache {
+        w.key("cross_turn_cache")
+        match c {
+            Some(v) => w.value(*v)
+            None => w.value(&Value::Null)
+        }
+    }
+    if let Some((list, from)) = &r.undo {
+        w.key("undo_stack")
+        w.begin_array()
+        for u in *list {
+            w.value(u)
+        }
+        w.end_array()
+        w.key("undo_from")
+        w.value(from)
+    } else {
+        w.key("undo_from")
+        w.value(&0usize)
+    }
+    if let Some((list, from)) = &r.redo {
+        w.key("redo_stack")
+        w.begin_array()
+        for u in *list {
+            w.value(u)
+        }
+        w.end_array()
+        w.key("redo_from")
+        w.value(from)
+    } else {
+        w.key("redo_from")
+        w.value(&0usize)
+    }
+    w.end_object()
+    w.into_string()
+}

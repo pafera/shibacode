@@ -1,0 +1,214 @@
+//! `CodeIndex`: refresh and search over the store.
+use std::collections::{Map, Set}
+use std::path::Path
+use std::sync::{LazyLock, Mutex}
+use std::time::Instant
+
+use pkg::base::index_paths::db_path
+use pkg::base::limits::{INDEX_FULL_REFRESH_DEBOUNCE_SECS, INDEX_UPSERT_BATCH}
+use pkg::base::path_access::join
+use pkg::index::chunk::chunk_file
+use pkg::index::embed::{EmbedSettings, SharedEmbedder, spawn_background}
+use pkg::index::rank::{aggregate, expand_references}
+use pkg::index::store::{ChunkHit, Store}
+use pkg::index::vectors::rrf_fuse
+use pkg::index::walk::{walk_project, walk_specific_files}
+use pkg::index::{Chunk, FileResult, WalkedFile, fts_query}
+
+/// Last full walk per database (process-global, so two handles on one project share the debounce).
+static FULL_REFRESH_AT: LazyLock<Mutex<Map<String, Instant>>> = LazyLock::new(new_stamps)
+
+/// Full walks per store path this process.
+static FULL_WALKS: LazyLock<Mutex<Map<String, usize>>> = LazyLock::new(new_walks)
+
+fn new_stamps() -> Mutex<Map<String, Instant>> {
+    Mutex::new(Map::new())
+}
+
+fn new_walks() -> Mutex<Map<String, usize>> {
+    Mutex::new(Map::new())
+}
+
+/// Full walks recorded against `store_path` so far this process.
+pub fn full_walks_for(store_path: &str) -> usize {
+    FULL_WALKS.with(fn(m) { m.get(store_path).copied().unwrap_or(0) })
+}
+
+/// Per-project relevance index. Cheap to build; `refresh` is idempotent.
+pub struct CodeIndex {
+    store: Store
+    /// Database this index is over: the key into `FULL_REFRESH_AT`.
+    store_path: String
+}
+
+impl CodeIndex {
+    /// Build over an explicit store path (tests; no data dir involved).
+    pub fn open_at(store_path: &str) -> Result<CodeIndex, String> {
+        Ok(CodeIndex { store: Store::open_at(store_path)?, store_path: String::from(store_path) })
+    }
+    /// Open (or create) the index for `cwd`; a corrupt DB is deleted and rebuilt empty.
+    pub fn open(cwd: &str) -> Result<CodeIndex, String> {
+        let store = match Store::open(cwd) {
+            Ok(s) => s
+            Err(_) => {
+                if let Some(p) = db_path(cwd) {
+                    let _ = std::fs::remove_file(&p)
+                }
+                Store::open(cwd)?
+            }
+        }
+        // Falls back to the root when the data dir is unresolvable: any stable key serves the debounce.
+        let store_path = db_path(cwd).unwrap_or_else(fn() { String::from(cwd) })
+        Ok(CodeIndex { store, store_path })
+    }
+    /// Bring the index up to date. mtime is the source of truth; `dirty` (`ctx.files_changed`) forces
+    /// just-edited files past the stat check.
+    pub fn refresh(&mut self, cwd: &str, dirty: Option<&Mutex<Vec<String>>>) -> Result<(), String> {
+        let mut forced: Set<String> = Set::new()
+        if let Some(m) = dirty {
+            for p in m.lock().iter() {
+                let rel = Path::new(p.as_str()).strip_prefix(cwd).unwrap_or_else(
+                    fn() { p.as_str() },
+                )
+                let _ = forced.insert(rel.replace('\\', "/"))
+            }
+        }
+        let within_debounce = FULL_REFRESH_AT.with(
+            fn(m) {
+                match m.get(self.store_path.as_str()) {
+                    Some(t) => t.elapsed().as_secs() < INDEX_FULL_REFRESH_DEBOUNCE_SECS
+                    None => false
+                }
+            },
+        )
+        if within_debounce {
+            if forced.is_empty() {
+                return Ok(())
+            }
+            // Stat just the forced paths; no walk.
+            let targets: Vec<String> = forced.iter().cloned().collect()
+            let known = self.store.known_files()?
+            for wf in walk_specific_files(cwd, targets.as_slice()) {
+                let chunks = chunk_file(cwd, &wf)
+                self.store.upsert_file(&wf, chunks.as_slice())?
+            }
+            // A forced path deleted since indexing is dropped.
+            for p in targets.iter() {
+                if known.contains_key(p) && !Path::new(&join(cwd, p)).is_file() {
+                    self.store.delete_file(p)?
+                }
+            }
+            return Ok(())
+        }
+        let known = self.store.known_files()?
+        let walked = walk_project(cwd)
+        FULL_WALKS.with_mut(fn(m) { *m.entry(self.store_path.clone()).or_insert(0) += 1 })
+        let mut on_disk: Set<String> = Set::new()
+        for w in walked.iter() {
+            let _ = on_disk.insert(w.rel_path.clone())
+        }
+        // Batch the writes: one transaction (one fsync) per INDEX_UPSERT_BATCH files.
+        let mut batch: Vec<(WalkedFile, Vec<Chunk>)> = Vec::new()
+        for wf in walked.iter() {
+            let unchanged = known.get(wf.rel_path.as_str()).copied() == Some(wf.mtime)
+            if unchanged && !forced.contains(&wf.rel_path) {
+                continue
+            }
+            // Files with no chunks (binary/empty) are still upserted so their mtime is recorded.
+            batch.push((wf.clone(), chunk_file(cwd, wf)))
+            if batch.len() >= INDEX_UPSERT_BATCH {
+                self.store.upsert_files(batch.as_slice())?
+                batch = Vec::new()
+            }
+        }
+        self.store.upsert_files(batch.as_slice())?
+        let vanished: Vec<String> = known.keys().filter(
+            fn(p) { !on_disk.contains(*p) },
+        ).cloned().collect()
+        let refs: Vec<&str> = vanished.iter().map(fn(p) { p.as_str() }).collect()
+        self.store.delete_files(refs.as_slice())?
+        FULL_REFRESH_AT.with_mut(
+            fn(m) {
+                let _ = m.insert(self.store_path.clone(), Instant::now())
+            },
+        )
+        Ok(())
+    }
+    /// Clear the full-walk debounce so the next `refresh` walks (tests; real callers use the timer).
+    pub fn force_full_refresh(&mut self) {
+        FULL_REFRESH_AT.with_mut(
+            fn(m) {
+                let _ = m.remove(self.store_path.as_str())
+            },
+        )
+    }
+    /// Refresh, then the top `limit` relevant files for `query`.
+    pub fn find_relevant(
+        &mut self,
+        cwd: &str,
+        query: &str,
+        limit: usize,
+        expand: bool,
+        dirty: Option<&Mutex<Vec<String>>>,
+    ) -> Result<Vec<FileResult>, String> {
+        Ok(self.find_relevant_hybrid(cwd, query, limit, expand, dirty, None, None)?.0)
+    }
+    /// `find_relevant` plus, when `semantic` and `embedder` are set, reciprocal rank fusion with cosine hits.
+    /// Any embedding failure falls back to lexical and is returned as the one-line note.
+    pub fn find_relevant_hybrid(
+        &mut self,
+        cwd: &str,
+        query: &str,
+        limit: usize,
+        expand: bool,
+        dirty: Option<&Mutex<Vec<String>>>,
+        semantic: Option<&EmbedSettings>,
+        embedder: Option<&SharedEmbedder>,
+    ) -> Result<(Vec<FileResult>, Option<String>), String> {
+        self.refresh(cwd, dirty)?
+        let Some(match_expr) = fts_query(query) else {
+            return Ok((Vec::new(), None))
+        }
+        let k = limit * 6
+        let mut hits = self.store.search(&match_expr, k)?
+        let mut note: Option<String> = None
+        if let Some(cfg) = semantic {
+            if let Some(emb) = embedder {
+                match self.semantic_hits(cwd, cfg, query, k, emb) {
+                    Ok(sem) => {
+                        if !sem.is_empty() {
+                            hits = rrf_fuse(hits, sem)
+                        }
+                    }
+                    Err(e) => {
+                        note = Some(
+                            format(
+                                "note: semantic search unavailable ({}); lexical results only",
+                                e.replace("\n", " "),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        let mut results = aggregate(hits, limit)
+        if expand {
+            // The seed-attempt count is a test-facing signal; ranking does not use it.
+            let _ = expand_references(cwd, &mut results, limit)
+        }
+        Ok((results, note))
+    }
+    /// The query vector first (a refused backend must not start a background pass), then the pass, then cosine top-`k`.
+    fn semantic_hits(
+        &mut self,
+        cwd: &str,
+        cfg: &EmbedSettings,
+        query: &str,
+        k: usize,
+        emb: &SharedEmbedder,
+    ) -> Result<Vec<ChunkHit>, String> {
+        let qv = cfg.embed_query(&**emb, query)?
+        spawn_background(&self.store_path, cwd, cfg, emb)
+        self.store.vector_search(&cfg.model, qv.as_slice(), k)
+    }
+}

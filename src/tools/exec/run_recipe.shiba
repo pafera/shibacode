@@ -1,0 +1,274 @@
+//! `run_recipe`: the model supplies parameter values only; the
+//! recipe's argv runs directly, never through a shell, with `${SECRET}` substituted after the grant
+//! check and approval.
+use std::process::{Command, Stdio}
+use std::time::Duration
+
+use pkg::base::limits::{BASH_MAX_TIMEOUT_SECS, DEFAULT_RUN_RECIPE_TIMEOUT_SECS, MAX_TOOL_CALL_TIMEOUT_SECS}
+use pkg::base::redact
+use pkg::base::serde_text
+use pkg::base::text
+use pkg::config::grants::policy::plan_argv_with_grants
+use pkg::config::grants::recipe::{Recipe, Source, load_from}
+use pkg::config::grants::types::SecretGrant
+use pkg::config::grants::{ConfigVault, Vault, materialize}
+use pkg::config::project::Store
+use pkg::config::secrets::SecretStore
+use pkg::exec::env
+use pkg::exec::sandbox::policy
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::sandbox::wrap
+use pkg::exec::spawn
+use pkg::model::wire::SandboxPermissions
+use pkg::tools::args::Args
+use pkg::tools::argty::{Ty, check}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard::Approval
+use pkg::tools::registry::{ToolError, ToolResult}
+
+const SIGKILL: i32 = 9
+
+fn other(m: String) -> ToolError {
+    ToolError::Other(m)
+}
+
+/// The model's arguments: `params` in the order the call gave them.
+#[derive(Debug)]
+pub struct RunArgs {
+    pub recipe: String
+    pub params: Vec<(String, String)>
+    pub timeout_seconds: Option<u64>
+}
+
+/// Reads `Args`: keys in byte order; extra keys ignored.
+pub fn parse_args(a: &Args) -> Result<RunArgs, ToolError> {
+    let Some(o) = a.value.as_object() else {
+        return Err(other(serde_text::invalid_type(&a.value, "struct Args")))
+    }
+    let mut params: Vec<(String, String)> = Vec::new()
+    let mut recipe: Option<String> = None
+    let mut timeout: Option<u64> = None
+    if let Some(p) = o.get("params") {
+        let Some(m) = p.as_object() else {
+            return Err(other(serde_text::invalid_type(p, "a map")))
+        }
+        let mut keys: Vec<String> = m.keys().map(fn(k) { k.clone() }).collect()
+        keys.sort()
+        for k in keys.iter() {
+            if let Some(v) = m.get(k) {
+                check(v, &Ty::Str).map_err(other)?
+            }
+        }
+        for (k, v) in m.iter() {
+            params.push((k.clone(), v.as_str().unwrap_or("").to_string()))
+        }
+    }
+    if let Some(r) = o.get("recipe") {
+        check(r, &Ty::Str).map_err(other)?
+        recipe = r.as_str().map(fn(s) { s.to_string() })
+    }
+    if let Some(t) = o.get("timeout_seconds") {
+        if !t.is_null() {
+            check(t, &Ty::U64).map_err(other)?
+            timeout = t.as_number().and_then(fn(n) { n.as_u64() })
+        }
+    }
+    match recipe {
+        Some(recipe) => Ok(RunArgs { recipe, params, timeout_seconds: timeout })
+        None => Err(other(serde_text::missing_field("recipe")))
+    }
+}
+
+/// The call's own timeout: the request, else `[timeouts] run_recipe` (clamped), else 30 s; at most
+/// an hour. The dispatcher adds `TIMEOUT_HEADROOM_SECS` on top.
+pub fn effective_timeout_secs(requested: Option<u64>, ctx: &ToolCtx) -> u64 {
+    let secs = match requested {
+        Some(s) => s
+        None => match ctx.settings.timeout_secs_of("run_recipe") {
+            Some(c) => c.max(1).min(MAX_TOOL_CALL_TIMEOUT_SECS)
+            None => DEFAULT_RUN_RECIPE_TIMEOUT_SECS
+        }
+    }
+    secs.min(BASH_MAX_TIMEOUT_SECS)
+}
+
+/// Confinement for the recipe's program: only while the sandbox is explicitly on, not under bash's
+/// `active_for` bypass widening.
+fn spawn_policy(ctx: &ToolCtx) -> Option<Policy> {
+    if !ctx.settings.sandbox_mode {
+        return None
+    }
+    let bypassed = match &ctx.approver {
+        Some(a) => a.approvals_bypassed()
+        None => false
+    }
+    let perms = match &ctx.sandbox_perms {
+        Some(p) => p.clone()
+        None => SandboxPermissions::default_policy()
+    }
+    let grant = match &ctx.approver {
+        Some(a) => a.network_grant()
+        None => None
+    }
+    policy::bash_policy(&std::path::PathBuf::from(&ctx.cwd), bypassed, &perms, grant)
+}
+
+/// The refusal for a proxied grant on the recipe's secret.
+fn proxied_refusal(recipe: &Recipe, grants: &[SecretGrant]) -> Option<ToolError> {
+    if grants.iter().any(fn(g) { g.secret == recipe.secret && g.proxy.is_some() }) {
+        return Some(
+            ToolError::Other(
+                format(
+                    "a proxied credential cannot be used in a recipe: recipes substitute the value into argv, which the --proxy mode forbids. Ask the user for a direct (non-proxy) grant for {}.",
+                    recipe.secret,
+                ),
+            ),
+        )
+    }
+    None
+}
+
+/// The grant store of this process; without a data dir the grants read as empty.
+fn process_store() -> Store {
+    Store::from_env().unwrap_or_else(fn(_) { Store::new("/nonexistent-shibacode-data") })
+}
+
+/// Approval: load/render errors defer to the call; a proxied grant
+/// refuses; policy alone decides the prompt (no vault read).
+pub fn approval_with(a: &Args, ctx: &ToolCtx, store: &Store, src: &Source) -> Result<
+    Option<Approval>,
+    ToolError,
+> {
+    let args = parse_args(a)?
+    let Ok(recipe) = load_from(src, &args.recipe) else {
+        return Ok(None)
+    }
+    let Ok(argv) = recipe.render(&args.params) else {
+        return Ok(None)
+    }
+    // An `Err` (secret not granted) is the call's refusal, not a prompt.
+    if let Ok(Some((plan, grants))) = plan_argv_with_grants(
+        store,
+        &ctx.cwd,
+        &recipe.secret,
+        &recipe.program,
+        &argv,
+    ) {
+        if let Some(e) = proxied_refusal(&recipe, &grants) {
+            return Err(e)
+        }
+        if plan.needs_prompt {
+            return Ok(Some(Approval { reason: plan.reason, scope_key: plan.scope_key }))
+        }
+    }
+    Ok(None)
+}
+
+pub fn approval(a: &Args, ctx: &ToolCtx) -> Result<Option<Approval>, ToolError> {
+    approval_with(a, ctx, &process_store(), &Source::process())
+}
+
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal(cmd: &mut Command) {
+    let _ = cmd.parent_death_signal(SIGKILL)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_parent_death_signal(_cmd: &mut Command) {}
+
+pub fn call_with(a: &Args, ctx: &ToolCtx, store: &Store, vault: &dyn Vault, src: &Source) -> Result<
+    ToolResult,
+    ToolError,
+> {
+    let args = parse_args(a)?
+    let recipe = load_from(src, &args.recipe).map_err(other)?
+    // 1. Every declared parameter supplied and matching; an undeclared one is an error. No vault read.
+    let argv = recipe.render(&args.params).map_err(other)?
+    // 2. The grant is checked against the composed argv: one settings read, decision plus grants.
+    let grants = match plan_argv_with_grants(
+        store,
+        &ctx.cwd,
+        &recipe.secret,
+        &recipe.program,
+        &argv,
+    ) {
+        Ok(Some((_, g))) => g
+        Ok(None) => Vec::new()
+        Err(d) => return Err(other(d))
+    }
+    // 2b. A proxied grant cannot be spent here: the value goes into argv, which `--proxy` forbids.
+    if let Some(e) = proxied_refusal(&recipe, &grants) {
+        return Err(e)
+    }
+    // 3. `${SECRET}` is substituted after the grant check and approval, never before. The vault
+    // read registers the value with the redactor.
+    let value = materialize(vault, &[recipe.secret.clone()]).map_err(other)?
+    let argv = recipe.substitute_secret(argv, &value[0].1)
+    // Program + argv, never `sh -c`: `;` and `$(…)` in a parameter are inert bytes.
+    let confine = spawn_policy(ctx)
+    let mut cmd = wrap::command(&recipe.program, &argv, confine.as_ref())
+    env::scrub_env(&mut cmd)
+    // ORDER IS LOAD-BEARING: `scrub_env` starts with `env_clear`, so inject after it.
+    env::inject_secrets(&mut cmd, &value)
+    cmd.current_dir(ctx.cwd.as_str())
+    cmd.stdin(Stdio::null())
+    cmd.process_group(0)
+    arm_parent_death_signal(&mut cmd)
+    let timeout = Duration::from_secs(effective_timeout_secs(args.timeout_seconds, ctx))
+    let out = match spawn::run_command(cmd, &ctx.cwd, timeout, &ctx.cancel, None) {
+        Ok(o) => o
+        Err(e) => return Err(
+            other(
+                format(
+                    "failed to run recipe `{}` (working directory: {}): {e}",
+                    recipe.description,
+                    ctx.cwd,
+                ),
+            ),
+        )
+    }
+    if out.cancelled {
+        return Err(ToolError::Cancelled)
+    }
+    if out.timed_out {
+        ctx.note_self_timeout()
+        return Ok(
+            ToolResult {
+                text: format(
+                    "recipe `{}` timed out after {}s; use `timeout_seconds` to extend",
+                    recipe.description,
+                    timeout.as_secs(),
+                ),
+                attachments: Vec::new(),
+                display: None,
+            },
+        )
+    }
+    // THE credential chokepoint: the value is registered, so what the program echoed is scrubbed.
+    let stdout = redact::redact_known_secrets(&String::from_utf8_lossy(&out.stdout))
+    let stderr = redact::redact_known_secrets(&String::from_utf8_lossy(&out.stderr))
+    let exit = match out.exit_code {
+        Some(c) => c
+        None => -1
+    }
+    Ok(
+        ToolResult {
+            text: format(
+                "{}\n{}",
+                text::untrusted_header("command output"),
+                pkg::tools::exec::bash::format_body(exit, &stdout, &stderr, &ctx.cwd),
+            ),
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+pub fn call(a: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let store = process_store()
+    let vault = ConfigVault {
+        secrets: SecretStore::process().clone(),
+        config_path: store.config_path.clone(),
+    }
+    call_with(a, ctx, &store, &vault, &Source::process())
+}

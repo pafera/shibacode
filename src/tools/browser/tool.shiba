@@ -1,0 +1,688 @@
+//! The `browser` tool — drive the GUI's embedded web page.
+//!
+//! One tool with an `action`, not seven tools, for the same reason `bash_job` is one tool: seven
+//! names would each cost a schema on every request while five of them go unused in most sessions,
+//! and the actions genuinely share one precondition (a page must be open).
+use std::time::Duration
+
+use pkg::base::limits
+use pkg::base::sensitive_paths::sensitive_reason
+use pkg::base::text::{head, untrusted_header}
+use pkg::tools::args::Args
+use pkg::tools::browser::host::{approval_scope_of, BrowserHandle, ConsoleMessage, ScopeDrift}
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard::Approval
+use pkg::tools::media::read_image::deliver_image
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// Cap on a `text`/`eval` result before it is truncated. The spill layer would happily hand the model
+/// a 300 KB DOM dump; a page's text is almost never worth more than this, and the model can re-query
+/// a narrower selector.
+pub fn max_extract_bytes() -> usize {
+    limits::BROWSER_MAX_EXTRACT_BYTES
+}
+
+/// Accept what a person would type. A model that emits `localhost:3000` otherwise gets a
+/// scheme-relative URL parsed as `localhost:` with path `3000`, which navigates nowhere and reports
+/// no error.
+pub fn normalize_url(raw: &str) -> String {
+    let t = raw.trim()
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("file://") ||
+        t.starts_with("about:") ||
+        t.starts_with("data:") {
+        return t.to_string()
+    }
+    format("http://{t}")
+}
+
+/// The "always allow this scope" cache key for an `open` approval.
+///
+/// Origin for a network URL: the model iterating on `localhost:5173` should not re-prompt every
+/// reload, while a jump to another site is a new decision.
+///
+/// `file://` is the exception, and the reason this is a function. Its host component is empty, so an
+/// origin key collapses *every path on disk* to the single key `file://` — one approval of a local
+/// build log silently pre-authorizes `file:///Users/me/.ssh/id_rsa`, which `text`/`eval` then read
+/// into the model's context. Local files are keyed by the full URL instead.
+pub fn approval_scope(url: &str) -> String {
+    approval_scope_of(url)
+}
+
+/// The local path a `file://` URL names, percent-decoded. `Some(Err(()))` for a file URL that maps to
+/// no local path, which is refused rather than guessed at.
+pub fn file_url_path(url: &str) -> Option<Result<String, ()>> {
+    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("file://") {
+        return None
+    }
+    let rest = &url[7..]
+    // `file://host/path` names a remote host, which the pane cannot read; only an empty or
+    // `localhost` host is a local path.
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..])
+        None => (rest, "")
+    }
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return Some(Err(()))
+    }
+    if path.is_empty() {
+        return Some(Err(()))
+    }
+    // Drop the query and fragment: neither is part of the path.
+    let cut = path.find(['?', '#']).unwrap_or(path.len())
+    Some(Ok(std::encoding::percent::decode_lossy(&path[..cut])))
+}
+
+/// Truncate on a char boundary, with a line saying so — a silently cut result reads as a complete
+/// one, and the model then reasons about a page that appears to end mid-tag.
+pub fn clamp(s: &str, what: &str) -> String {
+    let cap = max_extract_bytes()
+    if s.len() <= cap {
+        return s.to_string()
+    }
+    format(
+        "{}\n\n[{what} truncated at {cap} of {} bytes — narrow it with a selector or a more specific script]",
+        head(s, cap),
+        s.len(),
+    )
+}
+
+/// Wrap page-derived output in the untrusted-content frame. This tool's whole job is reading bytes
+/// nobody controls, so unlike `web_fetch` et al it has no separate "trusted" branch — every read
+/// action goes through this. Never called for `close`, `BadArguments` or `no_host`: those carry no
+/// page content.
+pub fn framed(body: &str) -> String {
+    format("{}\n\n{body}", untrusted_header("browser page content"))
+}
+
+/// Prepend the scope-drift warning, then frame.
+///
+/// Not a refusal — a login redirect mid-flow is legitimate — just a line naming both URLs so the
+/// model knows this content was never approved and that re-opening the URL explicitly is what
+/// re-prompts.
+pub fn with_drift(drift: Option<ScopeDrift>, body: &str) -> String {
+    match drift {
+        // Inside the frame, not above it: the URL in this line is the page's own choice — that is
+        // the whole point of drift — and a `data:` URL can carry a paragraph of instructions.
+        // Truncated for the same reason, since only its head identifies where the pane went.
+        Some(d) => {
+            framed(
+                &format(
+                    "[the pane has left the approved scope {} — it is now at {}; this content was never approved, re-open it explicitly to re-prompt]\n{body}",
+                    head(&d.approved, 200),
+                    head(&d.current, 200),
+                ),
+            )
+        }
+        None => framed(body)
+    }
+}
+
+/// Why the pane's switches refuse `action`, if they do.
+///
+/// `None` when the action is allowed, when it touches only the pane rather than the page (`resize`,
+/// `close`), or when no host is attached at all — that last case is [`no_host`]'s to report, and
+/// answering it here would blame the user's switches for a missing GUI.
+pub fn permission_refusal(action: &str, browser: Option<&BrowserHandle>) -> Option<String> {
+    match browser {
+        Some(h) => h.permissions().refusal(action)
+        None => None
+    }
+}
+
+/// The message every action returns when no front end wired a page.
+///
+/// Names the reason and the remedy, because "browser unavailable" alone invites the model to retry
+/// the same call.
+pub fn no_host() -> String {
+    "no browser is attached to this session. The embedded browser exists only in the ShibaCode GUI, where it is the right-hand pane; the TUI and headless runs have nowhere to render a page. Use web_fetch for fetching a URL's content, or ask the user to run this in the GUI.".to_string()
+}
+
+/// JSON-quote a string for embedding in generated script.
+///
+/// `serde_json` rather than hand-escaping, because a selector containing a quote or a backslash would
+/// otherwise produce a syntax error the page reports as a null result.
+pub fn json_str(s: &str) -> String {
+    std::json::to_string(&std::json::Value::text(s))
+}
+
+/// The `text` query, with the selector as a JSON *value*.
+///
+/// The error branch used to interpolate `sel` into a manually single-quote-escaped JS
+/// string literal, missing backslashes — a selector like `\');alert(1);//` broke out and ran
+/// arbitrary JS.
+pub fn text_query_script(sel: &str) -> String {
+    let sel = json_str(sel)
+    format(
+        "(function () {{ var el = document.querySelector({sel}); return el ? el.innerText : ('<no element matches ' + {sel} + '>'); }})()",
+    )
+}
+
+/// The console drain, formatted for the model.
+pub fn format_console(msgs: &Vec<ConsoleMessage>) -> String {
+    let mut out = format("console ({} message(s)):", msgs.len())
+    for m in msgs {
+        out.push_str(&format("\n  [{}] {}", m.level, m.text))
+    }
+    out
+}
+
+/// The deny-rule targets of an `open`: a `file://` open is a file
+/// read, so the deny-rule gate must see its path.
+pub fn targets(args: &Args) -> Vec<String> {
+    if args.str("action") != Some("open") {
+        return Vec::new()
+    }
+    let url = normalize_url(args.str("url").unwrap_or(""))
+    match file_url_path(&url) {
+        Some(Ok(p)) => vec![p]
+        _ => Vec::new()
+    }
+}
+
+/// `eval` may wait for its switch before running, so its deadline covers that plus the script itself.
+pub fn dispatch_timeout(args: &Args) -> Option<Duration> {
+    if args.str("action") == Some("eval") {
+        // Both are `u64` constants; the sum cannot overflow a `Duration`'s range.
+        Some(Duration::from_secs(limits::BROWSER_EVAL_DEADLINE_SECS))
+    } else {
+        None
+    }
+}
+
+/// Whether the pane's own switches refuse `action`, ahead of the modal.
+///
+/// The pane's switches are checked HERE, ahead of the modal, not only in `call`. Approval runs first
+/// in dispatch, so a check that lived only in the tool body would pop a modal asking the user to
+/// approve something the pane is configured to refuse — and the refusal would arrive after they had
+/// already answered. `eval` is the exception: a host that can ask waits in `call` for the switch
+/// rather than refusing outright.
+pub fn approval(args: &Args, browser: Option<&BrowserHandle>) -> Result<
+    Option<Approval>,
+    ToolError,
+> {
+    let action = args.str("action").unwrap_or("")
+    if let Some(why) = permission_refusal(action, browser) {
+        let waits = action == "eval" &&
+            browser.map(fn(h) { h.can_request_permission() }).unwrap_or(false)
+        if !waits {
+            return Err(ToolError::Rejected(why))
+        }
+    }
+    match action {
+        // Running arbitrary script in a page that may be logged into something is the one action
+        // whose blast radius is not bounded by the pane — so it does not run at all unless the user
+        // has lit the pane's "Run JavaScript" switch. That switch IS the grant, which is why there is
+        // no modal on top of it.
+        "eval" => Ok(None)
+        // Navigation is approved per-origin, per-file for `file://` — see `approval_scope`.
+        "open" => {
+            let url = normalize_url(args.str("url").unwrap_or(""))
+            match file_url_path(&url) {
+                Some(Err(_)) => {
+                    return Err(ToolError::Rejected(format("{url} names no local file path")))
+                }
+                Some(Ok(p)) => {
+                    let canon = pkg::tools::fs::write_file::canon_for_access(&p)
+                    if let Some(why) = sensitive_reason(&p).or_else(
+                        fn() { sensitive_reason(&canon) },
+                    ) {
+                        return Err(
+                            ToolError::Rejected(
+                                format(
+                                    "{why}; the browser pane does not open credential files — use read_text_file, which asks first",
+                                ),
+                            ),
+                        )
+                    }
+                }
+                None => {}
+            }
+            let scope = approval_scope(&url)
+            Ok(
+                Some(
+                    Approval {
+                        reason: format("open {url} in the browser pane"),
+                        scope_key: Some(scope),
+                    },
+                ),
+            )
+        }
+        _ => Ok(None)
+    }
+}
+
+fn ok_text(text: String) -> Result<ToolResult, ToolError> {
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}
+
+/// Drive the pane.
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let Some(host) = ctx.browser.clone() else {
+        return Err(ToolError::Rejected(no_host()))
+    }
+    let action = args.str("action").unwrap_or("")
+    // Defence in depth. `approval` already refused this, but that is a separate call site and the
+    // two have drifted apart in this codebase before: a gate checked in one of two places is a gate
+    // that is absent from the other. A suspended grant is refused at once: waiting cannot help,
+    // since the switch already reads "on" to the user.
+    if action == "eval" && permission_refusal("eval", ctx.browser.as_ref()).is_some() {
+        if let Some((granted, current)) = host.script_suspended() {
+            return Err(
+                ToolError::Rejected(
+                    pkg::tools::browser::host::suspended_refusal(
+                        head(&granted, 200),
+                        head(&current, 200),
+                    ),
+                ),
+            )
+        }
+    }
+    // `eval` waits for the user to light the switch when the host can ask.
+    if let Some(why) = permission_refusal(action, ctx.browser.as_ref()) {
+        let granted = action == "eval" && host.request_permission(action)
+        if !granted {
+            return Err(ToolError::Rejected(why))
+        }
+    }
+    // Every action but `open` and `close` needs a page. Checked once here rather than in each host
+    // method so the message is the same one everywhere and names the fix.
+    if action != "open" && action != "close" && !host.is_open() {
+        return Err(
+            ToolError::Rejected(
+                "no page is open in the browser pane — call browser with action \"open\" and a url first.".to_string(),
+            ),
+        )
+    }
+    match action {
+        "open" => {
+            let Some(url) = args.str("url") else {
+                return Err(ToolError::BadArguments("action \"open\" requires `url`".to_string()))
+            }
+            let requested = normalize_url(url)
+            // Where the pane is *now*, so a navigation that silently did not happen can be told apart
+            // from one that landed elsewhere.
+            let before = match host.info() {
+                Ok(i) => Some(i.url)
+                Err(_) => None
+            }
+            let info = host.navigate(&requested).map_err(fn(m) { ToolError::Rejected(m) })?
+            // Console comes back with the page: a dev server that 500s or a bundle that throws on
+            // load is the single most common reason the agent is looking at all, and making it a
+            // second round trip is how it gets skipped.
+            let errs = host.console().unwrap_or_default()
+            // The pane did not move and is not where it was asked to go — a self-signed cert the
+            // webview refused, a DNS failure, a dead dev server. Reporting this as `opened <old url>`
+            // sent a real session looking for a plain-HTTP switch while the answer was on the line it
+            // had already been given.
+            let mut out = match &before {
+                Some(b) if *b == info.url &&
+                    approval_scope(&info.url) != approval_scope(&requested) => {
+                    format(
+                        "navigation to {requested} did NOT take effect — the pane is still at {} (\"{}\"), so nothing below is the page you asked for. A refused certificate on a self-signed dev server, a DNS failure and a server that is not listening all look like this",
+                        info.url,
+                        info.title,
+                    )
+                }
+                _ => format("opened {} — \"{}\"", info.url, info.title)
+            }
+            if let Some(fp) = &info.fingerprint {
+                out.push_str(&format("\n[page {fp}]"))
+            }
+            if !errs.is_empty() {
+                out.push_str(&format("\n\n{}", format_console(&errs)))
+            }
+            if args.bool("shot").unwrap_or(false) {
+                out.push_str(&shot_suffix(&host, args, ctx))
+            }
+            // No drift check: this call just set the approval scope, so checking against it here
+            // would be measuring against itself.
+            ok_text(framed(&out))
+        }
+        "reload" => {
+            let info = host.reload().map_err(fn(m) { ToolError::Rejected(m) })?
+            let errs = host.console().unwrap_or_default()
+            let mut out = format("reloaded {} — \"{}\"", info.url, info.title)
+            // A reload after a rebuild must not read as the same result it returned before the
+            // rebuild: the loop detector compares result strings, and `reloaded <url> — "<title>"` is
+            // identical across a real rebuild.
+            if let Some(fp) = &info.fingerprint {
+                out.push_str(&format("\n[page {fp}]"))
+            }
+            if !errs.is_empty() {
+                out.push_str(&format("\n\n{}", format_console(&errs)))
+            }
+            if args.bool("shot").unwrap_or(false) {
+                out.push_str(&shot_suffix(&host, args, ctx))
+            }
+            let drift = host.scope_drift()
+            ok_text(with_drift(drift, &out))
+        }
+        "info" => {
+            let info = host.info().map_err(fn(m) { ToolError::Rejected(m) })?
+            let drift = host.scope_drift()
+            ok_text(with_drift(drift, &format("{} — \"{}\"", info.url, info.title)))
+        }
+        "eval" => {
+            let Some(script) = args.str("script") else {
+                return Err(ToolError::BadArguments("action \"eval\" requires `script`".to_string()))
+            }
+            let result = host.eval(script).map_err(fn(m) { ToolError::Rejected(m) })?
+            let drift = host.scope_drift()
+            ok_text(with_drift(drift, &clamp(&result, "result")))
+        }
+        "text" => {
+            let sel = args.str("selector").unwrap_or("body")
+            let js = text_query_script(sel)
+            let raw = host.eval(&js).map_err(fn(m) { ToolError::Rejected(m) })?
+            // `eval` hands back JSON; the model wants the text, not a quoted-and-escaped version of
+            // it.
+            let text = match std::json::parse(&raw) {
+                Ok(v) => match v.as_str() {
+                    Some(s) => s.to_string()
+                    None => raw
+                }
+                Err(_) => raw
+            }
+            let drift = host.scope_drift()
+            ok_text(with_drift(drift, &clamp(&text, "page text")))
+        }
+        "console" => {
+            let msgs = host.console().map_err(fn(m) { ToolError::Rejected(m) })?
+            let drift = host.scope_drift()
+            let body = if msgs.is_empty() {
+                "console is empty (nothing logged since the last drain)".to_string()
+            } else {
+                clamp(&format_console(&msgs), "console output")
+            }
+            ok_text(with_drift(drift, &body))
+        }
+        "screenshot" => {
+            capture_shot(&host, args.bool("full_page").unwrap_or(false), args.str("selector"), ctx)
+        }
+        "resize" => {
+            let w = args.u64("width")
+            let h = args.u64("height")
+            let viewport = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                    Some((u32::saturating_from(w), u32::saturating_from(h)))
+                }
+                (None, None) => None
+                // Half a viewport is a typo, not a request: setting only the width would leave the
+                // height at whatever the pane happened to be, and report a size nobody chose.
+                _ => {
+                    return Err(
+                        ToolError::BadArguments(
+                            "action \"resize\" needs both `width` and `height` in CSS pixels, or neither to restore the pane's own size".to_string(),
+                        ),
+                    )
+                }
+            }
+            let (w, h) = host.resize(viewport).map_err(fn(m) { ToolError::Rejected(m) })?
+            // No page bytes, so no untrusted frame — same rule as `close`.
+            ok_text(
+                match viewport {
+                    Some(_) => format("browser viewport is now {w}x{h} CSS pixels")
+                    None => format("browser viewport restored to the pane's own size ({w}x{h})")
+                },
+            )
+        }
+        "close" => {
+            host.close().map_err(fn(m) { ToolError::Rejected(m) })?
+            ok_text("browser pane closed".to_string())
+        }
+        other => {
+            Err(
+                ToolError::BadArguments(
+                    format(
+                        "unknown action '{other}'; expected one of: open, reload, screenshot, eval, text, console, info, resize, close",
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+/// Capture the pane and queue the image for post-round injection.
+///
+/// A free function rather than a `match` arm because `open` and `reload` call it too, via their
+/// `shot` flag.
+pub fn capture_shot(
+    host: &BrowserHandle,
+    full_page: bool,
+    selector: Option<&str>,
+    ctx: &ToolCtx,
+) -> Result<ToolResult, ToolError> {
+    // Resolve the element before capturing: it is the part that can fail in a way the model can act
+    // on (a selector matching nothing), and the scroll has to land before the pixels are read.
+    let element = match selector {
+        Some(sel) => {
+            match element_box(host, sel)? {
+                Some(b) if b.w >= 1.0 && b.h >= 1.0 => Some(b)
+                Some(b) => {
+                    return Err(
+                        ToolError::Rejected(
+                            format(
+                                "`{sel}` matches an element with no size ({}x{} CSS px — display:none, or not laid out yet), so there is nothing to capture",
+                                b.w.round(),
+                                b.h.round(),
+                            ),
+                        ),
+                    )
+                }
+                None => {
+                    return Err(
+                        ToolError::Rejected(
+                            format(
+                                "no element matches `{sel}` — check it with `browser` action \"text\" and the same selector",
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        None => None
+    }
+    // A selector's box is viewport-relative, so cropping a full-document capture to it would cut the
+    // wrong region. The element wins.
+    let full_page = full_page && element.is_none()
+    let dir = std::env::temp_dir().join("shibacode-browser").to_string_lossy()
+    std::fs::create_dir_all(dir.as_str()).map_err(fn(e) { ToolError::Other(e.message()) })?
+    let path = format(
+        "{dir}/shot-{}-{}-{}.png",
+        std::process::id(),
+        now_ms(),
+        SHOT_SEQ.fetch_add(1),
+    )
+    let shot = host.screenshot(&path, full_page).map_err(fn(m) { ToolError::Rejected(m) })?
+    let info = host.info().unwrap_or_else(fn(_) { Default::default() })
+    let mut bytes = std::fs::read(path.as_str()).map_err(fn(e) { ToolError::Other(e.message()) })?
+    // Best-effort: the capture has already been read into memory, and leaving temp PNGs around is
+    // worse than losing the file.
+    let _ = std::fs::remove_file(path.as_str())
+    let mut label = format(
+        "browser screenshot of {} ({}x{}, {} bytes)",
+        info.url,
+        shot.width,
+        shot.height,
+        shot.bytes,
+    )
+    if let Some(b) = &element {
+        match crop_to(bytes.as_slice(), b) {
+            Ok(cropped) => {
+                label = format(
+                    "browser screenshot of `{}` in {} (element at {},{}, {}x{} CSS px; cropped from the {}x{} capture)",
+                    selector.unwrap_or(""),
+                    info.url,
+                    b.x.round(),
+                    b.y.round(),
+                    b.w.round(),
+                    b.h.round(),
+                    shot.width,
+                    shot.height,
+                )
+                bytes = cropped
+            }
+            // The capture is still a real answer; say what went wrong with the crop rather than
+            // failing a screenshot that did succeed.
+            Err(e) => {
+                label.push_str(
+                    &format(
+                        " — [could not crop to `{}`: {e}; this is the whole viewport]",
+                        selector.unwrap_or(""),
+                    ),
+                )
+            }
+        }
+    }
+    if full_page && !shot.full_page {
+        label.push_str(
+            " — full_page was requested but this host only captures the viewport; content below the fold is not in this shot",
+        )
+    }
+    let drift = host.scope_drift()
+    let label = with_drift(drift, &label)
+    deliver_image(&label, &info.url, bytes, None, ctx).and_then(ok_text)
+}
+
+/// A page element's box in CSS pixels, plus the viewport it was measured in.
+///
+/// The viewport size is what converts CSS pixels to capture pixels: a Retina pane captures at 2x, so a
+/// 300px-wide element is 600px of PNG. Without the ratio the crop lands on the wrong region — and a
+/// silently wrong region is worse than no crop at all.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ElementBox {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub viewport_w: f64
+}
+
+/// Scroll `selector` into view and measure it. `None` when nothing matches.
+///
+/// The selector is JSON-encoded into the script as a *value*, the same contract `text_query_script`
+/// carries, so a quote or a backslash in it can never become JS source. This runs
+/// under the `capture` switch the action already requires — the way `text` runs its own fixed query
+/// under `read` rather than asking for scripting.
+pub fn element_box(host: &BrowserHandle, selector: &str) -> Result<Option<ElementBox>, ToolError> {
+    let sel = json_str(selector)
+    let js = format(
+        "(function () {{ var el = document.querySelector({sel}); if (!el) return JSON.stringify(null); el.scrollIntoView({{block: 'center', inline: 'center'}}); var r = el.getBoundingClientRect(); return JSON.stringify({{x: r.x, y: r.y, w: r.width, h: r.height, vw: window.innerWidth}}); }})()",
+    )
+    let raw = host.eval(&js).map_err(fn(m) { ToolError::Rejected(m) })?
+    // `eval` JSON-serializes its result, so a string comes back double-encoded.
+    let once = match std::json::parse(&raw) {
+        Ok(v) => match v.as_str() {
+            Some(s) => s.to_string()
+            None => raw
+        }
+        Err(_) => raw
+    }
+    if once.trim() == "null" {
+        return Ok(None)
+    }
+    let Ok(v) = std::json::parse(&once) else {
+        return Err(
+            ToolError::Rejected(
+                format(
+                    "the page did not return a readable box for `{selector}` (got: {})",
+                    head(&once, 200),
+                ),
+            ),
+        )
+    }
+    let n = fn(k: &str) -> f64 { v.get(k).and_then(fn(x) { x.as_f64() }).unwrap_or(0.0) }
+    Ok(
+        Some(
+            ElementBox {
+                x: n("x"),
+                y: n("y"),
+                w: n("w"),
+                h: n("h"),
+                viewport_w: n("vw"),
+            },
+        ),
+    )
+}
+
+/// Crop a PNG to `b`, clamped to the image.
+///
+/// `Err` when the bytes are not a decodable image or the box falls entirely outside the capture — a
+/// scroll that did not land, or an element taller than the viewport. The caller keeps the full
+/// capture and says so.
+pub fn crop_to(bytes: &[u8], b: &ElementBox) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(fn(e) { format("not a readable image: {e}") })?
+    let (iw, ih) = (img.width(), img.height())
+    // Capture pixels per CSS pixel: 1 on a standard display, 2 on Retina.
+    let scale = if b.viewport_w > 0.0 {
+        f64::from(iw) / b.viewport_w
+    } else {
+        1.0
+    }
+    let x = px(b.x * scale)
+    let y = px(b.y * scale)
+    let w = px(b.w * scale).min(iw.saturating_sub(x))
+    let h = px(b.h * scale).min(ih.saturating_sub(y))
+    if w == 0 || h == 0 {
+        return Err(format("the element's box falls outside the {iw}x{ih} capture"))
+    }
+    let rgba = img.to_rgba8()
+    let stride = iw as usize * 4
+    let mut out: Vec<u8> = Vec::with_capacity(w as usize * h as usize * 4)
+    for row in 0..h {
+        let start = (y + row) as usize * stride + x as usize * 4
+        let end = start + w as usize * 4
+        out.extend_from_slice(&rgba.data[start..end])
+    }
+    match webp::encode_rgba(out.as_slice(), w, h, 100.0) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(format("could not re-encode the crop: {e:?}"))
+    }
+}
+
+/// `f.round()` as a `u32`, saturating, never below zero.
+fn px(v: f64) -> u32 {
+    if !(v > 0.0) {
+        return 0
+    }
+    let r = v.round()
+    if r >= 4_294_967_295.0 {
+        return u32::MAX
+    }
+    r as u32
+}
+
+/// The line `open`/`reload` append when `shot` was set.
+///
+/// A failed capture does NOT fail the navigation — the page did load, and turning a screenshot problem
+/// into a navigation error would send the model back to re-open a page that is already open. The
+/// `capture` switch is consulted here rather than in `permission_refusal`, which keys on the requested
+/// `action`: a refusal there would block the `open` itself over a switch that governs only the extra.
+pub fn shot_suffix(host: &BrowserHandle, args: &Args, ctx: &ToolCtx) -> String {
+    if let Some(why) = host.permissions().refusal("screenshot") {
+        return format("\n\n[no screenshot: {why}]")
+    }
+    match capture_shot(host, args.bool("full_page").unwrap_or(false), args.str("selector"), ctx) {
+        Ok(r) => format("\n\n{}", r.text)
+        Err(e) => format("\n\n[screenshot failed: {} — the page itself loaded]", e.message())
+    }
+}
+
+/// Millis since the epoch, for the temp PNG's name.
+fn now_ms() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Some(d) => d.as_millis_u64()
+        None => 0
+    }
+}
+
+/// Disambiguates two captures in the same millisecond, within one process.
+///
+/// `shot-{millis}.png` alone is not unique: several sessions can capture at once, and two that land in the same
+/// millisecond would write, read and delete the same file — the loser reads a half-written PNG or
+/// none at all.
+///
+/// A counter alone is not enough: the test harness forks each test into its own process, so every
+/// process starts this at 0 and two tests capturing in the same millisecond still collided. The pid
+/// is what makes the name unique across processes; the counter is what makes it unique within one.
+static SHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)

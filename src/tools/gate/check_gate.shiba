@@ -1,0 +1,1218 @@
+//! The session-scoped done-gate latch (verified build, baseline, lesson
+//! latch, run/gate-pass memory) (its containment helper is `check_gate_credit.shiba`).
+use std::collections::{BTreeSet, Map, Set}
+use std::path::{Path, PathBuf}
+use std::sync::{Arc, Mutex}
+use std::time::Instant
+
+use pkg::base::dir_grant::within_root
+use pkg::base::limits::{MAX_COMPLETED_RUNS, MAX_ENV_NOTES, MAX_FAILURE_NOTES, MAX_TRACKED_ATTEMPTS, MAX_WRITE_LOG}
+use pkg::git::tree_id::working_tree_id
+use pkg::tools::gate::check_gate_credit::{RedRun, SuiteVerdict, credited_by, under_root}
+use pkg::tools::plan::pending_done::PendingDoneQueue
+
+/// Diagnostic identity: path, code, message; no line/column.
+pub type DiagKey = (String, Option<String>, String)
+
+/// One green `bash` run of a SHIBACODE.md-declared gate.
+#[derive(Clone, PartialEq)]
+pub struct GatePass {
+    pub gate: String
+    pub dir: String
+    pub writes_at_end: u64
+    /// `None` never credits.
+    pub tree: Option<String>
+}
+
+/// One completed foreground bash run.
+#[derive(Clone)]
+pub struct CompletedRun {
+    pub command: String
+    pub stages: Vec<Vec<String>>
+    pub duration_ms: u64
+    pub writes_at_end: u64
+    pub tree: Option<String>
+}
+
+/// A green `bash` run that looked like the whole suite and earned nothing, with the reason:
+/// the refusal names the channel instead of leaving the model to rerun it the same way.
+#[derive(Clone)]
+pub struct UncreditedRun {
+    pub command: String
+    pub reason: &'static str
+    pub writes_at_end: u64
+}
+
+/// Pre-existing-diagnostic baseline state.
+enum Baseline {
+    Absent
+    Pending { writes_at_start: u64 }
+    Ready(Map<DiagKey, usize>)
+    Unusable
+}
+
+/// `CheckGate` state behind one lock. No method holds it across I/O or a caller closure.
+/// Paths are `PathBuf`: component-wise order/eq.
+struct GateState {
+    writes_since_clean: u32
+    writes_total: u64
+    unverified_writes: BTreeSet<PathBuf>
+    unsuited_writes: BTreeSet<PathBuf>
+    /// When a whole-suite green last cleared `unsuited_writes`.
+    suite_green_at: Option<Instant>
+    background_suite_greens: u32
+    /// Failing tests of a baseline-only whole-suite red run that earned credit; empty after a green.
+    suite_baseline_red: Vec<String>
+    baseline: Baseline
+    failed_verifications: u32
+    failure_tree: Option<u64>
+    lesson_pending: bool
+    lesson_notice_served: bool
+    failure_notes: Vec<String>
+    /// Per note, same order and cap.
+    failure_scopes: Vec<FailureScope>
+    refused_done: Vec<String>
+    failed_attempts: Map<String, u32>
+    completed_runs: Vec<CompletedRun>
+    skipped_commands: Set<String>
+    repeat_asks: Map<String, u32>
+    write_log: Vec<(u64, PathBuf)>
+    gate_passes: Vec<GatePass>
+    environmental_notes: Vec<String>
+    lint_stages: Vec<Vec<String>>
+    lint_refused_at: Option<u64>
+    lint_refused_foreign: Set<(Vec<String>, Vec<String>)>
+    /// Latest red declared-gate or whole-suite `test` run.
+    red_run: Option<RedRun>
+    /// Failed count of the last whole-suite run when it is red and no green followed.
+    suite_red: Option<u32>
+    /// That run's failures against HEAD; read only while `suite_red` is set.
+    suite_verdict: SuiteVerdict
+    /// Writes that armed `unsuited_writes` (formatter rewrites excluded), ever.
+    suited_total: u64
+    /// The last green `bash` run that earned no suite credit, and why.
+    uncredited_run: Option<UncreditedRun>
+    /// Plan tasks in progress now; each write is attributed to them.
+    active_tasks: Vec<String>
+    /// Tasks in progress at each write (`*` = none was).
+    write_tasks: Map<PathBuf, BTreeSet<String>>
+    /// Every task id of the current plan: a worktree named for one owns its writes.
+    known_tasks: Vec<String>
+    /// Tasks whose `done` a gate refused and that are not done since.
+    done_refused: BTreeSet<String>
+}
+
+/// What a failure note bears on. `tasks`: in-progress tasks that had written something (empty =
+/// unattributable, blocks every task). `armed`: part of what armed the latch.
+#[derive(Clone)]
+struct FailureScope {
+    tasks: Vec<String>
+    path: Option<String>
+    verif: bool
+    armed: bool
+}
+
+/// Scope of a failure now: every in-progress task, unless none has written (stale or not yet
+/// started: unattributable, empty). A task that has not written yet may be the one investigating.
+fn writers(g: &GateState) -> Vec<String> {
+    let wrote = g.active_tasks.iter().any(
+        fn(t) { g.write_tasks.values().any(fn(s) { s.contains(t.as_str()) }) },
+    )
+    if wrote {
+        g.active_tasks.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Attribution of a write made with no task in progress: everyone's.
+const UNOWNED: &str = "*"
+
+/// Session-scoped latch tying "task done" claims to a verified build; one per session, shared with subagents.
+pub struct CheckGate {
+    state: Mutex<GateState>
+    /// Refused `done`s waiting for the next green.
+    pub pending_done: PendingDoneQueue
+}
+
+const LESSON_THRESHOLD: u32 = 2
+
+pub const COMMAND_ATTEMPT_THRESHOLD: u32 = 2
+
+pub const EDIT_ATTEMPT_THRESHOLD: u32 = 3
+
+/// Walls a retry cannot move, with the class named in the refusal.
+const ENVIRONMENTAL_WALLS: [(&str, &str); 13] = [
+    ("sudo: a terminal is required", "sudo needs a tty"),
+    ("sudo: no tty present", "sudo needs a tty"),
+    ("sudo: a password is required", "sudo needs a password"),
+    ("no askpass program specified", "sudo needs a tty"),
+    ("cannot open /dev/tty", "sudo needs a tty"),
+    ("is not in the sudoers file", "not in sudoers"),
+    ("permission denied", "permission wall"),
+    ("operation not permitted", "permission wall"),
+    ("you must be root", "needs root"),
+    ("are you root", "needs root"),
+    ("could not resolve host", "no DNS"),
+    ("temporary failure in name resolution", "no DNS"),
+    ("network is unreachable", "no network"),
+]
+
+/// Tail scanned by `environmental_class`.
+const ENV_TAIL: usize = 16 * 1024
+
+/// The environmental class `output` shows: last 16 KiB, ASCII-lowercased, first match.
+/// A tail start inside a multi-byte char moves forward to the next boundary.
+pub fn environmental_class(output: &str) -> Option<&'static str> {
+    let tail = if output.len() > ENV_TAIL {
+        let mut start = output.len() - ENV_TAIL
+        while !output.is_char_boundary(start) {
+            start += 1
+        }
+        &output[start..]
+    } else {
+        output
+    }
+    let lower = tail.to_ascii_lowercase()
+    for (pat, class) in ENVIRONMENTAL_WALLS.iter() {
+        if lower.contains(*pat) {
+            return Some(*class)
+        }
+    }
+    None
+}
+
+/// Whether every write after `since` is one no run could have read. Fails toward running.
+pub fn writes_are_inert(cwd: &str, log: &[(u64, PathBuf)], since: u64, now: u64) -> bool {
+    if since == now {
+        return true
+    }
+    let reaches = match log.first() {
+        Some(e) => e.0 <= since.saturating_add(1)
+        None => false
+    }
+    if !reaches {
+        return false
+    }
+    log.iter().filter(fn(e) { e.0 > since }).all(
+        fn(e) { is_build_output(cwd, &e.1.to_string_lossy()) },
+    )
+}
+
+/// Whether `path` is inside a `target`/`node_modules` directory under `cwd`.
+pub fn is_build_output(cwd: &str, path: &str) -> bool {
+    if !within_root(path, cwd) {
+        return false
+    }
+    // not a gate: component match after within_root
+    let Some(rel) = Path::new(path).strip_prefix(cwd) else {
+        return false
+    }
+    Path::new(rel).components().any(fn(c) { c == "target" || c == "node_modules" })
+}
+
+/// Writes after `since` under `dir`'s git root (`dir` when in none); `None` when the capped log no
+/// longer holds all of them.
+fn writes_in_since(g: &GateState, since: u64, dir: &str) -> Option<u64> {
+    let now = g.writes_total
+    if now == since {
+        return Some(0)
+    }
+    let dir = pkg::tools::gate::check_gate_credit::canon(dir)
+    let mut root = dir.clone()
+    let mut at = dir.clone()
+    loop {
+        if std::fs::exists(format("{}/.git", at.trim_end_matches('/')).as_str()) {
+            root = at
+            break
+        }
+        match at.rfind('/') {
+            Some(0) => {
+                if at == "/" {
+                    break
+                }
+                at = "/".to_string()
+            }
+            Some(i) => at.truncate(i)
+            None => break
+        }
+    }
+    let newer: Vec<&(u64, PathBuf)> = g.write_log.iter().filter(fn(e) { e.0 > since }).collect()
+    if u64::saturating_from(newer.len()) != now.saturating_sub(since) {
+        return None
+    }
+    Some(
+        u64::saturating_from(
+            newer.iter().filter(fn(e) { races_root(&e.1.to_string_lossy(), &root) }).count(),
+        ),
+    )
+}
+
+/// A write at `path` races a run rooted at `root`: under it, and not inside a nested work tree (a
+/// task worktree under `.wt/` is its own repository checkout; an edit there does not change the files
+/// a run at the outer root tests). Subagent edits under `.wt/*` raced every
+/// main-checkout suite run, so HEAD's failing set was never cached and no commit was credited.
+fn races_root(path: &str, root: &str) -> bool {
+    under_root(path, root) &&
+        (pkg::base::dir_grant::is_filesystem_root(
+            &pkg::tools::gate::check_gate_credit::canon(root),
+        ) ||
+            credited_by(path, root))
+}
+
+/// Keep the newest `cap`.
+fn cap_front<T>(v: &mut Vec<T>, cap: usize) {
+    let overflow = v.len().saturating_sub(cap)
+    if overflow > 0 {
+        let _ = v.drain(..overflow)
+    }
+}
+
+fn paths(set: &BTreeSet<PathBuf>) -> Vec<String> {
+    set.iter().map(fn(p) { p.to_string_lossy() }).collect()
+}
+
+impl CheckGate {
+    pub fn new() -> CheckGate {
+        CheckGate {
+            pending_done: PendingDoneQueue::new(),
+            state: Mutex::new(
+                GateState {
+                    writes_since_clean: 0,
+                    writes_total: 0,
+                    unverified_writes: BTreeSet::new(),
+                    unsuited_writes: BTreeSet::new(),
+                    suite_green_at: None,
+                    background_suite_greens: 0,
+                    suite_baseline_red: Vec::new(),
+                    baseline: Baseline::Absent,
+                    failed_verifications: 0,
+                    failure_tree: None,
+                    lesson_pending: false,
+                    lesson_notice_served: false,
+                    failure_notes: Vec::new(),
+                    failure_scopes: Vec::new(),
+                    refused_done: Vec::new(),
+                    failed_attempts: Map::new(),
+                    completed_runs: Vec::new(),
+                    skipped_commands: Set::new(),
+                    repeat_asks: Map::new(),
+                    write_log: Vec::new(),
+                    gate_passes: Vec::new(),
+                    environmental_notes: Vec::new(),
+                    lint_stages: Vec::new(),
+                    lint_refused_at: None,
+                    lint_refused_foreign: Set::new(),
+                    red_run: None,
+                    suite_red: None,
+                    suite_verdict: SuiteVerdict::new(0, Vec::new(), false),
+                    suited_total: 0,
+                    uncredited_run: None,
+                    active_tasks: Vec::new(),
+                    write_tasks: Map::new(),
+                    known_tasks: Vec::new(),
+                    done_refused: BTreeSet::new(),
+                },
+            ),
+        }
+    }
+    /// One file write (`finalize_file_write`).
+    pub fn record_write(&self, path: &str) {
+        self.record_write_inner(path, true)
+    }
+    /// A formatter rewrite: everything but arming `unsuited_writes`.
+    pub fn record_format_write(&self, path: &str) {
+        self.record_write_inner(path, false)
+    }
+    fn record_write_inner(&self, path: &str, suited: bool) {
+        // `<repo>/../wt/x` passed `starts_with(<repo>)`.
+        let normal = pkg::base::path_access::lexical_normalize(path)
+        let path = normal.as_str()
+        let mut g = self.state.lock()
+        g.writes_since_clean = g.writes_since_clean.saturating_add(1)
+        g.writes_total = g.writes_total.saturating_add(1)
+        let at = g.writes_total
+        g.write_log.push((at, PathBuf::from(path)))
+        cap_front(&mut g.write_log, MAX_WRITE_LOG)
+        let _ = g.unverified_writes.insert(PathBuf::from(path))
+        // `attribute_write`.
+        let active = g.active_tasks.clone()
+        let set = g.write_tasks.entry(PathBuf::from(path)).or_insert(BTreeSet::new())
+        if active.is_empty() {
+            let _ = set.insert(UNOWNED.to_string())
+        } else {
+            for t in active {
+                let _ = set.insert(t)
+            }
+        }
+        if suited {
+            g.suited_total = g.suited_total.saturating_add(1)
+            let _ = g.unsuited_writes.insert(PathBuf::from(path))
+        }
+    }
+    /// Paths written since the last green whole-suite `test`.
+    pub fn unsuited_writes(&self) -> Vec<String> {
+        let g = self.state.lock()
+        paths(&g.unsuited_writes)
+    }
+    /// Claim the one baseline capture; `true` obliges `finish_baseline`.
+    pub fn begin_baseline(&self) -> bool {
+        let mut g = self.state.lock()
+        match g.baseline {
+            Baseline::Absent => {}
+            _ => return false
+        }
+        g.baseline = Baseline::Pending { writes_at_start: g.writes_total }
+        true
+    }
+    /// Store a capture; `None` = the check could not run.
+    pub fn finish_baseline(&self, diags: Option<Vec<DiagKey>>) {
+        self.finish_baseline_ignoring(diags, fn(_p) { false })
+    }
+    /// A mid-capture write `inert` holds for does not discard it; log overflow counts as raced.
+    pub fn finish_baseline_ignoring<F>(
+        &self,
+        diags: Option<Vec<DiagKey>>,
+        inert: F,
+    ) where F: Fn(&str) -> bool {
+        // Snapshot under the lock; `inert` runs without it.
+        let snap: Option<(u64, u64, Vec<String>)> = {
+            let g = self.state.lock()
+            match g.baseline {
+                Baseline::Pending { writes_at_start } => {
+                    let newer: Vec<String> = g.write_log.iter().filter(
+                        fn(e) { e.0 > writes_at_start },
+                    ).map(fn(e) { e.1.to_string_lossy() }).collect()
+                    Some((writes_at_start, g.writes_total, newer))
+                }
+                _ => None
+            }
+        }
+        let raced = match snap {
+            None => true
+            Some((since, now, newer)) => u64::saturating_from(newer.len()) != now.saturating_sub(
+                since,
+            ) ||
+                newer.iter().any(fn(p) { !inert(p.as_str()) })
+        }
+        let next = match diags {
+            Some(keys) if !raced => {
+                let mut counts: Map<DiagKey, usize> = Map::new()
+                for k in keys {
+                    let n = counts.entry(k).or_insert(0)
+                    *n = (*n).saturating_add(1)
+                }
+                Baseline::Ready(counts)
+            }
+            _ => Baseline::Unusable
+        }
+        let mut g = self.state.lock()
+        g.baseline = next
+    }
+    /// The usable baseline counts, else `None` (every diagnostic is this change's).
+    pub fn baseline_counts(&self) -> Option<Map<DiagKey, usize>> {
+        let g = self.state.lock()
+        match &g.baseline {
+            Baseline::Ready(counts) => Some(counts.clone())
+            _ => None
+        }
+    }
+    /// A capture started and has no verdict yet.
+    pub fn baseline_pending(&self) -> bool {
+        let g = self.state.lock()
+        match g.baseline {
+            Baseline::Pending { .. } => true
+            _ => false
+        }
+    }
+    /// A verified build; an armed lesson latch stays armed.
+    pub fn record_clean_build(&self) {
+        self.pending_done.note_green()
+        let mut g = self.state.lock()
+        g.writes_since_clean = 0
+        g.unverified_writes.clear()
+        g.failed_verifications = 0
+        g.failure_tree = None
+    }
+    /// Test stand-in for an edit between failures (`#[cfg(test)]`).
+    pub fn record_repair(&self) {
+        let mut g = self.state.lock()
+        g.writes_total = g.writes_total.saturating_add(1)
+    }
+    /// Monotonic write count.
+    pub fn writes_total(&self) -> u64 {
+        let g = self.state.lock()
+        g.writes_total
+    }
+    /// Remember an expensive foreground command that exited 0.
+    pub fn record_completed_run(&self, run: CompletedRun) {
+        let mut g = self.state.lock()
+        g.completed_runs.push(run)
+        cap_front(&mut g.completed_runs, MAX_COMPLETED_RUNS)
+    }
+    /// Remember a green gate run; replaces the same gate+dir.
+    pub fn record_gate_pass(&self, pass: GatePass) {
+        self.pending_done.note_green()
+        self.clear_red_tests()
+        let mut g = self.state.lock()
+        g.suite_red = None
+        g.gate_passes.retain(
+            fn(p) { p.gate != pass.gate || Path::new(&p.dir) != Path::new(&pass.dir) },
+        )
+        // A declared gate is the whole suite, so an unraced pass clears the commit
+        // gate for writes under its dir.
+        if writes_in_since(&g, pass.writes_at_end, &pass.dir) == Some(0) {
+            let canon = fn(p: &str) -> String {
+                match std::fs::canonicalize(p) {
+                    Ok(c) => c.to_string_lossy()
+                    Err(_) => p.to_string()
+                }
+            }
+            let dir = canon(pass.dir.as_str())
+            let kept: Vec<PathBuf> = g.unsuited_writes.iter().filter(
+                fn(p) { !Path::new(&canon(p.to_string_lossy().as_str())).starts_with(&dir) },
+            ).cloned().collect()
+            g.unsuited_writes.clear()
+            for p in kept {
+                let _ = g.unsuited_writes.insert(p)
+            }
+            if g.unsuited_writes.is_empty() {
+                g.suite_green_at = Some(Instant::now())
+            }
+        }
+        g.gate_passes.push(pass)
+    }
+    /// `gate` ran green in `dir` on exactly `tree`, with no write-tool edit in `dir`'s repository
+    /// since.
+    pub fn gate_passed(&self, gate: &str, dir: &str, tree: Option<&str>) -> bool {
+        let Some(t) = tree else {
+            return false
+        }
+        let g = self.state.lock()
+        let ats: Vec<u64> = g.gate_passes.iter().filter(
+            fn(p) {
+                p.gate == gate && Path::new(&p.dir) == Path::new(dir) &&
+                    p.tree.as_deref() == Some(t)
+            },
+        ).map(fn(p) { p.writes_at_end }).collect()
+        for at in ats {
+            if writes_in_since(&g, at, dir) == Some(0) {
+                return true
+            }
+        }
+        false
+    }
+    /// The last `n` recorded write paths, oldest first.
+    pub fn recent_writes(&self, n: usize) -> Vec<String> {
+        let g = self.state.lock()
+        let from = g.write_log.len().saturating_sub(n)
+        g.write_log[from..].iter().map(fn(e) { e.1.to_string_lossy() }).collect()
+    }
+    /// No write since `since` lies in `dir`'s repository, and none fell out of the log.
+    pub fn unraced_in(&self, since: u64, dir: &str) -> bool {
+        let g = self.state.lock()
+        writes_in_since(&g, since, dir) == Some(0)
+    }
+    /// `writes_total` as seen from `dir`'s repository: `since` plus the writes there after it, or the
+    /// global total if the log dropped any.
+    pub fn writes_total_in(&self, since: u64, dir: &str) -> u64 {
+        let g = self.state.lock()
+        match writes_in_since(&g, since, dir) {
+            Some(n) => since + n
+            None => g.writes_total
+        }
+    }
+    /// `gate_passed`, except writes since the pass that all lie outside `root` do not void it.
+    /// Writes fallen out of the log void it.
+    pub fn gate_passed_ignoring_outside(
+        &self,
+        gate: &str,
+        dir: &str,
+        tree: Option<&str>,
+        root: &str,
+    ) -> bool {
+        let Some(t) = tree else {
+            return false
+        }
+        let g = self.state.lock()
+        let mut since: Option<u64> = None
+        for p in g.gate_passes.iter() {
+            if p.gate == gate && Path::new(&p.dir) == Path::new(dir) &&
+                p.tree.as_deref() == Some(t) {
+                since = Some(since.map_or(p.writes_at_end, fn(s) { s.max(p.writes_at_end) }))
+            }
+        }
+        let Some(since) = since else {
+            return false
+        }
+        let newer: Vec<&(u64, PathBuf)> = g.write_log.iter().filter(fn(e) { e.0 > since }).collect()
+        u64::saturating_from(newer.len()) == g.writes_total - since &&
+            newer.iter().all(fn(e) { !under_root(&e.1.to_string_lossy(), root) })
+    }
+    /// Mark `id` in progress (`true`) or no longer (`false`).
+    pub fn set_task_active(&self, id: &str, active: bool) {
+        let mut g = self.state.lock()
+        g.active_tasks.retain(fn(t) { t != id })
+        if active {
+            g.active_tasks.push(id.to_string())
+        }
+    }
+    /// A `done` for `id` was refused (`true`) or applied (`false`).
+    pub fn note_done_refused(&self, id: &str, refused: bool) {
+        let mut g = self.state.lock()
+        if refused {
+            let _ = g.done_refused.insert(id.to_string())
+        } else {
+            let _ = g.done_refused.remove(id)
+        }
+    }
+    /// Tasks whose last `done` was refused (the open-plan re-prompt said
+    /// "continue with the next one" over six refusals).
+    pub fn done_refused_ids(&self) -> Vec<String> {
+        self.state.lock().done_refused.iter().cloned().collect()
+    }
+    /// The current plan's task ids (for `tree_task`).
+    pub fn set_known_tasks(&self, ids: Vec<String>) {
+        self.state.lock().known_tasks = ids
+    }
+    /// The one plan task `path`'s linked worktree is named for (`wt-f1170` → `f1170`). Session
+    /// `done` on f1184 refused over writes in `wt-f1170`.
+    fn tree_task(&self, path: &str) -> Option<String> {
+        let tokens = linked_tree_tokens(path)?
+        let g = self.state.lock()
+        let hits: Vec<&String> = g.known_tasks.iter().filter(
+            fn(k) {
+                let k = loose(k.as_str())
+                !k.is_empty() && tokens.contains(&k)
+            },
+        ).collect()
+        if hits.len() == 1 {
+            Some(hits[0].clone())
+        } else {
+            None
+        }
+    }
+    /// `path` belongs to other tasks: its worktree is named for another task, or it was written only
+    /// while other tasks, never `task`, were in progress.
+    pub fn written_only_for_others(&self, path: &str, task: &str) -> bool {
+        let n = pkg::base::path_access::lexical_normalize(path)
+        if let Some(owner) = self.tree_task(&n) {
+            return loose(&owner) != loose(task)
+        }
+        // `wt-f1200` (not in the plan) was charged to f1137.
+        if tree_names_another_id(&n, task) {
+            return true
+        }
+        let p = PathBuf::from(&n)
+        let g = self.state.lock()
+        match g.write_tasks.get(&p) {
+            Some(s) => !s.is_empty() && !s.contains(UNOWNED) && !s.iter().any(fn(t) { t == task })
+            None => false
+        }
+    }
+    /// `path` is `task`'s own: its worktree is named for `task`, or it was written while `task` was
+    /// in progress.
+    pub fn written_for(&self, path: &str, task: &str) -> bool {
+        let n = pkg::base::path_access::lexical_normalize(path)
+        if let Some(owner) = self.tree_task(&n) {
+            return loose(&owner) == loose(task)
+        }
+        let p = PathBuf::from(&n)
+        let g = self.state.lock()
+        match g.write_tasks.get(&p) {
+            Some(s) => s.iter().any(fn(t) { loose(t) == loose(task) })
+            None => false
+        }
+    }
+    /// Tree ids `gate` ran green on, in any directory.
+    pub fn gate_pass_trees(&self, gate: &str) -> Vec<String> {
+        let g = self.state.lock()
+        let mut out: Vec<String> = Vec::new()
+        for p in g.gate_passes.iter() {
+            if p.gate == gate {
+                if let Some(t) = &p.tree {
+                    out.push(t.clone())
+                }
+            }
+        }
+        out
+    }
+    /// Directories any gate ran green in, consecutive duplicates collapsed
+    pub fn gate_pass_dirs(&self) -> Vec<String> {
+        let g = self.state.lock()
+        let mut out: Vec<String> = Vec::new()
+        for p in g.gate_passes.iter() {
+            out.push(p.dir.clone())
+        }
+        out.dedup()
+        out
+    }
+    /// The newest earlier run covering every stage with only inert writes since.
+    pub fn redundant_run(&self, cwd: &str, stages: &[Vec<String>]) -> Option<CompletedRun> {
+        if stages.is_empty() {
+            return None
+        }
+        let g = self.state.lock()
+        let now = g.writes_total
+        let log = g.write_log.as_slice()
+        for r in g.completed_runs.iter().rev() {
+            if stages.iter().all(fn(s) { r.stages.contains(s) }) &&
+                writes_are_inert(cwd, log, r.writes_at_end, now) {
+                return Some(r.clone())
+            }
+        }
+        None
+    }
+    /// Remember a whole-project lint stage; deduped, capped at four.
+    pub fn record_lint_stage(&self, argv: Vec<String>) {
+        let mut g = self.state.lock()
+        if !g.lint_stages.contains(&argv) && g.lint_stages.len() < 4 {
+            g.lint_stages.push(argv)
+        }
+    }
+    /// Lint stages to run before a suite; none when the last refusal was on this tree.
+    pub fn lint_stages_due(&self) -> Vec<Vec<String>> {
+        let g = self.state.lock()
+        if g.lint_refused_at == Some(g.writes_total) {
+            Vec::new()
+        } else {
+            g.lint_stages.clone()
+        }
+    }
+    /// A lint pre-pass refused the suite on the current tree.
+    pub fn record_lint_refusal(&self) {
+        let mut g = self.state.lock()
+        g.lint_refused_at = Some(g.writes_total)
+    }
+    /// `true` the first time `command` (trimmed) asks for its skip.
+    pub fn claim_skip(&self, command: &str) -> bool {
+        let mut g = self.state.lock()
+        g.skipped_commands.insert(command.trim().to_string())
+    }
+    /// How many times `key` (command + tree) was asked before this call; counts it.
+    pub fn count_repeat_ask(&self, key: &str) -> u32 {
+        let mut g = self.state.lock()
+        let n = g.repeat_asks.entry(key.to_string()).or_insert(0)
+        let before = *n
+        *n = before.saturating_add(1)
+        before
+    }
+    /// Credit a clean build only if no write landed while it ran.
+    pub fn record_clean_build_if_unraced(&self, writes_at_start: u64) -> bool {
+        let mut g = self.state.lock()
+        if g.writes_total != writes_at_start {
+            return false
+        }
+        g.writes_since_clean = 0
+        g.unverified_writes.clear()
+        g.failed_verifications = 0
+        g.failure_tree = None
+        true
+    }
+    /// A red `check`/`test` round; one count per tree; arms at `LESSON_THRESHOLD`.
+    pub fn record_failed_verification(&self, label: &str) {
+        let mut g = self.state.lock()
+        let now = g.writes_total
+        if g.failure_tree.replace(now) == Some(now) {
+            return
+        }
+        g.failed_verifications = g.failed_verifications.saturating_add(1)
+        let tasks = writers(&g)
+        push_failure_note(&mut g.failure_notes, label.to_string())
+        push_scope(
+            &mut g.failure_scopes,
+            FailureScope { tasks, path: None, verif: true, armed: false },
+        )
+        if g.failed_verifications >= LESSON_THRESHOLD {
+            // The streak's red rounds armed it; earlier ones (before a clean build) did not.
+            let mut left = g.failed_verifications
+            for s in g.failure_scopes.iter_mut().rev() {
+                if left == 0 {
+                    break
+                }
+                if s.verif {
+                    s.armed = true
+                    left -= 1
+                }
+            }
+            g.lesson_pending = true
+            g.lesson_notice_served = false
+        }
+    }
+    /// One failed attempt at `signature`; arms at `arm_at`; returns the running count.
+    pub fn record_failed_attempt(&self, signature: &str, label: &str, arm_at: u32) -> u32 {
+        self.record_failed_attempt_at(signature, label, arm_at, None)
+    }
+    /// As `record_failed_attempt`, naming the file the failure touched.
+    pub fn record_failed_attempt_at(
+        &self,
+        signature: &str,
+        label: &str,
+        arm_at: u32,
+        path: Option<&str>,
+    ) -> u32 {
+        let mut g = self.state.lock()
+        if g.failed_attempts.len() >= MAX_TRACKED_ATTEMPTS &&
+            !g.failed_attempts.contains_key(signature) {
+            g.failed_attempts.clear()
+        }
+        let slot = g.failed_attempts.entry(signature.to_string()).or_insert(0)
+        *slot = (*slot).saturating_add(1)
+        let n = *slot
+        if n >= arm_at {
+            let tasks = writers(&g)
+            push_failure_note(&mut g.failure_notes, format("{label} (failed {n}x)"))
+            push_scope(
+                &mut g.failure_scopes,
+                FailureScope {
+                    tasks,
+                    path: path.map(fn(p) { p.to_string() }),
+                    verif: false,
+                    armed: true,
+                },
+            )
+            g.lesson_pending = true
+            g.lesson_notice_served = false
+        }
+        n
+    }
+    /// Drop counts whose key before `\0` is `signature`; an armed latch stays.
+    pub fn record_successful_attempt(&self, signature: &str) {
+        let mut g = self.state.lock()
+        g.failed_attempts.retain(
+            fn(k, _v) {
+                let head = match k.find('\0') {
+                    Some(i) => &k[..i]
+                    None => k.as_str()
+                }
+                head != signature
+            },
+        )
+    }
+    /// A durable note is owed before a task can be marked done.
+    pub fn lesson_pending(&self) -> bool {
+        let g = self.state.lock()
+        g.lesson_pending
+    }
+    /// Armed notes bearing on `task`: no writing task was in progress then, `task` was, or it wrote the path.
+    pub fn failure_notes_for(&self, task: &str) -> Vec<String> {
+        let (notes, scopes) = {
+            let g = self.state.lock()
+            (g.failure_notes.clone(), g.failure_scopes.clone())
+        }
+        let mut out: Vec<String> = Vec::new()
+        for (i, n) in notes.iter().enumerate() {
+            let hit = match scopes.get(i) {
+                Some(s) => {
+                    s.armed &&
+                        (s.tasks.is_empty() ||
+                            s.tasks.iter().any(fn(t) { loose(t) == loose(task) }) ||
+                            match &s.path {
+                                Some(p) => self.written_for(p, task)
+                                None => false
+                            })
+                }
+                None => true
+            }
+            if hit {
+                out.push(n.clone())
+            }
+        }
+        out
+    }
+    /// The latch is armed and some failure behind it bears on `task`.
+    pub fn lesson_pending_for(&self, task: &str) -> bool {
+        self.lesson_pending() && !self.failure_notes_for(task).is_empty()
+    }
+    /// `true` exactly once per arming.
+    pub fn take_lesson_notice(&self) -> bool {
+        let mut g = self.state.lock()
+        let served = g.lesson_notice_served
+        g.lesson_notice_served = true
+        !served
+    }
+    /// Labels behind the latch, oldest first.
+    pub fn failure_notes(&self) -> Vec<String> {
+        let g = self.state.lock()
+        g.failure_notes.clone()
+    }
+    /// A failure no retry can fix: noted `{label} — {class}`, never arms.
+    pub fn record_environmental_failure(&self, class: &str, label: &str) {
+        let mut g = self.state.lock()
+        let entry = format("{label} — {class}")
+        if !g.environmental_notes.contains(&entry) {
+            g.environmental_notes.push(entry)
+            cap_front(&mut g.environmental_notes, MAX_ENV_NOTES)
+        }
+    }
+    /// Environmental failures this session, oldest first.
+    pub fn environmental_notes(&self) -> Vec<String> {
+        let g = self.state.lock()
+        g.environmental_notes.clone()
+    }
+    /// A plan task whose `done` the lesson latch refused.
+    pub fn record_refused_done(&self, task_id: &str) {
+        let mut g = self.state.lock()
+        if !g.refused_done.iter().any(fn(t) { t == task_id }) {
+            g.refused_done.push(task_id.to_string())
+        }
+    }
+    /// Refused tasks since the last call, drained.
+    pub fn take_refused_done(&self) -> Vec<String> {
+        let mut g = self.state.lock()
+        std::mem::take(&mut g.refused_done)
+    }
+    /// Discharge the lesson obligation; also attempts and environmental notes.
+    pub fn clear_lesson(&self) {
+        let mut g = self.state.lock()
+        g.lesson_pending = false
+        g.lesson_notice_served = false
+        g.failed_verifications = 0
+        g.failure_notes.clear()
+        g.failure_scopes.clear()
+        g.failure_tree = None
+        g.failed_attempts.clear()
+        g.environmental_notes.clear()
+    }
+    /// File writes since the last verified build.
+    pub fn writes_since_clean(&self) -> u32 {
+        let g = self.state.lock()
+        g.writes_since_clean
+    }
+    /// Paths written since the last verified build.
+    pub fn unverified_writes(&self) -> Vec<String> {
+        let g = self.state.lock()
+        paths(&g.unverified_writes)
+    }
+    /// Drop `paths` from the unverified set, as verified elsewhere (see
+    /// `update_plan_task::credit_landed_writes`). The count follows the set.
+    pub fn credit_writes(&self, paths: &Vec<String>) {
+        if paths.is_empty() {
+            return
+        }
+        let mut g = self.state.lock()
+        let before = g.unverified_writes.len()
+        let keep: BTreeSet<PathBuf> = g.unverified_writes.iter().filter(
+            fn(p) { !paths.iter().any(fn(x) { Path::new(x) == p.as_path() }) },
+        ).cloned().collect()
+        g.unverified_writes = keep
+        let gone = u32::saturating_from(before.saturating_sub(g.unverified_writes.len()))
+        let left = if g.unverified_writes.is_empty() {
+            0
+        } else {
+            g.writes_since_clean.saturating_sub(gone).max(
+                u32::saturating_from(g.unverified_writes.len()),
+            )
+        }
+        g.writes_since_clean = left
+    }
+    /// A whole-suite `test` went green; credited only if no write raced it.
+    pub fn record_full_suite_green_if_unraced(&self, writes_at_start: u64) {
+        self.clear_red_tests()
+        let mut g = self.state.lock()
+        g.suite_red = None
+        if g.writes_total == writes_at_start {
+            g.unsuited_writes.clear()
+            g.suite_green_at = Some(Instant::now())
+            g.suite_baseline_red.clear()
+            g.uncredited_run = None
+        }
+    }
+    /// Remember a green `bash` run that looked like the suite and earned nothing.
+    pub fn record_uncredited_suite_run(&self, run: UncreditedRun) {
+        self.state.lock().uncredited_run = Some(run)
+    }
+    /// That run, when nothing was written since it: it still describes the current tree.
+    pub fn uncredited_suite_run_here(&self) -> Option<UncreditedRun> {
+        let g = self.state.lock()
+        let r = g.uncredited_run.clone()?
+        if r.writes_at_end == g.writes_total {
+            Some(r)
+        } else {
+            None
+        }
+    }
+    /// Time since the last credited whole-suite green.
+    pub fn suite_green_ago(&self) -> Option<std::time::Duration> {
+        let g = self.state.lock()
+        match g.suite_green_at {
+            Some(t) => Some(t.elapsed())
+            None => None
+        }
+    }
+    /// Refusal suffix: the listed files were written after the last green run.
+    pub fn after_green_hint(gate: &Option<Arc<CheckGate>>) -> String {
+        let ago = match gate.as_ref().and_then(fn(g) { g.suite_green_ago() }) {
+            Some(d) => if d.as_secs() >= 60 {
+                format(" ({}m ago)", d.as_secs() / 60)
+            } else {
+                format(" ({}s ago)", d.as_secs())
+            }
+            None => String::new()
+        }
+        format(
+            " Those files were written after the last green whole-suite run{ago}; next time write docs/notes first, then run the suite, then commit.",
+        )
+    }
+    /// As above, but racing writes outside `root` do not void it; they stay unsuited.
+    pub fn record_full_suite_green_unraced_under(&self, writes_at_start: u64, root: &str) {
+        self.clear_red_tests()
+        self.state.lock().suite_red = None
+        if self.credit_suite_unraced_under(writes_at_start, root) {
+            self.state.lock().suite_baseline_red.clear()
+        }
+    }
+    /// A whole-suite run red only in `failing`, all of which failed the previous full run too: same
+    /// credit as a green, with the failures remembered for `git_commit` to name.
+    pub fn record_full_suite_baseline_red_unraced_under(
+        &self,
+        writes_at_start: u64,
+        root: &str,
+        failing: &[String],
+    ) {
+        if self.credit_suite_unraced_under(writes_at_start, root) {
+            let mut g = self.state.lock()
+            g.suite_baseline_red = failing.to_vec()
+            g.suite_red = None
+        }
+    }
+    /// The pre-existing failures the current suite credit tolerates; empty after a true green.
+    pub fn suite_baseline_red(&self) -> Vec<String> {
+        self.state.lock().suite_baseline_red.clone()
+    }
+    /// `true` when credited.
+    fn credit_suite_unraced_under(&self, writes_at_start: u64, root: &str) -> bool {
+        // Snapshot under the lock; canonicalize (I/O) without it.
+        let (now, newer): (u64, Vec<PathBuf>) = {
+            let g = self.state.lock()
+            (
+                g.writes_total,
+                g.write_log.iter().filter(fn(e) { e.0 > writes_at_start }).map(
+                    fn(e) { e.1.clone() },
+                ).collect(),
+            )
+        }
+        // Writes that fell out of the capped log count as raced.
+        if u64::saturating_from(newer.len()) != now.saturating_sub(writes_at_start) ||
+            newer.iter().any(fn(p) { under_root(&p.to_string_lossy(), root) }) {
+            return false
+        }
+        // Only writes this root's suite vouches for are credited; the rest stay unsuited.
+        let pending: Vec<PathBuf> = self.state.lock().unsuited_writes.iter().cloned().collect()
+        let outside: Vec<PathBuf> = pending.into_iter().filter(
+            fn(p) { !credited_by(&p.to_string_lossy(), root) },
+        ).collect()
+        let mut g = self.state.lock()
+        // A write since the snapshot was never examined: raced.
+        if g.writes_total != now {
+            return false
+        }
+        let kept: Vec<PathBuf> = g.unsuited_writes.iter().filter(
+            fn(p) { newer.contains(*p) || outside.contains(*p) },
+        ).map(fn(p) { p.clone() }).collect()
+        g.unsuited_writes.clear()
+        for p in kept {
+            let _ = g.unsuited_writes.insert(p)
+        }
+        g.suite_green_at = Some(Instant::now())
+        true
+    }
+    /// Suite credit for a detached `test`, counted for `test.full_suite_green`.
+    /// Only writes `root`'s suite vouches for are credited (as the foreground path).
+    pub fn record_background_suite_green(&self, writes_at_start: u64, root: &str) {
+        // Canonicalize (I/O) without the lock.
+        let pending: Vec<PathBuf> = self.state.lock().unsuited_writes.iter().cloned().collect()
+        let outside: Vec<PathBuf> = pending.into_iter().filter(
+            fn(p) { !credited_by(&p.to_string_lossy(), root) },
+        ).collect()
+        let mut g = self.state.lock()
+        if g.writes_total == writes_at_start {
+            g.suite_red = None
+            g.unsuited_writes.clear()
+            for p in outside {
+                let _ = g.unsuited_writes.insert(p)
+            }
+            g.background_suite_greens = g.background_suite_greens.saturating_add(1)
+            g.suite_baseline_red.clear()
+            g.uncredited_run = None
+        }
+    }
+    /// Drain the background-green count.
+    pub fn take_background_suite_greens(&self) -> u32 {
+        let mut g = self.state.lock()
+        let n = g.background_suite_greens
+        g.background_suite_greens = 0
+        n
+    }
+    /// `true` the first time this stage is red only in `files` (none this session's).
+    pub fn claim_foreign_lint_refusal(&self, argv: &[String], files: &[String]) -> bool {
+        let mut files = files.to_vec()
+        files.sort()
+        let mut g = self.state.lock()
+        g.lint_refused_foreign.insert((argv.to_vec(), files))
+    }
+    /// Remember a red declared-gate or whole-suite `test` run. Its HEAD verdict is read from `known`
+    /// and `old` (a run with neither was not compared with HEAD).
+    pub fn record_red_run(&self, run: RedRun) {
+        let failed = u32::saturating_from(run.failing.len())
+        let checked = run.known || !run.old.is_empty()
+        let new: Vec<String> = run.failing.iter().filter(
+            fn(n) { !run.old.contains(*n) },
+        ).cloned().collect()
+        self.record_red_suite_judged(run, SuiteVerdict::new(failed, new, checked))
+    }
+    /// [`record_red_run`](Self::record_red_run) with the verdict over every failure (`run.failing` is
+    /// capped); its `suited_at` is set here.
+    pub fn record_red_suite_judged(&self, run: RedRun, verdict: SuiteVerdict) {
+        let mut g = self.state.lock()
+        // A declared gate is the whole suite.
+        g.suite_red = Some(verdict.failed)
+        let at = g.suited_total
+        g.suite_verdict = SuiteVerdict { suited_at: at, ..verdict }
+        g.red_run = Some(run)
+    }
+    /// A whole-suite run was red with `failed` known failures (0 = unknown, e.g. timed out), none
+    /// compared with HEAD.
+    pub fn record_suite_red(&self, failed: u32) {
+        let mut g = self.state.lock()
+        g.suite_red = Some(failed)
+        g.suite_verdict = SuiteVerdict::new(failed, Vec::new(), false)
+    }
+    /// Writes that armed the commit gate so far (formatter rewrites excluded).
+    pub fn suited_total(&self) -> u64 {
+        self.state.lock().suited_total
+    }
+    /// Why an `unverified` commit may not land now, `None` when it may (or no red run is pending).
+    pub fn unverified_refusal(&self, reason: bool, how: &str) -> Option<String> {
+        let v = self.suite_verdict()?
+        let edits_after = self.suited_total() > v.suited_at
+        pkg::tools::gate::check_gate_credit::unverified_refusal(&v, reason, how, edits_after)
+    }
+    /// The last whole-suite run's verdict, when it is red and no green followed.
+    pub fn suite_verdict(&self) -> Option<SuiteVerdict> {
+        let g = self.state.lock()
+        if g.suite_red.is_none() {
+            return None
+        }
+        Some(g.suite_verdict.clone())
+    }
+    /// Failed count (0 = unknown) of the last whole-suite run, when red and unfollowed by a green.
+    pub fn suite_red(&self) -> Option<u32> {
+        self.state.lock().suite_red
+    }
+    /// A narrowed run passed `passed`; they no longer block a whole re-run.
+    pub fn clear_red_tests_passed(&self, passed: &[String]) {
+        let mut g = self.state.lock()
+        if let Some(r) = &mut g.red_run {
+            r.failing.retain(fn(n) { !passed.contains(n) })
+        }
+    }
+    /// A whole run went green: nothing left to re-run alone.
+    pub fn clear_red_tests(&self) {
+        let mut g = self.state.lock()
+        if let Some(r) = &mut g.red_run {
+            r.failing.clear()
+        }
+    }
+    /// The refusal for a whole re-run while the last red run's failing tests have not passed alone;
+    /// once per red run, so the second ask proceeds. A run whose failures all predate it (`known`) never refuses.
+    pub fn claim_red_rerun_refusal(&self) -> Option<String> {
+        let mut g = self.state.lock()
+        let r = g.red_run.as_mut()?
+        // Only failures new since the previous full run need a solo re-run.
+        let fresh: Vec<String> = r.failing.iter().filter(
+            fn(n) { !r.old.contains(*n) },
+        ).cloned().collect()
+        if fresh.is_empty() || r.rerun_refused || r.known {
+            return None
+        }
+        r.rerun_refused = true
+        Some(
+            format(
+                "[not run: the last red `{}` failed {} NEW test(s) not run green alone since: {}. A whole re-run before they pass alone repeats that red at full cost. Run them first:\n  {}\nThe next whole run proceeds regardless.]",
+                r.label,
+                fresh.len(),
+                fresh.join(", "),
+                pkg::tools::gate::check_gate_rerun::rerun_command(fresh.as_slice(), r.nextest),
+            ),
+        )
+    }
+    /// The red run that judged the current tree: no write since, same working tree.
+    pub fn red_run_here(&self) -> Option<RedRun> {
+        let run = {
+            let g = self.state.lock()
+            let run = g.red_run.clone()?
+            if run.writes_at_end != g.writes_total || run.tree.is_none() {
+                return None
+            }
+            run
+        }
+        if working_tree_id(&run.dir) == run.tree {
+            Some(run)
+        } else {
+            None
+        }
+    }
+    /// Distinct attempt signatures tracked (tests only).
+    #[cfg(test)]
+    pub fn tracked_attempts(&self) -> usize {
+        let g = self.state.lock()
+        g.failed_attempts.len()
+    }
+}
+
+/// Keep one label, oldest dropped first.
+fn push_failure_note(notes: &mut Vec<String>, label: String) {
+    notes.push(label)
+    cap_front(notes, MAX_FAILURE_NOTES)
+}
+
+fn push_scope(v: &mut Vec<FailureScope>, s: FailureScope) {
+    v.push(s)
+    cap_front(v, MAX_FAILURE_NOTES)
+}
+
+/// The name tokens of the linked worktree (`.git` is a file) holding `path`; `None` in a main
+/// checkout, whose name is not a task's.
+fn linked_tree_tokens(path: &str) -> Option<Vec<String>> {
+    let mut d = path.to_string()
+    loop {
+        let g = Path::new(d.as_str()).join(".git")
+        if g.exists() {
+            if !g.is_file() {
+                return None
+            }
+            let name = Path::new(d.as_str()).file_name()?.to_string()
+            return Some(name.split(fn(c: char) { !c.is_alphanumeric() }).map(loose).collect())
+        }
+        d = Path::new(d.as_str()).parent()?.to_string_lossy()
+    }
+}
+
+/// A linked worktree named for some task-shaped id (`wt-f1200`, `wt-r2`) but not `task`, whether or
+/// not the plan lists that id.
+fn tree_names_another_id(path: &str, task: &str) -> bool {
+    let Some(tokens) = linked_tree_tokens(path) else {
+        return false
+    }
+    let id_shaped = fn(t: &String) -> bool {
+        t.chars().any(fn(c) { c.is_ascii_digit() }) &&
+            t.chars().any(fn(c) { c.is_ascii_alphabetic() })
+    }
+    // Only when ids are id-shaped: `fix-auth` says nothing about `wt-v2-auth`.
+    let task = loose(task)
+    id_shaped(&task) && !tokens.contains(&task) && tokens.iter().any(fn(t) { id_shaped(t) })
+}
+
+/// Case- and punctuation-blind id.
+fn loose(id: &str) -> String {
+    let mut out = String::new()
+    for c in id.chars() {
+        if c.is_alphanumeric() {
+            for l in c.to_lowercase() {
+                out.push(l)
+            }
+        }
+    }
+    out
+}

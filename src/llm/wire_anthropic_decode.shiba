@@ -1,0 +1,388 @@
+//! Llm wire: Anthropic Messages SSE decode. Stateful (a `content_block_start` defines what later
+//! deltas at that index mean), one decoder per connection, O(delta) per frame; feeds the shared
+//! `StreamEvent` assembler. Tool ordinals count tool calls only; usage is accumulated and emitted on
+//! every `message_delta` with the cache buckets folded into `prompt_tokens`.
+use std::json::Value
+
+use pkg::base::limits
+use pkg::llm::chunk::{Fed, MAX_CONSECUTIVE_PARSE_FAILURES}
+use pkg::llm::error::{LlmError, LlmErrorKind}
+use pkg::llm::stream::StreamEvent
+use pkg::model::message::FinishReason
+use pkg::model::usage::Usage
+
+/// What a content-block index was opened as.
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Text
+    Thinking
+    /// `ordinal`: position among this turn's tool calls; `got_input`: any `input_json_delta` seen.
+    Tool {
+        pub ordinal: u32
+        pub got_input: bool
+    }
+}
+
+/// A provider count, clamped so sums of a few cannot overflow.
+fn count(u: &Value, key: &str) -> Option<u64> {
+    u.get(key).and_then(fn(x) { x.as_u64() }).map(
+        fn(n) { n.min(pkg::base::limits::MAX_WIRE_TOKEN_COUNT) },
+    )
+}
+
+/// Why a frame produced no decode.
+enum Bad {
+    Parse(String)
+    Provider(LlmError)
+}
+
+pub struct AnthropicDecoder {
+    pub fails: u32
+    /// `message_stop`, a stop reason or an error frame was seen: EOF is then expected.
+    pub terminal: bool
+    /// `message_stop` arrived.
+    pub stopped: bool
+    /// The last frame carried nothing the consumer counts as output (ping, block boundary,
+    /// skipped malformed payload).
+    pub quiet: bool
+    /// Dense by content-block index (bounded by `MAX_STREAM_BLOCK_INDEX`): O(1) lookup.
+    blocks: Vec<Option<BlockKind>>
+    /// Table probe steps so far (test hook: any table must bump it per step; the count stays linear in frames).
+    pub ops: u64
+    /// Text, reasoning and argument bytes so far, and the ceiling.
+    bytes: u64
+    pub max_bytes: u64
+    tool_ordinal: u32
+    input_tokens: u64
+    cache_read: u64
+    cache_creation: u64
+    output_tokens: u64
+    saw_usage: bool
+}
+
+/// `pause_turn` is a stop (server-tool resumption is not used); window overflow is a limit.
+pub fn stop_reason(s: &str) -> FinishReason {
+    match s {
+        "end_turn" => FinishReason::Stop
+        "stop_sequence" => FinishReason::Stop
+        "pause_turn" => FinishReason::Stop
+        "max_tokens" => FinishReason::Length
+        "model_context_window_exceeded" => FinishReason::Length
+        "tool_use" => FinishReason::ToolCalls
+        "refusal" => FinishReason::ContentFilter
+        _ => FinishReason::Unknown
+    }
+}
+
+/// A stream past a bound is a terminal, non-retryable provider error.
+fn over(what: &str) -> Bad {
+    let msg = format("Anthropic stream exceeds the {what} limit")
+    Bad::Provider(LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &msg))
+}
+
+fn retryable_kind(kind: &str) -> bool {
+    kind == "overloaded_error" || kind == "api_error" || kind == "rate_limit_error" ||
+        kind == "timeout_error"
+}
+
+fn tool_event(index: u32, id: Option<String>, name: Option<String>, args: &str) -> StreamEvent {
+    StreamEvent::ToolDelta {
+        index,
+        id,
+        name,
+        args: args.to_string(),
+    }
+}
+
+impl AnthropicDecoder {
+    pub fn new() -> AnthropicDecoder {
+        AnthropicDecoder {
+            fails: 0,
+            terminal: false,
+            stopped: false,
+            quiet: false,
+            blocks: Vec::new(),
+            ops: 0,
+            bytes: 0,
+            max_bytes: limits::MAX_STREAM_MESSAGE_BYTES,
+            tool_ordinal: 0,
+            input_tokens: 0,
+            cache_read: 0,
+            cache_creation: 0,
+            output_tokens: 0,
+            saw_usage: false,
+        }
+    }
+    /// Decode one SSE `data:` payload, appending events to `out`. A malformed payload is skipped
+    /// (counted) and the fifth in a row is an error; a provider `error` frame ends the stream at
+    /// once; `quiet` tells the pump whether the frame counts as output.
+    pub fn feed(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Fed {
+        if data == "[DONE]" {
+            return Fed::Done
+        }
+        self.quiet = false
+        match self.decode(data, out) {
+            Ok(chunk) => {
+                self.fails = 0
+                self.quiet = !chunk
+                Fed::Chunk
+            }
+            Err(Bad::Provider(e)) => {
+                self.terminal = true
+                Fed::Err(e)
+            }
+            Err(Bad::Parse(why)) => {
+                self.fails += 1
+                if self.fails >= MAX_CONSECUTIVE_PARSE_FAILURES {
+                    self.terminal = true
+                    let msg = format(
+                        "parse SSE chunk ({MAX_CONSECUTIVE_PARSE_FAILURES} consecutive failures): {data}: {why}",
+                    )
+                    return Fed::Err(
+                        LlmError::new(LlmErrorKind::Provider { retryable: false }, false, &msg),
+                    )
+                }
+                self.quiet = true
+                Fed::Chunk
+            }
+        }
+    }
+    /// `Ok(true)`: a chunk the consumer counts as output (even when it carries no event).
+    fn decode(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Result<bool, Bad> {
+        let v = std::json::parse(data).map_err(
+            fn(e) {
+                Bad::Parse(format("{} at line {} column {}", e.message(), e.line(), e.column()))
+            },
+        )?
+        let kind = v.get_str("type").ok_or_else(
+            fn() { Bad::Parse(format("Anthropic SSE frame without a type: {data}")) },
+        )?
+        match kind {
+            "message_start" => {
+                if let Some(u) = v.pointer("/message/usage") {
+                    self.absorb_usage(u)
+                }
+                Ok(false)
+            }
+            "content_block_start" => self.block_start(&v, out)
+            "content_block_delta" => self.block_delta(&v, out)
+            "message_delta" => {
+                if let Some(u) = v.get("usage") {
+                    self.absorb_usage(u)
+                }
+                if let Some(u) = self.usage() {
+                    out.push(StreamEvent::Usage(u))
+                }
+                if let Some(s) = v.pointer("/delta/stop_reason").and_then(fn(x) { x.as_str() }) {
+                    self.terminal = true
+                    out.push(StreamEvent::Finish(stop_reason(s)))
+                }
+                Ok(true)
+            }
+            "content_block_stop" => Ok(self.block_stop(&v, out))
+            "message_stop" => {
+                self.stopped = true
+                self.terminal = true
+                Ok(false)
+            }
+            "ping" => Ok(false)
+            "error" => {
+                let et = v.pointer("/error/type").and_then(fn(x) { x.as_str() }).unwrap_or("")
+                let retry = retryable_kind(et)
+                let mut shown = match v.get("error") {
+                    Some(e) => e.clone()
+                    None => v.clone()
+                }
+                shown.sort_keys()
+                let msg = format("Anthropic stream error: {}", std::json::to_string(&shown))
+                Err(
+                    Bad::Provider(
+                        LlmError::new(LlmErrorKind::Provider { retryable: retry }, retry, &msg),
+                    ),
+                )
+            }
+            _ => Ok(false)
+        }
+    }
+    fn kind_at(&mut self, index: u64) -> Option<BlockKind> {
+        self.ops += 1
+        match self.blocks.get(usize::saturating_from(index)) {
+            Some(k) => *k
+            None => None
+        }
+    }
+    fn set_kind(&mut self, index: u64, kind: BlockKind) -> Result<(), Bad> {
+        self.ops += 1
+        if index > limits::MAX_STREAM_BLOCK_INDEX {
+            return Err(over("content-block index"))
+        }
+        let at = usize::saturating_from(index)
+        if at >= self.blocks.len() {
+            self.blocks.resize(at + 1, None)
+        }
+        self.blocks[at] = Some(kind)
+        Ok(())
+    }
+    /// Count `n` more output bytes against the per-message ceiling.
+    fn charge(&mut self, n: usize) -> Result<(), Bad> {
+        self.bytes = self.bytes.saturating_add(u64::saturating_from(n))
+        if self.bytes > self.max_bytes {
+            return Err(over("message size"))
+        }
+        Ok(())
+    }
+    fn block_start(&mut self, v: &Value, out: &mut Vec<StreamEvent>) -> Result<bool, Bad> {
+        let Some(index) = v.get("index").and_then(fn(x) { x.as_u64() }) else {
+            return Ok(false)
+        }
+        let Some(block) = v.get("content_block") else {
+            return Ok(false)
+        }
+        let Some(ty) = block.get_str("type") else {
+            return Ok(false)
+        }
+        match ty {
+            "text" => {
+                self.set_kind(index, BlockKind::Text)?
+                Ok(false)
+            }
+            // Opaque and unsignable: registered so its deltas are not misread, content dropped.
+            "thinking" => {
+                self.set_kind(index, BlockKind::Thinking)?
+                Ok(false)
+            }
+            "redacted_thinking" => {
+                self.set_kind(index, BlockKind::Thinking)?
+                Ok(false)
+            }
+            "tool_use" => {
+                if self.tool_ordinal >= limits::MAX_STREAM_TOOL_CALLS {
+                    return Err(over("tool-call count"))
+                }
+                let ordinal = self.tool_ordinal
+                self.set_kind(index, BlockKind::Tool { ordinal, got_input: false })?
+                self.tool_ordinal += 1
+                out.push(
+                    tool_event(
+                        ordinal,
+                        block.get_str("id").map(fn(s) { s.to_string() }),
+                        block.get_str("name").map(fn(s) { s.to_string() }),
+                        "",
+                    ),
+                )
+                Ok(true)
+            }
+            _ => Ok(false)
+        }
+    }
+    fn block_delta(&mut self, v: &Value, out: &mut Vec<StreamEvent>) -> Result<bool, Bad> {
+        let Some(index) = v.get("index").and_then(fn(x) { x.as_u64() }) else {
+            return Ok(false)
+        }
+        let Some(delta) = v.get("delta") else {
+            return Ok(false)
+        }
+        let Some(kind) = self.kind_at(index) else {
+            return Ok(false)
+        }
+        let Some(ty) = delta.get_str("type") else {
+            return Ok(false)
+        }
+        match ty {
+            "text_delta" => {
+                if kind != BlockKind::Text {
+                    return Ok(false)
+                }
+                if let Some(t) = delta.get_str("text") {
+                    if !t.is_empty() {
+                        self.charge(t.len())?
+                        out.push(StreamEvent::Text(t.to_string()))
+                    }
+                }
+                Ok(true)
+            }
+            "thinking_delta" => {
+                if kind != BlockKind::Thinking {
+                    return Ok(false)
+                }
+                if let Some(t) = delta.get_str("thinking") {
+                    if !t.is_empty() {
+                        self.charge(t.len())?
+                        out.push(StreamEvent::Reasoning(t.to_string()))
+                    }
+                }
+                Ok(true)
+            }
+            // Closes a thinking block: what lets it be replayed on the next request.
+            "signature_delta" => {
+                if kind != BlockKind::Thinking {
+                    return Ok(false)
+                }
+                if let Some(t) = delta.get_str("signature") {
+                    self.charge(t.len())?
+                    out.push(StreamEvent::Signature(t.to_string()))
+                }
+                Ok(true)
+            }
+            "input_json_delta" => {
+                if let BlockKind::Tool { ordinal, .. } = kind {
+                    let args = delta.get_str("partial_json").unwrap_or("")
+                    self.charge(args.len())?
+                    self.set_kind(index, BlockKind::Tool { ordinal, got_input: true })?
+                    out.push(tool_event(ordinal, None, None, args))
+                    return Ok(true)
+                }
+                Ok(false)
+            }
+            _ => Ok(false)
+        }
+    }
+    /// A tool call that never received arguments gets `{}` (an empty string is not JSON).
+    fn block_stop(&mut self, v: &Value, out: &mut Vec<StreamEvent>) -> bool {
+        let Some(index) = v.get("index").and_then(fn(x) { x.as_u64() }) else {
+            return false
+        }
+        if let Some(BlockKind::Tool { ordinal, got_input }) = self.kind_at(index) {
+            if !got_input {
+                out.push(tool_event(ordinal, None, None, "{}"))
+                return true
+            }
+        }
+        false
+    }
+    /// Each field overwrites only when present: `message_delta` may omit the input side.
+    fn absorb_usage(&mut self, u: &Value) {
+        if let Some(n) = count(u, "input_tokens") {
+            self.input_tokens = n
+            self.saw_usage = true
+        }
+        if let Some(n) = count(u, "cache_read_input_tokens") {
+            self.cache_read = n
+            self.saw_usage = true
+        }
+        if let Some(n) = count(u, "cache_creation_input_tokens") {
+            self.cache_creation = n
+            self.saw_usage = true
+        }
+        if let Some(n) = count(u, "output_tokens") {
+            self.output_tokens = n
+            self.saw_usage = true
+        }
+    }
+    fn usage(&self) -> Option<Usage> {
+        if !self.saw_usage {
+            return None
+        }
+        let prompt = self.input_tokens.saturating_add(self.cache_read).saturating_add(
+            self.cache_creation,
+        )
+        let mut u = Usage::zero()
+        u.prompt_tokens = prompt
+        u.completion_tokens = self.output_tokens
+        u.total_tokens = prompt.saturating_add(self.output_tokens)
+        u.prompt_cache_hit_tokens = Some(self.cache_read)
+        // Cache creation is the provider's count of what missed and had to be written.
+        u.prompt_cache_miss_tokens = Some(self.cache_creation)
+        Some(u)
+    }
+}

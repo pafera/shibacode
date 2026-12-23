@@ -1,0 +1,649 @@
+//! Tests: Copilot URL/header contracts, device-code flow and token lifecycle against a loopback fake
+//! OAuth server (no network), and recorded vector families `copilot_*`.
+use std::collections::Map
+use std::json::Value
+use std::sync::{CancelToken, LazyLock, Mutex}
+
+use pkg::base::clock::Clock
+use pkg::base::redact::redact_secrets
+use pkg::llm::aux_http_tests::{route, serve}
+use pkg::llm::catalog_tests::{loopback, requests_match, unmask}
+use pkg::llm::copilot::*
+use pkg::llm::ctx::LlmContext
+use pkg::llm::error::{LlmError, LlmErrorKind}
+use pkg::testing::vectors
+
+// ---- in-memory secret store behind the `Keys` seam ----
+fn make_store() -> Mutex<Map<String, String>> {
+    Mutex::new(Map::new())
+}
+
+static STORE: LazyLock<Mutex<Map<String, String>>> = LazyLock::new(make_store)
+
+fn k_get(url: &str) -> Option<String> {
+    STORE.force().lock().get(url).cloned()
+}
+
+fn k_save(url: &str, t: &str) -> Result<(), String> {
+    let _ = STORE.force().lock().insert(url.to_string(), t.to_string())
+    Ok(())
+}
+
+fn k_remove(url: &str) -> Result<(), String> {
+    let _ = STORE.force().lock().remove(url)
+    Ok(())
+}
+
+fn keys() -> Keys {
+    Keys {
+        get: k_get,
+        save: k_save,
+        remove: k_remove,
+    }
+}
+
+fn is_needs_login<T>(r: Result<T, CopilotError>) -> bool {
+    match r {
+        Err(CopilotError::NeedsLogin) => true
+        _ => false
+    }
+}
+
+fn cancel() -> CancelToken {
+    CancelToken::new()
+}
+
+fn json(s: &str) -> Value {
+    std::json::parse(s).unwrap()
+}
+
+// ---- pure contracts ----
+#[test]
+fn is_copilot_matches_the_host_not_a_prefix() {
+    assert(is_copilot("https://api.githubcopilot.com"), "canonical")
+    assert(is_copilot("https://copilot-api.octocorp.ghe.com/"), "ghe")
+    assert(!is_copilot("https://api.githubcopilot.com.attacker.example"), "suffix spoof")
+    assert(!is_copilot("https://api.githubcopilot.comattacker.example"), "concat spoof")
+    assert(!is_copilot("https://api.openai.com/v1"), "other")
+    assert(!is_copilot("http://localhost:8080"), "local")
+    assert(!is_copilot("not a url"), "garbage")
+}
+
+#[test]
+fn translate_path_maps_chat_and_models_only() {
+    assert_eq(translate_path("/v1/chat/completions"), "/chat/completions")
+    assert_eq(translate_path("/v1/models"), "/models")
+    assert_eq(translate_path("/foo"), "/foo")
+    assert_eq(translate_path("/v1/embeddings"), "/v1/embeddings")
+}
+
+#[test]
+fn headers_impersonate_the_vscode_extension() {
+    let h = required_headers()
+    let get = fn(n: &str) -> String { h.iter().find(fn(x) { x.0 == n }).unwrap().1.clone() }
+    assert_eq(get("Copilot-Integration-Id"), "vscode-chat".to_string())
+    assert_eq(get("Openai-Intent"), "conversation-edits".to_string())
+    assert_eq(get("User-Agent"), "GitHubCopilotChat/0.35.0".to_string())
+    assert_eq(get("Editor-Version"), "vscode/1.107.0".to_string())
+    assert_eq(get("Editor-Plugin-Version"), "copilot-chat/0.35.0".to_string())
+    // The ProviderSpec row carries the same five.
+    let spec = pkg::llm::spec::spec_for(pkg::llm::spec::ProviderKind::Copilot)
+    for (k, v) in h.iter() {
+        assert(spec.extra_headers.iter().any(fn(e) { e.0 == *k && e.1 == *v }), "spec row drifted")
+    }
+}
+
+#[test]
+fn url_derivation_for_public_and_enterprise_hosts() {
+    assert_eq(auth_host_for_copilot("https://api.githubcopilot.com"), "github.com".to_string())
+    assert_eq(
+        auth_host_for_copilot("https://api.githubcopilot.com/v1/models"),
+        "github.com".to_string(),
+    )
+    assert_eq(
+        auth_host_for_copilot("https://copilot-api.acme.ghe.com/chat/completions"),
+        "acme.ghe.com".to_string(),
+    )
+    assert_eq(
+        auth_host_for_copilot("https://copilot-api.octocorp.example.com:443"),
+        "octocorp.example.com".to_string(),
+    )
+    assert_eq(auth_host_for_copilot("https://example.com"), "github.com".to_string())
+    assert_eq(auth_host_for_copilot(""), "github.com".to_string())
+    assert_eq(
+        mint_url_for("https://copilot-api.acme.ghe.com"),
+        "https://api.acme.ghe.com/copilot_internal/v2/token".to_string(),
+    )
+    assert_eq(
+        device_code_url_for("https://api.githubcopilot.com"),
+        "https://github.com/login/device/code".to_string(),
+    )
+    assert_eq(
+        access_token_url_for("https://copilot-api.acme.ghe.com"),
+        "https://acme.ghe.com/login/oauth/access_token".to_string(),
+    )
+}
+
+#[test]
+fn sso_url_comes_only_from_a_required_header() {
+    assert_eq(
+        parse_sso_url("required; url=https://github.com/orgs/acme/sso?authorization_request=ABC"),
+        Some("https://github.com/orgs/acme/sso?authorization_request=ABC".to_string()),
+    )
+    assert_eq(parse_sso_url("required; url=\"https://x/y\""), Some("https://x/y".to_string()))
+    assert_eq(parse_sso_url("partial-results; organizations=21955855"), None)
+    assert_eq(parse_sso_url("required"), None)
+    assert_eq(parse_sso_url("required; url="), None)
+}
+
+#[test]
+fn classify_the_poll_answers() {
+    assert(
+        classify(&json("{\"error\":\"authorization_pending\"}")) == PollState::Pending,
+        "pending",
+    )
+    assert(classify(&json("{\"error\":\"slow_down\"}")) == PollState::SlowDown, "slow_down")
+    assert(classify(&json("{\"error\":\"expired_token\"}")) == PollState::Expired, "expired")
+    assert(
+        classify(
+            &json("{\"access_token\":\"ghu_abc123\",\"token_type\":\"bearer\"}"),
+        ) == PollState::Success("ghu_abc123".to_string()),
+        "success",
+    )
+    assert(
+        classify(&json("{\"error\":\"incorrect_client_credentials\"}")) == PollState::Failed(
+            "device-flow error: incorrect_client_credentials".to_string(),
+        ),
+        "failed",
+    )
+    assert(
+        classify(&json("{}")) == PollState::Failed("device-flow error: unknown".to_string()),
+        "no error key",
+    )
+}
+
+#[test]
+fn form_bodies_are_urlencoded_like_reqwest() {
+    assert_eq(
+        form_body(&[("client_id", COPILOT_CLIENT_ID), ("scope", SCOPE)]),
+        "client_id=Iv1.b507a08c87ecfe98&scope=read%3Auser".to_string(),
+    )
+    assert_eq(form_body(&[("a b", "c&d=é*")]), "a+b=c%26d%3D%C3%A9*".to_string())
+}
+
+// ---- device flow + token lifecycle against a fake OAuth server ----
+const DEVICE: &str = "{\"device_code\":\"DC123\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":5}"
+
+fn flow(interval: u64, expires: u64) -> DeviceFlow {
+    DeviceFlow {
+        user_code: "X".to_string(),
+        verification_uri: "https://github.com/login/device".to_string(),
+        interval_secs: interval,
+        expires_in_secs: expires,
+        device_code: "DC".to_string(),
+    }
+}
+
+fn mint_json(token: &str, exp: u64) -> String {
+    format("{{\"token\":\"{token}\",\"expires_at\":{exp},\"refresh_in\":1500}}")
+}
+
+fn sleeps(ctx: &LlmContext) -> Vec<u64> {
+    ctx.sleep_log.as_ref().unwrap().lock().clone()
+}
+
+#[test]
+fn full_device_flow_then_mint_then_cached_then_refreshed() {
+    let t0: u64 = 1700000000000
+    let clock = Clock::manual(t0)
+    let exp1 = t0 / 1000 + 1800
+    let exp2 = t0 / 1000 + 1800 + 1900
+    let f = serve(
+        vec![
+            route("/login/device/code", 200, DEVICE),
+            route("/login/oauth/access_token", 200, "{\"error\":\"authorization_pending\"}").times(
+                1,
+            ),
+            route("/login/oauth/access_token", 200, "{\"error\":\"slow_down\"}").times(1),
+            route(
+                "/login/oauth/access_token",
+                200,
+                "{\"access_token\":\"ghu_flowtoken_1234567890\",\"token_type\":\"bearer\"}",
+            ),
+            route(
+                "/copilot_internal/v2/token",
+                200,
+                &mint_json("tid=minted-one-1234;exp=1", exp1),
+            ).times(1),
+            route("/copilot_internal/v2/token", 200, &mint_json("tid=minted-two-5678;exp=2", exp2)),
+        ],
+    )
+    let ctx = LlmContext::for_tests()
+    let k = keys()
+    let url = "https://api.githubcopilot.com/flowtest"
+    let d = start_device_flow_at(
+        &ctx,
+        &format("{}/login/device/code", f.url()),
+        &cancel(),
+        &clock,
+    ).unwrap()
+    assert_eq(d.user_code, "ABCD-1234".to_string())
+    assert_eq(d.interval_secs, 5)
+    // pending, slow_down (+5 s), success: waits of 5 s, 5 s, 10 s.
+    let gh = poll_for_gh_token_at(
+        &ctx,
+        &d,
+        &format("{}/login/oauth/access_token", f.url()),
+        &cancel(),
+        &clock,
+    ).unwrap()
+    assert_eq(gh, "ghu_flowtoken_1234567890".to_string())
+    assert_eq(sleeps(&ctx), vec![5000u64, 5000u64, 10000u64])
+    // The token is registered with the redactor on arrival.
+    assert(
+        !redact_secrets("leak ghu_flowtoken_1234567890 here").contains("ghu_flowtoken"),
+        "gh token redacted",
+    )
+    assert(k_save(url, &gh).is_ok(), "save")
+    let mint = format("{}/copilot_internal/v2/token", f.url())
+    let t1 = current_token_with(&ctx, url, &mint, &k, &cancel(), &clock).unwrap()
+    assert_eq(t1, "tid=minted-one-1234;exp=1".to_string())
+    assert(
+        !redact_secrets("x tid=minted-one-1234;exp=1 y").contains("minted-one"),
+        "bearer redacted",
+    )
+    let mints = fn() -> usize {
+        f.requests().iter().filter(fn(r) { r.path == "/copilot_internal/v2/token" }).count()
+    }
+    assert_eq(mints(), 1)
+    // Fresh: served from the session cache.
+    assert_eq(current_token_with(&ctx, url, &mint, &k, &cancel(), &clock).unwrap(), t1)
+    assert_eq(mints(), 1)
+    // 60 s margin (the poll already spent 20 s of the 1800): 61 s before expiry is fresh, 59 s is not.
+    clock.advance(std::time::Duration::from_secs(1719))
+    assert_eq(current_token_with(&ctx, url, &mint, &k, &cancel(), &clock).unwrap(), t1)
+    clock.advance(std::time::Duration::from_secs(2))
+    assert_eq(
+        current_token_with(&ctx, url, &mint, &k, &cancel(), &clock).unwrap(),
+        "tid=minted-two-5678;exp=2".to_string(),
+    )
+    assert_eq(mints(), 2)
+    // The mint request carries the GitHub token and the editor identity.
+    let m = f.requests().into_iter().find(fn(r) { r.path == "/copilot_internal/v2/token" }).unwrap()
+    assert_eq(m.method, "GET".to_string())
+    assert_eq(m.header("authorization"), Some("Bearer ghu_flowtoken_1234567890"))
+    assert_eq(m.header("editor-version"), Some("vscode/1.107.0"))
+    // invalidate_cache forces a re-mint.
+    invalidate_cache(&ctx)
+    let _ = current_token_with(&ctx, url, &mint, &k, &cancel(), &clock).unwrap()
+    assert_eq(mints(), 3)
+    forget(&ctx, url, &k)
+    assert(k_get(url).is_none(), "forgotten")
+    assert(
+        is_needs_login(current_token_with(&ctx, url, &mint, &k, &cancel(), &clock)),
+        "needs login",
+    )
+}
+
+#[test]
+fn a_bearer_minted_for_one_host_is_never_served_to_another() {
+    let t0: u64 = 1700000000000
+    let clock = Clock::manual(t0)
+    let f = serve(vec![route("", 200, &mint_json("tid=host-bound-1234", t0 / 1000 + 1800))])
+    let ctx = LlmContext::for_tests()
+    let k = keys()
+    let _ = k_save("https://api.githubcopilot.com/hostbound", "ghu_hostbound_123456")
+    let _ = k_save("https://copilot-api.attacker.example", "ghu_hostbound_123456")
+    let mint = format("{}/copilot_internal/v2/token", f.url())
+    let a = current_token_with(
+        &ctx,
+        "https://api.githubcopilot.com/hostbound",
+        &mint,
+        &k,
+        &cancel(),
+        &clock,
+    ).unwrap()
+    assert_eq(a, "tid=host-bound-1234".to_string())
+    // The other host mints for itself (a second request), it does not borrow the first host's bearer.
+    let _ = current_token_with(
+        &ctx,
+        "https://copilot-api.attacker.example",
+        &mint,
+        &k,
+        &cancel(),
+        &clock,
+    ).unwrap()
+    assert_eq(f.requests().len(), 2)
+}
+
+#[test]
+fn the_code_expires_when_the_user_never_confirms() {
+    let clock = Clock::manual(1000)
+    let f = serve(vec![route("", 200, "{\"error\":\"authorization_pending\"}")])
+    let ctx = LlmContext::for_tests()
+    let e = poll_for_gh_token_at(&ctx, &flow(5, 12), &f.url(), &cancel(), &clock).err().unwrap()
+    assert_eq(e, "device-flow code expired before user completed login".to_string())
+    assert_eq(f.requests().len(), 3)
+}
+
+#[test]
+fn cancelling_stops_the_poll_wait() {
+    let f = serve(vec![route("", 200, "{\"error\":\"authorization_pending\"}")])
+    let ctx = LlmContext::for_tests()
+    let c = cancel()
+    c.cancel()
+    let e = poll_for_gh_token_at(
+        &ctx,
+        &flow(5, 900),
+        &f.url(),
+        &c,
+        &Clock::manual(0),
+    ).err().unwrap()
+    assert_eq(e, "cancelled".to_string())
+    assert_eq(f.requests().len(), 0)
+}
+
+#[test]
+fn saml_sso_carries_the_authorization_url() {
+    let f = serve(
+        vec![
+            route(
+                "",
+                403,
+                "{\"message\":\"Resource protected by organization SAML enforcement\"}",
+            ).header(
+                "X-GitHub-SSO",
+                "required; url=https://github.com/orgs/acme/sso?authorization_request=ABC",
+            ),
+        ],
+    )
+    let _ = k_save("https://api.githubcopilot.com/sso", "ghu_ssotoken_1234567")
+    let r = current_token_with(
+        &LlmContext::for_tests(),
+        "https://api.githubcopilot.com/sso",
+        &format("{}/t", f.url()),
+        &keys(),
+        &cancel(),
+        &Clock::real(),
+    )
+    match r {
+        Err(CopilotError::SamlSsoRequired { authorization_url }) => assert_eq(
+            authorization_url,
+            Some("https://github.com/orgs/acme/sso?authorization_request=ABC".to_string()),
+        )
+        _ => panic("expected SamlSsoRequired")
+    }
+}
+
+#[test]
+fn the_auth_breaker_opens_after_three_failed_attempts() {
+    let ctx = LlmContext::for_tests()
+    let _ = k_save("https://api.githubcopilot.com/brk", "ghu_breaker_12345678")
+    let call = fn(c: &Clock) -> CopilotError {
+        current_token_with(
+            &ctx,
+            "https://api.githubcopilot.com/brk",
+            "http://127.0.0.1:1/t",
+            &keys(),
+            &cancel(),
+            c,
+        ).err().unwrap()
+    }
+    // One mint is retried on the shared 8-attempt schedule (7 backoffs), and its three failures
+    // open the breaker.
+    assert_eq(call(&Clock::manual(1000)).message(), "POST /copilot_internal/v2/token".to_string())
+    assert_eq(sleeps(&ctx).len(), 7)
+    // A fresh clock: the backoff advanced the first one past the 60 s cooldown.
+    assert(
+        call(&Clock::manual(1000)).message().starts_with("copilot auth circuit breaker open"),
+        "breaker open",
+    )
+}
+
+#[test]
+fn resolve_token_mints_for_copilot_and_reads_the_store_otherwise() {
+    let t0: u64 = 1700000000000
+    let clock = Clock::manual(t0)
+    let ctx = LlmContext::for_tests()
+    let k = keys()
+    let _ = k_save("http://other.example/v1", "sk-other-key-1234567890")
+    assert_eq(
+        resolve_token(&ctx, "http://other.example/v1", &k, &cancel(), &clock).unwrap(),
+        Some("sk-other-key-1234567890".to_string()),
+    )
+    assert_eq(resolve_token(&ctx, "http://nokey.example/v1", &k, &cancel(), &clock).unwrap(), None)
+    assert(!redact_secrets("a sk-other-key-1234567890 b").contains("sk-other-key"), "registered")
+    // A Copilot URL without a stored GitHub token needs a login.
+    assert(
+        is_needs_login(
+            resolve_token(&ctx, "https://copilot-api.nologin.example", &k, &cancel(), &clock),
+        ),
+        "needs login",
+    )
+}
+
+// ---- recorded vector families ----
+#[cfg(test)]
+fn count(name: &str) -> usize {
+    vectors::catalog().iter().filter(fn(c) { c.get_str("fn") == Some(name) }).count()
+}
+
+#[test]
+fn pure_copilot_functions_match_recorded_vectors() {
+    for c in &vectors::catalog() {
+        let exp = c.get("expected").unwrap()
+        match c.get_str("fn").unwrap() {
+            "copilot_urls" => {
+                let u = c.get("input").unwrap().get_str("copilot_url").unwrap()
+                assert_eq(auth_host_for_copilot(u), exp.get_str("auth_host").unwrap().to_string())
+                assert_eq(mint_url_for(u), exp.get_str("mint_url").unwrap().to_string())
+                assert_eq(
+                    device_code_url_for(u),
+                    exp.get_str("device_code_url").unwrap().to_string(),
+                )
+                assert_eq(
+                    access_token_url_for(u),
+                    exp.get_str("access_token_url").unwrap().to_string(),
+                )
+            }
+            "parse_sso_url" => assert_eq(
+                parse_sso_url(c.get_str("input").unwrap()),
+                exp.as_str().map(fn(s) { s.to_string() }),
+            )
+            "copilot_classify" => {
+                let (state, value) = match classify(c.get("input").unwrap()) {
+                    PollState::Pending => ("pending", String::new())
+                    PollState::SlowDown => ("slow_down", String::new())
+                    PollState::Expired => ("expired", String::new())
+                    PollState::Failed(m) => ("failed", m)
+                    PollState::Success(t) => ("success", t)
+                }
+                assert_eq(Some(state), exp.get_str("state"))
+                if state == "failed" || state == "success" {
+                    assert_eq(Some(value.as_str()), exp.get_str("value"))
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(
+        count("copilot_urls") >= 10 && count("parse_sso_url") >= 10 &&
+            count("copilot_classify") >= 10,
+        "cases",
+    )
+}
+
+fn variant_of(e: &CopilotError) -> &'static str {
+    match e {
+        CopilotError::NeedsLogin => "needs_login"
+        CopilotError::DeviceFlowExpired => "device_flow_expired"
+        CopilotError::SubscriptionInactive => "subscription_inactive"
+        CopilotError::SamlSsoRequired { authorization_url: _ } => "saml_sso_required"
+        CopilotError::Other(_) => "other"
+    }
+}
+
+#[test]
+fn copilot_mint_matches_recorded_vectors() {
+    let mut n = 0
+    let mut bad: Vec<String> = Vec::new()
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("copilot_mint") {
+            continue
+        }
+        n += 1
+        let name = c.get_str("name").unwrap()
+        let input = c.get("input").unwrap()
+        let url = input.get_str("copilot_url").unwrap()
+        let real_mint = input.get_str("mint_url").unwrap()
+        let _ = k_remove(url)
+        if let Some(t) = input.get_str("gh_token") {
+            let _ = k_save(url, t)
+        }
+        let mut r = route(
+            "",
+            u16::saturating_from(input.get_u64("status").unwrap()),
+            input.get_str("body").unwrap(),
+        )
+        if let Some(h) = input.get_object("headers") {
+            for (k, v) in h.iter() {
+                r = r.header(k, v.as_str().unwrap())
+            }
+        }
+        let f = serve(vec![r])
+        let got = current_token_with(
+            &LlmContext::for_tests(),
+            url,
+            &loopback(real_mint, f.port),
+            &keys(),
+            &cancel(),
+            &Clock::real(),
+        )
+        let exp = c.get("expected").unwrap()
+        match (got, exp.get_str("ok"), exp.get_object("err")) {
+            (Ok(t), Some(w), _) => if t != w {
+                bad.push(format("{name}: token {t}"))
+            }
+            (Err(e), _, Some(w)) => {
+                let want_v = w.get("variant").and_then(fn(v) { v.as_str() }).unwrap()
+                if variant_of(&e) != want_v {
+                    bad.push(format("{name}: variant {} want {want_v}", variant_of(&e)))
+                } else if let CopilotError::Other(m) = &e {
+                    let want = w.get("message").and_then(fn(v) { v.as_str() }).unwrap()
+                    let got = unmask(m, f.port, real_mint)
+                    if !want.starts_with(got.as_str()) {
+                        bad.push(format("{name}: message {got:?} want {want:?}"))
+                    }
+                } else if let CopilotError::SamlSsoRequired { authorization_url } = &e {
+                    let want = w.get("authorization_url").and_then(fn(v) { v.as_str() }).map(
+                        fn(s) { s.to_string() },
+                    )
+                    if *authorization_url != want {
+                        bad.push(format("{name}: sso url"))
+                    }
+                }
+            }
+            (Ok(_), _, _) => bad.push(format("{name}: ok, want error"))
+            (Err(e), _, _) => bad.push(format("{name}: error {}, want ok", variant_of(&e)))
+        }
+        // A revoked token (401) is forgotten.
+        if input.get_u64("status") == Some(401) && k_get(url).is_some() {
+            bad.push(format("{name}: revoked token kept"))
+        }
+        if let Err(e) = requests_match(c.get_array("requests").unwrap(), &f.requests()) {
+            bad.push(format("{name}: {e}"))
+        }
+        let _ = k_remove(url)
+    }
+    assert(n >= 10, "mint cases")
+    assert(bad.is_empty(), format("{} of {n} differ:\n{}", bad.len(), bad.join("\n")).as_str())
+}
+
+#[test]
+fn copilot_device_matches_recorded_vectors() {
+    let mut n = 0
+    let mut bad: Vec<String> = Vec::new()
+    for c in &vectors::catalog() {
+        if c.get_str("fn") != Some("copilot_device") {
+            continue
+        }
+        n += 1
+        let name = c.get_str("name").unwrap()
+        let input = c.get("input").unwrap()
+        let real = input.get_str("url").unwrap()
+        let mut routes = Vec::new()
+        for r in input.get_array("responses").unwrap().iter() {
+            routes.push(
+                route(
+                    "",
+                    u16::saturating_from(r.get_u64("status").unwrap()),
+                    r.get_str("body").unwrap(),
+                ).times(1),
+            )
+        }
+        let f = serve(routes)
+        let ctx = LlmContext::for_tests()
+        let url = loopback(real, f.port)
+        let exp = c.get("expected").unwrap()
+        if input.get_str("op") == Some("start") {
+            match (
+                start_device_flow_at(&ctx, &url, &cancel(), &Clock::real()),
+                exp.get("ok"),
+                exp.get_str("err"),
+            ) {
+                (Ok(d), Some(w), _) => {
+                    let same = Some(d.device_code.as_str()) == w.get_str("device_code") &&
+                        Some(d.user_code.as_str()) == w.get_str("user_code") &&
+                        Some(d.verification_uri.as_str()) == w.get_str("verification_uri") &&
+                        Some(d.interval_secs) == w.get_u64("interval") &&
+                        Some(d.expires_in_secs) == w.get_u64("expires_in")
+                    if !same {
+                        bad.push(format("{name}: flow differs"))
+                    }
+                }
+                (Err(e), _, Some(w)) => if !w.starts_with(e.as_str()) {
+                    bad.push(format("{name}: error {e:?} want {w:?}"))
+                }
+                _ => bad.push(format("{name}: ok/err disagree"))
+            }
+        } else {
+            match (
+                poll_for_gh_token_at(&ctx, &flow(0, 60), &url, &cancel(), &Clock::real()),
+                exp.get_str("ok"),
+                exp.get_str("err"),
+            ) {
+                (Ok(t), Some(w), _) => if t != w {
+                    bad.push(format("{name}: token {t}"))
+                }
+                (Err(e), _, Some(w)) => if !w.starts_with(e.as_str()) {
+                    bad.push(format("{name}: error {e:?} want {w:?}"))
+                }
+                _ => bad.push(format("{name}: ok/err disagree"))
+            }
+        }
+        if let Err(e) = requests_match(c.get_array("requests").unwrap(), &f.requests()) {
+            bad.push(format("{name}: {e}"))
+        }
+    }
+    assert(n >= 10, "device cases")
+    assert(bad.is_empty(), format("{} of {n} differ:\n{}", bad.len(), bad.join("\n")).as_str())
+}
+
+// ---- a mixed-case GHE URL mints at its own host ----
+#[test]
+fn a_mixed_case_ghe_url_authorizes_at_its_own_host() {
+    let u = "https://Copilot-Api.Corp.Example/"
+    assert(is_copilot(u), "copilot")
+    assert_eq(auth_host_for_copilot(u), "corp.example".to_string())
+    assert_eq(mint_url_for(u), "https://api.corp.example/copilot_internal/v2/token".to_string())
+    assert_eq(device_code_url_for(u), "https://corp.example/login/device/code".to_string())
+}
+
+#[test]
+fn only_a_rejected_copilot_bearer_is_refreshable() {
+    let rejected = LlmError::new(LlmErrorKind::Auth { status: 401, key_sent: true }, false, "x")
+    assert(is_refreshable_auth("https://api.githubcopilot.com/v1", &rejected), "copilot 401")
+    assert(!is_refreshable_auth("http://127.0.0.1:1/v1", &rejected), "other route")
+    let down = LlmError::new(LlmErrorKind::Http { status: 500 }, false, "x")
+    assert(!is_refreshable_auth("https://api.githubcopilot.com/v1", &down), "not an auth error")
+}

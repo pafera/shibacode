@@ -1,0 +1,582 @@
+//! A host a test can start, drive and stop in one process.
+//!
+//! Nine later tasks need this, so it is built once here. A test gets a temp data
+//! dir, a temp `HOME`, the memory keyring and `SHIBACODE_NO_AUDIO=1`, the server
+//! on port 0, and one socket it speaks the real wire protocol over --
+//! `http::ws::connect`, not a shortcut -- because the point of the kit is that a
+//! test exercises the same path the front end does.
+//!
+//! The environment is process-wide and *not* per-thread here, unlike the usual
+//! `std::env::scoped_var` pattern: a command runs on the socket's own worker
+//! thread, which a thread-local overlay does not reach. So `TestHost::start`
+//! takes a process-wide lock for the host's whole life and restores what it
+//! found on `close`, which serializes host tests against each other.
+use std::json::Value
+use std::path::PathBuf
+use std::sync::Arc
+use std::sync::Notify
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::Ordering
+use std::time::Duration
+use std::time::Instant
+
+use http::ws::Message
+use http::ws::WebSocket
+
+use pkg::front::gui::ctx::GuiCtx
+use pkg::front::gui::server::GuiServer
+
+/// Serializes every live `TestHost`: they share one process environment.
+///
+/// A plain `AtomicBool` rather than a `Mutex`, because a `MutexGuard` borrowed
+/// from a `static` cannot be stored in a struct: the borrow is of a temporary.
+/// A held flag is the same exclusion with no lifetime to name.
+/// The sentinel `wake_at` emits; never handed to a test.
+const WAKE_EVENT: &str = "__testkit_wake"
+
+static HOST_HELD: AtomicBool = AtomicBool::new(false)
+
+/// Signalled when the claim is released, so a waiting host wakes at once
+/// instead of polling a flag.
+static HOST_FREE: Notify = Notify::new()
+
+/// The claim on the process environment, released by `Drop`.
+///
+/// A plain field on `TestHost` would leak the claim whenever a test panicked
+/// before `close`, and every later host would then spin forever. A `Drop` impl
+/// runs on unwind, so one failed test cannot wedge the suite.
+struct Held {
+    /// Whether this value still owns the claim.
+    held: bool
+}
+
+impl Held {
+    /// Wait for no other host to hold the environment, then take it.
+    ///
+    /// Bounded: a host that never releases (a test that leaked its `TestHost`
+    /// through a `mem::forget`, or a thread the harness killed mid-test) must
+    /// fail the test that is waiting rather than hang the whole suite. Ten
+    /// seconds is far past any legitimate wait.
+    fn acquire() -> Held {
+        loop {
+            if HOST_HELD.compare_exchange(false, true).is_ok() {
+                return Held { held: true }
+            }
+            // Waits on the release rather than polling for it.
+            if HOST_FREE.notified_timeout(Duration::from_secs(10)) {
+                continue
+            }
+            panic("TestHost: another host has held the process environment for 10 s")
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.held {
+            HOST_HELD.store(false)
+            HOST_FREE.notify_one()
+            self.held = false
+        }
+    }
+}
+
+/// The environment a host sets, and the value it found, so `close` can put it
+/// back.
+struct Saved {
+    name: &'static str
+    previous: Option<String>
+}
+
+fn save(name: &'static str) -> Saved {
+    Saved {
+        name,
+        previous: std::env::var(name).ok(),
+    }
+}
+
+impl Saved {
+    fn restore(&self) {
+        match &self.previous {
+            Some(v) => std::env::set_var(self.name, v.as_str())
+            None => std::env::remove_var(self.name)
+        }
+    }
+}
+
+/// A set of environment variables, set for the scope and put back on `Drop`.
+///
+/// Takes the same process-wide claim `TestHost::start` does, so a scope never
+/// races a running host: the two are serialised, which is the only safe way to
+/// change the environment a test process shares with its siblings.
+pub struct EnvScope {
+    saved: Vec<Saved>
+    held: Held
+}
+
+impl EnvScope {
+    /// Set `pairs` for this scope.
+    pub fn set(pairs: &[(&'static str, String)]) -> EnvScope {
+        let held = Held::acquire()
+        let mut saved: Vec<Saved> = Vec::new()
+        for (name, value) in pairs.iter() {
+            saved.push(save(name))
+            std::env::set_var(*name, value.as_str())
+        }
+        EnvScope { saved, held }
+    }
+}
+
+impl Drop for EnvScope {
+    fn drop(&mut self) {
+        // Newest first, so a name set twice ends at the value before the first.
+        for entry in self.saved.iter().rev() {
+            entry.restore()
+        }
+    }
+}
+
+/// A running host plus the one socket a test drives it with.
+pub struct TestHost {
+    pub server: GuiServer
+    pub ctx: Arc<GuiCtx>
+    socket: WebSocket
+    next_id: u64
+    /// Events seen but not yet asked for, in arrival order.
+    inbox: Vec<(String, Value)>
+    saved: Vec<Saved>
+    /// The temp dirs, kept alive so the host's files outlive the test's reads.
+    dirs: Vec<std::fs::TempDir>
+    /// Released last, so the next host starts after this one's env is restored.
+    held: Held
+}
+
+/// One frame off the socket, already parsed: `(event, reply id, body)`.
+fn frame_of(message: Message) -> Option<(String, Option<u64>, Value)> {
+    match message {
+        Message::Text(text) => {
+            let value: Value = std::json::from_str(text.as_str()).ok()?
+            if let Some(event) = value.get_str("event") {
+                let payload = match value.get("payload") {
+                    Some(p) => p.clone()
+                    None => Value::Null
+                }
+                return Some((event.to_string(), None, payload))
+            }
+            let id = value.get_u64("id")
+            Some((String::new(), id, value))
+        }
+        _ => None
+    }
+}
+
+impl TestHost {
+    /// Start a host on port 0, with a temp data dir and a temp `HOME`.
+    ///
+    /// The dist is a temp dir holding one `index.html`, so a static-file test
+    /// does not need a vite build.
+    pub fn start() -> TestHost {
+        // Taken first, so a second host waits rather than overwriting this
+        // one's environment.
+        let held = Held::acquire()
+        let base = std::fs::TempDir::new().unwrap()
+        let root = std::fs::canonicalize(base.path()).unwrap()
+        let home = root.join("home")
+        let data = root.join("data")
+        let dist = root.join("dist")
+        let _ = std::fs::create_dir_all(&home)
+        let _ = std::fs::create_dir_all(&data)
+        let _ = std::fs::create_dir_all(&dist)
+        let _ = std::fs::write(
+            dist.join("index.html").to_string_lossy().as_str(),
+            "<!doctype html><title>shibacode</title>",
+        )
+        let saved = vec![
+            save("HOME"),
+            save("USERPROFILE"),
+            save("APPDATA"),
+            save("LOCALAPPDATA"),
+            save("SHIBACODE_DATA_DIR"),
+            save("SHIBACODE_NO_AUDIO"),
+            save("SHIBACODE_KEYRING_BACKEND"),
+        ]
+        std::env::set_var("HOME", home.to_string_lossy().as_str())
+        let roaming = home.join("AppData").join("Roaming")
+        let local = home.join("AppData").join("Local")
+        let _ = std::fs::create_dir_all(&roaming)
+        let _ = std::fs::create_dir_all(&local)
+        std::env::set_var("USERPROFILE", home.to_string_lossy().as_str())
+        std::env::set_var("APPDATA", roaming.to_string_lossy().as_str())
+        std::env::set_var("LOCALAPPDATA", local.to_string_lossy().as_str())
+        std::env::set_var("SHIBACODE_DATA_DIR", data.to_string_lossy().as_str())
+        std::env::set_var("SHIBACODE_NO_AUDIO", "1")
+        std::env::set_var("SHIBACODE_KEYRING_BACKEND", "memory")
+        let ctx = Arc::new(GuiCtx::new())
+        let server = match pkg::front::gui::server::start(ctx.clone(), dist) {
+            Ok(s) => s
+            Err(why) => panic(&why)
+        }
+        let url = format("ws://{}/ipc?token={}", server.addr(), server.token)
+        let socket = match http::ws::connect(&url, &[]) {
+            Ok(s) => s
+            Err(e) => panic(&format("the test socket did not open: {e:?}"))
+        }
+        let mut host = TestHost {
+            server,
+            ctx,
+            socket,
+            next_id: 1,
+            inbox: Vec::new(),
+            saved,
+            dirs: vec![base],
+            held,
+        }
+        // The handshake can finish before the server attaches the socket to the emitter, and an
+        // event emitted in between is lost. `ws_conn::serve` attaches before it reads, so any
+        // reply proves the attach.
+        let _ = host.invoke("__testkit_ping", Value::Null)
+        host
+    }
+    /// The URL a window would open, token included.
+    pub fn launch_url(&self) -> String {
+        self.server.url()
+    }
+    /// The sessions directory this host's data dir names.
+    pub fn sessions_dir(&self) -> PathBuf {
+        let data = std::env::var("SHIBACODE_DATA_DIR").unwrap_or(String::new())
+        PathBuf::from(&data).join("sessions")
+    }
+    /// The directory *above* the sessions dir, for a test that needs a path the
+    /// validator must refuse.
+    pub fn sessions_dir_parent(&self) -> PathBuf {
+        let data = std::env::var("SHIBACODE_DATA_DIR").unwrap_or(String::new())
+        PathBuf::from(&data)
+    }
+    /// A fresh directory under the data dir, for a session's cwd.
+    pub fn work_dir(&self, name: &str) -> String {
+        let data = std::env::var("SHIBACODE_DATA_DIR").unwrap_or(String::new())
+        let path = PathBuf::from(&data).join("work").join(name)
+        let _ = std::fs::create_dir_all(path.as_str())
+        path.to_string_lossy()
+    }
+    /// Run one command over the wire and return its answer, as the front end
+    /// would see it: `Ok(value)` or `Err(rejection)`.
+    pub fn invoke(&mut self, cmd: &str, args: Value) -> Result<Value, Value> {
+        let id = self.next_id
+        self.next_id += 1
+        let mut frame = std::json::Object::new()
+        let _ = frame.insert("id".to_string(), id.to_json())
+        let _ = frame.insert("cmd".to_string(), cmd.to_json())
+        let _ = frame.insert("args".to_string(), args)
+        let text = std::json::to_string(&Value::object(frame))
+        if self.socket.send_text(&text).is_err() {
+            return Err(Value::text("the socket is closed"))
+        }
+        let deadline = Instant::now() + Duration::from_secs(30)
+        self.wake_at(Duration::from_secs(30))
+        loop {
+            if Instant::now() > deadline {
+                return Err(Value::text(&format("no reply to {cmd} within 30 s")))
+            }
+            let message = self.socket.recv().map_err(
+                fn(e) { Value::text(&format("the socket failed: {e:?}")) },
+            )?
+            let Some((event, reply_id, value)) = frame_of(message) else {
+                continue
+            }
+            let Some(got) = reply_id else {
+                if event != WAKE_EVENT {
+                    self.inbox.push((event, value))
+                }
+                continue
+            }
+            // Another request's reply is not ours; this kit is the only
+            // caller, so a mismatch is a protocol bug rather than a race.
+            if got != id {
+                continue
+            }
+            if let Some(ok) = value.get("ok") {
+                return Ok(ok.clone())
+            }
+            if let Some(err) = value.get("err") {
+                return Err(err.clone())
+            }
+            return Err(Value::text("the reply carried neither ok nor err"))
+        }
+    }
+    /// `recv` has no timeout, so a ceiling is kept by emitting a sentinel frame when it passes.
+    fn wake_at(&self, after: Duration) {
+        let events = self.ctx.events.clone()
+        let _ = std::thread::spawn(
+            move fn() {
+                std::thread::sleep(after + Duration::from_millis(50))
+                events.emit(WAKE_EVENT, Value::Null)
+            },
+        )
+    }
+    /// Wait for one event named `name`, or `None` at the ceiling.
+    pub fn next_event(&mut self, name: &str, ceiling: Duration) -> Option<Value> {
+        // Anything already buffered wins: a test that asks after the fact must
+        // not miss an event that already arrived.
+        let mut at = 0
+        while at < self.inbox.len() {
+            if self.inbox[at].0 == name {
+                let (_, value) = self.inbox.remove(at)
+                return Some(value)
+            }
+            at += 1
+        }
+        let deadline = Instant::now() + ceiling
+        self.wake_at(ceiling)
+        loop {
+            if Instant::now() > deadline {
+                return None
+            }
+            let Ok(message) = self.socket.recv() else {
+                return None
+            }
+            let Some((event, reply_id, value)) = frame_of(message) else {
+                continue
+            }
+            if reply_id.is_some() {
+                continue
+            }
+            if event == name {
+                return Some(value)
+            }
+            if event != WAKE_EVENT {
+                self.inbox.push((event, value))
+            }
+        }
+    }
+    /// Wait for one event with the default 30 s ceiling.
+    pub fn event(&mut self, name: &str) -> Option<Value> {
+        self.next_event(name, Duration::from_secs(30))
+    }
+    /// Attach a recording pane backend to this host and hand it back.
+    ///
+    /// The pane table is on the `GuiCtx`, so a test that attaches here drives the *same* table the
+    /// `browser` commands and the sessions' tools use — which is what makes
+    /// `the_agents_tool_drives_its_own_tabs_pane` a real assertion rather than a mock's.
+    pub fn attach_fake_browser(&self) -> Arc<pkg::front::gui::browser::backend::FakeBackend> {
+        let fake = pkg::front::gui::browser::backend::FakeBackend::permissive()
+        self.ctx.browsers.attach(fake.as_backend())
+        fake
+    }
+    /// A loopback OpenAI-compatible endpoint that answers each turn with the
+    /// next of `replies`, as SSE. Returns the base URL to put in settings.
+    pub fn fake_llm(replies: &[&str]) -> String {
+        // Built with the JSON API, not a `format!`: an SSE body is nested quotes
+        // three deep, and a format string that deep is one escaping mistake from
+        // sending a literal backslash (which a `shibac fix` pass has already done
+        // once here).
+        let mut deltas: Vec<String> = Vec::new()
+        for r in replies.iter() {
+            let mut delta = std::json::Object::new()
+            let _ = delta.insert("content".to_string(), Value::text(r))
+            let mut choice = std::json::Object::new()
+            let _ = choice.insert("delta".to_string(), Value::object(delta))
+            let mut chunk = std::json::Object::new()
+            let _ = chunk.insert("choices".to_string(), Value::array(vec![Value::object(choice)]))
+            deltas.push(std::json::to_string(&Value::object(chunk)))
+        }
+        TestHost::fake_llm_raw(&deltas)
+    }
+    /// [`fake_llm`](Self::fake_llm) with whole `choices[0]` objects supplied by
+    /// the caller, so a reply can carry a `tool_calls` delta rather than text.
+    pub fn fake_llm_raw(chunks: &[String]) -> String {
+        TestHost::fake_llm_raw_delayed(chunks, 0)
+    }
+    /// A complete tool-call reply: the `tool_calls` delta AND the
+    /// `finish_reason: "tool_calls"` chunk that terminalises the stream.
+    ///
+    /// A delta alone is half a reply. `llm/chunk.shiba` only treats a stream as
+    /// terminal once it sees a finish reason (or an error), so a fake that sent
+    /// the delta and closed left the turn waiting on a stream that had already
+    /// ended, and the tool call hangs.
+    /// Build the pair with the JSON API, for the same escaping reason as
+    /// [`fake_llm`](Self::fake_llm).
+    /// [`fake_llm_tool_call`](Self::fake_llm_tool_call) followed by a plain text
+    /// reply, so a turn that runs one tool has a second round to finish in.
+    pub fn fake_llm_tool_call_then_text(name: &str, arguments: &str, text: &str) -> String {
+        let mut first = std::json::Object::new()
+        let _ = first.insert("index".to_string(), Value::int(0))
+        let _ = first.insert("id".to_string(), Value::text("call_1"))
+        let _ = first.insert("type".to_string(), Value::text("function"))
+        let mut function = std::json::Object::new()
+        let _ = function.insert("name".to_string(), Value::text(name))
+        let _ = function.insert("arguments".to_string(), Value::text(arguments))
+        let _ = first.insert("function".to_string(), Value::object(function))
+        let mut delta = std::json::Object::new()
+        let _ = delta.insert("tool_calls".to_string(), Value::array(vec![Value::object(first)]))
+        let mut tool_choice = std::json::Object::new()
+        let _ = tool_choice.insert("delta".to_string(), Value::object(delta))
+        let mut tool_chunk = std::json::Object::new()
+        let _ = tool_chunk.insert(
+            "choices".to_string(),
+            Value::array(vec![Value::object(tool_choice)]),
+        )
+        let mut fin_choice = std::json::Object::new()
+        let _ = fin_choice.insert("delta".to_string(), json!({}))
+        let _ = fin_choice.insert("finish_reason".to_string(), Value::text("tool_calls"))
+        let mut fin = std::json::Object::new()
+        let _ = fin.insert("choices".to_string(), Value::array(vec![Value::object(fin_choice)]))
+        let mut text_delta = std::json::Object::new()
+        let _ = text_delta.insert("content".to_string(), Value::text(text))
+        let mut text_choice = std::json::Object::new()
+        let _ = text_choice.insert("delta".to_string(), Value::object(text_delta))
+        let mut text_chunk = std::json::Object::new()
+        let _ = text_chunk.insert(
+            "choices".to_string(),
+            Value::array(vec![Value::object(text_choice)]),
+        )
+        let mut stop_choice = std::json::Object::new()
+        let _ = stop_choice.insert("delta".to_string(), json!({}))
+        let _ = stop_choice.insert("finish_reason".to_string(), Value::text("stop"))
+        let mut stop = std::json::Object::new()
+        let _ = stop.insert("choices".to_string(), Value::array(vec![Value::object(stop_choice)]))
+        TestHost::fake_llm_raw(
+            &[
+                std::json::to_string(&Value::object(tool_chunk)),
+                std::json::to_string(&Value::object(fin)),
+                std::json::to_string(&Value::object(text_chunk)),
+                std::json::to_string(&Value::object(stop)),
+            ],
+        )
+    }
+    /// [`fake_llm_tool_call`](Self::fake_llm_tool_call) with the tool-call delta
+    /// and its `finish_reason` chunk.
+    pub fn fake_llm_tool_call(name: &str, arguments: &str) -> String {
+        let mut function = std::json::Object::new()
+        let _ = function.insert("name".to_string(), Value::text(name))
+        let _ = function.insert("arguments".to_string(), Value::text(arguments))
+        let mut call = std::json::Object::new()
+        let _ = call.insert("index".to_string(), Value::int(0))
+        let _ = call.insert("id".to_string(), Value::text("call_1"))
+        let _ = call.insert("type".to_string(), Value::text("function"))
+        let _ = call.insert("function".to_string(), Value::object(function))
+        let mut delta = std::json::Object::new()
+        let _ = delta.insert("tool_calls".to_string(), Value::array(vec![Value::object(call)]))
+        let mut first_choice = std::json::Object::new()
+        let _ = first_choice.insert("delta".to_string(), Value::object(delta))
+        let mut first = std::json::Object::new()
+        let _ = first.insert("choices".to_string(), Value::array(vec![Value::object(first_choice)]))
+        let mut fin_choice = std::json::Object::new()
+        let _ = fin_choice.insert("delta".to_string(), json!({}))
+        let _ = fin_choice.insert("finish_reason".to_string(), Value::text("tool_calls"))
+        let mut fin = std::json::Object::new()
+        let _ = fin.insert("choices".to_string(), Value::array(vec![Value::object(fin_choice)]))
+        TestHost::fake_llm_raw(
+            &[
+                std::json::to_string(&Value::object(first)),
+                std::json::to_string(&Value::object(fin)),
+            ],
+        )
+    }
+    /// [`fake_llm_raw`](Self::fake_llm_raw), holding each answer back by
+    /// `delay_ms` so a test can act while a turn is genuinely in flight.
+    ///
+    /// `dropping_the_hosts_senders_mid_turn_does_not_outlive_the_close_window`
+    /// needs this: the whole point is that `close` lands *during* the turn, and a
+    /// provider that answers instantly leaves nothing to close mid-way through.
+    pub fn fake_llm_raw_delayed(chunks: &[String], delay_ms: u64) -> String {
+        let mut lines: Vec<String> = Vec::new()
+        for r in chunks.iter() {
+            lines.push(r.clone())
+        }
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l
+            Err(e) => panic(&format("the fake provider could not bind: {e}"))
+        }
+        let port = listener.local_addr().unwrap().port()
+        std::thread::spawn(
+            move fn() {
+                let mut next = 0
+                loop {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return
+                    }
+                    // The request is read and dropped: what the turn asked is the
+                    // test's business, not the fake's.
+                    drain_request(&mut stream)
+                    let body = format(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        if next < lines.len() {
+                            let t = lines[next].clone()
+                            next += 1
+                            t
+                        } else {
+                            "done".to_string()
+                        },
+                    )
+                    let reply = format(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    )
+                    // The delay is before the write, so the client is left waiting
+                    // on a turn that has already started.
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms))
+                    }
+                    let _ = std::io::Write::write_all(&mut stream, reply.as_bytes())
+                }
+            },
+        )
+        format("http://127.0.0.1:{port}/v1")
+    }
+    /// Stop the host, restore the environment and drop the temp dirs.
+    pub fn close(mut self) {
+        self.server.stop()
+        let _ = self.socket.close(1000, "the test is done")
+        for saved in self.saved.iter() {
+            saved.restore()
+        }
+        while let Some(dir) = self.dirs.pop() {
+            drop(dir)
+        }
+        // `self.held` drops here, releasing the environment for the next host.
+        drop(self.held)
+    }
+}
+
+/// Read one whole HTTP request (head, then `Content-Length` bytes of body) off `stream` and drop
+/// it. A fake that answers after a single short `read` leaves the rest of a large request body
+/// unread, and closing a socket with unread input makes Windows send an RST that can discard the
+/// reply the client has not yet read; draining first makes the close orderly.
+fn drain_request(stream: &mut std::net::TcpStream) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+    let mut got: Vec<u8> = Vec::new()
+    let mut buf = [0u8; 8192]
+    let mut head_end: Option<usize> = None
+    let mut need = 0usize
+    loop {
+        if head_end.is_none() {
+            let mut at = 0usize
+            while at + 4 <= got.len() {
+                if got[at] == 13 && got[at + 1] == 10 && got[at + 2] == 13 && got[at + 3] == 10 {
+                    head_end = Some(at + 4)
+                    break
+                }
+                at += 1
+            }
+            if let Some(end) = head_end {
+                let head = String::from_utf8_lossy(&got[..end]).to_lowercase()
+                for line in head.split("\r\n") {
+                    if let Some(v) = line.strip_prefix("content-length:") {
+                        need = v.trim().parse::<usize>().unwrap_or(0)
+                    }
+                }
+            }
+        }
+        if let Some(end) = head_end {
+            if got.len() >= end + need {
+                return
+            }
+        }
+        match std::io::Read::read(stream, &mut buf) {
+            Ok(0) => return
+            Ok(n) => got.extend_from_slice(&buf[..n])
+            Err(_) => return
+        }
+    }
+}

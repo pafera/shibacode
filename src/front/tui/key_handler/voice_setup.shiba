@@ -1,0 +1,264 @@
+//! Voice capture start-up: the transport, the local-engine seam and the two
+//! spawns.
+//!
+//! No URL means the opt-in local engine, and with the
+//! engine off no capture device is opened at all — the user is told which of the
+//! two switches to flip instead.
+use std::json::Value
+use std::option::Option
+use std::string::String
+use std::sync::Arc
+use std::sync::Sender
+
+use term::Backend
+use term::Terminal
+
+use pkg::audio::voice::capture::StopSignal
+use pkg::audio::voice::engine::EngineHandle
+use pkg::audio::voice::session::VoiceTransport
+use pkg::audio::voice::session::spawn_hands_free
+use pkg::audio::voice::session::spawn_push_to_talk
+use pkg::audio::voice::transcribe::detect_mode
+use pkg::audio::voice::transcribe::endpoint_path
+use pkg::config::persist
+use pkg::config::service
+use pkg::front::audio::player::SoundId
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::slash_commands::ctx::to_command
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::llm::ctx::LlmContext
+use pkg::llm::gateway::Upstreams
+use pkg::llm::spec
+use pkg::model::event::Event
+use pkg::model::event::VoiceModelDownload
+use pkg::slash::UserInput
+
+/// What the user is told when neither transcription path is available.
+pub const NO_VOICE_PATH: &str = "voice needs a provider (/voiceprovider <url>) or the local engine (/voiceprovider local parakeet)"
+
+/// Resolve the transcription transport: `Some` when a voice (or chat) URL is
+/// configured, `None` when the take would be transcribed locally.
+///
+/// The data policy is consulted on the uploading branch only — with no voice URL
+/// nothing leaves the machine, so there is nothing to refuse.
+pub fn build_voice_transport(app: &App, ctx: &LlmContext) -> Result<
+    Option<VoiceTransport>,
+    String,
+> {
+    let model = app.voice_model.clone().unwrap_or("whisper-1")
+    let mode = detect_mode(&model)
+    let path = endpoint_path(mode)
+    let Some(base) = app.voice_server_url.clone() else {
+        return Ok(None)
+    }
+    let kind = spec::detect(&base, &[]).kind
+    let up = Upstreams::new_with_policy(&ctx.gateway, &base, &model, kind, ctx.data_policy())
+    if let Some(why) = up.upload_refusal() {
+        return Err(format("voice capture refused: {why}"))
+    }
+    let http = pkg::llm::transport::builder_for_url(&base)?.build()
+    Ok(
+        Some(
+            VoiceTransport {
+                http: Arc::new(http),
+                url: pkg::llm::catalog::endpoint_url(kind, &base, &model, path),
+                api_key: service::process_api_key_for(&base),
+                model,
+                mode,
+            },
+        ),
+    )
+}
+
+/// The opt-in local engine, or `None` when it is off (`pkg::audio::voice::parakeet::local_engine`).
+///
+/// `off` → no engine, so a capture with no voice URL has nothing to transcribe with. `parakeet` →
+/// the loaded recognizer, or an `Err` naming the fix when it is not installed or the library is
+/// broken; the loader caches per process, so a second call is a handle clone. The settings come from
+/// the global file `/voiceprovider local` writes, which is where the key lives.
+pub fn local_engine_handle(app: &App) -> Result<Option<EngineHandle>, String> {
+    let _ = app
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d.to_string_lossy()
+        Err(_) => "/"
+    }
+    let global = match persist::global_path() {
+        Ok(g) => std::fs::read_to_string(&g).ok()
+        Err(_) => None
+    }
+    let settings = pkg::config::settings::Settings::from_texts(
+        &cwd,
+        global.as_deref(),
+        None,
+        std::collections::Map::new(),
+        std::collections::Map::new(),
+    )
+    pkg::audio::voice::parakeet::local_engine(&settings)
+}
+
+/// Bridge the App's stop channel onto the session's `StopSignal`.
+///
+/// `App::voice_stop_tx` is a `Sender<()>` (the status pill reads it), while a
+/// session takes a cloneable `StopSignal`; one thread per capture joins them and
+/// exits when either side drops.
+fn stop_bridge() -> (Sender<()>, StopSignal) {
+    let (tx, rx) = std::sync::channel::<()>()
+    let stop = StopSignal::new()
+    let s = stop.clone()
+    std::thread::spawn(
+        move fn() {
+            let _ = rx.recv()
+            s.fire()
+        },
+    )
+    (tx, stop)
+}
+
+/// The `Sender<UserInput>` a hands-free session injects its submit through.
+///
+/// The front end sends `Command`s through `AgentLink`, so the bridge maps each `UserInput`
+/// with the same `to_command` the slash dispatcher uses — one mapping, not two.
+fn user_bridge(link: &AgentLink) -> Sender<UserInput> {
+    let (tx, rx) = std::sync::channel::<UserInput>()
+    let l = link.clone()
+    std::thread::spawn(
+        move fn() {
+            while let Ok(input) = rx.recv() {
+                if let Some(c) = to_command(input) {
+                    let _ = l.send(c)
+                }
+            }
+        },
+    )
+    tx
+}
+
+/// Report a start that cannot capture, through the normal event handler so the
+/// line lands in scrollback exactly as an agent-emitted one would.
+fn report_unsupported(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    reason: String,
+) -> Result<(), String> {
+    if let Some(tx) = app.agent_event_tx.clone() {
+        let _ = tx.send(Event::VoiceModelDownload(VoiceModelDownload::Unsupported { reason }))
+        return Ok(())
+    }
+    flush_entry(app, terminal, &LogEntry::System(reason))
+}
+
+/// Alt+A: start a push-to-talk take.
+pub fn start_voice_capture(
+    app: &mut App,
+    ctx: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let transport = match build_voice_transport(app, ctx) {
+        Ok(t) => t
+        Err(why) => return flush_entry(app, terminal, &LogEntry::Error(why))
+    }
+    let engine = if transport.is_none() {
+        match local_engine_handle(app) {
+            Ok(e) => e
+            Err(e) => return report_unsupported(app, terminal, e)
+        }
+    } else {
+        None
+    }
+    if transport.is_none() && engine.is_none() {
+        return report_unsupported(app, terminal, String::from(NO_VOICE_PATH))
+    }
+    // The sink is checked BEFORE any state changes: entering voice mode with no channel would leave
+    // the composer stuck in `Voice` with no capture running and nothing able to end it.
+    let Some(sink) = app.agent_event_tx.clone() else {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::Error("voice needs a running session to report into".to_string()),
+        )
+    }
+    if let Some(prior) = app.tts_handle.take() {
+        prior.cancel()
+    }
+    let (stop_tx, stop) = stop_bridge()
+    app.voice_stop_tx = Some(stop_tx)
+    app.mode = InputMode::Voice
+    app.voice_interim_text = None
+    app.clear_voice_level_history()
+    app.voice_submit_pending.store(false)
+    app.play_sound(SoundId::StartTransmission)
+    spawn_push_to_talk(
+        sink,
+        stop,
+        app.voice_submit_pending.clone(),
+        transport,
+        app.voice_vad_threshold,
+        app.voice_silence_timeout_ms,
+        engine,
+    )
+    Ok(())
+}
+
+/// Alt+S: start the hands-free loop.
+pub fn start_hands_free_capture(
+    app: &mut App,
+    ctx: &LlmContext,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let transport = match build_voice_transport(app, ctx) {
+        Ok(t) => t
+        Err(why) => return flush_entry(app, terminal, &LogEntry::Error(why))
+    }
+    let engine = if transport.is_none() {
+        match local_engine_handle(app) {
+            Ok(e) => e
+            Err(e) => return report_unsupported(app, terminal, e)
+        }
+    } else {
+        None
+    }
+    if transport.is_none() && engine.is_none() {
+        return report_unsupported(app, terminal, String::from(NO_VOICE_PATH))
+    }
+    // As in push-to-talk: no sink means no capture, so hands-free mode must not be entered either.
+    let Some(sink) = app.agent_event_tx.clone() else {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::Error("voice needs a running session to report into".to_string()),
+        )
+    }
+    if let Some(prior) = app.tts_handle.take() {
+        prior.cancel()
+    }
+    let (stop_tx, stop) = stop_bridge()
+    app.voice_stop_tx = Some(stop_tx)
+    app.hands_free_active = true
+    app.mode = InputMode::HandsFree
+    app.voice_interim_text = None
+    app.clear_voice_level_history()
+    app.play_sound(SoundId::StartTransmission)
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            "listening mode activated — say \"hey shiba <command>\"; \"engage\" submits (2 sec pause first), \"cancel\" discards (2 sec pause first), \"reverse course\" exits; or Enter submits + exits, Esc exits",
+        ),
+    )?
+    spawn_hands_free(
+        sink,
+        user_bridge(link),
+        stop,
+        transport,
+        app.voice_vad_threshold,
+        app.voice_hands_free_silence_timeout_ms,
+        app.voice_wake_word.clone(),
+        engine,
+        Some(Event::PlaySound("engage")),
+    )
+    Ok(())
+}

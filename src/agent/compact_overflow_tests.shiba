@@ -1,0 +1,728 @@
+//! Overflow tests: 400 recovery, pre-send shrink, parallel-read
+//! overflow, Length billing, refused call, schemas filling the window. Loopback scripted provider.
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::sync::{Arc, CancelToken, Mutex, Receiver}
+use std::thread
+
+use pkg::agent::outcome::{TurnOutcome, TurnStatus}
+use pkg::agent::run::{RunCtx, RunRole, run_loop}
+use pkg::agent::turn_io::TurnIo
+use pkg::config::settings::Settings
+use pkg::model::event::Event
+use pkg::model::message::Message
+use pkg::session::Session
+
+const OVERFLOW_BODY: &str = "{\"error\":{\"code\":400,\"message\":\"the request exceeds the available context size, try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":50000,\"n_ctx\":24000}}"
+
+const LIMIT: usize = 200000
+
+fn sse(chunk: &str) -> String {
+    format("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_final_answer() -> String {
+    sse("{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}")
+}
+
+fn sse_with_usage(delta: &str, finish: &str, prompt: u64, completion: u64) -> String {
+    let total = prompt + completion
+    sse(
+        &format(
+            "{{\"choices\":[{{\"delta\":{{\"content\":\"{delta}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{total}}}}}",
+        ),
+    )
+}
+
+/// Loopback provider: `respond(i, body)` -> (status, body); 200 is served as SSE. Captures request bodies.
+fn serve(respond: fn(usize, &str) -> (u16, String)) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap()
+    let port = l.local_addr().unwrap().port()
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()))
+    let b2 = bodies.clone()
+    thread::spawn(
+        move fn() {
+            let mut i = 0usize
+            loop {
+                let Ok((mut s, _)) = l.accept() else {
+                    return
+                }
+                let mut buf = [0u8; 65536]
+                let mut got: Vec<u8> = Vec::new()
+                let mut body_at = 0usize
+                let mut want = 0usize
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break
+                        Ok(k) => got.extend_from_slice(&buf[..k])
+                        Err(_) => break
+                    }
+                    let t = String::from_utf8_lossy(&got)
+                    if let Some(at) = t.find("\r\n\r\n") {
+                        body_at = at + 4
+                        for line in t[..at].to_ascii_lowercase().split("\r\n") {
+                            if line.starts_with("content-length:") {
+                                want = line[15..].trim().parse::<usize>().unwrap_or(0)
+                            }
+                        }
+                        if got.len() >= body_at + want {
+                            break
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&got)
+                let body = text[body_at..].to_string()
+                b2.lock().push(body.clone())
+                let (code, out) = respond(i, body.as_str())
+                let ctype = if code == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+                let reply = format(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len(),
+                )
+                i += 1
+                let _ = s.write_all(reply.as_bytes())
+            }
+        },
+    )
+    (port, bodies)
+}
+
+fn tempdir() -> (std::fs::TempDir, String) {
+    let t = std::fs::TempDir::new().unwrap()
+    let d = std::fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+/// Ledger / usage writes go to a temp data dir, never the real one.
+fn isolate() {
+    // The data dir is the run's `SHIBACODE_DATA_DIR`, one dir shared by every test in the run
+    // (`tools/suite/commands.shiba`): no env mutation.
+    std::env::set_var("SHIBACODE_KEYRING_BACKEND", "memory")
+}
+
+fn settings(cwd: &str, port: u16, context_length: Option<u64>) -> Settings {
+    let mut s = Settings::defaults(cwd)
+    s.server_url = format("http://127.0.0.1:{port}/v1")
+    s.model = "test-model"
+    s.api_key = Some("test-key")
+    s.context_length = context_length
+    s
+}
+
+fn rctx_with(_cwd: &str, s: Settings) -> (RunCtx, Receiver<Event>) {
+    let (tx, rx) = std::sync::sync_channel::<Event>(8192)
+    let cfg = pkg::agent::run::llm_cfg(&s)
+    let mut c = pkg::agent::run::test_ctx(s, tx)
+    c.llm_cfg = cfg
+    (c, rx)
+}
+
+fn session_of(ctx: &RunCtx, msgs: Vec<Message>) -> Session {
+    let mut s = Session::new(ctx.settings.clone(), None)
+    let _ = s.append(Message::system("sys"), None)
+    for m in msgs {
+        let _ = s.append(m, None)
+    }
+    s
+}
+
+/// One `turn("go")`: (ok, outcome, events).
+fn run_turn(ctx: &RunCtx, rx: &Receiver<Event>, session: &mut Session) -> (
+    bool,
+    TurnOutcome,
+    Vec<Event>,
+) {
+    let _ = session.append(Message::user("go"), None)
+    let o = run_loop(RunRole::Main, session, "go", ctx, &ctx.cancel, &mut TurnIo::detached())
+    let mut evs: Vec<Event> = Vec::new()
+    while let Ok(e) = rx.try_recv() {
+        evs.push(e)
+    }
+    let ok = match &o.status {
+        TurnStatus::Done => true
+        _ => false
+    }
+    (ok, o, evs)
+}
+
+fn show(evs: &[Event]) -> String {
+    let mut out: Vec<String> = Vec::new()
+    for e in evs {
+        let s = match e {
+            Event::ContextExhausted { compacted } => format("ContextExhausted({compacted})")
+            Event::CompactStarted => "CompactStarted"
+            Event::CompactDone { messages_compacted, summary_tokens: _ } => format(
+                "CompactDone({messages_compacted})",
+            )
+            Event::Warning(m) => format("Warning({m})")
+            Event::Error(m) => format("Error({m})")
+            Event::System(m) => format("System({m})")
+            Event::Usage(_) => "Usage"
+            Event::ToolResult { id, name, ok, output, error_kind: _ } => format(
+                "ToolResult({id},{name},{ok},{})",
+                pkg::base::text::head(output, 120),
+            )
+            _ => continue
+        }
+        out.push(s)
+    }
+    out.join(" | ")
+}
+
+fn status_text(o: &TurnOutcome) -> String {
+    match &o.status {
+        TurnStatus::Done => "Done"
+        TurnStatus::Cancelled(m) => format("Cancelled({m})")
+        TurnStatus::Failed(m) => format("Failed({m})")
+        TurnStatus::Auth => "Auth"
+        TurnStatus::Panicked(m) => format("Panicked({m})")
+        TurnStatus::LoopDetected(m) => format("LoopDetected({m})")
+    }
+}
+
+// ---- an_overflow_400_is_retried_after_shrinking --------------------------------------------------------
+fn overflow_once(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (400, OVERFLOW_BODY.to_string())
+    } else {
+        (200, sse_final_answer())
+    }
+}
+
+/// The provider's overflow 400 is recovered in-turn — shrink, retry — rather than ending the turn.
+#[test]
+fn an_overflow_400_is_retried_after_shrinking() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, _bodies) = serve(overflow_once)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, None))
+    let mut s = session_of(&ctx, Vec::new())
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(
+        ok,
+        format(
+            "turn must recover from the overflow: {} / {}",
+            status_text(&o),
+            show(evs.as_slice()),
+        ).as_str(),
+    )
+    assert(
+        evs.iter().any(
+            fn(e) {
+                match e {
+                    Event::ContextExhausted { compacted } => *compacted
+                    _ => false
+                }
+            },
+        ),
+        show(evs.as_slice()).as_str(),
+    )
+}
+
+// ---- a_request_estimated_past_the_window_is_shrunk_before_sending --------------------------------------
+fn final_always(_i: usize, _b: &str) -> (u16, String) {
+    (200, sse_final_answer())
+}
+
+/// A history already past the window is shrunk BEFORE sending.
+#[test]
+fn a_request_estimated_past_the_window_is_shrunk_before_sending() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(final_always)
+    // Room for the tool schemas; a smaller window is the case.
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(40000)))
+    let big = "x".repeat(200000)
+    let mut s = session_of(
+        &ctx,
+        vec![
+            Message::user("read it"),
+            Message::assistant_text(&big),
+            Message::user("thanks"),
+            Message::assistant_text("ok"),
+        ],
+    )
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(ok, format("{} / {}", status_text(&o), show(evs.as_slice())).as_str())
+    let b = bodies.lock().clone()
+    assert(!b.is_empty(), "a request")
+    let last = b[b.len() - 1].len()
+    assert(last < 100000, format("the 200 KB message went out verbatim ({last} bytes)").as_str())
+}
+
+// ---- first_turn_parallel_reads ---------------------------------------------------------------------------
+/// Size-aware provider: first request -> 8 parallel reads; afterwards any request whose `messages` exceed
+/// LIMIT bytes -> overflow 400 (summarization included), otherwise a final answer.
+fn size_aware(_i: usize, body: &str) -> (u16, String) {
+    let v = std::json::parse(body).unwrap()
+    let msgs = match v.get("messages") {
+        Some(m) => format("{m}")
+        None => String::new()
+    }
+    if !msgs.contains("tool_call_id") {
+        let mut calls: Vec<String> = Vec::new()
+        for j in 0..8 {
+            calls.push(
+                format(
+                    "{{\"index\":{j},\"id\":\"call_{j}\",\"type\":\"function\",\"function\":{{\"name\":\"read_text_file\",\"arguments\":\"{{\\\"path\\\":\\\"big{j}.txt\\\"}}\"}}}}",
+                ),
+            )
+        }
+        let chunk = format(
+            "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":\"tool_calls\"}}]}}",
+            calls.join(","),
+        )
+        return (200, sse(&chunk))
+    }
+    if msgs.len() > LIMIT {
+        return (400, OVERFLOW_BODY.to_string())
+    }
+    (200, sse_final_answer())
+}
+
+/// (turn ok, outcome, events, whether an over-LIMIT agent round was sent).
+fn first_turn_parallel_reads(context_length: Option<u64>) -> (bool, TurnOutcome, Vec<Event>, bool) {
+    isolate()
+    let (_t, cwd) = tempdir()
+    for j in 0..8 {
+        let mut body = String::new()
+        for i in 0..450 {
+            // Distinct per file, or 8 identical results trip the loop detector.
+            body.push_str(&format("file {j} line {i}: {}\n", "alpha beta gamma delta ".repeat(3)))
+        }
+        std::fs::write(format("{cwd}/big{j}.txt"), body).unwrap()
+    }
+    let (port, bodies) = serve(size_aware)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, context_length))
+    let mut s = session_of(&ctx, Vec::new())
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    // Agent rounds only: a summarization attempt carries no `tools`.
+    let raw_sent = bodies.lock().iter().any(
+        fn(b) {
+            b.len() > LIMIT &&
+                match std::json::parse(b) {
+                    Ok(v) => v.get("tools").is_some()
+                    Err(_) => false
+                }
+        },
+    )
+    (ok, o, evs, raw_sent)
+}
+
+fn overflow_errors(evs: &[Event]) -> String {
+    let v: Vec<Event> = evs.iter().filter(
+        fn(e) {
+            match e {
+                Event::Error(_) => true
+                Event::Warning(_) => true
+                _ => false
+            }
+        },
+    ).cloned().collect()
+    show(v.as_slice())
+}
+
+/// Window unknown: the round goes out whole, 400s, and must be shrunk (clipped) and retried.
+#[test]
+fn first_turn_parallel_read_overflow_400_recovers_in_turn() {
+    let (ok, o, evs, raw_sent) = first_turn_parallel_reads(None)
+    assert(raw_sent, "fixture: the 8 reads must overflow LIMIT once")
+    assert(
+        ok,
+        format(
+            "one large first-turn round must be shrunk (clipped) and retried, not end the turn: {} / {} / all: {}",
+            status_text(&o),
+            overflow_errors(evs.as_slice()),
+            show(evs.as_slice()),
+        ).as_str(),
+    )
+}
+
+/// Window known: the pre-send estimate catches it, so no oversized round is ever sent.
+#[test]
+fn first_turn_parallel_read_overflow_is_shrunk_before_sending() {
+    let (ok, o, evs, raw_sent) = first_turn_parallel_reads(Some(40000))
+    assert(
+        !raw_sent,
+        format("the pre-send check must shrink the round first: {}", show(evs.as_slice())).as_str(),
+    )
+    assert(
+        ok,
+        format(
+            "one large first-turn round must be clipped, not end the turn: {} / {}",
+            status_text(&o),
+            overflow_errors(evs.as_slice()),
+        ).as_str(),
+    )
+}
+
+// ---- a_length_round_is_billed_and_sampled -----------------------------------------------------------------
+fn length_then_stop(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (200, sse_with_usage("trunc", "length", 1000, 111))
+    } else {
+        (200, sse_with_usage("done", "stop", 2000, 222))
+    }
+}
+
+/// A `finish_reason: length` round trip is billed and sampled like any other.
+#[test]
+fn a_length_round_is_billed_and_sampled() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, _bodies) = serve(length_then_stop)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, None))
+    let mut s = session_of(&ctx, Vec::new())
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(ok, format("{} / {}", status_text(&o), show(evs.as_slice())).as_str())
+    // The turn record is folded from these counters (`finalize`).
+    let t = &o.carry
+    assert(
+        t.billed_prompt_tokens >= 3000 && t.completion_tokens >= 333,
+        format(
+            "length round unbilled: prompt {} completion {}",
+            t.billed_prompt_tokens,
+            t.completion_tokens,
+        ).as_str(),
+    )
+    let ps: Vec<u64> = t.gates.rows.iter().map(fn(r) { r.p }).collect()
+    assert(
+        ps.iter().any(fn(p) { *p == 1000 }),
+        format("length round has no round_trip_cache sample: {ps:?}").as_str(),
+    )
+}
+
+// ---- a_sole_refused_call_is_shown_to_the_model --------------------------------------------------------------
+fn refused_then_final(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (
+            200,
+            sse(
+                "{\"choices\":[{\"delta\":{\"content\":\"Listing first.\",\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"ls -la\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            ),
+        )
+    } else {
+        (200, sse_final_answer())
+    }
+}
+
+/// A round whose only call is refused (bash disabled) gets another round so the model reads the refusal.
+#[test]
+fn a_sole_refused_call_is_shown_to_the_model() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(refused_then_final)
+    let mut st = settings(&cwd, port, None)
+    st.disabled_tools = vec!["bash"]
+    let (ctx, rx) = rctx_with(&cwd, st)
+    let mut s = session_of(&ctx, Vec::new())
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(ok, format("{} / {}", status_text(&o), show(evs.as_slice())).as_str())
+    let b = bodies.lock().clone()
+    assert_eq(b.len(), 2)
+    let last = b[1].clone()
+    assert(last.contains("call_0") && last.contains("disabled"), last.as_str())
+    // "disabled" also appears in the working-context note: the refusal itself must be the call's result.
+    let v = std::json::parse(&last).unwrap()
+    let res = v.get_array("messages").unwrap().iter().find(
+        fn(m) { m.get_str("tool_call_id") == Some("call_0") },
+    ).and_then(fn(m) { m.get_str("content") }).unwrap_or("").to_string()
+    assert(res.contains("disabled"), format("call_0 result: {res}").as_str())
+}
+
+// ---- schemas_that_fill_the_window_skip_the_doomed_summarization -------------------------------------------
+/// When the tool schemas alone fill the window, no summarization request is sent and the user is told why.
+#[test]
+fn schemas_that_fill_the_window_skip_the_doomed_summarization() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(final_always)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(500)))
+    let mut s = session_of(
+        &ctx,
+        vec![Message::user("q"), Message::assistant_text(&"x".repeat(4000))],
+    )
+    let base = pkg::tools::registry::advertised_all(false, Vec::new().as_slice())
+    let tools = pkg::agent::prepare::with_agent_tools(
+        &base,
+        Vec::new().as_slice(),
+        false,
+        None,
+        false,
+    )
+    let tu = pkg::agent::estimate::tools_units(tools.as_str())
+    let mut hist = s.history().messages
+    let mut g = ctx.compact.lock()
+    let co = pkg::agent::compact_run::shrink_to_fit(
+        &ctx,
+        &mut *g,
+        &mut s,
+        &mut hist,
+        tu,
+        &CancelToken::new(),
+    ).unwrap()
+    drop(g)
+    assert(!co.ran, "shrink must not run")
+    assert(bodies.lock().is_empty(), "no summarization request")
+    let mut warned = false
+    while let Ok(e) = rx.try_recv() {
+        if let Event::Warning(m) = &e {
+            warned = warned || m.contains("fill the")
+        }
+    }
+    assert(warned, "the user must be told the window cannot fit the tools")
+}
+
+// ---- a 401 during compaction ----------------------------------------------------------------------------
+fn unauthorized(_i: usize, _b: &str) -> (u16, String) {
+    (401, "{\"error\":{\"message\":\"bad key\"}}")
+}
+
+/// `TurnError::Auth`: a rejected key during compaction stops the turn with history intact, never the floor.
+#[test]
+fn a_401_during_compaction_stops_with_history_intact() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(unauthorized)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(4000)))
+    let mut msgs: Vec<Message> = Vec::new()
+    for i in 0..6 {
+        msgs.push(Message::user(&format("q{i} {}", "x ".repeat(1500))))
+        msgs.push(Message::assistant_text(&"y ".repeat(1500)))
+    }
+    let mut s = session_of(&ctx, msgs)
+    let mut hist = s.history().messages
+    let before = hist.len()
+    let mut g = ctx.compact.lock()
+    let r = pkg::agent::compact_run::autocompact_in_turn(
+        &ctx,
+        &mut *g,
+        &mut s,
+        &mut hist,
+        &CancelToken::new(),
+    )
+    drop(g)
+    match r {
+        Err(m) => assert(pkg::agent::compact_run::is_auth_stop(&m), m.as_str())
+        Ok(_) => assert(false, "a 401 must end the turn, not run the floor")
+    }
+    assert_eq(hist.len(), before)
+    assert_eq(bodies.lock().len(), 1)
+    while let Ok(e) = rx.try_recv() {
+        if let Event::System(m) = &e {
+            assert(!m.contains("could not summarize"), m.as_str())
+        }
+    }
+}
+
+/// `refreshable_auth`: a Copilot 401 re-mints and sends the summarization request once more.
+#[test]
+fn a_refreshable_401_re_mints_and_retries_once() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let fake = pkg::llm::aux_http_tests::serve(
+        vec![
+            pkg::llm::aux_http_tests::route(
+                "/v1/chat/completions",
+                401,
+                "{\"error\":\"expired\"}",
+            ).times(1),
+            pkg::llm::aux_http_tests::route("/v1/chat/completions", 200, &sse_final_answer()),
+        ],
+    )
+    let st = settings(&cwd, fake.port, None)
+    let (ctx, _rx) = rctx_with(&cwd, st.clone())
+    let mut cfg = ctx.llm_cfg.clone()
+    cfg.api_key = Some("stale-bearer")
+    let mut req = pkg::llm::outbound::Outbound {
+        system: None,
+        messages: vec![Arc::new(Message::user("hi"))],
+        notes: Vec::new(),
+        tools: None,
+        opts: pkg::agent::prepare::request_opts(&st, pkg::llm::outbound::ToolForce::Unforced),
+    }
+    let refreshed = Mutex::new(0u32)
+    let refresh = fn(_c: &CancelToken) -> Result<Option<String>, String> {
+        refreshed.with_mut(fn(n) { *n += 1 })
+        Ok(Some("fresh-bearer"))
+    }
+    let r = pkg::agent::compact_run::start_refreshing(
+        &ctx,
+        &cfg,
+        &mut req,
+        &CancelToken::new(),
+        true,
+        &refresh,
+    )
+    // The fake answers 200 as JSON, which the stream reader refuses: anything but the 401 is the retry's.
+    if let Err(e) = &r {
+        assert(!e.message.contains("401"), e.message.as_str())
+    }
+    assert_eq(refreshed.with(fn(n) { *n }), 1)
+    let reqs = fake.requests()
+    assert_eq(reqs.len(), 2)
+    assert_eq(reqs[0].header("authorization"), Some("Bearer stale-bearer"))
+    assert_eq(reqs[1].header("authorization"), Some("Bearer fresh-bearer"))
+    assert_eq(reqs[1].body, reqs[0].body)
+    assert(reqs[1].body.contains("hi"), "the request is sent whole the second time")
+}
+
+/// Only Copilot routes refresh, and only once: a second 401 is the answer.
+#[test]
+fn a_401_is_not_refreshed_off_copilot_and_never_twice() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let fake = pkg::llm::aux_http_tests::serve(
+        vec![pkg::llm::aux_http_tests::route("/v1/chat/completions", 401, "{\"error\":\"no\"}")],
+    )
+    let st = settings(&cwd, fake.port, None)
+    let (ctx, _rx) = rctx_with(&cwd, st.clone())
+    let mk = fn() -> pkg::llm::outbound::Outbound {
+        pkg::llm::outbound::Outbound {
+            system: None,
+            messages: vec![Arc::new(Message::user("hi"))],
+            notes: Vec::new(),
+            tools: None,
+            opts: pkg::agent::prepare::request_opts(&st, pkg::llm::outbound::ToolForce::Unforced),
+        }
+    }
+    let refreshed = Mutex::new(0u32)
+    let refresh = fn(_c: &CancelToken) -> Result<Option<String>, String> {
+        refreshed.with_mut(fn(n) { *n += 1 })
+        Ok(Some("fresh-bearer"))
+    }
+    let off = pkg::agent::compact_run::start_refreshing(
+        &ctx,
+        &ctx.llm_cfg,
+        &mut mk(),
+        &CancelToken::new(),
+        false,
+        &refresh,
+    )
+    assert(off.is_err(), "not refreshable: the 401 stands")
+    assert_eq(refreshed.with(fn(n) { *n }), 0)
+    assert_eq(fake.requests().len(), 1)
+    let on = pkg::agent::compact_run::start_refreshing(
+        &ctx,
+        &ctx.llm_cfg,
+        &mut mk(),
+        &CancelToken::new(),
+        true,
+        &refresh,
+    )
+    assert(on.is_err(), "the second 401 stands")
+    assert_eq(refreshed.with(fn(n) { *n }), 1)
+    assert_eq(fake.requests().len(), 3)
+}
+
+/// A pre-flight rewrite's label reaches the round row it preceded (`rw`).
+#[test]
+fn a_shrink_label_reaches_the_round_row() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, _bodies) = serve(final_always)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(40000)))
+    let big = "x".repeat(200000)
+    let mut s = session_of(
+        &ctx,
+        vec![
+            Message::user("read it"),
+            Message::assistant_text(&big),
+            Message::user("thanks"),
+            Message::assistant_text("ok"),
+        ],
+    )
+    let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(ok, format("{} / {}", status_text(&o), show(evs.as_slice())).as_str())
+    let rws: Vec<Vec<String>> = o.carry.gates.rows.iter().map(fn(r) { r.rw.clone() }).collect()
+    assert(
+        rws.iter().any(fn(r) { r.iter().any(fn(x) { x == "shrink" }) }),
+        format("no shrink label on any row: {rws:?}").as_str(),
+    )
+    assert(ctx.compact.with(fn(st) { st.pending_rewrites.is_empty() }), "handed off")
+}
+
+// ---- length stops: the output cap against the window ---------------------------------------------------------
+#[cfg(test)]
+fn cut_once(i: usize, _b: &str) -> (u16, String) {
+    if i == 0 {
+        (200, sse_with_usage("trunc", "length", 1000, 111))
+    } else {
+        (200, sse_with_usage("done", "stop", 1100, 5))
+    }
+}
+
+#[cfg(test)]
+fn cut_always(_i: usize, _b: &str) -> (u16, String) {
+    (200, sse_with_usage("trunc", "length", 1000, 111))
+}
+
+#[cfg(test)]
+fn compactions(evs: &[Event]) -> usize {
+    evs.iter().filter(
+        fn(e) {
+            match e {
+                Event::ContextExhausted { .. } => true
+                _ => false
+            }
+        },
+    ).count()
+}
+
+#[cfg(test)]
+fn answered_history() -> Vec<Message> {
+    let mut v: Vec<Message> = Vec::new()
+    for i in 0..5 {
+        v.push(Message::user(&format("question {i}")))
+        v.push(Message::assistant_text(&format("answer {i}")))
+    }
+    v
+}
+
+/// A reply cut at the output cap keeps the history and tells the model, window known or not.
+#[test]
+fn an_output_cap_stop_nudges_and_keeps_the_history() {
+    isolate()
+    for window in [Some(100000), None] {
+        let (_t, cwd) = tempdir()
+        let (port, bodies) = serve(cut_once)
+        let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, window))
+        let mut s = session_of(&ctx, answered_history())
+        let (ok, o, evs) = run_turn(&ctx, &rx, &mut s)
+        assert(ok, format("{} / {}", status_text(&o), show(evs.as_slice())).as_str())
+        assert_eq(compactions(evs.as_slice()), 0)
+        let b = bodies.lock().clone()
+        assert_eq(b.len(), 2)
+        assert(b[1].contains("cut off at the output token limit"), "the model is not told")
+        assert(b[1].contains("answer 0") && b[1].contains("answer 4"), "history lost")
+    }
+}
+
+/// The same stop in a nearly full window still compacts at once.
+#[test]
+fn a_length_stop_in_a_full_window_compacts() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, _bodies) = serve(cut_once)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(1200)))
+    let mut s = session_of(&ctx, answered_history())
+    let (_ok, _o, evs) = run_turn(&ctx, &rx, &mut s)
+    assert(compactions(evs.as_slice()) >= 1, show(evs.as_slice()).as_str())
+}
+
+/// Nudge, compaction, then the turn fails: never an endless retry.
+#[test]
+fn repeated_length_stops_end_the_turn() {
+    isolate()
+    let (_t, cwd) = tempdir()
+    let (port, bodies) = serve(cut_always)
+    let (ctx, rx) = rctx_with(&cwd, settings(&cwd, port, Some(100000)))
+    let mut s = session_of(&ctx, Vec::new())
+    let (ok, o, _evs) = run_turn(&ctx, &rx, &mut s)
+    assert(!ok && status_text(&o).contains("limit"), status_text(&o).as_str())
+    assert_eq(bodies.lock().len(), 3)
+}

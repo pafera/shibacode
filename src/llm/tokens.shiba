@@ -1,0 +1,396 @@
+//! Llm: token estimates: class-weighted units per text,
+//! messages, tools; context thresholds and cache break-even maths. One implementation; `agent::estimate`
+//! forwards here.
+use std::json::Value
+use std::sync::Arc
+
+use pkg::base::limits::{AUTOCOMPACT_ABS_FLOOR_TOKENS, DENSE_RUN_CHARS, IMAGE_PART_ESTIMATED_CHARS, PER_MESSAGE_OVERHEAD_TOKENS, UNITS_PER_TOKEN}
+use pkg::llm::pricing::CostInfo
+use pkg::model::message::{Content, ContentPart, Message, Role}
+use pkg::model::usage::Usage
+
+const UNITS_WORD: u64 = 3
+
+const UNITS_DENSE: u64 = 4
+
+const UNITS_PUNCT: u64 = 6
+
+const UNITS_WIDE: u64 = 12
+
+const UNITS_ASTRAL: u64 = 24
+
+/// Image part weight in units (`IMAGE_PART_ESTIMATED_TOKENS * UNITS_PER_TOKEN`).
+fn image_units() -> u64 {
+    u64::saturating_from(IMAGE_PART_ESTIMATED_CHARS / 4) * UNITS_PER_TOKEN
+}
+
+pub const BOUNDARY_COMPACT_HEADROOM_PCT: u32 = 10
+
+pub const PRUNE_HEADROOM_PCT: u32 = 10
+
+pub const PRUNE_ABS_FLOOR_TOKENS: u64 = 48_000
+
+pub const PRUNE_KNOWN_CTX_FLOOR_TOKENS: u64 = 150_000
+
+pub const PRUNE_WINDOW_BACKSTOP_PCT: u64 = 80
+
+/// Fallback break-even ratios when a provider publishes no cache tier.
+pub const DEFAULT_MISS_OVER_HIT: f64 = 10.0
+
+pub const DEFAULT_COMPLETION_OVER_HIT: f64 = 40.0
+
+pub const NAV_DOWNSHIFT_SAVED_TOKENS: u64 = 2_500
+
+pub const NAV_DOWNSHIFT_CHAIN_ROUND_TRIPS: u64 = 5
+
+pub const NAV_DOWNSHIFT_PREFIX_LOST: f64 = 0.5
+
+pub const ESTIMATE_OUTPUT_TOKENS: u64 = 500
+
+pub const MEAN_ROUND_TRIPS_PER_TURN: f64 = 10.9
+
+pub fn tokens_from_units(units: u64) -> u64 {
+    (units + UNITS_PER_TOKEN - 1) / UNITS_PER_TOKEN
+}
+
+/// Unicode `White_Space` code points outside ASCII.
+fn wide_space(c: u32) -> bool {
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+        c == 0x2029 ||
+        c == 0x202F ||
+        c == 0x205F ||
+        c == 0x3000
+}
+
+/// Weighted units of `s`: alphanumerics 3 (4 inside a run of more than 32 non-space chars), space/tab 3,
+/// other ASCII 6, BMP 12, astral 24. Walks UTF-8 bytes; never builds chars.
+pub fn text_units(s: &str) -> u64 {
+    let b = s.as_bytes()
+    let n = b.len()
+    let mut units = 0u64
+    let mut run = 0usize
+    let mut i = 0usize
+    while i < n {
+        let x = b[i]
+        if x < 0x80 {
+            i += 1
+            if x == 0x20 || x == 0x09 {
+                run = 0
+                units += UNITS_WORD
+            } else if x == 0x0A || x == 0x0B || x == 0x0C || x == 0x0D {
+                run = 0
+                units += UNITS_PUNCT
+            } else {
+                run += 1
+                let alnum = (x >= 0x30 && x <= 0x39) || (x >= 0x41 && x <= 0x5A) ||
+                    (x >= 0x61 && x <= 0x7A)
+                units += if alnum {
+                    if run > DENSE_RUN_CHARS {
+                        UNITS_DENSE
+                    } else {
+                        UNITS_WORD
+                    }
+                } else {
+                    UNITS_PUNCT
+                }
+            }
+        } else if x < 0xE0 {
+            let c = (u32::from(x & 0x1F) << 6) | u32::from(b[i + 1] & 0x3F)
+            i += 2
+            if wide_space(c) {
+                run = 0
+            } else {
+                run += 1
+            }
+            units += UNITS_WIDE
+        } else if x < 0xF0 {
+            let c = (u32::from(x & 0x0F) << 12) | (u32::from(b[i + 1] & 0x3F) << 6) |
+                u32::from(b[i + 2] & 0x3F)
+            i += 3
+            if wide_space(c) {
+                run = 0
+            } else {
+                run += 1
+            }
+            units += UNITS_WIDE
+        } else {
+            i += 4
+            run += 1
+            units += UNITS_ASTRAL
+        }
+    }
+    units
+}
+
+pub fn estimate_text_tokens(s: &str) -> u64 {
+    tokens_from_units(text_units(s))
+}
+
+fn content_units(c: &Content) -> u64 {
+    match c {
+        Content::Null => 0
+        Content::Text(s) => text_units(s)
+        Content::Parts(parts) => {
+            let mut n = 0u64
+            for p in parts {
+                n += match p {
+                    ContentPart::Text { text, .. } => text_units(text)
+                    ContentPart::ImageUrl { .. } => image_units()
+                }
+            }
+            n
+        }
+    }
+}
+
+/// Units of one message: body by role plus the fixed per-message overhead.
+pub fn message_units(m: &Message) -> u64 {
+    let mut n = content_units(&m.content)
+    match m.role {
+        Role::Tool => {
+            if let Some(id) = &m.tool_call_id {
+                n += text_units(id)
+            }
+        }
+        Role::Assistant => {
+            if let Some(r) = &m.reasoning {
+                n += text_units(r)
+            }
+            for c in &m.tool_calls {
+                n += text_units(&c.id) + text_units(&c.name) + text_units(&c.arguments)
+            }
+        }
+        _ => {}
+    }
+    n + PER_MESSAGE_OVERHEAD_TOKENS * UNITS_PER_TOKEN
+}
+
+pub fn estimate_message_tokens(m: &Message) -> u64 {
+    tokens_from_units(message_units(m))
+}
+
+pub fn estimate_messages_tokens(msgs: &[Arc<Message>]) -> u64 {
+    let mut n = 0u64
+    for m in msgs {
+        n += message_units(m)
+    }
+    tokens_from_units(n)
+}
+
+/// `out[i]` = tokens of `msgs[i..]`; `out[len]` = 0.
+pub fn suffix_token_estimates(msgs: &[Arc<Message>]) -> Vec<u64> {
+    let mut out = vec![0u64; msgs.len() + 1]
+    let mut units = 0u64
+    let mut i = msgs.len()
+    while i > 0 {
+        i -= 1
+        units += message_units(&msgs[i])
+        out[i] = tokens_from_units(units)
+    }
+    out
+}
+
+/// Units of one tool: name + description + the key-sorted compact parameter schema.
+pub fn tool_units(name: &str, description: &str, parameters: &Value) -> u64 {
+    let mut sorted = parameters.clone()
+    sorted.sort_keys()
+    text_units(name) + text_units(description) + text_units(&std::json::to_string(&sorted))
+}
+
+/// Units of an advertised tool array (`[{function:{name,description,parameters}}]`); 0 if unparsable.
+pub fn tools_units(advertised: &str) -> u64 {
+    let Ok(v) = std::json::parse(advertised) else {
+        return 0
+    }
+    let Some(arr) = v.as_array() else {
+        return 0
+    }
+    let mut n = 0u64
+    for t in arr {
+        if let Some(f) = t.get("function") {
+            let params = match f.get("parameters") {
+                Some(p) => p.clone()
+                None => Value::Null
+            }
+            n += tool_units(
+                f.get_str("name").unwrap_or(""),
+                f.get_str("description").unwrap_or(""),
+                &params,
+            )
+        }
+    }
+    n
+}
+
+/// History tokens plus tool-definition units (`tool_units` from `tools_units`, memoised by the caller).
+pub fn estimate_total_tokens(history: &[Arc<Message>], tool_units: u64) -> u64 {
+    let mut n = tool_units
+    for m in history {
+        n += message_units(m)
+    }
+    tokens_from_units(n)
+}
+
+/// The last message is the completion, the rest (plus tool defs) the prompt.
+pub fn usage_after_assistant(history: &[Arc<Message>], tool_units: u64) -> Usage {
+    if history.is_empty() {
+        return Usage::estimate(0, 0)
+    }
+    let last = history.len() - 1
+    let mut prompt_units = tool_units
+    for m in &history[..last] {
+        prompt_units += message_units(m)
+    }
+    let completion_units = match history[last].role {
+        Role::Assistant => message_units(&history[last])
+        _ => 0
+    }
+    Usage::estimate(tokens_from_units(prompt_units), tokens_from_units(completion_units))
+}
+
+// ---- context thresholds ----
+/// Used share of the window in percent; `None` without both figures or a zero window.
+pub fn autocompact_pct(usage_total: Option<u64>, context_length: Option<u64>) -> Option<u32> {
+    let used = usage_total?
+    let max = context_length?
+    if max == 0 {
+        return None
+    }
+    let q = used / max
+    let r = used % max
+    Some(u32::saturating_from(q.saturating_mul(100).saturating_add(r.saturating_mul(100) / max)))
+}
+
+pub fn should_autocompact(
+    usage_total: Option<u64>,
+    context_length: Option<u64>,
+    threshold: Option<u32>,
+) -> bool {
+    let Some(t) = threshold else {
+        return false
+    }
+    match autocompact_pct(usage_total, context_length) {
+        Some(pct) => pct >= t
+        None => context_length.is_none() &&
+            usage_total.map_or(false, fn(u) { u >= AUTOCOMPACT_ABS_FLOOR_TOKENS })
+    }
+}
+
+/// Compact at a turn boundary earlier than mid-turn: threshold lowered by the headroom, never below half.
+pub fn should_compact_at_boundary(
+    usage_total: Option<u64>,
+    context_length: Option<u64>,
+    threshold: Option<u32>,
+) -> bool {
+    let Some(t) = threshold else {
+        return false
+    }
+    let lowered = t.saturating_sub(BOUNDARY_COMPACT_HEADROOM_PCT).max((t + 1) / 2)
+    match autocompact_pct(usage_total, context_length) {
+        Some(pct) => pct >= lowered
+        None => {
+            let floor = AUTOCOMPACT_ABS_FLOOR_TOKENS *
+                (100 - u64::from(BOUNDARY_COMPACT_HEADROOM_PCT)) /
+                100
+            context_length.is_none() && usage_total.map_or(false, fn(u) { u >= floor })
+        }
+    }
+}
+
+/// Is moving navigation rounds to a cheaper model worth the prefix re-bill?
+pub fn navigation_downshift_pays(
+    prefix: u64,
+    miss_over_hit: f64,
+    completion_over_hit: f64,
+    observed_reasoning_per_round_trip: Option<u64>,
+) -> bool {
+    if prefix == 0 || miss_over_hit <= 1.0 {
+        return true
+    }
+    let per = match observed_reasoning_per_round_trip {
+        Some(n) => NAV_DOWNSHIFT_SAVED_TOKENS.min(n)
+        None => NAV_DOWNSHIFT_SAVED_TOKENS
+    }
+    let saved = (NAV_DOWNSHIFT_CHAIN_ROUND_TRIPS * per) as f64 * completion_over_hit
+    let cost = 2.0 * prefix as f64 * NAV_DOWNSHIFT_PREFIX_LOST * (miss_over_hit - 1.0)
+    saved > cost
+}
+
+/// Does stripping `reasoning` tokens from history pay for the prefix break it causes?
+pub fn reasoning_strip_pays(
+    context: u64,
+    reasoning: u64,
+    round_trips: u64,
+    miss_over_hit: f64,
+) -> bool {
+    if reasoning == 0 {
+        return false
+    }
+    if miss_over_hit <= 1.0 {
+        return true
+    }
+    let retained = context.saturating_sub(reasoning) as f64
+    round_trips as f64 * reasoning as f64 > retained * (miss_over_hit - 1.0)
+}
+
+pub fn prune_floor_default(context_length: Option<u64>) -> u64 {
+    match context_length {
+        Some(0) => PRUNE_ABS_FLOOR_TOKENS
+        None => PRUNE_ABS_FLOOR_TOKENS
+        Some(c) => PRUNE_KNOWN_CTX_FLOOR_TOKENS.min(
+            c.saturating_mul(PRUNE_WINDOW_BACKSTOP_PCT) / 100,
+        ).max(1)
+    }
+}
+
+pub fn should_prune_stale_now(
+    usage_total: Option<u64>,
+    context_length: Option<u64>,
+    threshold: Option<u32>,
+    prune_floor: Option<u64>,
+) -> bool {
+    let relative = context_length.is_some() &&
+        should_autocompact(
+            usage_total,
+            context_length,
+            threshold.map(fn(t) { t.saturating_sub(PRUNE_HEADROOM_PCT) }),
+        )
+    let abs_floor = match prune_floor {
+        Some(f) => f
+        None => prune_floor_default(context_length)
+    }
+    let absolute = usage_total.map_or(false, fn(u) { u >= abs_floor })
+    relative || absolute
+}
+
+/// Usage after reclaiming `bytes_reclaimed` bytes (about 4 per token).
+pub fn discount_usage(usage: Option<u64>, bytes_reclaimed: usize) -> Option<u64> {
+    usage.map(fn(u) { u.saturating_sub((bytes_reclaimed as u64 + 3) / 4) })
+}
+
+// ---- next-round-trip estimate ----
+/// Warm (cached prefix) and cold price of one more round trip.
+pub struct RoundTripEstimate {
+    pub prompt_tokens: u64
+    pub warm: CostInfo
+    pub cold: CostInfo
+}
+
+/// `price(prompt, completion, requests, cached)`; `None` when neither side is priced.
+pub fn estimate_round_trip_cost<F>(
+    price: F,
+    prompt_tokens: u64,
+    warm_cached_tokens: u64,
+) -> Option<RoundTripEstimate> where F: Fn(u64, u64, u64, u64) -> CostInfo {
+    let warm = price(
+        prompt_tokens,
+        ESTIMATE_OUTPUT_TOKENS,
+        1,
+        warm_cached_tokens.min(prompt_tokens),
+    )
+    let cold = price(prompt_tokens, ESTIMATE_OUTPUT_TOKENS, 1, 0)
+    if warm.cents.is_none() && cold.cents.is_none() {
+        return None
+    }
+    Some(RoundTripEstimate { prompt_tokens, warm, cold })
+}

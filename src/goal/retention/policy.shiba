@@ -1,0 +1,252 @@
+//! Retention: tunable ceilings, [`Policy`], and the startup advisory.
+//!
+//! Soft-cap advisory only; nothing here deletes. The knobs are readable separately from the
+//! scanning and sweeping machinery so `doctor` and `/gc` can share one definition.
+use std::path::Path
+
+use pkg::base::limits::{RETENTION_BUILD_CACHE_DAYS, RETENTION_BUILD_CACHE_MAX_BYTES, RETENTION_DATA_DIR_SOFT_CAP_BYTES, RETENTION_RECLAIMABLE_ADVISORY_BYTES, RETENTION_WORKTREE_DAYS}
+use pkg::config::settings::Settings
+use pkg::goal::retention::plan::{human_bytes, Usage}
+use pkg::goal::retention::scan::{measure_in, walk_sizes, Roots}
+
+/// Index database sidecars, as SQLite names them. Deleting `.db` alone strands both.
+pub const DB_SIDECARS: [&str; 2] = ["-wal", "-shm"]
+
+/// Build cache retention days: a hard window, no per-user knob.
+pub const BUILD_CACHE_RETENTION_DAYS: u64 = RETENTION_BUILD_CACHE_DAYS
+
+/// Default per-repo build cache ceiling.
+pub const BUILD_CACHE_MAX_BYTES: u64 = RETENTION_BUILD_CACHE_MAX_BYTES
+
+/// Prunable `target/` subdirectories, lowest-cost first.
+///
+/// `incremental/` is per-tree ephemeral and `examples/` is built but unused; `deps/` is deliberately
+/// absent because a second goal run reuses it.
+pub const PRUNABLE_SUBDIRS: [&str; 4] = [
+    "debug/incremental",
+    "release/incremental",
+    "debug/examples",
+    "release/examples",
+]
+
+/// Goal worktree retention days, shorter than the build cache's: idleness here means the run
+/// crashed, was cancelled, or was killed.
+pub const WORKTREE_RETENTION_DAYS: u64 = RETENTION_WORKTREE_DAYS
+
+/// Soft ceiling on the whole data directory, above which the user is told once per run
+/// Nothing is removed on account of it.
+pub const DATA_DIR_SOFT_CAP_BYTES: u64 = RETENTION_DATA_DIR_SOFT_CAP_BYTES
+
+/// Reclaimable bytes above which the advisory speaks even under the soft cap.
+pub const RECLAIMABLE_ADVISORY_BYTES: u64 = RETENTION_RECLAIMABLE_ADVISORY_BYTES
+
+/// The prunable subdirectories that exist under `cache`, with their sizes.
+pub fn prunable_subdirs(cache: &str) -> Vec<(String, &'static str, u64)> {
+    let mut out: Vec<(String, &'static str, u64)> = Vec::new()
+    for rel in PRUNABLE_SUBDIRS {
+        let p = format("{cache}/{rel}")
+        if !std::path::Path::new(p.as_str()).is_dir() {
+            continue
+        }
+        let mut bytes: u64 = 0
+        for (_, b) in walk_sizes(&p) {
+            bytes = bytes.saturating_add(b)
+        }
+        if bytes > 0 {
+            out.push((p, rel, bytes))
+        }
+    }
+    out
+}
+
+/// Every root the advisory's figures cover.
+///
+/// Goal worktrees can live OUTSIDE the platform data dir, and a user reading a total needs to know
+/// which trees it is a total OF — one root never scanned is how 5.4 GB sat unnoticed beside a
+/// 10.6 GB data dir.
+fn advisory_roots(roots: &Roots) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(d) = &roots.data {
+        out.push(d.clone())
+    }
+    for wt in roots.worktrees.iter() {
+        if !out.iter().any(fn(r) { Path::new(wt.as_str()).starts_with(r.as_str()) }) {
+            out.push(wt.clone())
+        }
+    }
+    out
+}
+
+/// The advisory for one measurement, or `None` when there is nothing to say.
+///
+/// Pure, so the wording and both thresholds are testable without a multi-gigabyte fixture, and
+/// composed in core so the TUI and the GUI say the same thing.
+pub fn advisory_text(usage: &Usage, reclaimable: u64, roots: &Vec<String>) -> Option<String> {
+    let total = usage.total()
+    let over_cap = total > DATA_DIR_SOFT_CAP_BYTES
+    let worth_sweeping = reclaimable >= RECLAIMABLE_ADVISORY_BYTES
+    if !over_cap && !worth_sweeping {
+        return None
+    }
+    let where_: String
+    if roots.is_empty() {
+        where_ = String::new()
+    } else if roots.len() == 1 {
+        where_ = format(" under {}", roots[0])
+    } else {
+        let mut joined = String::new()
+        for r in roots {
+            if !joined.is_empty() {
+                joined.push_str(", ")
+            }
+            joined.push_str(r)
+        }
+        where_ = format(" across {} roots ({joined})", roots.len())
+    }
+    let mut msg = format(
+        "shibacode's data is {}{where_}: {} of build caches, {} of goal worktrees, {} of code indexes, {} of sessions.",
+        human_bytes(total),
+        human_bytes(usage.build_cache),
+        human_bytes(usage.worktrees),
+        human_bytes(usage.code_index),
+        human_bytes(usage.sessions),
+    )
+    if over_cap {
+        msg.push_str(
+            &format(" That is over the {} soft limit.", human_bytes(DATA_DIR_SOFT_CAP_BYTES)),
+        )
+    }
+    if worth_sweeping {
+        msg.push_str(
+            &format(
+                " {} of it is reclaimable \u{2014} run `/gc` to see what, and `/gc apply` to reclaim it.",
+                human_bytes(reclaimable),
+            ),
+        )
+    } else {
+        msg.push_str(
+            " Build caches and code indexes are regenerable; `/gc` never offers a goal worktree that holds uncommitted or unmerged work \u{2014} run `/gc` to see what can be reclaimed, and `/gc apply` to reclaim it.",
+        )
+    }
+    msg.push_str(" Nothing has been deleted.")
+    Some(msg)
+}
+
+/// The advisory the background scan computed, once it has landed.
+///
+/// A missing cell means the scan has not finished (or was never started), and
+/// [`soft_cap_advisory`] falls back to the cheap measurement.
+static PRECOMPUTED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new()
+
+/// Start the retention scan off the first-paint path.
+///
+/// Walks every root and runs the full `/gc` dry run, which on a 16 GB tree is seconds of `stat`, so
+/// it must never sit between the user and their prompt. Fire-and-forget: a scan that has not
+/// finished when the advisories are emitted leaves [`soft_cap_advisory`] on its cheaper fallback.
+pub fn spawn_startup_advisory(policy: Policy) {
+    let _ = std::thread::spawn(
+        move fn() {
+            let p = plan_or_default(&policy)
+            let roots = Roots::current()
+            let _ = PRECOMPUTED.set(advisory_text(&p.usage, p.bytes(), &advisory_roots(&roots)))
+        },
+    )
+}
+
+fn plan_or_default(policy: &Policy) -> pkg::goal::retention::plan::Plan {
+    pkg::goal::retention::plan::plan(policy).unwrap_or_else(
+        fn(_) { pkg::goal::retention::plan::Plan::default() },
+    )
+}
+
+/// One line naming what shibacode has left on disk and what to do about it, or `None`.
+///
+/// Returns the backgrounded scan's answer when [`spawn_startup_advisory`] has finished; otherwise
+/// falls back to the soft-cap measurement alone. The fallback deliberately does NOT run the `/gc`
+/// dry run inline — a front-end that forgot to background the scan must not pay for it at startup.
+pub fn soft_cap_advisory() -> Option<String> {
+    if let Some(cached) = PRECOMPUTED.get() {
+        return cached.clone()
+    }
+    let roots = Roots::current()
+    advisory_text(&measure_in(&roots), 0, &advisory_roots(&roots))
+}
+
+/// What retention is allowed to remove.
+///
+/// `None` means "no age bound" — keep everything that is not provably orphaned. The defaults are
+/// deliberately unaggressive: E-4 is about growth being bounded and visible, not small, so a user
+/// who has configured nothing must never lose a session to this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// Delete session files untouched for this many days. `None` = never.
+    pub session_days: Option<u32>
+    /// Delete indexes untouched for this many days. Orphan reclamation is independent.
+    pub index_days: Option<u32>
+    /// Per-repo cache ceiling. `None` = default; `Some(0)` = rule off.
+    pub build_cache_max_bytes: Option<u64>
+    /// Worktree idle window. `None` = default; `Some(0)` = rule off.
+    pub worktree_days: Option<u32>
+}
+
+impl Policy {
+    /// Everything unset.
+    pub fn new() -> Policy {
+        Policy {
+            session_days: None,
+            index_days: None,
+            build_cache_max_bytes: None,
+            worktree_days: None,
+        }
+    }
+    /// Policy from resolved settings.
+    ///
+    /// The four keys are read through `Settings::get_u64`, which already carries the resolved layer
+    /// and the schema default, so no new `Settings` fields are needed.
+    pub fn from_settings(s: &Settings) -> Policy {
+        Policy {
+            session_days: to_days(s.get_u64("session_retention_days")),
+            index_days: to_days(s.get_u64("index_retention_days")),
+            build_cache_max_bytes: match s.get_u64("build_cache_max_gb") {
+                Some(gb) => Some(gb.saturating_mul(1073741824))
+                None => None
+            },
+            worktree_days: to_days(s.get_u64("worktree_retention_days")),
+        }
+    }
+    /// Effective cache ceiling. `Some(0)` is the rule switched off.
+    pub fn build_cache_cap(&self) -> Option<u64> {
+        match self.build_cache_max_bytes {
+            Some(0) => None
+            Some(n) => Some(n)
+            None => Some(BUILD_CACHE_MAX_BYTES)
+        }
+    }
+    /// Effective worktree idle window, same convention.
+    pub fn worktree_window(&self) -> Option<u64> {
+        match self.worktree_days {
+            Some(0) => None
+            Some(n) => Some(u64::saturating_from(n))
+            None => Some(WORKTREE_RETENTION_DAYS)
+        }
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Policy {
+        Policy::new()
+    }
+}
+
+fn to_days(n: Option<u64>) -> Option<u32> {
+    match n {
+        Some(v) => {
+            if v > 4294967295 {
+                Some(4294967295)
+            } else {
+                Some(v as u32)
+            }
+        }
+        None => None
+    }
+}

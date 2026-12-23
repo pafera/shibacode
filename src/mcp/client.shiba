@@ -1,0 +1,762 @@
+//! Mcp: the client — handshake, request/response multiplexing, tool calls.
+//! One reader thread owns the read half and hands each
+//! response to the waiter registered under its id; every public method writes a request, registers
+//! a channel, then waits on it with the `mcp` timeout.
+use std::collections::Map
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}
+use std::sync::{Arc, Mutex, mpsc}
+
+use pkg::base::limits::MAX_MCP_LINE_BYTES
+use pkg::base::log
+use pkg::config::grants::Vault
+use pkg::config::project::Store
+use pkg::config::timeouts::ResolvedTimeouts
+use pkg::mcp::config::{McpServerConfig, validate_server_config}
+use pkg::mcp::transport::{Kind, Line, LineReader, LineWriter, Transport, kill_child, reap_child}
+use pkg::mcp::types::{CallToolParams, CallToolResult, FIRST_REQUEST_ID, GetPromptParams, GetPromptResult, INIT_REQUEST_ID, InitializeResult, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, ListPromptsResult, ListResourcesResult, ListToolsResult, Prompt, ReadResourceParams, ReadResourceResult, Resource, ServerInfo, TOOLS_LIST_REQUEST_ID, ToolDescription, ToolContent, initialize_params}
+
+/// A connected MCP server.
+pub struct McpClient {
+    writer: Arc<Mutex<LineWriter>>
+    /// Requests waiting on a reply, keyed by id. Registered before the write, so a reply that
+    /// arrives immediately cannot miss its waiter.
+    pending: Arc<Mutex<Map<u64, mpsc::Sender<JsonRpcMessage>>>>
+    server: String
+    server_info: ServerInfo
+    /// Set by `notifications/tools/list_changed`; cleared by `refresh_tools`.
+    tool_list_changed: Arc<AtomicBool>
+    next_id: Arc<AtomicU64>
+    tools: Arc<Mutex<Vec<ToolDescription>>>
+    /// The child or bridge to tear down. `None` after `shutdown`.
+    handle: Mutex<Option<Kind>>
+    /// `mcp` and `mcp_init` as resolved at connect time, so a mid-session config change cannot
+    /// move the deadline under a request that is already waiting.
+    timeouts: ResolvedTimeouts
+}
+
+/// Steps 1-2 of connect: `initialize`, then `notifications/initialized`. The caller kills the
+/// transport on `Err`.
+fn handshake(transport: &mut Transport, name: &str, timeouts: &ResolvedTimeouts) -> Result<
+    InitializeResult,
+    String,
+> {
+    // ── 1. initialize, before the reader thread exists ────────────
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: INIT_REQUEST_ID,
+        method: "initialize",
+        params: Some(initialize_params().to_json()),
+    }
+    transport.send(&request.to_json().to_string()).map_err(
+        fn(_) { format("MCP server {name}: failed to send initialize") },
+    )?
+    let Ok(first) = receive_with_timeout(transport, timeouts.mcp_init_timeout()) else {
+        return Err(format("MCP server {name}: initialize timed out"))
+    }
+    let line = match first {
+        Line::Line(l) => l
+        // An oversized frame is an error, rendered as below.
+        Line::Oversized => {
+            return Err(format("MCP server {name}: initialize returned no data (server exited)"))
+        }
+        Line::Eof => {
+            let stderr = transport.drain_stderr()
+            return Err(format("MCP server {name} exited during initialization. stderr: {stderr}"))
+        }
+    }
+    let msg = JsonRpcMessage::from_value(
+        &std::json::parse(&line).unwrap_or(std::json::Value::Null),
+    ).map_err(fn(_) { format("MCP server {name}: invalid JSON in initialize response") })?
+    let init_result = match msg {
+        JsonRpcMessage::Response(r) => {
+            std::json::from_value::<InitializeResult>(&r.result).map_err(
+                fn(_) { format("MCP server {name}: invalid InitializeResult") },
+            )?
+        }
+        JsonRpcMessage::Error(e) => {
+            return Err(
+                format(
+                    "MCP server {name} returned error during initialize: {} ({})",
+                    e.error.message,
+                    code_text(e.error.code),
+                ),
+            )
+        }
+        _ => {
+            return Err(format("MCP server {name}: unexpected message type during initialize"))
+        }
+    }
+    // ── 2. initialized notification ───────────────────────────────
+    let notif = JsonRpcNotification {
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+        params: None,
+    }
+    let _ = transport.send(&notif.to_json().to_string())
+    Ok(init_result)
+}
+
+/// An error code as a bare integer.
+fn code_text(code: i32) -> String {
+    format("{code}")
+}
+
+impl McpClient {
+    /// Spawn the server and run the initialize handshake.
+    pub fn connect(
+        store: &Store,
+        vault: &dyn Vault,
+        cwd: &str,
+        name: &str,
+        cfg: &McpServerConfig,
+    ) -> Result<McpClient, String> {
+        McpClient::connect_with_timeouts(store, vault, cwd, name, cfg, resolve_timeouts(cwd))
+    }
+    /// [`McpClient::connect`] with the deadlines named, so a test can drive the timeout paths
+    /// without writing a config file.
+    pub fn connect_with_timeouts(
+        store: &Store,
+        vault: &dyn Vault,
+        cwd: &str,
+        name: &str,
+        cfg: &McpServerConfig,
+        timeouts: ResolvedTimeouts,
+    ) -> Result<McpClient, String> {
+        // Validated here, at the single choke point every route funnels through. The check used to
+        // live only in the TUI's `/mcp add`, so a hand-edited config, one written by an older
+        // version, and a runtime `connect_server` all spawned unvalidated — and this is what stops
+        // `args` from becoming `sh -c '…'`.
+        validate_server_config(name, cfg).map_err(
+            fn(e) { format("refusing to launch MCP server: {e}") },
+        )?
+        let mut transport = Transport::spawn(store, vault, cwd, name, cfg)?
+        let init_result = match handshake(&mut transport, name, &timeouts) {
+            Ok(r) => r
+            Err(e) => {
+                transport.kill()
+                return Err(e)
+            }
+        }
+        // ── 3. split, and start the reader ────────────────────────────
+        let (writer, reader, handle) = transport.into_parts()
+        let writer = Arc::new(Mutex::new(writer))
+        let pending: Arc<Mutex<Map<u64, mpsc::Sender<JsonRpcMessage>>>> = Arc::new(
+            Mutex::new(Map::new()),
+        )
+        let tool_list_changed = Arc::new(AtomicBool::new(false))
+        let tools: Arc<Mutex<Vec<ToolDescription>>> = Arc::new(Mutex::new(Vec::new()))
+        let reader_pending = pending.clone()
+        let reader_tlc = tool_list_changed.clone()
+        let reader_writer = writer.clone()
+        let reader_server = name.to_string()
+        let _ = std::thread::spawn(
+            move fn() {
+                reader_loop(reader, reader_pending, reader_tlc, reader_writer, reader_server)
+            },
+        )
+        let mut client = McpClient {
+            writer,
+            pending,
+            server: name.to_string(),
+            server_info: init_result.server_info,
+            tool_list_changed,
+            next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
+            tools,
+            handle: Mutex::new(Some(handle)),
+            timeouts,
+        }
+        // ── 4. the initial tools/list, through the reader ─────────────
+        match client.fetch_tools() {
+            Ok(t) => {
+                let n = t.len()
+                {
+                    let mut g = client.tools.lock()
+                    *g = t
+                }
+                log::info("mcp", &format("MCP server {name} connected ({n} tools)"))
+            }
+            Err(e) => {
+                client.kill()
+                return Err(e)
+            }
+        }
+        Ok(client)
+    }
+    /// Write one request and wait for its reply. The waiter is registered *before* the write, or a
+    /// reply arriving immediately would find no channel and be dropped.
+    fn send_request(
+        &self,
+        id: u64,
+        method: &str,
+        params: Option<std::json::Value>,
+        dropped: &str,
+        timed_out: &str,
+    ) -> Result<JsonRpcMessage, String> {
+        let (tx, rx) = mpsc::channel::<JsonRpcMessage>()
+        let _ = self.pending.lock().insert(id, tx)
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0",
+            id,
+            method: method.to_string(),
+            params,
+        }
+        if let Err(e) = self.writer.lock().write_line(&request.to_json().to_string()) {
+            let _ = self.pending.lock().remove(&id)
+            return Err(format("MCP server {}: {method} send failed: {e}", self.server))
+        }
+        match rx.recv_timeout(self.timeouts.mcp_timeout()) {
+            Ok(m) => Ok(m)
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.pending.lock().remove(&id)
+                Err(dropped.to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.pending.lock().remove(&id)
+                Err(timed_out.to_string())
+            }
+        }
+    }
+    /// `send_request` with the generic error texts: the initial
+    /// `tools/list` and the refresh.
+    fn send_generic(&self, id: u64, method: &str, params: Option<std::json::Value>) -> Result<
+        JsonRpcMessage,
+        String,
+    > {
+        self.send_request(
+            id,
+            method,
+            params,
+            "MCP response channel dropped (server crashed?)",
+            "MCP request timed out after 30s",
+        )
+    }
+    /// `send_request` with per-method error texts for prompts/resources, which have no tool name.
+    fn send_method(&self, id: u64, method: &str, params: Option<std::json::Value>) -> Result<
+        JsonRpcMessage,
+        String,
+    > {
+        self.send_request(
+            id,
+            method,
+            params,
+            &format("MCP server {}: {method} response channel dropped", self.server),
+            &format("MCP server {}: {method} timed out", self.server),
+        )
+    }
+    fn fetch_tools(&self) -> Result<Vec<ToolDescription>, String> {
+        let msg = self.send_generic(TOOLS_LIST_REQUEST_ID, "tools/list", None)?
+        let result = match msg {
+            JsonRpcMessage::Response(r) => {
+                let Ok(v) = std::json::from_value::<ListToolsResult>(&r.result) else {
+                    return Err(format("MCP server {}: invalid ListToolsResult", self.server))
+                }
+                v
+            }
+            JsonRpcMessage::Error(e) => {
+                return Err(
+                    format(
+                        "MCP server {} returned error during tools/list: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                return Err(
+                    format("MCP server {}: unexpected message type during tools/list", self.server),
+                )
+            }
+        }
+        Ok(result.tools)
+    }
+    /// Call a tool and render its content. A single text part comes back bare; anything else is
+    /// labelled, so a caller can tell a resource block from prose.
+    pub fn call_tool(&self, name: &str, arguments: std::json::Value) -> Result<String, String> {
+        let id = self.next_id.fetch_add(1)
+        let params = CallToolParams { name: name.to_string(), arguments }
+        let msg = self.send_request(
+            id,
+            "tools/call",
+            Some(params.to_json()),
+            &format(
+                "MCP server {}: tools/call response channel dropped (server crashed?)",
+                self.server,
+            ),
+            &format("MCP server {}: tools/call for {name} timed out", self.server),
+        )?
+        let result = match msg {
+            JsonRpcMessage::Response(r) => {
+                let Ok(v) = std::json::from_value::<CallToolResult>(&r.result) else {
+                    return Err(format("MCP server {}: invalid CallToolResult", self.server))
+                }
+                v
+            }
+            JsonRpcMessage::Error(e) => {
+                return Err(
+                    format(
+                        "MCP server {} returned error during tools/call for {name}: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                return Err(
+                    format("MCP server {}: unexpected message type during tools/call", self.server),
+                )
+            }
+        }
+        let output = render_content(&result.content)
+        if result.is_error {
+            return Err(format("MCP tool {name} returned error: {output}"))
+        }
+        Ok(output)
+    }
+    /// The tool descriptions captured at handshake (and by the last refresh).
+    pub fn tools(&self) -> Vec<ToolDescription> {
+        self.tools.lock().clone()
+    }
+    pub fn tool_count(&self) -> usize {
+        self.tools.lock().len()
+    }
+    /// Whether `tools/list_changed` arrived and no refresh has consumed it (test wait hook).
+    #[cfg(test)]
+    pub fn list_changed_pending(&self) -> bool {
+        self.tool_list_changed.load()
+    }
+    /// Re-issue `tools/list` when the server said its list changed. `false` when nothing was needed,
+    /// which is the common case: the flag is only set by the notification.
+    pub fn refresh_tools(&self) -> Result<bool, String> {
+        if !self.tool_list_changed.load() {
+            return Ok(false)
+        }
+        let id = self.next_id.fetch_add(1)
+        let msg = self.send_generic(id, "tools/list", None)?
+        let result = match msg {
+            JsonRpcMessage::Response(r) => {
+                let Ok(v) = std::json::from_value::<ListToolsResult>(&r.result) else {
+                    return Err(format("MCP server {}: invalid ListToolsResult", self.server))
+                }
+                v
+            }
+            JsonRpcMessage::Error(e) => {
+                return Err(
+                    format(
+                        "MCP server {} returned error during tools/list: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                return Err(
+                    format("MCP server {}: unexpected message type during tools/list", self.server),
+                )
+            }
+        }
+        let n = result.tools.len()
+        {
+            let mut g = self.tools.lock()
+            *g = result.tools
+        }
+        self.tool_list_changed.store(false)
+        log::info("mcp", &format("MCP server {} tool list refreshed ({n} tools)", self.server))
+        Ok(true)
+    }
+    pub fn list_prompts(&self) -> Result<Vec<Prompt>, String> {
+        let id = self.next_id.fetch_add(1)
+        let msg = self.send_method(id, "prompts/list", None)?
+        match msg {
+            JsonRpcMessage::Response(r) => {
+                match std::json::from_value::<ListPromptsResult>(&r.result) {
+                    Ok(v) => Ok(v.prompts)
+                    Err(_) => {
+                        Err(format("MCP server {}: invalid ListPromptsResult", self.server))
+                    }
+                }
+            }
+            JsonRpcMessage::Error(e) => {
+                Err(
+                    format(
+                        "MCP server {} returned error during prompts/list: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                Err(
+                    format(
+                        "MCP server {}: unexpected message type during prompts/list",
+                        self.server,
+                    ),
+                )
+            }
+        }
+    }
+    pub fn get_prompt(&self, name: &str, arguments: Option<Map<String, String>>) -> Result<
+        GetPromptResult,
+        String,
+    > {
+        let id = self.next_id.fetch_add(1)
+        let params = GetPromptParams { name: name.to_string(), arguments }
+        let msg = self.send_method(id, "prompts/get", Some(params.to_json()))?
+        match msg {
+            JsonRpcMessage::Response(r) => {
+                match std::json::from_value::<GetPromptResult>(&r.result) {
+                    Ok(v) => Ok(v)
+                    Err(_) => Err(format("MCP server {}: invalid GetPromptResult", self.server))
+                }
+            }
+            JsonRpcMessage::Error(e) => {
+                Err(
+                    format(
+                        "MCP server {} returned error during prompts/get: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                Err(
+                    format("MCP server {}: unexpected message type during prompts/get", self.server),
+                )
+            }
+        }
+    }
+    pub fn list_resources(&self) -> Result<Vec<Resource>, String> {
+        let id = self.next_id.fetch_add(1)
+        let msg = self.send_method(id, "resources/list", None)?
+        match msg {
+            JsonRpcMessage::Response(r) => {
+                match std::json::from_value::<ListResourcesResult>(&r.result) {
+                    Ok(v) => Ok(v.resources)
+                    Err(_) => {
+                        Err(format("MCP server {}: invalid ListResourcesResult", self.server))
+                    }
+                }
+            }
+            JsonRpcMessage::Error(e) => {
+                Err(
+                    format(
+                        "MCP server {} returned error during resources/list: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                Err(
+                    format(
+                        "MCP server {}: unexpected message type during resources/list",
+                        self.server,
+                    ),
+                )
+            }
+        }
+    }
+    pub fn read_resource(&self, uri: &str) -> Result<ReadResourceResult, String> {
+        let id = self.next_id.fetch_add(1)
+        let params = ReadResourceParams { uri: uri.to_string() }
+        let msg = self.send_method(id, "resources/read", Some(params.to_json()))?
+        match msg {
+            JsonRpcMessage::Response(r) => {
+                match std::json::from_value::<ReadResourceResult>(&r.result) {
+                    Ok(v) => Ok(v)
+                    Err(_) => Err(format("MCP server {}: invalid ReadResourceResult", self.server))
+                }
+            }
+            JsonRpcMessage::Error(e) => {
+                Err(
+                    format(
+                        "MCP server {} returned error during resources/read: {} ({})",
+                        self.server,
+                        e.error.message,
+                        code_text(e.error.code),
+                    ),
+                )
+            }
+            _ => {
+                Err(
+                    format(
+                        "MCP server {}: unexpected message type during resources/read",
+                        self.server,
+                    ),
+                )
+            }
+        }
+    }
+    pub fn server_info(&self) -> &ServerInfo {
+        &self.server_info
+    }
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+    /// Send `shutdown` then `exit`, then reap the child or stop the bridge. Idempotent: the second
+    /// call finds no handle and returns.
+    pub fn shutdown(&self) {
+        {
+            let mut w = self.writer.lock()
+            let _ = w.write_line("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}")
+            let _ = w.write_line("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        }
+        let taken = self.handle.lock().take()
+        let Some(mut kind) = taken else {
+            return
+        }
+        match &mut kind {
+            Kind::Stdio(child) => reap_child(child, &self.server)
+            Kind::Http(h) => {
+                // The stop flag plus a closed channel end the
+                // thread, which would otherwise stay parked in `recv`.
+                h.stop.store(true)
+                self.writer.lock().close()
+            }
+        }
+    }
+    /// Kill without the handshake (a failed connect). Idempotent.
+    fn kill(&self) {
+        let taken = self.handle.lock().take()
+        let Some(mut kind) = taken else {
+            return
+        }
+        match &mut kind {
+            Kind::Stdio(child) => kill_child(child)
+            Kind::Http(h) => {
+                h.stop.store(true)
+                self.writer.lock().close()
+            }
+        }
+    }
+}
+
+/// Render a tool result's content blocks. A lone text part is bare (the common case, and the one
+/// where delimiters would be pure noise); anything else is labelled so a caller can tell a resource
+/// from prose.
+fn render_content(content: &[ToolContent]) -> String {
+    let single_text = content.len() == 1 &&
+        match content.first() {
+            Some(ToolContent::Text { .. }) => true
+            _ => false
+        }
+    let mut out = String::new()
+    for c in content.iter() {
+        if !out.is_empty() {
+            out.push('\n')
+        }
+        match c {
+            ToolContent::Text { text } => {
+                if single_text {
+                    out.push_str(text)
+                } else {
+                    out.push_str("---BEGIN text---\n")
+                    out.push_str(text)
+                    out.push_str("\n---END text---")
+                }
+            }
+            ToolContent::Resource { resource } => {
+                let mime_tag = match &resource.mime_type {
+                    Some(m) => format(" [{m}]")
+                    None => String::new()
+                }
+                out.push_str(
+                    &format("---BEGIN resource{mime_tag}---\n{}\n---END resource---", resource.text),
+                )
+            }
+        }
+    }
+    out
+}
+
+/// One frame read bounded by a deadline, so a hung `initialize` cannot block forever. `Err` when
+/// the deadline passes first.
+fn receive_with_timeout(transport: &mut Transport, limit: std::time::Duration) -> Result<Line, ()> {
+    // The read is blocking, so it runs on a helper thread and the deadline is enforced by the
+    // channel: a wedged server leaves one parked thread (ended when the caller kills the child),
+    // which is the price of a synchronous transport.
+    let (tx, rx) = mpsc::channel::<Line>()
+    let raw = transport.take_reader()
+    let (give_back, back) = mpsc::channel::<LineReader>()
+    let _ = std::thread::spawn(
+        move fn() {
+            let mut reader = raw
+            let line = reader.next_line()
+            let _ = tx.send(line)
+            let _ = give_back.send(reader)
+        },
+    )
+    match rx.recv_timeout(limit) {
+        Ok(line) => {
+            if let Ok(r) = back.recv_timeout(std::time::Duration::from_secs(1)) {
+                transport.put_reader(r)
+            }
+            Ok(line)
+        }
+        Err(_) => Err(())
+    }
+}
+
+/// The reader thread: dispatch replies to their waiter, answer server-initiated requests, and
+/// record the two notifications that change state.
+fn reader_loop(
+    mut reader: LineReader,
+    pending: Arc<Mutex<Map<u64, mpsc::Sender<JsonRpcMessage>>>>,
+    tool_list_changed: Arc<AtomicBool>,
+    writer: Arc<Mutex<LineWriter>>,
+    server: String,
+) {
+    loop {
+        match reader.next_line() {
+            Line::Eof => break
+            Line::Oversized => {
+                // One bad frame must not take every in-flight call down with it: drop it and
+                // resynchronize at the next newline.
+                log::warn(
+                    "mcp",
+                    &format(
+                        "MCP reader_loop: frame exceeded {MAX_MCP_LINE_BYTES} bytes, dropping it",
+                    ),
+                )
+                reader.skip_to_newline()
+            }
+            Line::Line(line) => {
+                let Ok(v) = std::json::parse(&line) else {
+                    log::warn("mcp", &format("MCP reader_loop: invalid JSON: {line}"))
+                    continue
+                }
+                let msg = match JsonRpcMessage::from_value(&v) {
+                    Ok(m) => m
+                    Err(e) => {
+                        log::warn("mcp", &format("MCP reader_loop: invalid JSON: {e}"))
+                        continue
+                    }
+                }
+                match &msg {
+                    JsonRpcMessage::Response(r) => dispatch(&pending, r.id, msg, &server)
+                    JsonRpcMessage::Error(e) => dispatch(&pending, e.id, msg, &server)
+                    JsonRpcMessage::Request(_) | JsonRpcMessage::PeerRequest(_) => {
+                        answer_server_request(&writer, &msg)
+                    }
+                    JsonRpcMessage::Notification(n) => {
+                        match n.method {
+                            "notifications/tools/list_changed" => {
+                                log::info("mcp", "MCP server: tools list changed — refresh pending")
+                                tool_list_changed.store(true)
+                            }
+                            "notifications/message" => {
+                                log::info("mcp", &format("MCP server notification: {}", n.method))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Reader exited — drop every waiter so an in-flight call errors instead of hanging.
+    pending.lock().clear()
+}
+
+fn dispatch(
+    pending: &Arc<Mutex<Map<u64, mpsc::Sender<JsonRpcMessage>>>>,
+    id: u64,
+    msg: JsonRpcMessage,
+    server: &str,
+) {
+    let taken = pending.lock().remove(&id)
+    match taken {
+        Some(tx) => {
+            let _ = tx.send(msg)
+        }
+        None => {
+            log::warn(
+                "mcp",
+                &format(
+                    "MCP reader_loop: no pending request for id={id}, dropping response ({server})",
+                ),
+            )
+        }
+    }
+}
+
+/// Reply to a server→client request, echoing its id **verbatim** — the spec allows a string id, and
+/// a numeric-only reply would be dropped by such a peer.
+fn answer_server_request(writer: &Arc<Mutex<LineWriter>>, msg: &JsonRpcMessage) {
+    let Some(reply) = server_reply(msg) else {
+        return
+    }
+    let _ = writer.lock().write_line(&reply.to_string())
+}
+
+/// The reply to a server-initiated request, or `None` for any other message.
+pub fn server_reply(msg: &JsonRpcMessage) -> Option<std::json::Value> {
+    let id = match msg {
+        JsonRpcMessage::Request(r) => r.id.to_json()
+        JsonRpcMessage::PeerRequest(p) => p.id.clone()
+        _ => return None
+    }
+    let method = match msg {
+        JsonRpcMessage::Request(r) => r.method.as_str()
+        JsonRpcMessage::PeerRequest(p) => p.method.as_str()
+        _ => return None
+    }
+    let reply = match method {
+        "ping" => object(
+            vec![("jsonrpc", std::json::Value::text("2.0")), ("id", id), ("result", json!({}))],
+        )
+        "sampling/createMessage" => {
+            log::info(
+                "mcp",
+                "MCP server requested sampling/createMessage — not supported, rejecting",
+            )
+            rpc_error(id, -32000, "sampling/createMessage not supported by shibacode")
+        }
+        other => {
+            log::warn(
+                "mcp",
+                &format("MCP reader_loop: unsupported server-initiated request: {other}"),
+            )
+            rpc_error(id, -32601, "Method not found")
+        }
+    }
+    Some(reply)
+}
+
+fn object(pairs: Vec<(&str, std::json::Value)>) -> std::json::Value {
+    let mut o = std::json::Object::new()
+    for (k, v) in pairs {
+        let _ = o.insert(k.to_string(), v)
+    }
+    std::json::Value::object(o)
+}
+
+fn rpc_error(id: std::json::Value, code: i64, message: &str) -> std::json::Value {
+    object(
+        vec![
+            ("jsonrpc", std::json::Value::text("2.0")),
+            ("id", id),
+            (
+                "error",
+                object(vec![("code", code.to_json()), ("message", std::json::Value::text(message))]),
+            ),
+        ],
+    )
+}
+
+/// `[timeouts]` as the project and global config resolve them, read without touching the keychain
+/// (an MCP server is spawned by a peer that never agreed to a keychain prompt).
+pub fn resolve_timeouts(cwd: &str) -> ResolvedTimeouts {
+    let global = pkg::base::paths::global_config_path().and_then(
+        fn(p) { pkg::config::service::load_global_at(&p.to_string_lossy()) },
+    )
+    let project = Store::from_env().ok().and_then(fn(s) { s.load(cwd) })
+    let pt = project.as_ref().and_then(fn(m) { m.get("timeouts") })
+    let gt = global.as_ref().and_then(fn(m) { m.get("timeouts") })
+    pkg::config::timeouts::resolve(pt, gt, None, None)
+}

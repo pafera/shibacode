@@ -1,0 +1,890 @@
+//! Session: one save = a `Plan` (built on the turn thread from shared `Arc`s, `Send`) applied
+//! to `Written`, the on-disk baseline the saver thread owns: a journal
+//! append while the journal is smaller than its snapshot, else a full snapshot.
+//! Redaction runs per node as it is first written; a node whose bytes needed no rewrite is
+//! marked clean, so a later snapshot serialises it without scanning it again. Clean marks and
+//! cached bytes hold for one redaction generation: when a secret is registered they are dropped,
+//! and if it is already on disk in plain text the next write is a full snapshot.
+use std::collections::Map
+use std::json::Writer
+use std::sync::Arc
+
+use pkg::base::limits::SESSION_SNAPSHOT_BUF_BYTES
+use pkg::base::redact::known
+use pkg::model::message::Message
+use pkg::model::tree::{MessageTree, Node}
+use pkg::model::turn::TurnRecord
+use pkg::session::cache::CacheSnapshot
+use pkg::session::io::Io
+use pkg::session::latest
+use pkg::session::meta
+use pkg::session::meta::SessionMeta
+use pkg::session::redact::{redact_json, redact_json_changed}
+use pkg::session::undo::{UndoRecord, bounded_for_persist}
+
+/// Everything one write needs; cheap to build (pointer copies plus the turn records).
+pub struct Plan {
+    pub path: String
+    pub id: String
+    pub model: String
+    pub cwd: String
+    pub created_unix: u64
+    pub updated_unix: u64
+    pub nodes: Vec<Arc<Node>>
+    pub root_id: String
+    pub active_leaf: String
+    pub leaves: Vec<String>
+    /// Shared with the session: a plan per round costs a pointer copy, not the records.
+    pub turns: Arc<Vec<Arc<TurnRecord>>>
+    pub cache: Option<Arc<CacheSnapshot>>
+    pub undo: Vec<Arc<UndoRecord>>
+    pub redo: Vec<Arc<UndoRecord>>
+}
+
+/// A persisted node; `red` holds its redacted bytes only when redaction changed them.
+#[derive(Clone)]
+struct NodeState {
+    node: Arc<Node>
+    red: Option<Arc<Vec<u8>>>
+    /// Serialised bytes need no redaction (false = not yet scanned, e.g. loaded from disk).
+    clean: bool
+}
+
+#[derive(Clone)]
+struct TurnPiece {
+    /// The record `raw` was serialised from (pointer-equal = unchanged).
+    rec: Arc<TurnRecord>
+    raw: Arc<Vec<u8>>
+    red: Option<Arc<Vec<u8>>>
+}
+
+#[derive(Clone)]
+struct StackPiece {
+    rec: Arc<UndoRecord>
+    red: Option<Arc<Vec<u8>>>
+}
+
+/// Work counters (operation-count tests: per-round work must not grow with history).
+#[derive(Clone)]
+pub struct Ops {
+    pub turns_serialised: u64
+    pub nodes_serialised: u64
+    pub node_states_copied: u64
+}
+
+impl Ops {
+    pub fn zero() -> Ops {
+        Ops {
+            turns_serialised: 0,
+            nodes_serialised: 0,
+            node_states_copied: 0,
+        }
+    }
+}
+
+/// What is on disk (snapshot plus journal) as of the last successful write.
+pub struct Written {
+    /// Fence of the snapshot on disk; None forces the next write to snapshot.
+    pub snapshot_id: Option<String>
+    pub snapshot_bytes: u64
+    pub journal_bytes: u64
+    /// The session file existed when this baseline was made.
+    pub from_disk: bool
+    /// A journal no snapshot fences (gap, or no `snapshot_id`): moved aside first.
+    pub journal_aside: bool
+    nodes: Vec<NodeState>
+    index: Map<String, usize>
+    turns: Vec<TurnPiece>
+    undo: Vec<StackPiece>
+    redo: Vec<StackPiece>
+    cache: Option<Arc<CacheSnapshot>>
+    /// Redaction generation the cached bytes and clean marks were computed at.
+    gen: u64
+    pub ops: Ops
+    /// Disk steps (tests cut a write at step N).
+    pub io: Io
+}
+
+/// No generation: the first write checks the files on disk for known secrets.
+const GEN_UNKNOWN: u64 = u64::MAX
+
+fn turn_raw(t: &TurnRecord, ops: &mut Ops) -> Arc<Vec<u8>> {
+    ops.turns_serialised += 1
+    let mut w = Writer::with_capacity(1024)
+    w.value(&t.to_json())
+    Arc::new(w.into_bytes())
+}
+
+fn jstr(s: &str) -> Vec<u8> {
+    let mut w = Writer::with_capacity(s.len() + 2)
+    w.string(s)
+    w.into_bytes()
+}
+
+fn pieces(stack: &[Arc<UndoRecord>]) -> Vec<StackPiece> {
+    stack.iter().map(
+        fn(r) { StackPiece { rec: r.clone(), red: None } },
+    ).collect::<Vec<StackPiece>>()
+}
+
+impl Written {
+    /// Nothing on disk: the first write snapshots.
+    pub fn none() -> Written {
+        Written {
+            snapshot_id: None,
+            snapshot_bytes: 0,
+            journal_bytes: 0,
+            from_disk: false,
+            journal_aside: false,
+            nodes: Vec::new(),
+            index: Map::new(),
+            turns: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            cache: None,
+            gen: known::generation(),
+            ops: Ops::zero(),
+            io: Io::real(),
+        }
+    }
+    /// The state `load` read (snapshot plus replayed journal).
+    pub fn from_load(
+        snapshot_id: Option<String>,
+        snapshot_bytes: u64,
+        journal_bytes: u64,
+        journal_aside: bool,
+        tree: &MessageTree,
+        turns: &[Arc<TurnRecord>],
+        cache: &Option<Arc<CacheSnapshot>>,
+        undo: &[Arc<UndoRecord>],
+        redo: &[Arc<UndoRecord>],
+    ) -> Written {
+        let nodes = tree.nodes.iter().map(
+            fn(n) {
+                NodeState {
+                    node: n.clone(),
+                    red: None,
+                    clean: false,
+                }
+            },
+        ).collect::<Vec<NodeState>>()
+        let mut ops = Ops::zero()
+        let turns = turns.iter().map(
+            fn(t) {
+                TurnPiece {
+                    rec: t.clone(),
+                    raw: turn_raw(t, &mut ops),
+                    red: None,
+                }
+            },
+        ).collect::<Vec<TurnPiece>>()
+        Written {
+            snapshot_id,
+            snapshot_bytes,
+            journal_bytes,
+            from_disk: true,
+            journal_aside,
+            nodes,
+            index: tree.index.clone(),
+            turns,
+            undo: pieces(undo),
+            redo: pieces(redo),
+            cache: cache.clone(),
+            gen: GEN_UNKNOWN,
+            ops,
+            io: Io::real(),
+        }
+    }
+    /// Forget every redaction outcome (a secret was registered since they were computed).
+    fn invalidate(&mut self) {
+        for n in &mut self.nodes {
+            n.red = None
+            n.clean = false
+        }
+        for t in &mut self.turns {
+            t.red = None
+        }
+        for x in &mut self.undo {
+            x.red = None
+        }
+        for x in &mut self.redo {
+            x.red = None
+        }
+    }
+}
+
+/// A known secret occurs in the file at `path` (read in chunks that overlap by a needle).
+fn file_has_known(path: &str) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false
+    }
+    let Ok(m) = f.metadata() else {
+        return false
+    }
+    let len = m.len()
+    let overlap = known::longest() as u64
+    if overlap == 0 {
+        return false
+    }
+    let chunk = SESSION_SNAPSHOT_BUF_BYTES as u64
+    let mut buf = vec![0u8; usize::saturating_from(chunk + overlap)]
+    let mut at = 0u64
+    while at < len {
+        let Ok(n) = f.read_at(&mut buf, at) else {
+            return false
+        }
+        if n == 0 {
+            break
+        }
+        if known::occurs_in(&buf[..n]) {
+            return true
+        }
+        at += chunk
+    }
+    false
+}
+
+/// Identical in every persisted field (pointer test first).
+pub fn node_unchanged(a: &Node, b: &Node) -> bool {
+    let same_message = Arc::ptr_eq(&a.message, &b.message) || a.message == b.message
+    same_message && a.parent_id == b.parent_id && a.branch_id == b.branch_id &&
+        a.created_unix == b.created_unix &&
+        a.finish_reason == b.finish_reason &&
+        a.turn_meta == b.turn_meta &&
+        a.origin == b.origin &&
+        match (&a.raw, &b.raw) {
+            (None, None) => true
+            (Some(x), Some(y)) => x.same(y)
+            _ => false
+        }
+}
+
+fn fresh(n: &Arc<Node>) -> NodeState {
+    NodeState {
+        node: n.clone(),
+        red: None,
+        clean: false,
+    }
+}
+
+/// Node bytes as persisted (redacted); caches the outcome in `st`.
+fn node_bytes(st: &mut NodeState, ops: &mut Ops) -> Arc<Vec<u8>> {
+    if let Some(r) = &st.red {
+        return r.clone()
+    }
+    ops.nodes_serialised += 1
+    // An undecoded node is written back verbatim.
+    let raw = match &st.node.raw {
+        Some(r) => r.bytes().to_vec()
+        None => {
+            let mut w = Writer::with_capacity(512)
+            w.value(&MessageTree::node_to_json(&st.node))
+            w.into_bytes()
+        }
+    }
+    if st.clean {
+        return Arc::new(raw)
+    }
+    let (out, changed) = redact_json_changed(raw)
+    let out = Arc::new(out)
+    st.clean = !changed
+    if changed {
+        st.red = Some(out.clone())
+    }
+    out
+}
+
+fn turn_bytes(t: &mut TurnPiece) -> Arc<Vec<u8>> {
+    if let Some(r) = &t.red {
+        return r.clone()
+    }
+    let r = Arc::new(redact_json(Vec::clone(&t.raw)))
+    t.red = Some(r.clone())
+    r
+}
+
+fn stack_bytes(p: &mut StackPiece) -> Arc<Vec<u8>> {
+    if let Some(r) = &p.red {
+        return r.clone()
+    }
+    let mut w = Writer::with_capacity(1024)
+    p.rec.write_persisted(&mut w)
+    let r = Arc::new(redact_json(w.into_bytes()))
+    p.red = Some(r.clone())
+    r
+}
+
+/// `p.nodes` against the written states: `keep` leading states are pointer-equal (reused in
+/// place, not copied); `tail` holds the states for `p.nodes[keep..]`.
+struct Delta {
+    keep: usize
+    tail: Vec<NodeState>
+    /// Indices into `tail` to upsert.
+    ups: Vec<usize>
+    removed: Vec<String>
+    /// Old positions unchanged: the index can be extended instead of rebuilt.
+    same_positions: bool
+}
+
+fn diff(w: &mut Written, p: &Plan) -> Delta {
+    let mut i = 0
+    while i < p.nodes.len() && i < w.nodes.len() && Arc::ptr_eq(&p.nodes[i], &w.nodes[i].node) {
+        i += 1
+    }
+    let keep = i
+    let mut states: Vec<NodeState> = Vec::with_capacity(p.nodes.len() - keep)
+    let mut ups: Vec<usize> = Vec::new()
+    let mut same_positions = p.nodes.len() >= w.nodes.len()
+    for j in i..p.nodes.len() {
+        let n = &p.nodes[j]
+        if same_positions && j < w.nodes.len() && n.id != w.nodes[j].node.id {
+            same_positions = false
+        }
+        match w.index.get(n.id.as_str()) {
+            Some(k) if node_unchanged(&w.nodes[*k].node, n) => {
+                let old = &w.nodes[*k]
+                states.push(
+                    NodeState {
+                        node: n.clone(),
+                        red: old.red.clone(),
+                        clean: old.clean,
+                    },
+                )
+            }
+            _ => {
+                ups.push(j - keep)
+                states.push(fresh(n))
+            }
+        }
+    }
+    w.ops.node_states_copied += states.len() as u64
+    let mut removed: Vec<String> = Vec::new()
+    if !same_positions {
+        let mut ids: Map<String, bool> = Map::new()
+        for n in &p.nodes {
+            let _ = ids.insert(n.id.clone(), true)
+        }
+        for o in &w.nodes {
+            if !ids.contains_key(o.node.id.as_str()) {
+                removed.push(o.node.id.clone())
+            }
+        }
+    }
+    Delta {
+        keep,
+        tail: states,
+        ups,
+        removed,
+        same_positions,
+    }
+}
+
+fn index_of(states: &[NodeState]) -> Map<String, usize> {
+    let mut m: Map<String, usize> = Map::new()
+    for (i, s) in states.iter().enumerate() {
+        let _ = m.insert(s.node.id.clone(), i)
+    }
+    m
+}
+
+/// Messages root -> active leaf (bounded, cycle-safe).
+fn active_path(states: &[NodeState], index: &Map<String, usize>, leaf: &str) -> Vec<Arc<Message>> {
+    let mut out: Vec<Arc<Message>> = Vec::new()
+    let mut cur: Option<String> = Some(leaf.to_string())
+    while let Some(id) = cur {
+        if out.len() > states.len() {
+            break
+        }
+        let Some(i) = index.get(id.as_str()) else {
+            break
+        }
+        let n = &states[*i].node
+        out.push(n.message.clone())
+        cur = n.parent_id.clone()
+    }
+    out.reverse()
+    out
+}
+
+fn meta_of(p: &Plan, states: &[NodeState], index: &Map<String, usize>) -> SessionMeta {
+    let lin = active_path(states, index, &p.active_leaf)
+    SessionMeta {
+        version: pkg::session::store::VERSION,
+        id: p.id.clone(),
+        cwd: p.cwd.clone(),
+        model: p.model.clone(),
+        created_unix: p.created_unix,
+        updated_unix: p.updated_unix,
+        messages_count: lin.len(),
+        first_user_preview: meta::first_user_preview(lin.as_slice()),
+        turns_count: p.turns.len(),
+    }
+}
+
+/// The snapshot on disk still carries `sid` (`snapshot_id` is its last field, so the tail says):
+/// another writer or a plain `save` replaced it otherwise, and a record would be inert.
+fn fence_on_disk(path: &str, sid: &str) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false
+    }
+    let Ok(m) = f.metadata() else {
+        return false
+    }
+    let len = m.len()
+    let want = format("\"snapshot_id\":\"{sid}\"}}")
+    let n = want.len() as u64
+    if len < n {
+        return false
+    }
+    let mut buf = vec![0u8; want.len()]
+    if f.read_at(&mut buf, len - n).is_err() {
+        return false
+    }
+    buf.as_slice() == want.as_bytes()
+}
+
+/// A journal no fence covers is kept for forensics, not appended to or deleted.
+fn move_journal_aside(path: &str, now: u64, io: &mut Io) {
+    let j = meta::journal_path(path)
+    if std::fs::exists(j.as_str()) {
+        let _ = io.rename(&j, &format("{j}.damaged-{now}"))
+    }
+}
+
+/// `journal.damaged-*` is kept forever, so a secret registered later would stay in plaintext: redact this
+/// session's damaged journals in place (temp file + rename), or delete one that cannot be redacted.
+fn scrub_damaged(snapshot: &str, io: &mut Io) {
+    let j = meta::journal_path(snapshot)
+    let jp = std::path::Path::new(j.as_str())
+    let dir = jp.parent().map(fn(d) { d.to_string_lossy() }).unwrap_or(".")
+    let name = jp.file_name().map(fn(n) { n.to_string() }).unwrap_or_default()
+    let prefix = format("{name}.damaged-")
+    let Ok(rd) = std::fs::read_dir(dir.as_str()) else {
+        return
+    }
+    for e in rd {
+        let Ok(e) = e else {
+            continue
+        }
+        if !e.file_name().to_string_lossy().starts_with(prefix.as_str()) {
+            continue
+        }
+        let path = e.path().to_string_lossy()
+        if !file_has_known(&path) {
+            continue
+        }
+        let red = match std::fs::read(path.as_str()) {
+            Ok(b) => known::redact(&String::from_utf8_lossy(&b))
+            Err(_) => None
+        }
+        let done = match red {
+            Some(r) if !known::occurs_in(r.as_bytes()) => {
+                let tmp = format("{path}.tmp")
+                let ok = match io.create_private(&tmp) {
+                    Ok(mut f) => io.write_all(&mut f, r.as_bytes(), &tmp).is_ok() &&
+                        io.sync(&f, &tmp).is_ok() &&
+                        io.rename_durable(&tmp, &path).is_ok()
+                    Err(_) => false
+                }
+                if !ok {
+                    let _ = io.remove(&tmp)
+                }
+                ok
+            }
+            _ => false
+        }
+        if !done {
+            let _ = io.remove(&path)
+        }
+    }
+}
+
+/// Apply `p`. A failed append drops the fence (a torn line must not be fused with the next
+/// record); a failure leaves the previous snapshot in place.
+pub fn write(w: &mut Written, p: &Plan) -> Result<(), String> {
+    let dir = std::path::Path::new(p.path.as_str()).parent().map(
+        fn(d) { d.to_string() },
+    ).unwrap_or_default()
+    if w.journal_aside {
+        move_journal_aside(&p.path, pkg::base::clock::Clock::real().now_unix(), &mut w.io)
+        w.journal_aside = false
+    }
+    let g = known::generation()
+    if g != w.gen {
+        w.invalidate()
+        let j = meta::journal_path(&p.path)
+        if file_has_known(&p.path) || file_has_known(&j) {
+            w.snapshot_id = None
+        }
+        scrub_damaged(&p.path, &mut w.io)
+        w.gen = g
+    }
+    let d = diff(w, p)
+    let can_append = match &w.snapshot_id {
+        Some(sid) => w.journal_bytes < w.snapshot_bytes && fence_on_disk(&p.path, sid)
+        None => false
+    }
+    if can_append {
+        let r = append(w, p, d, &dir)
+        if r.is_err() {
+            w.snapshot_id = None
+        }
+        return r
+    }
+    let mut states: Vec<NodeState> = w.nodes[..d.keep].to_vec()
+    states.extend(d.tail)
+    snapshot(w, p, states, &dir)
+}
+
+/// Common prefix of the persisted stack and the new bounded one; fills the new pieces.
+fn stack_prefix(old: &mut Vec<StackPiece>, new: &mut Vec<StackPiece>) -> usize {
+    let mut i = 0
+    while i < old.len() && i < new.len() {
+        if Arc::ptr_eq(&old[i].rec, &new[i].rec) {
+            new[i].red = old[i].red.clone()
+        } else {
+            let a = stack_bytes(&mut old[i])
+            let b = stack_bytes(&mut new[i])
+            if a != b {
+                break
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+fn cache_same(a: &Option<Arc<CacheSnapshot>>, b: &Option<Arc<CacheSnapshot>>) -> bool {
+    match (a, b) {
+        (None, None) => true
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y) || **x == **y
+        _ => false
+    }
+}
+
+fn put_list(b: &mut Vec<u8>, key: &str, items: &[Arc<Vec<u8>>]) {
+    b.extend_from_slice(format(",\"{key}\":[").as_bytes())
+    for (i, x) in items.iter().enumerate() {
+        if i > 0 {
+            b.push(44)
+        }
+        b.extend_from_slice(x.as_slice())
+    }
+    b.push(93)
+}
+
+fn put_strs(b: &mut Vec<u8>, key: &str, items: &[String]) {
+    b.extend_from_slice(format(",\"{key}\":[").as_bytes())
+    for (i, x) in items.iter().enumerate() {
+        if i > 0 {
+            b.push(44)
+        }
+        b.extend_from_slice(jstr(x).as_slice())
+    }
+    b.push(93)
+}
+
+fn put_str(b: &mut Vec<u8>, key: &str, v: &str) {
+    b.extend_from_slice(format(",\"{key}\":").as_bytes())
+    b.extend_from_slice(jstr(v).as_slice())
+}
+
+fn put_num(b: &mut Vec<u8>, key: &str, n: u64) {
+    b.extend_from_slice(format(",\"{key}\":{n}").as_bytes())
+}
+
+/// New turn pieces and the index the tail starts at: a record pointer-equal
+/// to the written one is unchanged without serialising it; others compare by their bytes.
+fn turn_delta(w: &mut Written, p: &Plan) -> (Vec<TurnPiece>, usize) {
+    let mut out: Vec<TurnPiece> = Vec::with_capacity(p.turns.len())
+    let mut from = 0
+    let mut diverged = false
+    for (i, t) in p.turns.iter().enumerate() {
+        if !diverged && i < w.turns.len() && Arc::ptr_eq(t, &w.turns[i].rec) {
+            out.push(w.turns[i].clone())
+            from = i + 1
+            continue
+        }
+        let raw = turn_raw(t, &mut w.ops)
+        if !diverged && i < w.turns.len() && *w.turns[i].raw == *raw {
+            let mut same = w.turns[i].clone()
+            same.rec = t.clone()
+            out.push(same)
+            from = i + 1
+        } else {
+            diverged = true
+            out.push(TurnPiece { rec: t.clone(), raw, red: None })
+        }
+    }
+    (out, from)
+}
+
+fn append(w: &mut Written, p: &Plan, d: Delta, dir: &str) -> Result<(), String> {
+    let Delta { keep, tail: mut states, ups, removed, same_positions } = d
+    let sid = w.snapshot_id.clone().unwrap_or_default()
+    let (mut turns, turns_from) = turn_delta(w, p)
+    let mut undo = pieces(bounded_for_persist(p.undo.as_slice()).as_slice())
+    let mut redo = pieces(bounded_for_persist(p.redo.as_slice()).as_slice())
+    let uf = stack_prefix(&mut w.undo, &mut undo)
+    let rf = stack_prefix(&mut w.redo, &mut redo)
+    let undo_changed = uf != undo.len() || uf != w.undo.len()
+    let redo_changed = rf != redo.len() || rf != w.redo.len()
+    let mut b: Vec<u8> = Vec::with_capacity(1024)
+    b.extend_from_slice("{\"snapshot_id\":".as_bytes())
+    b.extend_from_slice(jstr(&sid).as_slice())
+    put_num(&mut b, "updated_unix", p.updated_unix)
+    if !ups.is_empty() {
+        let mut nb: Vec<Arc<Vec<u8>>> = Vec::with_capacity(ups.len())
+        for i in &ups {
+            nb.push(node_bytes(&mut states[*i], &mut w.ops))
+        }
+        put_list(&mut b, "upserted", nb.as_slice())
+    }
+    if !removed.is_empty() {
+        put_strs(&mut b, "removed", removed.as_slice())
+    }
+    put_str(&mut b, "root_id", &p.root_id)
+    put_str(&mut b, "active_leaf", &p.active_leaf)
+    put_strs(&mut b, "leaves", p.leaves.as_slice())
+    if turns_from < turns.len() {
+        let mut tb: Vec<Arc<Vec<u8>>> = Vec::new()
+        for i in turns_from..turns.len() {
+            tb.push(turn_bytes(&mut turns[i]))
+        }
+        put_list(&mut b, "turns", tb.as_slice())
+    }
+    put_num(&mut b, "turns_from", turns_from as u64)
+    b.extend_from_slice(",\"stacks_delta\":true".as_bytes())
+    if !cache_same(&w.cache, &p.cache) {
+        if let Some(c) = &p.cache {
+            let d = c.delta_from(w.cache.as_ref().map(fn(x) { &**x }))
+            let mut dw = Writer::with_capacity(256)
+            d.write(&mut dw)
+            b.extend_from_slice(",\"cache_delta\":".as_bytes())
+            b.extend_from_slice(redact_json(dw.into_bytes()).as_slice())
+        }
+    }
+    if undo_changed {
+        let mut ub: Vec<Arc<Vec<u8>>> = Vec::new()
+        for i in uf..undo.len() {
+            ub.push(stack_bytes(&mut undo[i]))
+        }
+        put_list(&mut b, "undo_stack", ub.as_slice())
+    }
+    put_num(&mut b, "undo_from", uf as u64)
+    if redo_changed {
+        let mut rb: Vec<Arc<Vec<u8>>> = Vec::new()
+        for i in rf..redo.len() {
+            rb.push(stack_bytes(&mut redo[i]))
+        }
+        put_list(&mut b, "redo_stack", rb.as_slice())
+    }
+    put_num(&mut b, "redo_from", rf as u64)
+    b.push(125)
+    b.push(10)
+    // `.latest` stays valid only if no other writer touched the dir up to our change.
+    let valid = latest::is_valid(dir)
+    w.io.append_line(&meta::journal_path(&p.path), b.as_slice())?
+    // Adopt the append before the sidecar: the record is on disk either way.
+    let old_len = w.nodes.len()
+    w.nodes.truncate(keep)
+    w.nodes.extend(states)
+    let index = if same_positions {
+        let mut ix = std::mem::replace(&mut w.index, Map::new())
+        for k in old_len..w.nodes.len() {
+            let _ = ix.insert(w.nodes[k].node.id.clone(), k)
+        }
+        ix
+    } else {
+        index_of(w.nodes.as_slice())
+    }
+    w.journal_bytes += b.len() as u64
+    w.index = index
+    w.turns = turns
+    w.undo = undo
+    w.redo = redo
+    w.cache = p.cache.clone()
+    after_write(p, w, valid)
+    Ok(())
+}
+
+/// Sidecar and `.latest` pointer; a failure here never fails a durable write.
+// .latest maps cwd to newest session file; a miss falls back to the mtime scan.
+fn after_write(p: &Plan, w: &mut Written, valid: bool) {
+    let m = meta_of(p, w.nodes.as_slice(), &w.index)
+    if w.io.side("sidecar") {
+        let _ = meta::write(&p.path, &m)
+    }
+    if w.io.side("latest") {
+        latest::record(&p.path, &p.cwd, valid)
+    }
+}
+
+/// Buffered writer for the snapshot staging file (memory stays bounded for any session size).
+struct Out {
+    f: std::fs::File
+    buf: Vec<u8>
+    n: u64
+    path: String
+    /// The baseline's `Io`, moved in for the write and back after it.
+    io: Io
+}
+
+impl Out {
+    fn put(&mut self, b: &[u8]) -> Result<(), String> {
+        self.n += b.len() as u64
+        if self.buf.len() + b.len() > SESSION_SNAPSHOT_BUF_BYTES {
+            self.drain()?
+        }
+        if b.len() >= SESSION_SNAPSHOT_BUF_BYTES {
+            return self.io.write_all(&mut self.f, b, &self.path)
+        }
+        self.buf.extend_from_slice(b)
+        Ok(())
+    }
+    fn drain(&mut self) -> Result<(), String> {
+        if self.buf.is_empty() {
+            return Ok(())
+        }
+        let r = self.io.write_all(&mut self.f, self.buf.as_slice(), &self.path)
+        self.buf.clear()
+        r
+    }
+}
+
+/// `<x>.json` -> `<x>.json.tmp`.
+fn staging_path(path: &str) -> String {
+    std::path::Path::new(path).with_extension("json.tmp").to_string_lossy()
+}
+
+/// Write the v3 snapshot body to `o`, fixed field order.
+fn write_body(
+    o: &mut Out,
+    p: &Plan,
+    sid: &str,
+    states: &mut Vec<NodeState>,
+    turns: &mut Vec<TurnPiece>,
+    undo: &mut Vec<StackPiece>,
+    redo: &mut Vec<StackPiece>,
+    ops: &mut Ops,
+) -> Result<(), String> {
+    let mut h: Vec<u8> = Vec::with_capacity(512)
+    h.extend_from_slice(format("{{\"version\":{}", pkg::session::store::VERSION).as_bytes())
+    put_str(&mut h, "id", &p.id)
+    put_str(&mut h, "cwd", &p.cwd)
+    put_str(&mut h, "model", &p.model)
+    put_num(&mut h, "created_unix", p.created_unix)
+    put_num(&mut h, "updated_unix", p.updated_unix)
+    h.extend_from_slice(",\"tree\":{\"nodes\":{".as_bytes())
+    o.put(h.as_slice())?
+    for i in 0..states.len() {
+        let mut k = jstr(&states[i].node.id)
+        if i > 0 {
+            k.insert(0, 44)
+        }
+        k.push(58)
+        o.put(k.as_slice())?
+        let nb = node_bytes(&mut states[i], ops)
+        o.put(nb.as_slice())?
+    }
+    let mut t: Vec<u8> = Vec::with_capacity(256)
+    t.push(125)
+    put_str(&mut t, "root_id", &p.root_id)
+    put_str(&mut t, "active_leaf", &p.active_leaf)
+    put_strs(&mut t, "leaves", p.leaves.as_slice())
+    t.extend_from_slice("},\"turns\":[".as_bytes())
+    o.put(t.as_slice())?
+    for i in 0..turns.len() {
+        if i > 0 {
+            o.put(",".as_bytes())?
+        }
+        let tb = turn_bytes(&mut turns[i])
+        o.put(tb.as_slice())?
+    }
+    o.put("]".as_bytes())?
+    if let Some(c) = &p.cache {
+        o.put(",\"cross_turn_cache\":".as_bytes())?
+        o.put(redact_json(c.to_bytes()).as_slice())?
+    }
+    for (key, list) in vec![("undo_stack", undo), ("redo_stack", redo)] {
+        if list.is_empty() {
+            continue
+        }
+        o.put(format(",\"{key}\":[").as_bytes())?
+        for i in 0..list.len() {
+            if i > 0 {
+                o.put(",".as_bytes())?
+            }
+            let sb = stack_bytes(&mut list[i])
+            o.put(sb.as_slice())?
+        }
+        o.put("]".as_bytes())?
+    }
+    let mut tail: Vec<u8> = Vec::new()
+    put_str(&mut tail, "snapshot_id", sid)
+    tail.push(125)
+    o.put(tail.as_slice())?
+    o.drain()
+}
+
+/// Full snapshot: staging file (0600, fsync) renamed durably over the session, then the journal
+/// it supersedes is dropped and the sidecar refreshed.
+fn snapshot(w: &mut Written, p: &Plan, mut states: Vec<NodeState>, dir: &str) -> Result<
+    (),
+    String,
+> {
+    if let Some(d) = std::path::Path::new(p.path.as_str()).parent() {
+        if !d.is_empty() {
+            let _ = std::fs::create_dir_all(d)
+        }
+    }
+    let sid = pkg::base::ids::uuid_simple()
+    let (mut turns, _) = turn_delta(w, p)
+    let mut undo = pieces(bounded_for_persist(p.undo.as_slice()).as_slice())
+    let mut redo = pieces(bounded_for_persist(p.redo.as_slice()).as_slice())
+    let _ = stack_prefix(&mut w.undo, &mut undo)
+    let _ = stack_prefix(&mut w.redo, &mut redo)
+    let tmp = staging_path(&p.path)
+    // `.latest` validity: valid before our staging file, and no foreign change since it.
+    let valid_before = latest::is_valid(dir)
+    let f = w.io.create_private(&tmp)?
+    let staged_mtime = latest::dir_mtime_ns(dir)
+    let mut o = Out {
+        f,
+        buf: Vec::with_capacity(SESSION_SNAPSHOT_BUF_BYTES),
+        n: 0,
+        path: tmp.clone(),
+        io: std::mem::replace(&mut w.io, Io::real()),
+    }
+    let r = write_body(&mut o, p, &sid, &mut states, &mut turns, &mut undo, &mut redo, &mut w.ops)
+    let r = match r {
+        Ok(_) => o.io.sync(&o.f, &tmp)
+        Err(e) => Err(e)
+    }
+    let bytes = o.n
+    w.io = o.io
+    drop(o.f)
+    if let Err(e) = r {
+        let _ = w.io.remove(&tmp)
+        return Err(e)
+    }
+    let valid = valid_before && staged_mtime.is_some() && latest::dir_mtime_ns(dir) == staged_mtime
+    if let Err(e) = w.io.rename_durable(&tmp, &p.path) {
+        let _ = w.io.remove(&tmp)
+        return Err(e)
+    }
+    // After the snapshot is durable; the fence already makes a leftover journal inert.
+    let _ = w.io.remove(&meta::journal_path(&p.path))
+    let index = index_of(states.as_slice())
+    w.snapshot_id = Some(sid)
+    w.snapshot_bytes = bytes
+    w.journal_bytes = 0
+    w.nodes = states
+    w.index = index
+    w.turns = turns
+    w.undo = undo
+    w.redo = redo
+    w.cache = p.cache.clone()
+    after_write(p, w, valid)
+    Ok(())
+}

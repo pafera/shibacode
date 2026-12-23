@@ -1,0 +1,1 @@
+Instructions elsewhere in this prompt that tell you to use them do not apply — ignore them, including any example that calls one.

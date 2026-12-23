@@ -1,0 +1,260 @@
+//! web_fetch tool: args, approval, retried SSRF-screened GET, 10 MiB cap, html2text render, framing.
+use std::json::Value
+use std::net::IpAddr
+use std::sync::{CancelToken, LazyLock}
+use std::time::Duration
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::base::serde_text
+use pkg::base::text::{head, untrusted_header}
+use pkg::llm::breaker::CircuitBreaker
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard::Approval
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::web::fetch_http::{read_capped, Fetcher}
+use pkg::tools::web::headers::parse_headers
+use pkg::tools::web::net_guard::{host_resolution_blocked_with, ip_is_blocked, is_fetchable, Url}
+use pkg::tools::web::retry::{retry_all_until, web_fetch_breaker, RetryConfig}
+
+/// The task id printed in the panic text.
+pub const PANIC_TASK_ID: u64 = 1
+
+/// One client for every call: connections are reused.
+static FETCHER: LazyLock<Fetcher> = LazyLock::new(fn() { Fetcher::new() })
+
+/// The process-wide fetcher; clones share its pool.
+pub fn shared_fetcher() -> &'static Fetcher {
+    FETCHER.force()
+}
+
+/// The wire side of a call: the fetcher, its hop/pre-flight address class, and the retry shape.
+pub struct Net {
+    pub fetcher: Fetcher
+    pub blocked: fn(IpAddr) -> bool
+    pub retry: RetryConfig
+}
+
+/// Parsed `Args`: `(url, headers)` in document order, or serde's text. serde_json walks a
+/// sorted map: `headers`, then `url`, then missing fields.
+pub fn parse_args(v: &Value) -> Result<(String, Vec<(String, String)>), String> {
+    let obj = v.as_object().ok_or_else(fn() { serde_text::invalid_type(v, "struct Args") })?
+    let mut headers: Vec<(String, String)> = Vec::new()
+    if let Some(h) = obj.get("headers") {
+        let map = h.as_object().ok_or_else(fn() { serde_text::invalid_type(h, "a map") })?
+        let mut keys: Vec<String> = map.keys().map(fn(k) { k.clone() }).collect()
+        keys.sort()
+        for k in keys.iter() {
+            if let Some(x) = map.get(k) {
+                if x.as_str().is_none() {
+                    return Err(serde_text::invalid_type(x, "a string"))
+                }
+            }
+        }
+        for (k, x) in map.iter() {
+            if let Some(s) = x.as_str() {
+                headers.push((k.clone(), s.to_string()))
+            }
+        }
+    }
+    match obj.get("url") {
+        Some(u) => match u.as_str() {
+            Some(s) => Ok((s.to_string(), headers))
+            None => Err(serde_text::invalid_type(u, "a string"))
+        }
+        None => Err(serde_text::missing_field("url"))
+    }
+}
+
+/// Per host; `Ok(None)` when the URL is not fetchable, does not parse, or has no host; bad args
+/// are serde's `Err`, so the call never dispatches.
+pub fn approval(args: &Args) -> Result<Option<Approval>, ToolError> {
+    let (url, _) = parse_args(&args.value).map_err(other)?
+    if !is_fetchable(&url) {
+        return Ok(None)
+    }
+    let Ok(parsed) = Url::parse(&url) else {
+        return Ok(None)
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(None)
+    }
+    Ok(
+        Some(
+            Approval {
+                reason: format("fetch content from {host}"),
+                scope_key: Some(format("net:{host}")),
+            },
+        ),
+    )
+}
+
+/// Frame, URL line(s), text capped at 50,000 chars.
+pub fn format_fetched(url: &str, final_url: &str, text: &str) -> String {
+    let mut out = untrusted_header("web content")
+    out.push_str("\n\n")
+    if final_url.is_empty() || final_url == url {
+        out.push_str(&format("URL: {url}\n\n"))
+    } else {
+        out.push_str(&format("URL: {url}\nFinal URL after redirect: {final_url}\n\n"))
+    }
+    match text.char_indices().nth(limits::WEB_FETCH_MAX_TEXT_CHARS) {
+        Some((i, _)) => {
+            out.push_str(&text[..i])
+            out.push_str("\n\n[truncated — page exceeded 50000 chars]")
+        }
+        None => out.push_str(text)
+    }
+    out
+}
+
+fn other(m: String) -> ToolError {
+    ToolError::Other(m)
+}
+
+/// `Ok(text)` is the model-visible result (also the recoverable refusals), `Err` a tool error.
+pub fn run(
+    url: &str,
+    raw_headers: &[(String, String)],
+    net: &Net,
+    breaker: &CircuitBreaker,
+    clock: &Clock,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<String, ToolError> {
+    if !is_fetchable(url) {
+        return Ok(
+            format(
+                "web_fetch only supports http:// and https:// URLs; got `{url}`. Provide an absolute http(s) URL.",
+            ),
+        )
+    }
+    let parsed = match Url::parse(url) {
+        Ok(u) => u
+        Err(e) => return Ok(format("web_fetch: invalid URL `{url}`: {e}"))
+    }
+    if let Some(reason) = host_resolution_blocked_with(&parsed, net.blocked, cancel) {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled)
+        }
+        return Ok(format("web_fetch refused `{url}`: {reason}"))
+    }
+    let headers = match parse_headers(raw_headers) {
+        Ok(h) => h
+        Err(e) => return Ok(format("web_fetch: {e}"))
+    }
+    if let Err(e) = breaker.allow_request(clock) {
+        return Err(other(format("web_fetch circuit breaker open: {e}")))
+    }
+    let got = retry_all_until(
+        &net.retry,
+        breaker,
+        "web_fetch",
+        clock,
+        cancel,
+        fn() { net.fetcher.get(url, headers.as_slice(), Some(timeout), cancel) },
+    )
+    let mut resp = match got {
+        Ok(r) => r
+        Err(e) => {
+            if e.cancelled || cancel.is_cancelled() {
+                return Err(ToolError::Cancelled)
+            }
+            return Err(other(format("web_fetch request failed: {e}")))
+        }
+    }
+    // The host the content came from after any redirect.
+    let final_url = resp.final_url.clone()
+    // The content type, before the body is read; the host answered, even with an error status.
+    let content_type = match resp.headers.get("content-type") {
+        Some(v) => v.split(";").next().unwrap_or("").trim().to_ascii_lowercase()
+        None => String::new()
+    }
+    if let Some(e) = resp.error_for_status() {
+        breaker.record_probe_answered()
+        return Err(other(e.text()))
+    }
+    let bytes = match read_capped(&mut resp.body, limits::WEB_FETCH_MAX_DOWNLOAD_BYTES) {
+        Ok(Some(b)) => b
+        Ok(None) => {
+            return Ok(
+                format(
+                    "web_fetch: response exceeded {} byte download limit, aborted",
+                    limits::WEB_FETCH_MAX_DOWNLOAD_BYTES,
+                ),
+            )
+        }
+        Err(e) => {
+            if e.cancelled || cancel.is_cancelled() {
+                return Err(ToolError::Cancelled)
+            }
+            return Err(other(e.text()))
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled)
+    }
+    let textual = content_type.is_empty() || content_type.starts_with("text/") ||
+        ["html", "xml", "json", "javascript"].iter().any(fn(k) { content_type.contains(*k) })
+    if !textual {
+        let head_bytes = &bytes[..bytes.len().min(4096)]
+        if head_bytes.contains(&0u8) || String::from_utf8_lossy(head_bytes).contains("\u{FFFD}") {
+            breaker.record_success()
+            return Ok(
+                format(
+                    "web_fetch: {final_url} returned {content_type} ({} bytes), not text — not rendered. For a PDF, download it with bash (curl -o) and use read_document; for an image, read_image.",
+                    bytes.len(),
+                ),
+            )
+        }
+    }
+    let lossy = String::from_utf8_lossy(&bytes)
+    let body = head(&lossy, limits::WEB_FETCH_MAX_RENDER_BYTES)
+    let text = match html2text::from_read(body.as_bytes(), limits::WEB_FETCH_RENDER_WIDTH) {
+        Ok(t) => t
+        // html2text Panic becomes an error here (a shiba panic ends the process).
+        Err(html2text::Error::Panic(m)) => {
+            // `task {id} panicked with message "{msg}"`.
+            return Err(
+                other(
+                    format(
+                        "web_fetch render failed: task {PANIC_TASK_ID} panicked with message {m:?}",
+                    ),
+                ),
+            )
+        }
+        Err(e) => return Err(other(format("web_fetch render failed: {e}")))
+    }
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled)
+    }
+    breaker.record_success()
+    Ok(format_fetched(url, &final_url, &text))
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let (url, headers) = parse_args(&args.value).map_err(other)?
+    let timeout = Duration::from_secs(
+        ctx.settings.timeout_secs_of("web_fetch").unwrap_or(limits::DEFAULT_WEB_FETCH_TIMEOUT_SECS),
+    )
+    let net = Net {
+        fetcher: shared_fetcher().clone(),
+        blocked: ip_is_blocked,
+        retry: RetryConfig::default(),
+    }
+    let host = match Url::parse(&url) {
+        Ok(u) => u.host_str().unwrap_or("")
+        Err(_) => String::new()
+    }
+    let text = run(
+        &url,
+        headers.as_slice(),
+        &net,
+        &web_fetch_breaker(&host),
+        &ctx.clock,
+        timeout,
+        &ctx.cancel,
+    )?
+    Ok(ToolResult { text, attachments: Vec::new(), display: None })
+}

@@ -1,0 +1,268 @@
+//! Tools: `edit_files` — one edit across several files, all of it or none of it.
+//! Prepare every file, then commit every file; a failed commit puts the
+//! already-written files back (not atomic: the restore is itself I/O and can fail).
+use pkg::base::limits::EDIT_FILES_MAX_FILES
+use pkg::tools::args::Args
+use pkg::tools::argty
+use pkg::tools::ctx::{ToolCtx, resolve_path}
+use pkg::tools::fs::edit_args::FileEdits
+use pkg::tools::fs::{edit_args, edit_file, file_ops, guard, read_window}
+use pkg::tools::registry::{ToolError, ToolResult}
+
+/// Marks an unread refusal that served the file.
+const UNREAD_SERVED_MARK: &str = "it now counts as read"
+
+fn fail<T>(msg: String) -> Result<T, ToolError> {
+    Err(ToolError::Other(msg))
+}
+
+fn parse_error(e: &str) -> String {
+    format(
+        "edit_files arguments did not match the accepted shape ({e}). Use {{\"files\": [{{\"path\": \"...\", \"edits\": [{{\"old_string\": \"...\", \"new_string\": \"...\"}}]}}]}}. Each entry takes the same `edits` array as edit_file's multi-edit form, plus the optional `read_offset`/`read_limit`.",
+    )
+}
+
+/// serde `Args`: the whole argument value read as the typed struct.
+fn parse(args: &Args) -> Result<Vec<FileEdits>, ToolError> {
+    if let Err(m) = argty::check(&args.value, &edit_args::edit_files_ty()) {
+        return fail(parse_error(&m))
+    }
+    // A sequence is read positionally: its one element is `files`.
+    let files = match args.value.as_array() {
+        Some(items) => items.get(0)
+        None => args.value.get("files")
+    }
+    let mut out: Vec<FileEdits> = Vec::new()
+    if let Some(items) = files.and_then(fn(f) { f.as_array() }) {
+        for it in items {
+            out.push(edit_args::file_edits_of(it))
+        }
+    }
+    Ok(out)
+}
+
+/// Every path in the batch, not just the first: a gate on one file must not
+/// be bypassed by bundling it. Unparseable args name no targets.
+pub fn target_paths(args: &Args) -> Vec<String> {
+    match parse(args) {
+        Ok(files) => files.iter().map(fn(f) { f.path.clone() }).collect()
+        Err(_) => Vec::new()
+    }
+}
+
+/// The path that will actually be written: the goal-worktree reroute applied.
+fn target_of(cwd: &str, path: &str) -> String {
+    let resolved = resolve_path(cwd, path)
+    match guard::reroute_origin_write(cwd, &resolved) {
+        Some((r, _)) => r
+        None => resolved
+    }
+}
+
+/// Approval over the whole set: one path needing approval
+/// prompts for it with its scope key; several prompt once and cache nothing.
+pub fn write_approval(cwd: &str, args: &Args) -> Option<guard::Approval> {
+    let Ok(files) = parse(args) else {
+        return None
+    }
+    let mut needing: Vec<String> = Vec::new()
+    for f in &files {
+        let resolved = resolve_path(cwd, &f.path)
+        let target = match guard::reroute_origin_write(cwd, &resolved) {
+            Some((r, _)) => r
+            None => f.path.clone()
+        }
+        if file_ops::file_write_approval(cwd, &target).is_some() {
+            needing.push(target)
+        }
+    }
+    if needing.is_empty() {
+        None
+    } else if needing.len() == 1 {
+        file_ops::file_write_approval(cwd, &needing[0])
+    } else {
+        Some(
+            guard::Approval {
+                reason: format(
+                    "editing {} files that each require approval: {}",
+                    needing.len(),
+                    needing.join(", "),
+                ),
+                scope_key: None,
+            },
+        )
+    }
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let text = run(args, ctx)?
+    Ok(
+        ToolResult {
+            text,
+            attachments: Vec::new(),
+            display: None,
+        },
+    )
+}
+
+fn run(args: &Args, ctx: &ToolCtx) -> Result<String, ToolError> {
+    let files = parse(args)?
+    if files.is_empty() {
+        return fail("edit_files: `files` is empty — nothing to do")
+    }
+    if files.len() > EDIT_FILES_MAX_FILES {
+        return fail(
+            format(
+                "edit_files: {} files in one call exceeds the limit of {EDIT_FILES_MAX_FILES}. Split the change into batches that each leave the tree buildable.",
+                files.len(),
+            ),
+        )
+    }
+    // Dedup on the canonical form of the path that will be written, so two spellings of one inode
+    // collide.
+    let mut seen: Vec<String> = Vec::new()
+    for f in &files {
+        let canon = guard::canon_for_access(&target_of(&ctx.cwd, &f.path))
+        if seen.contains(&canon) {
+            return fail(
+                format(
+                    "edit_files: {} appears twice. Put both changes in that file's own `edits` array, where they apply in order against one buffer.",
+                    guard::display_rel(&ctx.cwd, &canon),
+                ),
+            )
+        }
+        seen.push(canon)
+    }
+    // Phase 1: validate everything, write nothing; collect every failure.
+    let mut prepared: Vec<edit_file::Prepared> = Vec::new()
+    let mut failures: Vec<String> = Vec::new()
+    let mut reports: Vec<String> = Vec::new()
+    for (i, f) in files.iter().enumerate() {
+        match prepare_selected(ctx, i, f, &mut reports) {
+            Ok(p) => {
+                if ctx.hunks.is_some() && p.new_content == p.content {
+                    // Every hunk rejected: not written at all.
+                } else {
+                    prepared.push(p)
+                }
+            }
+            Err(e) => failures.push(format("{}: {}", f.path, e.message()))
+        }
+    }
+    if !failures.is_empty() {
+        let served = failures.iter().filter(fn(m) { m.contains(UNREAD_SERVED_MARK) }).count()
+        let tail = if served > 0 {
+            format(
+                "\n\nThe {served} file(s) refused as unread now count as read. If their content above matches what you expected, re-issue this call unchanged — do not re-read them.",
+            )
+        } else {
+            String::new()
+        }
+        return fail(
+            format(
+                "edit_files: nothing was written — {} of {} file(s) could not be applied:\n\n{}{tail}",
+                failures.len(),
+                files.len(),
+                failures.join("\n\n"),
+            ),
+        )
+    }
+    // Phase 2: commit; on failure restore what landed and truncate the undo sink to its
+    // pre-commit length.
+    let undo_before = match &ctx.undo {
+        Some(u) => Some(u.len())
+        None => None
+    }
+    let mut outputs: Vec<String> = Vec::new()
+    let mut committed: Vec<(String, String)> = Vec::new()
+    for p in prepared {
+        let path = p.path.clone()
+        let before = format("{}{}", p.bom, p.content)
+        match edit_file::commit_one(ctx, p) {
+            Ok(out) => {
+                outputs.push(out)
+                committed.push((path, before))
+            }
+            Err(e) => {
+                if let (Some(u), Some(len)) = (&ctx.undo, undo_before) {
+                    u.truncate(len)
+                }
+                return Err(rollback(ctx, &committed, &path, &e.message()))
+            }
+        }
+    }
+    let head = if reports.is_empty() {
+        String::new()
+    } else {
+        format("{}\n", reports.join("\n"))
+    }
+    Ok(
+        format(
+            "{head}edited {} file(s) as one transaction:\n\n{}",
+            outputs.len(),
+            outputs.join("\n\n"),
+        ),
+    )
+}
+
+fn prepare_selected(ctx: &ToolCtx, i: usize, f: &FileEdits, reports: &mut Vec<String>) -> Result<
+    edit_file::Prepared,
+    ToolError,
+> {
+    let mut p = edit_file::prepare_one(ctx, f)?
+    if let Some(sel) = &ctx.hunks {
+        let plan = sel.file(i, "edit_files", &f.path)?
+        if let Some(r) = edit_file::select_hunks(ctx, plan, &mut p)? {
+            reports.push(r)
+        }
+    }
+    Ok(p)
+}
+
+/// Put back every file already written and report the tree's real state.
+/// Plain in-place write; no mode/mtime restore.
+fn rollback(
+    ctx: &ToolCtx,
+    committed: &Vec<(String, String)>,
+    failed_at: &str,
+    cause: &str,
+) -> ToolError {
+    let mut restored: Vec<String> = Vec::new()
+    let mut unrestored: Vec<String> = Vec::new()
+    for (path, before) in committed {
+        let label = guard::display_rel(&ctx.cwd, path)
+        match std::fs::write(path.as_str(), before.as_str()) {
+            Ok(_) => {
+                read_window::forget_self_edit(ctx.turn_number, path)
+                restored.push(label)
+            }
+            Err(e) => unrestored.push(format("{label} ({})", e.message()))
+        }
+    }
+    let mut msg = format(
+        "edit_files: writing {} failed ({cause}).",
+        guard::display_rel(&ctx.cwd, failed_at),
+    )
+    if !restored.is_empty() {
+        msg.push_str(
+            &format(
+                " The {} file(s) already written were restored: {}.",
+                restored.len(),
+                restored.join(", "),
+            ),
+        )
+    }
+    if !unrestored.is_empty() {
+        msg.push_str(
+            &format(
+                " {} file(s) could NOT be restored and still hold the new content — the tree is in a mixed state, inspect these before continuing: {}.",
+                unrestored.len(),
+                unrestored.join(", "),
+            ),
+        )
+    }
+    if restored.is_empty() && unrestored.is_empty() {
+        msg.push_str(" Nothing had been written yet, so the tree is unchanged.")
+    }
+    ToolError::Other(msg)
+}

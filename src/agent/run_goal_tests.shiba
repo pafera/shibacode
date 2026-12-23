@@ -1,0 +1,417 @@
+//! Tests: the `run_goal` driver's refusals, its terminal outcomes, and what each one keeps.
+//!
+//! Host-conditional: `git` (a goal needs a repo to cut a worktree from) and the acceptance runner.
+//! No `set_var`: the spend cap rides in through a global `config.toml` text, and the data dir is the
+//! run's own `SHIBACODE_DATA_DIR` temp dir (`tools/suite/commands.shiba`), never the user's state.
+use std::collections::Map
+use std::sync::{Arc, CancelToken, Mutex, Sender}
+
+use pkg::agent::background::Background
+use pkg::agent::run
+use pkg::agent::run::{RunCtx}
+use pkg::agent::run_goal
+use pkg::agent::run_goal::{LiveGoalGuard}
+use pkg::agent::subagent_spawn
+use pkg::agent::subagent_spawn::{HostParts, SubagentHost}
+use pkg::base::clock::Clock
+use pkg::config::settings::Settings
+use pkg::goal::state::{GoalSession, GoalStage}
+use pkg::model::event::Event
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::registry::ToolError
+
+fn live_goal(branch: &str) -> pkg::goal::registry::LiveGoal {
+    pkg::goal::registry::LiveGoal {
+        branch: branch.to_string(),
+        text: "test goal",
+        stage: GoalStage::default(),
+        worktree_path: None,
+        driver: pkg::goal::registry::GoalDriver::RunGoal,
+        session_id: None,
+        started_at_ms: pkg::goal::registry::now_ms(),
+        base_errors: None,
+    }
+}
+
+/// Dropping the guard unregisters the branch, even when no terminal-path code ran.
+#[test]
+fn live_goal_guard_unregisters_on_drop() {
+    let _lock = pkg::goal::registry::test_guard()
+    let branch = "goal-guard-test-drop"
+    pkg::goal::registry::register(live_goal(branch))
+    assert(pkg::goal::registry::is_live(branch))
+    drop(LiveGoalGuard::new(branch))
+    assert(
+        !pkg::goal::registry::is_live(branch),
+        "dropping the guard must remove the phantom LIVE entry",
+    )
+}
+
+/// The Esc-cancellation case: the call is abandoned mid-flight, so no terminal path ever runs — the
+/// guard's `Drop` is the only thing that unregisters. Modelled as a helper that returns early while
+/// holding the guard, which is exactly the shape a drop-cancelled future leaves behind.
+fn abandoned_call(branch: &str) -> Option<String> {
+    let _guard = LiveGoalGuard::new(branch)
+    // ...the future is dropped here, before any terminal path.
+    None
+}
+
+#[test]
+fn live_goal_guard_unregisters_when_its_call_is_abandoned() {
+    let _lock = pkg::goal::registry::test_guard()
+    let branch = "goal-guard-test-cancel"
+    pkg::goal::registry::register(live_goal(branch))
+    assert(pkg::goal::registry::is_live(branch))
+    assert_eq(abandoned_call(branch), None)
+    assert(
+        !pkg::goal::registry::is_live(branch),
+        "an abandoned call must still unregister its branch",
+    )
+}
+
+/// A parent context over `settings`, with the real event channel the driver streams into.
+fn parent_ctx(cwd: &str, settings: Settings, events: Sender<Event>) -> RunCtx {
+    let mut c = run::test_ctx(settings, events)
+    c.cwd = cwd.to_string()
+    // Dead provider: fail on the first attempt, not after the 20 min schedule.
+    let mut r = pkg::llm::net::RetryCfg::standard()
+    r.max_attempts = 1
+    c.llm_cfg.retry = r
+    c
+}
+
+fn settings_at(cwd: &str) -> Settings {
+    Settings::from_texts(cwd, None, None, Map::new(), Map::new())
+}
+
+/// The driver's host: the parent context plus the pieces a stage worker needs. The `start` fn is the
+/// real one (a closed loopback port) with a one-attempt retry, so a stage that actually runs fails
+/// fast and deterministically instead of reaching a provider.
+fn host_of(parent: &RunCtx) -> SubagentHost {
+    let bg = Background::shared(Clock::real(), 1)
+    SubagentHost {
+        parent: Mutex::new(parent.clone()),
+        parts: HostParts {
+            bg,
+            start: pkg::agent::subagent::default_start(),
+            spend: None,
+            deadline: subagent_spawn::real_deadline(),
+            recent_pairs: Some(Arc::new(Vec::new())),
+        },
+    }
+}
+
+fn args_of(pairs: &[(&str, &str)]) -> Args {
+    let mut o = std::json::Object::new()
+    for (k, v) in pairs {
+        o.insert(k.to_string(), std::json::Value::text(v))
+    }
+    Args::new(std::json::Value::object(o))
+}
+
+fn canon(t: &std::fs::TempDir) -> String {
+    std::fs::canonicalize(t.path().to_string_lossy()).unwrap().to_string_lossy()
+}
+
+fn skip_no_git() -> bool {
+    if pkg::git::git_test_util_tests::have_git() {
+        return false
+    }
+    eprintln("skip: needs git on PATH")
+    true
+}
+
+fn msg_of(e: &ToolError) -> String {
+    e.message()
+}
+
+/// A goal loop cannot be nested: a worker has no host at all, and the driver refuses anyway.
+#[test]
+fn refuses_inside_a_subagent() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.in_subagent = true
+    let err = run_goal::run(&host, &args_of(&[("goal", "x")]), &ctx).unwrap_err()
+    assert(
+        msg_of(&err).contains("cannot be nested"),
+        &format("expected a nesting refusal, got: {}", msg_of(&err)),
+    )
+}
+
+/// A `/goal` loop's own agent runs with cwd inside the goal worktree, so `active_goal_branch` is set
+/// — spawning a nested loop from there is pure duplication and must be refused before any work
+/// starts (before the concurrency permit, before `git worktree add`).
+#[test]
+fn refuses_inside_a_running_goal_loop() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.events = Some(std::sync::channel().0)
+    ctx.active_goal_branch = Some("goal-outer-abc123")
+    let err = run_goal::run(&host, &args_of(&[("goal", "x")]), &ctx).unwrap_err()
+    let m = msg_of(&err)
+    assert(
+        m.contains("ALREADY running inside the autonomous goal loop"),
+        &format("expected the goal-nesting refusal, got: {m}"),
+    )
+    // The refusal must name the branch and say what to do instead, or it reads as a transient
+    // failure worth retrying.
+    assert(m.contains("goal-outer-abc123"), &format("branch not named: {m}"))
+    assert(m.contains("DIRECTLY"), &format("no direct-implement instruction: {m}"))
+}
+
+/// An ordinary session leaves `active_goal_branch` as `None`, so the driver proceeds to its normal
+/// checks — here the git-repository one, which proves the nesting guard did not short-circuit it.
+#[test]
+fn allows_run_goal_outside_a_goal_loop() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.events = Some(std::sync::channel().0)
+    assert(ctx.active_goal_branch.is_none())
+    let err = run_goal::run(&host, &args_of(&[("goal", "x")]), &ctx).unwrap_err()
+    assert(
+        msg_of(&err).contains("requires a git repository"),
+        &format("expected to reach the worktree check, got: {}", msg_of(&err)),
+    )
+}
+
+#[test]
+fn requires_an_event_sink() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let ctx = ToolCtx::for_test(&cwd)
+    let err = run_goal::run(&host, &args_of(&[("goal", "x")]), &ctx).unwrap_err()
+    assert(
+        msg_of(&err).contains("requires an event sink"),
+        &format("expected the event-sink error, got: {}", msg_of(&err)),
+    )
+}
+
+#[test]
+fn refuses_when_not_a_git_repo() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.events = Some(std::sync::channel().0)
+    let err = run_goal::run(&host, &args_of(&[("goal", "do a thing")]), &ctx).unwrap_err()
+    assert(
+        msg_of(&err).contains("requires a git repository"),
+        &format("expected the git-repo requirement, got: {}", msg_of(&err)),
+    )
+}
+
+/// With neither `goal` nor `resume_branch`, the driver refuses before starting anything.
+#[test]
+fn errors_without_goal_or_resume_branch() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.events = Some(std::sync::channel().0)
+    let err = run_goal::run(&host, &args_of(&[]), &ctx).unwrap_err()
+    assert(
+        msg_of(&err).contains("provide a `goal`"),
+        &format("expected the missing-goal error, got: {}", msg_of(&err)),
+    )
+}
+
+#[test]
+fn resume_unknown_branch_errors() {
+    let t = std::fs::TempDir::new().unwrap()
+    let cwd = canon(&t)
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&cwd, settings_at(&cwd), tx))
+    let mut ctx = ToolCtx::for_test(&cwd)
+    ctx.events = Some(std::sync::channel().0)
+    let err = run_goal::run(
+        &host,
+        &args_of(&[("resume_branch", "goal-nope-dead")]),
+        &ctx,
+    ).unwrap_err()
+    assert(
+        msg_of(&err).contains("no resumable goal found"),
+        &format("expected the no-resumable-goal error, got: {}", msg_of(&err)),
+    )
+}
+
+/// `run_goal` is one turn from the top-level agent's perspective, so its two-hour
+/// aggregate budget means the interactive loop's start-of-turn spend check never runs again for the
+/// run's whole duration. The cap must be consulted at each stage boundary too — checked here before
+/// the very first stage, which needs no real worker.
+#[test]
+fn stops_before_the_first_stage_when_a_spend_cap_is_already_exceeded() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, repo) = pkg::git::git_test_util_tests::init_test_repo()
+    // A zero token cap always trips: `day_tokens` is 0 in an empty usage DB, and 0 >= 0.
+    let global = "[budget]\ndaily_tokens = 0\n"
+    let settings = Settings::from_texts(&repo, Some(global), None, Map::new(), Map::new())
+    assert(settings.values.get("budget").is_some(), "the fixture's `[budget]` table must load")
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&repo, settings.clone(), tx))
+    let mut ctx = ToolCtx::for_test(&repo)
+    // The driver reads the cap off the calling turn's settings (`ctx.settings`), not the host's.
+    ctx.settings = Arc::new(settings)
+    ctx.events = Some(std::sync::channel().0)
+    let out = run_goal::run(&host, &args_of(&[("goal", "do a thing")]), &ctx).expect(
+        "a spend cap must stop the run cleanly (Incomplete), not error it out",
+    )
+    assert(
+        out.contains("hit a spend cap"),
+        &format("expected the stage-boundary budget stop, got: {out}"),
+    )
+    assert(out.contains("resume_branch"), &format("an incomplete run must stay resumable: {out}"))
+}
+
+/// A resumed run starts with commits it did not make. Its first stage failing (here:
+/// the worker's provider is unreachable) used to run the no-commits teardown — `worktree remove
+/// --force`, `branch -D` and the sidecar deleted — because the "work committed" flag started false.
+#[test]
+fn a_resumed_run_that_errors_keeps_its_committed_branch() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, repo) = pkg::git::git_test_util_tests::init_test_repo()
+    let (mut session, _) = GoalSession::start_autonomous("resume me", 3, &repo).expect(
+        "the goal must start in a test repo",
+    )
+    let wt = session.worktree_path.clone().expect("a worktree")
+    std::fs::write(format("{wt}/b.txt"), "committed work\n").unwrap()
+    pkg::git::git_test_util_tests::git_ok(&wt, &["add", "-A"])
+    pkg::git::git_test_util_tests::git_ok(&wt, &["commit", "-qm", "earlier run's work"])
+    session.stage = GoalStage::Reviewing { iter: 0 }
+    pkg::goal::persist::save_goal_run_state(&session, &repo)
+    let branch = session.goal_branch.clone()
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&repo, settings_at(&repo), tx))
+    let mut ctx = ToolCtx::for_test(&repo)
+    ctx.events = Some(std::sync::channel().0)
+    let res = run_goal::run(&host, &args_of(&[("resume_branch", branch.as_str())]), &ctx)
+    let shown = match &res {
+        Ok(m) => m.clone()
+        Err(e) => format("error: {}", e.message())
+    }
+    assert(std::fs::exists(wt.as_str()), &format("worktree removed: {shown}"))
+    assert(
+        pkg::goal::persist::load_goal_run_state(&repo, &branch).is_some(),
+        &format("resume sidecar deleted: {shown}"),
+    )
+    let exists = pkg::git::hardened::git_hardened(
+        &repo,
+        &["rev-parse", "--verify", "--quiet", format("refs/heads/{branch}").as_str()],
+    ).expect("the probe must run")
+    assert(
+        exists.status == 0,
+        &format("the resumed run's error teardown deleted its committed branch: {shown}"),
+    )
+}
+
+/// The error teardown asks only `teardown_loss().committed`, so a run whose work is still
+/// UNCOMMITTED (checkpoints land only at stage ends) had its worktree `remove --force`d on any
+/// provider error. `halt` checks `is_lossless()` (dirty included); this path must too.
+#[test]
+fn an_erroring_run_keeps_its_uncommitted_work() {
+    if skip_no_git() {
+        return
+    }
+    let (_t, repo) = pkg::git::git_test_util_tests::init_test_repo()
+    let (mut session, _) = GoalSession::start_autonomous("resume dirty", 3, &repo).expect(
+        "the goal must start in a test repo",
+    )
+    let wt = session.worktree_path.clone().expect("a worktree")
+    std::fs::write(format("{wt}/b.txt"), "an hour of uncommitted implementation\n").unwrap()
+    session.stage = GoalStage::Implementing
+    pkg::goal::persist::save_goal_run_state(&session, &repo)
+    let branch = session.goal_branch.clone()
+    let (tx, _rx) = std::sync::channel::<Event>()
+    let host = host_of(&parent_ctx(&repo, settings_at(&repo), tx))
+    let mut ctx = ToolCtx::for_test(&repo)
+    ctx.events = Some(std::sync::channel().0)
+    let res = run_goal::run(&host, &args_of(&[("resume_branch", branch.as_str())]), &ctx)
+    let shown = match &res {
+        Ok(m) => m.clone()
+        Err(e) => format("error: {}", e.message())
+    }
+    assert(
+        std::fs::exists(format("{wt}/b.txt").as_str()),
+        &format("error teardown force-removed a worktree holding uncommitted work: {shown}"),
+    )
+}
+
+/// The registry advertises `run_goal` only once promoted: it is `RUNTIME_DEFERRED`, so a session
+/// that has not called `load_tools` must not see it — and one that has must, appended at the end.
+#[test]
+fn run_goal_is_advertised_only_once_promoted() {
+    let base = pkg::tools::registry::advertised_all(false, Vec::new().as_slice())
+    let off = pkg::agent::prepare::with_agent_tools_full(
+        &base,
+        Vec::new().as_slice(),
+        false,
+        None,
+        false,
+        false,
+        false,
+        false,
+    )
+    assert(
+        !off.contains("\"name\":\"run_goal\""),
+        "a deferred tool must stay out of the array until promoted",
+    )
+    let on = pkg::agent::prepare::with_agent_tools_full(
+        &base,
+        Vec::new().as_slice(),
+        false,
+        None,
+        false,
+        false,
+        true,
+        false,
+    )
+    assert(on.contains("\"name\":\"run_goal\""), "promoted, so advertised")
+    // Not plan-safe: plan mode withholds it even when promoted.
+    let plan_base = pkg::tools::registry::advertised_all(true, Vec::new().as_slice())
+    let plan = pkg::agent::prepare::with_agent_tools_full(
+        &plan_base,
+        Vec::new().as_slice(),
+        true,
+        None,
+        false,
+        false,
+        true,
+        false,
+    )
+    assert(!plan.contains("\"name\":\"run_goal\""), "plan mode must withhold it")
+}
+
+/// The cohort: promoting `run_goal` promotes `merge_goal` with it, which is what makes the pair
+/// usable — a goal the model can start but not integrate is a trap.
+#[test]
+fn run_goal_and_merge_goal_are_one_cohort() {
+    let c = pkg::tools::registry::cohort("run_goal")
+    assert(c.contains(&String::from("merge_goal")), "the pair must promote together")
+    assert(c.contains(&String::from("run_goal")))
+}
+
+/// `run_goal` is a `RUNTIME_DEFERRED` name — the disclosure tier defers it even though the agent
+/// factory registers it.
+#[test]
+fn run_goal_is_runtime_deferred() {
+    assert(pkg::tools::disclosure::is_runtime_deferred("run_goal"))
+    assert(pkg::tools::disclosure::is_runtime_deferred("merge_goal"))
+    assert(!pkg::tools::disclosure::is_runtime_deferred("bash"))
+}

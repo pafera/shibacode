@@ -1,0 +1,489 @@
+//! Hooks: user-configured commands fired around tool calls, prompts, turns and the session.
+//! Hooks come from user config only (global file or the
+//! user-private project settings); never from a repo-local file (`.shibacode/policy.toml` refuses them).
+//! `run` is pure of agent state: hooks, event, input and ctx in, `HookOutcome` out.
+use std::json::{Value, Writer}
+use std::sync::{Arc, CancelToken}
+
+use pkg::agent::hooks_spawn::{HookRun, spawn_hook}
+use pkg::base::limits::HOOK_CONTEXT_MAX_BYTES
+use pkg::base::text
+use pkg::config::settings::Settings
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum HookEvent {
+    /// Gate: before the tool runs.
+    PreToolUse
+    PostToolUse
+    /// Gate: before a prompt joins history.
+    UserPromptSubmit
+    TurnEnd
+    PreCompact
+    SessionStart
+    SessionEnd
+    Notification
+}
+
+pub const HOOK_EVENTS: [HookEvent; 8] = [
+    HookEvent::PreToolUse,
+    HookEvent::PostToolUse,
+    HookEvent::UserPromptSubmit,
+    HookEvent::TurnEnd,
+    HookEvent::PreCompact,
+    HookEvent::SessionStart,
+    HookEvent::SessionEnd,
+    HookEvent::Notification,
+]
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookEvent::PreToolUse => "PreToolUse"
+            HookEvent::PostToolUse => "PostToolUse"
+            HookEvent::UserPromptSubmit => "UserPromptSubmit"
+            HookEvent::TurnEnd => "TurnEnd"
+            HookEvent::PreCompact => "PreCompact"
+            HookEvent::SessionStart => "SessionStart"
+            HookEvent::SessionEnd => "SessionEnd"
+            HookEvent::Notification => "Notification"
+        }
+    }
+    pub fn parse(s: &str) -> Option<HookEvent> {
+        for e in &HOOK_EVENTS {
+            if e.as_str() == s {
+                return Some(*e)
+            }
+        }
+        None
+    }
+    /// Whether a non-zero exit stops what the event precedes.
+    pub fn blocks(self) -> bool {
+        self == HookEvent::PreToolUse || self == HookEvent::UserPromptSubmit
+    }
+    /// Whether `Hook::tools` means anything for this event.
+    pub fn is_tool_scoped(self) -> bool {
+        self == HookEvent::PreToolUse || self == HookEvent::PostToolUse
+    }
+}
+
+#[derive(Clone)]
+pub struct Hook {
+    pub event: HookEvent
+    /// Run via `sh -c`.
+    pub command: String
+    /// Empty = every tool.
+    pub tools: Vec<String>
+    pub timeout_seconds: Option<u64>
+    pub enabled: bool
+    /// `TurnEnd` only: a failure forces one more turn.
+    pub block_on_failure: bool
+}
+
+impl Hook {
+    pub fn new(event: HookEvent, command: &str) -> Hook {
+        Hook {
+            event,
+            command: command.to_string(),
+            tools: Vec::new(),
+            timeout_seconds: None,
+            enabled: true,
+            block_on_failure: false,
+        }
+    }
+    /// Whether this hook fires for `tool` at `event`; the one filter every runner uses.
+    pub fn matches(&self, event: HookEvent, tool: &str) -> bool {
+        if !self.enabled || self.event != event {
+            return false
+        }
+        if !event.is_tool_scoped() {
+            return true
+        }
+        self.tools.is_empty() || self.tools.iter().any(fn(t) { t == tool })
+    }
+}
+
+/// Typed read model of the raw `hooks` config value (array of tables). Unknown keys are ignored;
+/// a bad event, missing command or wrong type rejects the list.
+pub fn parse_hooks(v: &Value) -> Result<Vec<Hook>, String> {
+    let items = v.as_array().ok_or_else(fn() { "hooks must be an array".to_string() })?
+    let mut out = Vec::new()
+    for (i, it) in items.iter().enumerate() {
+        let ev = it.get_str("event").ok_or_else(
+            fn() { format("hooks[{i}]: missing field `event`") },
+        )?
+        let event = HookEvent::parse(ev).ok_or_else(
+            fn() { format("hooks[{i}]: unknown event `{ev}`") },
+        )?
+        let Some(s) = it.get_str("command") else {
+            return Err(format("hooks[{i}]: missing field `command`"))
+        }
+        let command = s.to_string()
+        let mut h = Hook::new(event, &command)
+        if let Some(t) = it.get("tools") {
+            let arr = t.as_array().ok_or_else(
+                fn() { format("hooks[{i}]: `tools` must be an array of strings") },
+            )?
+            for x in arr {
+                let Some(s) = x.as_str() else {
+                    return Err(format("hooks[{i}]: `tools` must be an array of strings"))
+                }
+                h.tools.push(s.to_string())
+            }
+        }
+        if let Some(t) = it.get("timeout_seconds") {
+            let Some(n) = t.as_u64() else {
+                return Err(format("hooks[{i}]: `timeout_seconds` must be a non-negative integer"))
+            }
+            h.timeout_seconds = Some(n)
+        }
+        if let Some(b) = it.get("enabled") {
+            let Some(x) = b.as_bool() else {
+                return Err(format("hooks[{i}]: `enabled` must be a boolean"))
+            }
+            h.enabled = x
+        }
+        if let Some(b) = it.get("block_on_failure") {
+            let Some(x) = b.as_bool() else {
+                return Err(format("hooks[{i}]: `block_on_failure` must be a boolean"))
+            }
+            h.block_on_failure = x
+        }
+        out.push(h)
+    }
+    Ok(out)
+}
+
+/// The resolved `hooks` key of `settings` (project replaces global is the config layer's job).
+pub fn from_settings(s: &Settings) -> Result<Vec<Hook>, String> {
+    match s.get("hooks") {
+        Some(v) => parse_hooks(&v)
+        None => Ok(Vec::new())
+    }
+}
+
+/// What the event fired around; fields not applicable stay `None`/empty.
+pub struct HookInput<'a> {
+    pub tool: &'a str
+    pub arguments: &'a str
+    pub result: Option<&'a str>
+    pub ok: Option<bool>
+    pub prompt: Option<&'a str>
+    pub message: Option<&'a str>
+}
+
+impl<'a> HookInput<'a> {
+    pub fn none() -> HookInput<'a> {
+        HookInput {
+            tool: "",
+            arguments: "",
+            result: None,
+            ok: None,
+            prompt: None,
+            message: None,
+        }
+    }
+}
+
+/// Where and how long hooks run. `default_timeout_secs` = `timeouts.hooks`.
+pub struct HookCtx<'a> {
+    pub cwd: &'a str
+    pub default_timeout_secs: u64
+    pub cancel: Option<&'a CancelToken>
+}
+
+/// What one event's hooks decided. `block` is set only for gates; `notes`/`stop` only for advisory
+/// events. `context` is every clean hook's stdout (kept on a block, callers drop it).
+pub struct HookOutcome {
+    pub block: Option<String>
+    pub notes: Vec<String>
+    pub context: Vec<String>
+    pub stop: Option<String>
+}
+
+impl HookOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.block.is_none() && self.notes.is_empty() && self.context.is_empty() &&
+            self.stop.is_none()
+    }
+}
+
+/// The stdin payload, written once per event (fixed field order).
+pub fn payload_json(event: HookEvent, input: &HookInput, cwd: &str) -> Vec<u8> {
+    let mut w = Writer::new()
+    w.begin_object()
+    w.key("event")
+    w.string(event.as_str())
+    if !input.tool.is_empty() {
+        w.key("tool")
+        w.string(input.tool)
+    }
+    if !input.arguments.is_empty() {
+        w.key("arguments")
+        w.string(input.arguments)
+    }
+    w.key("cwd")
+    w.string(cwd)
+    if let Some(r) = input.result {
+        w.key("result")
+        w.string(r)
+    }
+    if let Some(ok) = input.ok {
+        w.key("ok")
+        w.raw(
+            if ok {
+                "true".as_bytes()
+            } else {
+                "false".as_bytes()
+            },
+        )
+    }
+    if let Some(p) = input.prompt {
+        w.key("prompt")
+        w.string(p)
+    }
+    if let Some(m) = input.message {
+        w.key("message")
+        w.string(m)
+    }
+    w.end_object()
+    w.into_bytes()
+}
+
+enum Verdict {
+    Ok
+    /// Ran and exited non-zero.
+    Failed(String)
+    /// Spawn failure, timeout or cancel.
+    Unrunnable(String)
+}
+
+/// stderr explains itself; fall back to stdout, then the bare exit code.
+fn classify(hook: &Hook, run: HookRun) -> Verdict {
+    if let Some(m) = run.unrunnable {
+        return Verdict::Unrunnable(m)
+    }
+    if run.exit_status == Some(0) {
+        return Verdict::Ok
+    }
+    let message = if !run.stderr.is_empty() {
+        run.stderr
+    } else if !run.stdout.is_empty() {
+        run.stdout
+    } else {
+        let code = run.exit_status.unwrap_or(-1)
+        format("`{}` exited with status {code}", hook.command)
+    }
+    Verdict::Failed(message)
+}
+
+fn timeout_of(hook: &Hook, ctx: &HookCtx) -> u64 {
+    match hook.timeout_seconds {
+        Some(n) => n
+        None => ctx.default_timeout_secs
+    }
+}
+
+fn run_one(
+    hook: &Hook,
+    event: HookEvent,
+    input: &HookInput,
+    ctx: &HookCtx,
+    payload: &Arc<Vec<u8>>,
+) -> HookRun {
+    spawn_hook(
+        &hook.command,
+        ctx.cwd,
+        event.as_str(),
+        input.tool,
+        payload,
+        timeout_of(hook, ctx),
+        ctx.cancel,
+    )
+}
+
+/// Run every matching hook of `event` in configuration order, one at a time. Gates stop at the first
+/// block and fail closed (an unrunnable hook blocks); advisory events collect notes, and the first
+/// failing `block_on_failure` `TurnEnd` hook becomes `stop`.
+pub fn run(hooks: &[Hook], event: HookEvent, input: &HookInput, ctx: &HookCtx) -> HookOutcome {
+    let name = event.as_str()
+    let mut out = HookOutcome {
+        block: None,
+        notes: Vec::new(),
+        context: Vec::new(),
+        stop: None,
+    }
+    let mut payload: Option<Arc<Vec<u8>>> = None
+    for hook in hooks {
+        if !hook.matches(event, input.tool) {
+            continue
+        }
+        if payload.is_none() {
+            payload = Some(Arc::new(payload_json(event, input, ctx.cwd)))
+        }
+        let Some(p) = &payload else {
+            continue
+        }
+        let run = run_one(hook, event, input, ctx, p)
+        let stdout = run.stdout.clone()
+        match classify(hook, run) {
+            Verdict::Ok => {
+                if !stdout.is_empty() {
+                    out.context.push(stdout)
+                }
+            }
+            Verdict::Failed(message) => {
+                if event.blocks() {
+                    out.block = Some(format("blocked by a {name} hook — {message}"))
+                    return out
+                }
+                note_or_stop(&mut out, event, hook, name, message)
+            }
+            Verdict::Unrunnable(message) => {
+                if event.blocks() {
+                    out.block = Some(format("{name} hook could not run — {message}"))
+                    return out
+                }
+                note_or_stop(&mut out, event, hook, name, message)
+            }
+        }
+    }
+    out
+}
+
+fn note_or_stop(out: &mut HookOutcome, event: HookEvent, hook: &Hook, name: &str, message: String) {
+    if event == HookEvent::TurnEnd && hook.block_on_failure && out.stop.is_none() {
+        out.stop = Some(message)
+    } else {
+        out.notes.push(format("{name} hook: {message}"))
+    }
+}
+
+/// What a `PreToolUse` sweep decided.
+#[derive(Clone, PartialEq)]
+pub enum PreToolDecision {
+    Allow
+    Block(String)
+}
+
+fn decision(o: &HookOutcome) -> PreToolDecision {
+    match &o.block {
+        Some(m) => PreToolDecision::Block(m.clone())
+        None => PreToolDecision::Allow
+    }
+}
+
+/// Run one hook against a caller-supplied input (`/hooks test`): ignores `enabled` and the matcher.
+pub fn dry_run(hook: &Hook, input: &HookInput, ctx: &HookCtx) -> HookRun {
+    let payload = Arc::new(payload_json(hook.event, input, ctx.cwd))
+    run_one(hook, hook.event, input, ctx, &payload)
+}
+
+/// At the policy gate: every `PreToolUse` hook matching `tool`.
+pub fn run_pre_tool(hooks: &[Hook], tool: &str, arguments: &str, ctx: &HookCtx) -> PreToolDecision {
+    let mut i = HookInput::none()
+    i.tool = tool
+    i.arguments = arguments
+    decision(&run(hooks, HookEvent::PreToolUse, &i, ctx))
+}
+
+/// After the call: notes to append to the tool result.
+pub fn run_post_tool(
+    hooks: &[Hook],
+    tool: &str,
+    arguments: &str,
+    result: &str,
+    ok: bool,
+    ctx: &HookCtx,
+) -> Vec<String> {
+    let mut i = HookInput::none()
+    i.tool = tool
+    i.arguments = arguments
+    i.result = Some(result)
+    i.ok = Some(ok)
+    run(hooks, HookEvent::PostToolUse, &i, ctx).notes
+}
+
+/// Prompt submit: the decision plus the stdout context of clean hooks.
+pub fn run_user_prompt_submit(hooks: &[Hook], prompt: &str, ctx: &HookCtx) -> (
+    PreToolDecision,
+    Vec<String>,
+) {
+    let mut i = HookInput::none()
+    i.prompt = Some(prompt)
+    let o = run(hooks, HookEvent::UserPromptSubmit, &i, ctx)
+    (decision(&o), o.context)
+}
+
+/// Turn end: `outcome` is the one-line turn-end description.
+pub fn run_turn_end(
+    hooks: &[Hook],
+    prompt: &str,
+    ok: bool,
+    outcome: &str,
+    ctx: &HookCtx,
+) -> HookOutcome {
+    let mut i = HookInput::none()
+    i.prompt = Some(prompt)
+    i.ok = Some(ok)
+    i.result = Some(outcome)
+    run(hooks, HookEvent::TurnEnd, &i, ctx)
+}
+
+/// Before compaction: `kind` is `"partial"` or `"full"`.
+pub fn run_pre_compact(hooks: &[Hook], kind: &str, ctx: &HookCtx) -> Vec<String> {
+    let mut i = HookInput::none()
+    i.result = Some(kind)
+    run(hooks, HookEvent::PreCompact, &i, ctx).notes
+}
+
+pub fn run_session_start(hooks: &[Hook], ctx: &HookCtx) -> HookOutcome {
+    run(hooks, HookEvent::SessionStart, &HookInput::none(), ctx)
+}
+
+pub fn run_session_end(hooks: &[Hook], ctx: &HookCtx) -> Vec<String> {
+    run(hooks, HookEvent::SessionEnd, &HookInput::none(), ctx).notes
+}
+
+pub fn run_notification(hooks: &[Hook], message: &str, ctx: &HookCtx) -> Vec<String> {
+    let mut i = HookInput::none()
+    i.message = Some(message)
+    run(hooks, HookEvent::Notification, &i, ctx).notes
+}
+
+/// Warnings for hooks that list `tools` on an event where it means nothing.
+pub fn unscoped_tool_lists(hooks: &[Hook]) -> Vec<String> {
+    let mut out = Vec::new()
+    for h in hooks {
+        if h.enabled && !h.tools.is_empty() && !h.event.is_tool_scoped() {
+            let e = h.event.as_str()
+            out.push(
+                format(
+                    "the {e} hook `{}` lists `tools`, which only applies to PreToolUse/PostToolUse — it fires on every {e}",
+                    h.command,
+                ),
+            )
+        }
+    }
+    out
+}
+
+/// Model-facing context block for one event's hook stdout, framed as untrusted data and fenced.
+pub fn context_note(event: HookEvent, snippets: &[String]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new()
+    for s in snippets {
+        if !s.is_empty() {
+            parts.push(s.as_str())
+        }
+    }
+    let joined = parts.join("\n")
+    if joined.is_empty() {
+        return None
+    }
+    let body = if joined.len() > HOOK_CONTEXT_MAX_BYTES {
+        format("{}\n… (hook output truncated)", text::head(&joined, HOOK_CONTEXT_MAX_BYTES))
+    } else {
+        joined
+    }
+    let frame = text::untrusted_header(&format("{} hook output", event.as_str()))
+    Some(format("{frame}\n```\n{body}\n```"))
+}

@@ -1,0 +1,787 @@
+//! The host side of the pane protocol — request/reply over the helper's pipe, and the
+//! `PaneBackend` seam the panel drives.
+//!
+//! The pane lives in `shibacode-webview`, so every call is a JSON line
+//! out and a JSON line back, matched by id: replies may arrive out of order and a reply nobody is
+//! waiting for is dropped.
+//!
+//! The pane is a WKWebView in the helper process, driven over its JSON-line pipe.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::sync::atomic::Ordering
+use std::time::Duration
+
+use pkg::base::limits
+use pkg::front::gui::ctx::HelperLink
+
+/// The `WKWebsiteDataStore` the pane's page runs in.
+///
+/// Persistent by default: a login performed in the pane is still there tomorrow, and `ephemeral`
+/// (`browser_ephemeral = true`) is what opts into a throw-away store instead. A fixed id keeps the
+/// pane's cookies off the app UI webview's default store for good, not just for this run.
+pub const DATA_STORE_ID: &str = "shibacode-panel!"
+
+/// Why a request produced no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperError {
+    /// The helper is alive but said nothing within the deadline.
+    TimedOut
+    /// No helper is attached, or its pipe is gone.
+    Gone
+    /// The helper answered with an error.
+    Failed(String)
+}
+
+impl HelperError {
+    /// The sentence the model sees. The deadline is named, because "timed out" alone invites an
+    /// immediate retry with the same deadline and the same result.
+    pub fn text(&self, secs: u64) -> String {
+        match self {
+            HelperError::TimedOut => format("the browser pane did not answer within {secs}s")
+            HelperError::Gone => "the page went away before the script returned".to_string()
+            HelperError::Failed(m) => m.clone()
+        }
+    }
+}
+
+/// Which half of a navigation the helper reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadPhase {
+    Started
+    Finished
+}
+
+/// Something the helper reported about a pane rather than about a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneEvent {
+    Load {
+        pane: String
+        phase: LoadPhase
+    }
+    Closed { pane: String }
+}
+
+/// The sink a pane event goes to. A boxed `Fn` rather than a trait so a panel can install a closure
+/// over its own `Arc` without a wrapper type.
+pub type PaneSink = Arc<dyn Fn(PaneEvent) + Send + Sync>
+
+/// What one `pane.eval` produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvalOutcome {
+    /// The script ran (or threw). The text is already in the shape `evaluateJavaScript` gives.
+    Done(Result<String, String>)
+    /// The pane did not answer in time. Kept apart from `Done(Err(..))` because a timeout is
+    /// retryable with a bigger deadline and an error is not — and because reporting a timeout as a
+    /// script error sends the model looking for a bug in its own script.
+    TimedOut
+}
+
+/// One pane, as the host drives it.
+///
+/// Every method is blocking and returns an owned value: the pane lives in another process, so there
+/// is nothing to borrow and nothing to keep alive across the call.
+pub trait PaneBackend {
+    /// Create the webview and place it. `Ok(true)` when the helper could not embed it and opened a
+    /// detached window instead.
+    fn create(
+        &self,
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        init_script: &str,
+        ephemeral: bool,
+    ) -> Result<bool, String>
+    fn set_frame(&self, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(), String>
+    fn set_visible(&self, label: &str, visible: bool) -> Result<(), String>
+    fn navigate(&self, label: &str, url: &str) -> Result<(), String>
+    fn reload(&self, label: &str) -> Result<(), String>
+    /// The pane's current URL, as the webview reports it — `None` when it is about to navigate, or
+    /// when the pane is gone.
+    fn url(&self, label: &str) -> Option<String>
+    /// Run `js` and return the text in `wry_text`'s shape.
+    fn eval(&self, label: &str, js: &str, timeout: Duration) -> EvalOutcome
+    /// Ask the helper to write a PNG of the pane to `path`; `Ok(n)` is the byte count.
+    fn snapshot(&self, label: &str, path: &str, timeout: Duration) -> Result<usize, String>
+    fn close(&self, label: &str) -> Result<(), String>
+    /// The app window's content size, for `fallback_bounds`.
+    fn window_size(&self) -> Option<(f64, f64)>
+    fn on_event(&self, sink: PaneSink)
+}
+
+pub type Backend = Arc<dyn PaneBackend + Send + Sync>
+
+/// What the model gets when the helper binary is missing.
+///
+/// Names the binary and where it comes from, because "browser unavailable" alone leaves the model
+/// retrying a call that can never work on this machine.
+///
+/// This is the Linux site. The helper's `ChildView` is macOS-only, so
+/// `--pane-host` starts and every pane command answers this text on a platform with no backend.
+pub const NO_HELPER: &str = "the browser pane needs the native helper shibacode-webview, which was not found beside this binary"
+
+/// Turn a `pane.eval` reply into `evaluateJavaScript`'s text.
+///
+/// wry hands back a *string* for a string result and a description for anything else; a `null`
+/// result is the empty string, not the text `null`. Getting this wrong turns a missing value into a
+/// truthy one the model then reasons about — and `error` is the helper saying the script did not
+/// compile, which is also "nothing came back".
+pub fn wry_text(kind: &str, text: &str) -> String {
+    match kind {
+        "string" => std::json::to_string(&std::json::Value::text(text))
+        "other" => text.to_string()
+        _ => String::new()
+    }
+}
+
+/// One request's reply line.
+///
+/// `event` is `reply`, `id` is what the request was given, and exactly one of `ok`/`err` is present.
+pub fn decode_reply(v: &std::json::Value) -> Option<(u64, Result<std::json::Value, String>)> {
+    if v.get_str("event") != Some("reply") {
+        return None
+    }
+    let id = v.get_u64("id")?
+    match v.get("err") {
+        Some(e) => Some((id, Err(e.as_str().unwrap_or("").to_string())))
+        None => {
+            Some(
+                (
+                    id,
+                    Ok(
+                        match v.get("ok") {
+                            Some(x) => x.clone()
+                            None => std::json::Value::Null
+                        },
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+/// One pane event line, or `None` for anything else.
+pub fn decode_pane_event(v: &std::json::Value) -> Option<PaneEvent> {
+    let pane = v.get_str("pane")?.to_string()
+    match v.get_str("event")? {
+        "pane.load" => {
+            let phase = match v.get_str("phase")? {
+                "started" => LoadPhase::Started
+                "finished" => LoadPhase::Finished
+                _ => return None
+            }
+            Some(PaneEvent::Load { pane, phase })
+        }
+        "pane.closed" => Some(PaneEvent::Closed { pane })
+        _ => None
+    }
+}
+
+/// `{"pane": label}` as an `Object` (every command but `window.size`).
+pub fn pane_of(label: &str) -> std::json::Object {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("pane".to_string(), std::json::Value::text(label))
+    o
+}
+
+/// `{"pane", "x", "y", "width", "height"}`.
+pub fn bounds_of(label: &str, x: f64, y: f64, w: f64, h: f64) -> std::json::Object {
+    let mut o = pane_of(label)
+    let _ = o.insert("x".to_string(), std::json::Value::float(x))
+    let _ = o.insert("y".to_string(), std::json::Value::float(y))
+    let _ = o.insert("width".to_string(), std::json::Value::float(w))
+    let _ = o.insert("height".to_string(), std::json::Value::float(h))
+    o
+}
+
+/// A pane backend over an already-attached helper (native `--gui`).
+pub struct HelperBackend {
+    pub link: HelperLink
+    /// Every operation's deadline but `eval` and `snapshot`, which get their own.
+    pub reply_timeout: Duration
+}
+
+impl HelperBackend {
+    pub fn new(link: HelperLink) -> HelperBackend {
+        HelperBackend {
+            link,
+            reply_timeout: Duration::from_secs(limits::BROWSER_HELPER_REPLY_SECS),
+        }
+    }
+    fn ok(&self, cmd: &str, fields: std::json::Object) -> Result<std::json::Value, String> {
+        self.link.request(cmd, fields, self.reply_timeout).map_err(
+            fn(e) { e.text(self.reply_timeout.as_secs()) },
+        )
+    }
+    /// The `pane.create` fields, shared with `DetachedHelperBackend`.
+    fn create_fields(
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        init_script: &str,
+        ephemeral: bool,
+    ) -> std::json::Object {
+        let mut o = bounds_of(label, x, y, w, h)
+        let _ = o.insert("init_script".to_string(), std::json::Value::text(init_script))
+        let _ = o.insert("store".to_string(), std::json::Value::text(DATA_STORE_ID))
+        let _ = o.insert("ephemeral".to_string(), std::json::Value::boolean(ephemeral))
+        o
+    }
+}
+
+/// The `pane.eval` reply, mapped to the four outcomes `EvalOutcome` distinguishes.
+fn eval_reply(r: Result<std::json::Value, HelperError>) -> EvalOutcome {
+    match r {
+        Ok(v) => {
+            let kind = v.get_str("kind").unwrap_or("null")
+            let text = v.get_str("text").unwrap_or("")
+            // `error`: the evaluation itself
+            // failed, most often because the injected script did not compile. Reporting it as an
+            // empty success loses the engine's own message, which is the only thing that tells the
+            // model *why* its script was rejected.
+            if kind == "error" {
+                return EvalOutcome::Done(Err(format("eval failed: {text}")))
+            }
+            EvalOutcome::Done(Ok(wry_text(kind, text)))
+        }
+        Err(HelperError::TimedOut) => EvalOutcome::TimedOut
+        // The pane went away mid-script.
+        Err(HelperError::Gone) => {
+            EvalOutcome::Done(Err("the page went away before the script returned".to_string()))
+        }
+        Err(HelperError::Failed(m)) => EvalOutcome::Done(Err(m))
+    }
+}
+
+/// `eval_reply`, exposed so a test can drive the decoder without a helper process.
+#[cfg(test)]
+pub fn eval_reply_of(r: Result<std::json::Value, HelperError>) -> EvalOutcome {
+    eval_reply(r)
+}
+
+impl PaneBackend for HelperBackend {
+    fn create(
+        &self,
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        init_script: &str,
+        ephemeral: bool,
+    ) -> Result<bool, String> {
+        let o = HelperBackend::create_fields(label, x, y, w, h, init_script, ephemeral)
+        let v = self.ok("pane.create", o)?
+        Ok(v.get_bool("detached").unwrap_or(false))
+    }
+    fn set_frame(&self, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+        self.ok("pane.frame", bounds_of(label, x, y, w, h)).map(fn(_) { () })
+    }
+    fn set_visible(&self, label: &str, visible: bool) -> Result<(), String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("visible".to_string(), std::json::Value::boolean(visible))
+        self.ok("pane.visible", o).map(fn(_) { () })
+    }
+    fn navigate(&self, label: &str, url: &str) -> Result<(), String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("url".to_string(), std::json::Value::text(url))
+        self.ok("pane.navigate", o).map(fn(_) { () })
+    }
+    fn reload(&self, label: &str) -> Result<(), String> {
+        self.ok("pane.reload", pane_of(label)).map(fn(_) { () })
+    }
+    fn url(&self, label: &str) -> Option<String> {
+        let v = self.ok("pane.url", pane_of(label)).ok()?
+        v.get_str("url").map(fn(s) { s.to_string() })
+    }
+    fn eval(&self, label: &str, js: &str, timeout: Duration) -> EvalOutcome {
+        let mut o = pane_of(label)
+        let _ = o.insert("js".to_string(), std::json::Value::text(js))
+        eval_reply(self.link.request("pane.eval", o, timeout))
+    }
+    fn snapshot(&self, label: &str, path: &str, timeout: Duration) -> Result<usize, String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("path".to_string(), std::json::Value::text(path))
+        let v = self.link.request("pane.snapshot", o, timeout).map_err(
+            fn(e) { e.text(timeout.as_secs()) },
+        )?
+        match v.get_u64("bytes") {
+            Some(n) => Ok(usize::saturating_from(n))
+            None => Err("the helper did not report a byte count".to_string())
+        }
+    }
+    fn close(&self, label: &str) -> Result<(), String> {
+        self.ok("pane.close", pane_of(label)).map(fn(_) { () })
+    }
+    fn window_size(&self) -> Option<(f64, f64)> {
+        let v = self.ok("window.size", std::json::Object::new()).ok()?
+        Some((v.get("width")?.as_f64()?, v.get("height")?.as_f64()?))
+    }
+    fn on_event(&self, sink: PaneSink) {
+        self.link.on_pane_event(sink)
+    }
+}
+
+/// A pane backend that starts its own helper (`shibacode-webview --pane-host`).
+///
+/// When the host has no window of its own — a headless GUI-less session, or a platform whose
+/// webview cannot be embedded — the pane still works, in a window of its own. That is what makes
+/// the `browser` tool usable at all on such a host, so the fallback is a first-class path, not an
+/// error.
+///
+/// The child is started lazily: a session that never opens a page never pays for a webview process.
+pub struct DetachedHelperBackend {
+    /// The helper binary, or `None` when none was found (every operation then answers `NO_HELPER`).
+    pub helper: Option<String>
+    /// `--hidden`: the window is created but not shown.
+    pub hidden: bool
+    /// The link, once the child is up.
+    link: Mutex<Option<HelperLink>>
+    /// The child itself, kept alive for as long as the backend is.
+    child: Mutex<Option<std::process::Child>>
+    sink: Arc<Mutex<Option<PaneSink>>>
+    /// Serializes the first start so two threads cannot spawn two helpers.
+    starting: Arc<Mutex<bool>>
+    reply_timeout: Duration
+}
+
+impl DetachedHelperBackend {
+    pub fn new(helper: Option<String>, hidden: bool) -> DetachedHelperBackend {
+        DetachedHelperBackend {
+            helper,
+            hidden,
+            link: Mutex::new(None),
+            child: Mutex::new(None),
+            sink: Arc::new(Mutex::new(None)),
+            starting: Arc::new(Mutex::new(false)),
+            reply_timeout: Duration::from_secs(limits::BROWSER_HELPER_REPLY_SECS),
+        }
+    }
+    /// The link, starting the helper on first use.
+    fn link(&self) -> Result<HelperLink, String> {
+        if let Some(l) = self.link.lock().clone() {
+            return Ok(l)
+        }
+        let Some(helper) = self.helper.clone() else {
+            return Err(NO_HELPER.to_string())
+        }
+        // Held across the whole start *and* the publish. Releasing it before the link was stored let
+        // a second thread find an empty `link`, spawn a second helper, and overwrite the first
+        // `Child` without killing it — one live orphan process per racing caller.
+        let mut busy = self.starting.lock()
+        // Re-checked under the lock: a thread that lost the race must find the winner's link rather
+        // than start again.
+        if let Some(l) = self.link.lock().clone() {
+            return Ok(l)
+        }
+        let (link, child) = start_helper(&helper, self.hidden)?
+        // The pump thread gets its own clone; every field of the link is an `Arc`, so its writes
+        // reach this side's reads.
+        if let Some(reader) = link.reader() {
+            let pumped = link.clone()
+            let _ = std::thread::spawn(
+                move fn() {
+                    let mut buffer: Vec<u8> = Vec::new()
+                    let mut chunk = [0u8; 4096]
+                    loop {
+                        let count = std::io::read(reader, &mut chunk)
+                        if count == 0 {
+                            break
+                        }
+                        for at in 0..count {
+                            if chunk[at] == 10 {
+                                let text = String::from_utf8_lossy(buffer.as_slice())
+                                let _ = pumped.deliver(&text)
+                                buffer.clear()
+                            } else {
+                                // Capped: a helper (or a page able to write to its stdout) that
+                                // never sends a newline would otherwise grow this buffer without
+                                // limit. A line that long is not a reply we could use anyway.
+                                if buffer.len() < limits::BROWSER_HELPER_LINE_MAX_BYTES {
+                                    buffer.push(chunk[at])
+                                }
+                            }
+                        }
+                    }
+                    // The helper is gone: fail whatever is still waiting rather than letting each
+                    // request wait out its whole deadline (see `HelperLink::abandon`).
+                    pumped.abandon()
+                },
+            )
+        }
+        // Publish, then install the sink — never both locks at once, so no order to invert. A
+        // concurrent `on_event` that stored the sink and then found no link re-reads after this
+        // store; whichever side runs second installs it.
+        self.link.with_mut(fn(l) { *l = Some(link.clone()) })
+        self.child.with_mut(fn(c) { *c = Some(child) })
+        if let Some(sink) = self.sink.lock().clone() {
+            link.on_pane_event(sink)
+        }
+        *busy = false
+        Ok(link)
+    }
+    fn ok(&self, cmd: &str, fields: std::json::Object) -> Result<std::json::Value, String> {
+        let link = self.link()?
+        link.request(cmd, fields, self.reply_timeout).map_err(
+            fn(e) { e.text(self.reply_timeout.as_secs()) },
+        )
+    }
+}
+
+/// Start `shibacode-webview --pane-host` and take both ends of its pipe.
+fn start_helper(helper: &str, hidden: bool) -> Result<(HelperLink, std::process::Child), String> {
+    let mut cmd = std::process::Command::new(helper)
+    cmd.arg("--pane-host")
+    if hidden {
+        cmd.arg("--hidden")
+    }
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    cmd.stderr(std::process::Stdio::null())
+    pkg::exec::env::scrub_env(&mut cmd)
+    let mut child = cmd.spawn().map_err(fn(e) { format("{helper}: {}", e.message()) })?
+    let Some(out) = child.stdout.take() else {
+        return Err(format("{helper}: its stdout could not be read"))
+    }
+    // The stdout owner stays in the link so the pump's descriptor remains open; dropping it here
+    // would close the pipe before the first read and the pump would see EOF at once.
+    let link = match child.stdin.take() {
+        Some(pipe) => HelperLink::with_stdout(pipe, out)
+        None => return Err(format("{helper}: its stdin could not be written"))
+    }
+    Ok((link, child))
+}
+
+impl PaneBackend for DetachedHelperBackend {
+    fn create(
+        &self,
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        init_script: &str,
+        ephemeral: bool,
+    ) -> Result<bool, String> {
+        let o = HelperBackend::create_fields(label, x, y, w, h, init_script, ephemeral)
+        let v = self.ok("pane.create", o)?
+        // A helper started for the pane is by definition showing the page in its own window.
+        Ok(v.get_bool("detached").unwrap_or(true))
+    }
+    fn set_frame(&self, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+        self.ok("pane.frame", bounds_of(label, x, y, w, h)).map(fn(_) { () })
+    }
+    fn set_visible(&self, label: &str, visible: bool) -> Result<(), String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("visible".to_string(), std::json::Value::boolean(visible))
+        self.ok("pane.visible", o).map(fn(_) { () })
+    }
+    fn navigate(&self, label: &str, url: &str) -> Result<(), String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("url".to_string(), std::json::Value::text(url))
+        self.ok("pane.navigate", o).map(fn(_) { () })
+    }
+    fn reload(&self, label: &str) -> Result<(), String> {
+        self.ok("pane.reload", pane_of(label)).map(fn(_) { () })
+    }
+    fn url(&self, label: &str) -> Option<String> {
+        let v = self.ok("pane.url", pane_of(label)).ok()?
+        v.get_str("url").map(fn(s) { s.to_string() })
+    }
+    fn eval(&self, label: &str, js: &str, timeout: Duration) -> EvalOutcome {
+        let Ok(link) = self.link() else {
+            return EvalOutcome::Done(Err(NO_HELPER.to_string()))
+        }
+        let mut o = pane_of(label)
+        let _ = o.insert("js".to_string(), std::json::Value::text(js))
+        eval_reply(link.request("pane.eval", o, timeout))
+    }
+    fn snapshot(&self, label: &str, path: &str, timeout: Duration) -> Result<usize, String> {
+        let mut o = pane_of(label)
+        let _ = o.insert("path".to_string(), std::json::Value::text(path))
+        let v = self.link()?.request("pane.snapshot", o, timeout).map_err(
+            fn(e) { e.text(timeout.as_secs()) },
+        )?
+        match v.get_u64("bytes") {
+            Some(n) => Ok(usize::saturating_from(n))
+            None => Err("the helper did not report a byte count".to_string())
+        }
+    }
+    fn close(&self, label: &str) -> Result<(), String> {
+        self.ok("pane.close", pane_of(label)).map(fn(_) { () })
+    }
+    fn window_size(&self) -> Option<(f64, f64)> {
+        // A helper started for the pane has no app window around it, so there is no content size to
+        // report and the panel falls back to its own default.
+        None
+    }
+    fn on_event(&self, sink: PaneSink) {
+        self.sink.with_mut(fn(s) { *s = Some(sink.clone()) })
+        // Re-read the link *after* storing the sink, never both locks at once. `link()` publishes
+        // first and installs second; whichever of the two runs second is the one that installs, so a
+        // pane event can never be dropped for want of a sink.
+        if let Some(link) = self.link.lock().clone() {
+            link.on_pane_event(sink)
+        }
+    }
+}
+
+/// Kill and reap the helper when the backend goes away.
+///
+/// Dropping the backend closes the child's stdin, which usually makes it exit — but nobody waited,
+/// so the process stayed a zombie for the host's lifetime, and a helper that ignores EOF outlived
+/// the host entirely.
+impl Drop for DetachedHelperBackend {
+    fn drop(&mut self) {
+        let taken = self.child.with_mut(fn(c) { c.take() })
+        if let Some(mut child) = taken {
+            let _ = child.kill()
+            let _ = child.wait()
+        }
+    }
+}
+
+/// A `PaneBackend` with no webview behind it, for tests and for a build that has none.
+///
+/// Records every call so a test can assert what the panel asked for, and answers `eval` from a
+/// scripted queue so a test can drive the panel's parsing without a page.
+pub struct FakeBackend {
+    pub calls: Mutex<Vec<String>>
+    /// The answer the next `eval` gives; a `Err` makes it a script error.
+    pub eval_answer: Mutex<Result<String, String>>
+    /// Answers consumed one per `eval`, ahead of `eval_answer`. A script that walks the panel's
+    /// fallback chain needs several different replies in order, which one answer cannot express.
+    pub eval_queue: Mutex<Vec<Result<String, String>>>
+    /// When set, `eval` reports `TimedOut` instead.
+    pub eval_times_out: AtomicBool
+    /// The first `n` evals time out, then the queue answers. Drives `eval_raw`'s liveness probe:
+    /// attempt one times out, the probe answers, so the script is reported slow rather than crashed.
+    pub time_out_first: Mutex<u64>
+    pub current_url: Mutex<Option<String>>
+    pub snapshot_bytes: Mutex<Vec<u8>>
+    pub window: Mutex<Option<(f64, f64)>>
+    /// What `create` reports for `detached`.
+    pub detached: Mutex<bool>
+    /// How many `reload` calls arrived, so a test can prove the crash path did not reload.
+    pub reloads: AtomicU64
+    /// When set, every operation fails with this text.
+    pub fail: Mutex<Option<String>>
+    sink: Arc<Mutex<Option<PaneSink>>>
+}
+
+impl FakeBackend {
+    pub fn new() -> FakeBackend {
+        FakeBackend {
+            calls: Mutex::new(Vec::new()),
+            eval_answer: Mutex::new(Ok(String::new())),
+            eval_queue: Mutex::new(Vec::new()),
+            eval_times_out: AtomicBool::new(false),
+            time_out_first: Mutex::new(0),
+            current_url: Mutex::new(None),
+            snapshot_bytes: Mutex::new(Vec::new()),
+            window: Mutex::new(Some((1200.0, 800.0))),
+            detached: Mutex::new(false),
+            reloads: AtomicU64::new(0),
+            fail: Mutex::new(None),
+            sink: Arc::new(Mutex::new(None)),
+        }
+    }
+    /// Queue the answers `eval` gives, in order.
+    pub fn script(&self, answers: Vec<Result<String, String>>) {
+        self.eval_queue.with_mut(fn(q) { *q = answers })
+    }
+    /// The `eval` sources that reached the backend, in order.
+    pub fn eval_scripts(&self) -> Vec<String> {
+        self.calls.with(
+            fn(c) {
+                c.iter().filter(fn(l) { l.starts_with("eval ") }).map(
+                    fn(l) {
+                        match l.find(' ') {
+                            Some(i) => match l[i + 1..].find(' ') {
+                                Some(j) => l[i + 1 + j + 1..].to_string()
+                                None => String::new()
+                            }
+                            None => String::new()
+                        }
+                    },
+                ).collect()
+            },
+        )
+    }
+    pub fn as_backend(self: &Arc<Self>) -> Backend {
+        self.clone()
+    }
+    /// A backend that records and answers, wrapped for a test that wants an `Arc`.
+    ///
+    /// The name mirrors `FakeBrowser::permissive` so a test reading both does not have to remember
+    /// which fake has a switch gate: the pane's switches live on the *panel*, not here.
+    pub fn permissive() -> Arc<FakeBackend> {
+        Arc::new(FakeBackend::new())
+    }
+    fn record(&self, what: &str) -> Result<(), String> {
+        self.calls.with_mut(fn(c) { c.push(what.to_string()) })
+        match self.fail.with(fn(f) { f.clone() }) {
+            Some(m) => Err(m)
+            None => Ok(())
+        }
+    }
+    pub fn calls_of(&self) -> Vec<String> {
+        self.calls.with(fn(c) { c.clone() })
+    }
+    /// Fire a pane event at whatever sink was installed, as the helper's pump would.
+    pub fn fire(&self, ev: PaneEvent) {
+        let sink = self.sink.with(fn(s) { s.clone() })
+        if let Some(f) = sink {
+            f(ev)
+        }
+    }
+    /// Report a complete load, the way a real helper does: `Started` then `Finished`.
+    ///
+    /// Without this the panel's `wait_for_load` would block for its whole deadline on every
+    /// navigate, so a fake that only recorded the call would make every test that opens a page take
+    /// the real 20 s.
+    fn report_load(&self, label: &str) {
+        self.fire(PaneEvent::Load { pane: label.to_string(), phase: LoadPhase::Started })
+        self.fire(PaneEvent::Load { pane: label.to_string(), phase: LoadPhase::Finished })
+    }
+}
+
+impl PaneBackend for FakeBackend {
+    fn create(
+        &self,
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        init_script: &str,
+        ephemeral: bool,
+    ) -> Result<bool, String> {
+        self.record(
+            &format(
+                "create {label} {x},{y} {w}x{h} script={} ephemeral={ephemeral}",
+                init_script.len(),
+            ),
+        )?
+        Ok(self.detached.with(fn(d) { *d }))
+    }
+    fn set_frame(&self, label: &str, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+        self.record(&format("frame {label} {x},{y} {w}x{h}"))
+    }
+    fn set_visible(&self, label: &str, visible: bool) -> Result<(), String> {
+        self.record(&format("visible {label} {visible}"))
+    }
+    fn navigate(&self, label: &str, url: &str) -> Result<(), String> {
+        self.record(&format("navigate {label} {url}"))?
+        self.current_url.with_mut(fn(u) { *u = Some(url.to_string()) })
+        self.report_load(label)
+        Ok(())
+    }
+    fn reload(&self, label: &str) -> Result<(), String> {
+        self.reloads.fetch_add(1)
+        self.record(&format("reload {label}"))?
+        self.report_load(label)
+        Ok(())
+    }
+    fn url(&self, _label: &str) -> Option<String> {
+        self.current_url.with(fn(u) { u.clone() })
+    }
+    fn eval(&self, label: &str, js: &str, _timeout: Duration) -> EvalOutcome {
+        if self.record(&format("eval {label} {js}")).is_err() {
+            return EvalOutcome::Done(Err(self.fail.with(fn(f) { f.clone() }).unwrap_or_default()))
+        }
+        if self.eval_times_out.load() {
+            return EvalOutcome::TimedOut
+        }
+        // A `u64` under a lock rather than an atomic: `fetch_sub` on zero wraps, and the read-then-
+        // decrement has to be one step.
+        let timed = self.time_out_first.with_mut(
+            fn(n) {
+                if *n > 0 {
+                    *n -= 1
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        if timed {
+            return EvalOutcome::TimedOut
+        }
+        let queued = self.eval_queue.with_mut(
+            fn(q) {
+                if q.is_empty() {
+                    None
+                } else {
+                    Some(q.remove(0))
+                }
+            },
+        )
+        if let Some(a) = queued {
+            return EvalOutcome::Done(a)
+        }
+        // The panel's own probes, answered the way a real page would. Without these the fake is a
+        // page with no URL, no title and no console, and every test that reads one has to script an
+        // envelope by hand — which is how a test starts asserting its own fixture.
+        if js.contains("document.documentElement.outerHTML") {
+            return EvalOutcome::Done(
+                Ok(page_info_envelope(&self.current_url.with(fn(u) { u.clone() }))),
+            )
+        }
+        if js.contains("__shibaConsole") {
+            return EvalOutcome::Done(Ok(console_envelope()))
+        }
+        EvalOutcome::Done(self.eval_answer.with(fn(a) { a.clone() }))
+    }
+    fn snapshot(&self, label: &str, path: &str, _timeout: Duration) -> Result<usize, String> {
+        self.record(&format("snapshot {label} {path}"))?
+        let bytes = self.snapshot_bytes.with(fn(b) { b.clone() })
+        std::fs::write(path, bytes.as_slice()).map_err(fn(e) { e.message() })?
+        Ok(bytes.len())
+    }
+    fn close(&self, label: &str) -> Result<(), String> {
+        self.record(&format("close {label}"))?
+        self.current_url.with_mut(fn(u) { *u = None })
+        Ok(())
+    }
+    fn window_size(&self) -> Option<(f64, f64)> {
+        self.window.with(fn(w) { *w })
+    }
+    fn on_event(&self, sink: PaneSink) {
+        self.sink.with_mut(fn(s) { *s = Some(sink) })
+    }
+}
+
+/// A monotonic counter for tests that need distinct ids.
+pub static TEST_SEQ: AtomicU64 = AtomicU64::new(1)
+
+/// The `page_info` probe's answer, as the panel reads it: an envelope whose `v` is the JSON text the
+/// probe built.
+///
+/// Two layers, because that is what the page actually sends: the wrapper returns a *string* whose
+/// content is JSON, and `page_info` unwraps one layer then parses the other.
+fn page_info_envelope(url: &Option<String>) -> String {
+    let at = match url {
+        Some(u) => u.as_str()
+        // A pane that has not navigated reports the empty document, which is what WebKit's initial
+        // page is.
+        None => "about:blank"
+    }
+    let inner = format(
+        "{{\"url\":{},\"title\":\"Fake\",\"fingerprint\":null}}",
+        std::json::to_string(&std::json::Value::text(at)),
+    )
+    let v = std::json::to_string(&std::json::Value::text(&inner))
+    format("{{\"ok\":true,\"v\":{v}}}")
+}
+
+/// An empty console buffer, in the shape `console()` parses.
+fn console_envelope() -> String {
+    let v = std::json::to_string(&std::json::Value::text("[]"))
+    format("{{\"ok\":true,\"v\":{v}}}")
+}

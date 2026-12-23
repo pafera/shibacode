@@ -1,0 +1,911 @@
+//! Agent: pure builders for the full stored `TurnRecord` (62 fields) and the
+//! `TurnComplete` event, for normal and abnormal ends, with subagent attribution and price cards.
+//! Nothing here touches the session, the clock or the network: `finalize.shiba` gathers the inputs.
+// Normal end: tool counters reconcile against the process-wide delta (subagent errors
+// are visible only there), price cards are resolved, the error is None. Abnormal end (`record_abnormal_turn`):
+// tool counters stay main-loop-scoped, no price cards (the path is sync, a table read now would invent prices).
+use std::json::{Object, Value}
+use std::sync::Mutex
+
+use pkg::agent::outcome::{wire_end, TurnCarry}
+use pkg::agent::round_accounting::RoundTripCache
+use pkg::base::clock::Clock
+use pkg::base::limits::{TURN_ERROR_STORE_BYTES, TURN_PROMPT_STORE_BYTES}
+use pkg::base::text::head
+use pkg::llm::pricing::{BilledTurn, CostInfo, ModelPrices, SubagentSpend}
+use pkg::llm::spec::ProviderKind
+use pkg::model::event::TurnComplete
+use pkg::model::turn::{TurnEndReason, TurnRecord, TurnStats}
+
+// ---- subagent attribution ------------------------------------------------------------------------
+/// What this user turn's subagents cost, accumulated by `spawn_subagent` and
+/// `delegate_edit` as each one finishes. Shared as `Arc<SubagentLedger>`; reset per user turn.
+pub struct SubagentLedger { inner: Mutex<SubagentTotals> }
+
+#[derive(Clone)]
+pub struct SubagentTotals {
+    pub wait_ms: u64
+    pub prompt_tokens: u64
+    /// The cached subset of `prompt_tokens` (priced at the hit rate, not as misses).
+    pub cached_prompt_tokens: u64
+    pub completion_tokens: u64
+    /// Provider-reported USD in nano-dollars, so accumulation is exact integer addition.
+    pub reported_cost_nano_usd: u64
+    pub reported_cost_requests: u64
+    pub reported_cost_byok_requests: u64
+}
+
+impl SubagentTotals {
+    pub fn zero() -> SubagentTotals {
+        SubagentTotals {
+            wait_ms: 0,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            reported_cost_nano_usd: 0,
+            reported_cost_requests: 0,
+            reported_cost_byok_requests: 0,
+        }
+    }
+    pub fn reported_cost_usd(&self) -> f64 {
+        self.reported_cost_nano_usd as f64 / 1e9
+    }
+    /// The pricing view (`prompt`/`cached`/`completion` tokens, requests that reported a cost).
+    pub fn spend(&self) -> SubagentSpend {
+        SubagentSpend {
+            prompt: self.prompt_tokens,
+            cached: self.cached_prompt_tokens,
+            completion: self.completion_tokens,
+            requests: self.reported_cost_requests,
+        }
+    }
+}
+
+impl SubagentLedger {
+    pub fn new() -> SubagentLedger {
+        SubagentLedger { inner: Mutex::new(SubagentTotals::zero()) }
+    }
+    /// One finished subagent's tokens (`cached` is a subset of `prompt`).
+    pub fn add_tokens(&self, prompt: u64, cached: u64, completion: u64) {
+        self.inner.with_mut(
+            fn(t) {
+                t.prompt_tokens = t.prompt_tokens.saturating_add(prompt)
+                t.cached_prompt_tokens = t.cached_prompt_tokens.saturating_add(cached)
+                t.completion_tokens = t.completion_tokens.saturating_add(completion)
+            },
+        )
+    }
+    /// Provider-measured spend: `usd` over `requests` round trips, `byok` of which reported a gateway fee.
+    pub fn add_reported_cost(&self, usd: f64, requests: u64, byok: u64) {
+        let nano = (usd * 1e9).round()
+        let add = if nano.is_finite() && nano > 0.0 {
+            nano as u64
+        } else {
+            0
+        }
+        self.inner.with_mut(
+            fn(t) {
+                t.reported_cost_nano_usd = t.reported_cost_nano_usd.saturating_add(add)
+                t.reported_cost_requests = t.reported_cost_requests.saturating_add(requests)
+                t.reported_cost_byok_requests = t.reported_cost_byok_requests.saturating_add(byok)
+            },
+        )
+    }
+    /// Time the turn spent waiting on subagents.
+    pub fn add_wait_ms(&self, ms: u64) {
+        self.inner.with_mut(fn(t) { t.wait_ms = t.wait_ms.saturating_add(ms) })
+    }
+    pub fn totals(&self) -> SubagentTotals {
+        self.inner.with(fn(t) { t.clone() })
+    }
+    /// A new user turn starts from zero.
+    pub fn reset(&self) {
+        self.inner.with_mut(fn(t) { *t = SubagentTotals::zero() })
+    }
+}
+
+// ---- inputs the carry does not hold ---------------------------------------------------------------
+/// One round trip's cache accounting (`round_trip_cache[]`): the carry's sample plus the break fields.
+#[derive(Clone)]
+pub struct RoundTrip {
+    pub p: u64
+    pub h: u64
+    pub ms: u64
+    pub up: String
+    pub rc: Option<f64>
+    /// Silent gap before the request (ms), 0 = none.
+    pub gap: u64
+    /// Prefix-break index and cause (`BreakCause` snake_case), tools added/removed (`bt`: "+name"/"-name"),
+    /// reasoning rewrites (`rw`), error class (`e`).
+    pub bi: Option<u32>
+    pub bc: Option<String>
+    pub bt: Vec<String>
+    pub rw: Vec<String>
+    pub e: String
+}
+
+impl RoundTrip {
+    /// The cost gates' row (`round_accounting`).
+    pub fn from_cache(s: &RoundTripCache) -> RoundTrip {
+        RoundTrip {
+            p: s.p,
+            h: s.h,
+            ms: s.ms,
+            up: s.up.clone(),
+            rc: s.rc,
+            gap: s.gap,
+            bi: s.bi,
+            bc: s.bc.map(fn(c) { c.as_str().to_string() }),
+            bt: s.bt.clone(),
+            rw: s.rw.clone(),
+            e: s.e.clone(),
+        }
+    }
+    fn to_json(&self) -> Value {
+        let mut o = Object::new()
+        u(&mut o, "p", self.p)
+        u(&mut o, "h", self.h)
+        u(&mut o, "ms", self.ms)
+        if !self.up.is_empty() {
+            s(&mut o, "up", &self.up)
+        }
+        if let Some(rc) = self.rc {
+            let _ = o.insert("rc", Value::float(rc))
+        }
+        if self.gap != 0 {
+            u(&mut o, "gap", self.gap)
+        }
+        if let Some(bi) = self.bi {
+            u(&mut o, "bi", u64::from(bi))
+        }
+        if let Some(bc) = &self.bc {
+            s(&mut o, "bc", bc)
+        }
+        if !self.bt.is_empty() {
+            strs(&mut o, "bt", self.bt.as_slice())
+        }
+        if !self.rw.is_empty() {
+            strs(&mut o, "rw", self.rw.as_slice())
+        }
+        if !self.e.is_empty() {
+            s(&mut o, "e", &self.e)
+        }
+        Value::object(o)
+    }
+}
+
+/// A call over the slow-tool threshold (`slow_tool_calls[]`).
+#[derive(Clone)]
+pub struct SlowCall {
+    pub tool: String
+    pub ms: u64
+    pub args: String
+    pub id: String
+    pub run_ms: u64
+    pub approval_ms: u64
+    pub post_ms: u64
+    /// 1-minute load average x100 when the call started (None: unknown / old file).
+    pub load_x100: Option<u64>
+}
+
+/// One price card (`price_cards[]`): the rates in force for an upstream, USD per token.
+#[derive(Clone, PartialEq)]
+pub struct PriceCard {
+    pub up: String
+    pub input: f64
+    pub output: f64
+    pub cache_read: Option<f64>
+    /// `live` (the gateway's published card) or `table`.
+    pub src: String
+    pub at: u64
+    /// The DeepSeek peak multiplier was in the rates.
+    pub peak: bool
+}
+
+/// Prefix-break summary of the turn (`prefix_break_*`, `prefix_shrink_source`).
+#[derive(Clone)]
+pub struct PrefixBreak {
+    pub miss_tokens: u64
+    pub min_index: Option<u32>
+    pub cause: Option<String>
+    pub shrink_source: Option<String>
+}
+
+/// Fields owned by other modules (compaction, caches, cost gates, subagents, hooks):
+/// they fill their part, the rest stays zero. `zero()` is a turn that did none of it.
+#[derive(Clone)]
+pub struct TurnExtras {
+    pub subagent: SubagentTotals
+    pub approval_wait_ms: u64
+    pub stale_bytes_reclaimed: u64
+    pub prune_min_index: Option<u32>
+    pub prune_history_len: u32
+    pub prefix_break: PrefixBreak
+    pub provider_cache_collapse_tokens: u64
+    pub provider_cache_collapses: u32
+    pub cache_stall_tokens: u64
+    pub cache_stall_episodes: u32
+    pub route_switch_miss_tokens: u64
+    pub cross_turn_hits: u32
+    pub cross_turn_bytes_saved: u64
+    pub compaction_count: u32
+    pub compaction_tokens_saved: u64
+    pub edit_tolerant_recoveries: u32
+    pub salvage_round_trip: Option<u32>
+    pub break_prune_bytes: u64
+    /// Bytes compaction working sets carried this turn.
+    pub compaction_working_set_bytes: u64
+    pub slow_tool_calls: Vec<SlowCall>
+    /// Whole-suite greens a background `test` run produced since the last turn (`test.full_suite_green`).
+    pub background_suite_greens: u32
+    /// Round trips with their break fields; empty = derive from the carry's gate rows.
+    pub round_trips: Vec<RoundTrip>
+    pub navigation_round_trips: u32
+    pub navigation_declined_price: u32
+    /// `ToolSignals::tool_timeouts` (dispatcher + self-reported).
+    pub signal_tool_timeouts: u32
+    /// `git_commit {unverified}` calls this input (signals).
+    pub signal_unverified_commits: u32
+    /// `auto_approved.*` gate events subagents recorded on the top-level signals this input.
+    pub signal_auto_approved: Vec<(String, u32)>
+}
+
+impl TurnExtras {
+    pub fn zero() -> TurnExtras {
+        TurnExtras {
+            subagent: SubagentTotals::zero(),
+            approval_wait_ms: 0,
+            stale_bytes_reclaimed: 0,
+            prune_min_index: None,
+            prune_history_len: 0,
+            prefix_break: PrefixBreak {
+                miss_tokens: 0,
+                min_index: None,
+                cause: None,
+                shrink_source: None,
+            },
+            provider_cache_collapse_tokens: 0,
+            provider_cache_collapses: 0,
+            cache_stall_tokens: 0,
+            cache_stall_episodes: 0,
+            route_switch_miss_tokens: 0,
+            cross_turn_hits: 0,
+            cross_turn_bytes_saved: 0,
+            compaction_count: 0,
+            compaction_tokens_saved: 0,
+            edit_tolerant_recoveries: 0,
+            salvage_round_trip: None,
+            break_prune_bytes: 0,
+            compaction_working_set_bytes: 0,
+            slow_tool_calls: Vec::new(),
+            background_suite_greens: 0,
+            round_trips: Vec::new(),
+            navigation_round_trips: 0,
+            navigation_declined_price: 0,
+            signal_tool_timeouts: 0,
+            signal_unverified_commits: 0,
+            signal_auto_approved: Vec::new(),
+        }
+    }
+}
+
+/// What the record says about the model, route and pricing.
+pub struct Basis {
+    pub model: String
+    /// As stored (`url::normalize`d).
+    pub server_url: String
+    pub origin: String
+    /// Working-context placement (`prefix_shape.placement`).
+    pub placement: String
+    pub reasoning_echo: bool
+    /// Completed turns' reasoning sent back (the strip gate); effective only when the route echoes.
+    pub retain_reasoning: bool
+    pub kind: ProviderKind
+    /// The route's latest serving-upstream pin (priced on when no round carried one).
+    pub serving_upstream: Option<String>
+    pub clock: Clock
+}
+
+/// How the turn ended and when.
+pub struct Ending {
+    pub prompt: String
+    pub started_at: String
+    pub elapsed_ms: u64
+    pub suspended_ms: u64
+    pub reason: TurnEndReason
+    /// `None` on a normal end (always `None` in the stored record there).
+    pub error: Option<String>
+    /// Normal end (`finalize_turn`) vs abnormal (`record_abnormal_turn`).
+    pub normal: bool
+    /// HTTP-level (retries, backoff ms) since the turn began.
+    pub net_retries: (u64, u64)
+    /// Process-wide tool-error delta since the turn began (subagent failures live only there).
+    pub quality_tool_errors: u64
+    /// Resolved before the record is built (normal end only).
+    pub price_cards: Vec<PriceCard>
+}
+
+// ---- small helpers ------------------------------------------------------------------------------
+fn u(o: &mut Object, k: &str, v: u64) {
+    let _ = o.insert(k.to_string(), v.to_json())
+}
+
+fn s(o: &mut Object, k: &str, v: &str) {
+    let _ = o.insert(k.to_string(), Value::text(v))
+}
+
+fn strs(o: &mut Object, k: &str, v: &[String]) {
+    let items: Vec<Value> = v.iter().map(fn(x) { Value::text(x) }).collect()
+    let _ = o.insert(k.to_string(), Value::array(items))
+}
+
+/// Milliseconds since the turn began (`TurnAnchor` basis); 0 when the clock went backwards.
+pub fn elapsed_since(now_unix_ms: u64, turn_start_ms: u64) -> u64 {
+    now_unix_ms.saturating_sub(turn_start_ms)
+}
+
+/// How much of `elapsed_ms` the process was suspended: the wall clock minus the monotonic clock's span.
+/// 0 without an anchor and on an uninterrupted turn.
+pub fn suspended_ms(elapsed_ms: u64, mono_elapsed_ms: Option<u64>) -> u64 {
+    match mono_elapsed_ms {
+        Some(m) => elapsed_ms.saturating_sub(m)
+        None => 0
+    }
+}
+
+/// The count shown for a turn: the main loop's, floored by the process-wide delta (which, unlike the main
+/// loop's, observes subagent failures). Max, not sum: the global counter is a superset.
+pub fn observed_tool_errors(main_loop: u32, quality_delta: u64) -> u32 {
+    let d = u32::saturating_from(quality_delta)
+    if main_loop > d {
+        main_loop
+    } else {
+        d
+    }
+}
+
+fn retry_count(e: &Ending, c: &TurnCarry) -> u32 {
+    u32::saturating_from(e.net_retries.0.saturating_add(u64::from(c.retry_attempts)))
+}
+
+fn retry_wait_ms(e: &Ending, c: &TurnCarry) -> u64 {
+    e.net_retries.1.saturating_add(c.retry_wait_ms)
+}
+
+fn tool_errors(e: &Ending, c: &TurnCarry) -> u32 {
+    if e.normal {
+        observed_tool_errors(c.tool_errors, e.quality_tool_errors)
+    } else {
+        c.tool_errors
+    }
+}
+
+/// The upstream that billed the most prompt tokens this turn; ties and none give `None`, which prices off the
+/// model-level card (the latest pin names a machine that may have served 2 of 55 rounds).
+pub fn dominant_upstream(rounds: &[RoundTrip]) -> Option<String> {
+    let mut totals: Vec<(String, u64)> = Vec::new()
+    for r in rounds {
+        if r.up.is_empty() {
+            continue
+        }
+        match totals.iter().position(fn(t) { t.0 == r.up }) {
+            Some(i) => totals[i].1 = totals[i].1.saturating_add(r.p)
+            None => totals.push((r.up.clone(), r.p))
+        }
+    }
+    // Stable, descending: equal counts keep arrival order and then tie out below.
+    totals.sort_by(fn(a, b) { b.1.cmp(&a.1) })
+    if totals.len() == 1 || (totals.len() > 1 && totals[0].1 > totals[1].1) {
+        return Some(totals[0].0.clone())
+    }
+    None
+}
+
+fn rounds(c: &TurnCarry, x: &TurnExtras) -> Vec<RoundTrip> {
+    if !x.round_trips.is_empty() {
+        return x.round_trips.clone()
+    }
+    c.gates.rows.iter().map(fn(s) { RoundTrip::from_cache(s) }).collect()
+}
+
+// ---- cost ---------------------------------------------------------------------------------------
+/// Billed request count: every autocompaction was its own provider request.
+fn billed_requests(c: &TurnCarry, x: &TurnExtras) -> u64 {
+    u64::from(c.round_trips).saturating_add(u64::from(x.compaction_count)).saturating_add(
+        c.abandoned_requests,
+    )
+}
+
+fn billed(c: &TurnCarry, x: &TurnExtras) -> BilledTurn {
+    BilledTurn {
+        prompt: c.billed_prompt_tokens,
+        cached: c.billed_cache_hit_tokens,
+        completion: c.completion_tokens,
+        reported_usd: c.reported_cost_usd,
+        reported_requests: c.reported_cost_requests,
+        reported_byok_requests: c.reported_cost_byok_requests,
+    }
+}
+
+/// The stored price: table estimate on the dominant upstream (else the latest pin), over every billed request
+/// incl. compactions; the provider's bill when it covers every main request. Subagent tokens fold in with their
+/// cached subset.
+pub fn persisted_cost(b: &Basis, c: &TurnCarry, x: &TurnExtras) -> CostInfo {
+    let requests = billed_requests(c, x)
+    let upstream = match dominant_upstream(rounds(c, x).as_slice()) {
+        Some(up) => Some(up)
+        None => b.serving_upstream.clone()
+    }
+    pkg::llm::pricing::billed_cost(
+        &billed(c, x),
+        requests,
+        &x.subagent.spend(),
+        fn(p, comp, h) {
+            pkg::llm::pricing::calculate_cost_raw_on(
+                b.kind,
+                &b.model,
+                p,
+                comp,
+                requests,
+                h,
+                upstream.as_deref(),
+                &b.clock,
+            )
+        },
+    )
+}
+
+/// The `TurnComplete` price: no upstream, `round_trips` as the request count.
+pub fn wire_cost(b: &Basis, c: &TurnCarry, x: &TurnExtras) -> CostInfo {
+    let requests = billed_requests(c, x)
+    pkg::llm::pricing::billed_cost(
+        &billed(c, x),
+        requests,
+        &x.subagent.spend(),
+        fn(p, comp, h) {
+            pkg::llm::pricing::calculate_cost_raw(
+                b.kind,
+                &b.model,
+                p,
+                comp,
+                u64::from(c.round_trips),
+                h,
+                &b.clock,
+            )
+        },
+    )
+}
+
+// ---- price cards --------------------------------------------------------------------------------
+/// A gateway's published card for one upstream, rates as the gateway spells them (USD per token).
+pub struct LiveCard {
+    pub prompt: Option<String>
+    pub completion: Option<String>
+    pub cache_read: Option<String>
+}
+
+fn parse_rate(v: &Option<String>) -> Option<f64> {
+    match v {
+        Some(t) => t.parse::<f64>().ok()
+        None => None
+    }
+}
+
+/// One card per distinct upstream the rounds ran on (sorted); a turn that reached no provider still records
+/// the model-level card. `live(up)` is asked for non-empty upstreams only (a gateway names one); `table(up)`
+/// prices off the vendored tables ("" = model level). `peak`: the rates already carry DeepSeek's multiplier.
+pub fn collect_price_cards(
+    upstreams: &[String],
+    live: &dyn Fn(&str) -> Option<LiveCard>,
+    table: &dyn Fn(&str) -> ModelPrices,
+    peak: bool,
+    now_secs: u64,
+) -> Vec<PriceCard> {
+    let mut ups: Vec<String> = upstreams.to_vec()
+    ups.sort()
+    ups.dedup()
+    if ups.is_empty() {
+        ups.push(String::new())
+    }
+    let mut out: Vec<PriceCard> = Vec::new()
+    for up in ups {
+        let published = if up.is_empty() {
+            None
+        } else {
+            live(up.as_str())
+        }
+        match published {
+            Some(p) => {
+                // A negative rate is the gateway's "variable" marker: no card, and no table fallback.
+                if let (Some(i), Some(o)) = (parse_rate(&p.prompt), parse_rate(&p.completion)) {
+                    if i >= 0.0 && o >= 0.0 {
+                        let cr = match parse_rate(&p.cache_read) {
+                            Some(v) => if v >= 0.0 {
+                                Some(v)
+                            } else {
+                                None
+                            }
+                            None => None
+                        }
+                        out.push(
+                            PriceCard {
+                                up: up.clone(),
+                                input: i,
+                                output: o,
+                                cache_read: cr,
+                                src: "live",
+                                at: now_secs,
+                                peak: false,
+                            },
+                        )
+                    }
+                }
+            }
+            None => {
+                let m = table(up.as_str())
+                if let (Some(i), Some(o)) = (m.input_per_mtok, m.output_per_mtok) {
+                    out.push(
+                        PriceCard {
+                            up: up.clone(),
+                            input: i / 1e6,
+                            output: o / 1e6,
+                            cache_read: m.cache_read_per_mtok.map(fn(v) { v / 1e6 }),
+                            src: "table",
+                            at: now_secs,
+                            peak,
+                        },
+                    )
+                }
+            }
+        }
+    }
+    out
+}
+
+fn card_json(c: &PriceCard) -> Value {
+    let mut o = Object::new()
+    if !c.up.is_empty() {
+        s(&mut o, "up", &c.up)
+    }
+    let _ = o.insert("input", Value::float(c.input))
+    let _ = o.insert("output", Value::float(c.output))
+    if let Some(cr) = c.cache_read {
+        let _ = o.insert("cache_read", Value::float(cr))
+    }
+    s(&mut o, "src", &c.src)
+    u(&mut o, "at", c.at)
+    if c.peak {
+        let _ = o.insert("peak", Value::boolean(true))
+    }
+    Value::object(o)
+}
+
+// ---- the record ---------------------------------------------------------------------------------
+fn tool_stats(c: &TurnCarry) -> Value {
+    let mut names: Vec<String> = c.tools.iter().map(fn(t) { t.name.clone() }).collect()
+    names.sort()
+    let mut o = Object::new()
+    for n in names {
+        if let Some(t) = c.tools.iter().find(fn(t) { t.name == n }) {
+            let mut e = Object::new()
+            u(&mut e, "n", u64::from(t.n))
+            u(&mut e, "bytes", t.bytes)
+            u(&mut e, "ms", t.ms)
+            if t.err > 0 {
+                u(&mut e, "err", u64::from(t.err))
+            }
+            let _ = o.insert(n.clone(), Value::object(e))
+        }
+    }
+    Value::object(o)
+}
+
+fn slow_calls(x: &TurnExtras) -> Value {
+    Value::array(slow_items(x))
+}
+
+fn slow_items(x: &TurnExtras) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new()
+    for k in &x.slow_tool_calls {
+        let mut o = Object::new()
+        s(&mut o, "tool", &k.tool)
+        u(&mut o, "ms", k.ms)
+        s(&mut o, "args", &k.args)
+        if !k.id.is_empty() {
+            s(&mut o, "id", &k.id)
+        }
+        if k.run_ms != 0 {
+            u(&mut o, "run_ms", k.run_ms)
+        }
+        if k.approval_ms != 0 {
+            u(&mut o, "approval_ms", k.approval_ms)
+        }
+        if k.post_ms != 0 {
+            u(&mut o, "post_ms", k.post_ms)
+        }
+        if let Some(l) = k.load_x100 {
+            u(&mut o, "load_x100", l)
+        }
+        items.push(Value::object(o))
+    }
+    items
+}
+
+fn dur(ms: u64) -> String {
+    if ms >= 1000 {
+        format("{}s", ms / 1000)
+    } else {
+        format("{ms}ms")
+    }
+}
+
+/// `slow_summary` of a persisted record's `slow_tool_calls`.
+pub fn slow_summary_of(t: &TurnRecord) -> String {
+    match &t.extra {
+        Some(e) => match e.get_array("slow_tool_calls") {
+            Some(a) => slow_summary(a.as_slice())
+            None => String::new()
+        }
+        None => String::new()
+    }
+}
+
+/// `bash 61s (run 61s, load 8.20)` per call, from `slow_tool_calls` items; load is absent in old files.
+pub fn slow_summary(items: &[Value]) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    for k in items {
+        let ms = k.get_u64("ms").unwrap_or(0)
+        let mut det: Vec<String> = Vec::new()
+        if let Some(r) = k.get_u64("run_ms") {
+            det.push(format("run {}", dur(r)))
+        }
+        if let Some(l) = k.get_u64("load_x100") {
+            det.push(format("load {}", pkg::base::load::fmt_centi(l)))
+        }
+        let tool = k.get_str("tool").unwrap_or("?")
+        if det.is_empty() {
+            parts.push(format("{tool} {}", dur(ms)))
+        } else {
+            parts.push(format("{tool} {} ({})", dur(ms), det.join(", ")))
+        }
+    }
+    parts.join("; ")
+}
+
+/// `gate_events` sorted by key, plus the background whole-suite greens.
+fn gate_events(c: &TurnCarry, x: &TurnExtras) -> Vec<(String, u32)> {
+    let mut g: Vec<(String, u32)> = c.gate_events.clone()
+    if x.background_suite_greens > 0 {
+        match g.iter().position(fn(e) { e.0 == "test.full_suite_green" }) {
+            Some(i) => g[i].1 += x.background_suite_greens
+            None => g.push(("test.full_suite_green", x.background_suite_greens))
+        }
+    }
+    if x.signal_unverified_commits > 0 {
+        g.push(("commit.unverified", x.signal_unverified_commits))
+    }
+    g.extend(x.signal_auto_approved.iter().cloned())
+    g.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+    g
+}
+
+fn prefix_shape(b: &Basis, x: &TurnExtras) -> Value {
+    let mut o = Object::new()
+    s(&mut o, "placement", &b.placement)
+    let _ = o.insert("retain_reasoning", Value::boolean(b.reasoning_echo && b.retain_reasoning))
+    let _ = o.insert("reasoning_echo", Value::boolean(b.reasoning_echo))
+    u(&mut o, "navigation_round_trips", u64::from(x.navigation_round_trips))
+    u(&mut o, "navigation_declined_price", u64::from(x.navigation_declined_price))
+    Value::object(o)
+}
+
+/// The stored record. Every stored field is set here, in the typed part or `extra`; `to_json` orders them.
+pub fn build_record(b: &Basis, c: &TurnCarry, x: &TurnExtras, e: &Ending) -> TurnRecord {
+    let stats = TurnStats {
+        round_trip_count: c.round_trips,
+        tool_call_count: c.tool_calls,
+        tool_errors: tool_errors(e, c),
+        tool_timeouts: c.tool_timeouts.max(x.signal_tool_timeouts),
+        retry_count: retry_count(e, c),
+        retry_wait_ms: retry_wait_ms(e, c),
+        llm_wait_ms: c.llm_wait_ms,
+        tool_exec_ms: c.tool_exec_ms,
+        // The LAST round's occupancy, never the billed sum.
+        prompt_tokens: c.last_prompt_tokens,
+        completion_tokens: c.completion_tokens,
+        prompt_cache_hit_tokens: c.last_cache_hit_tokens,
+        reasoning_tokens: c.reasoning_tokens,
+    }
+    let mut r = TurnRecord {
+        turn: 0,
+        prompt: head(&e.prompt, TURN_PROMPT_STORE_BYTES).to_string(),
+        started_at: e.started_at.clone(),
+        elapsed_ms: e.elapsed_ms,
+        model: b.model.clone(),
+        server_url: b.server_url.clone(),
+        stats,
+        end_reason: Some(e.reason.clone()),
+        extra: None,
+    }
+    let sub = &x.subagent
+    r.set_extra("billed_prompt_tokens", c.billed_prompt_tokens.to_json())
+    r.set_extra("billed_cache_hit_tokens", c.billed_cache_hit_tokens.to_json())
+    r.set_extra("subagent_wait_ms", sub.wait_ms.to_json())
+    r.set_extra("subagent_prompt_tokens", sub.prompt_tokens.to_json())
+    r.set_extra("subagent_cached_prompt_tokens", sub.cached_prompt_tokens.to_json())
+    r.set_extra("subagent_completion_tokens", sub.completion_tokens.to_json())
+    r.set_extra("approval_wait_ms", x.approval_wait_ms.to_json())
+    r.set_extra("stale_bytes_reclaimed", x.stale_bytes_reclaimed.to_json())
+    if let Some(i) = x.prune_min_index {
+        r.set_extra("prune_min_index", u64::from(i).to_json())
+    }
+    if x.prune_history_len != 0 {
+        r.set_extra("prune_history_len", u64::from(x.prune_history_len).to_json())
+    }
+    r.set_extra("prefix_break_miss_tokens", x.prefix_break.miss_tokens.to_json())
+    if let Some(i) = x.prefix_break.min_index {
+        r.set_extra("prefix_break_index", u64::from(i).to_json())
+    }
+    if let Some(cause) = &x.prefix_break.cause {
+        r.set_extra("prefix_break_cause", Value::text(cause))
+    }
+    if let Some(src) = &x.prefix_break.shrink_source {
+        r.set_extra("prefix_shrink_source", Value::text(src))
+    }
+    r.set_extra("provider_cache_collapse_tokens", x.provider_cache_collapse_tokens.to_json())
+    if x.provider_cache_collapses != 0 {
+        r.set_extra("provider_cache_collapses", u64::from(x.provider_cache_collapses).to_json())
+    }
+    if x.cache_stall_tokens != 0 {
+        r.set_extra("cache_stall_tokens", x.cache_stall_tokens.to_json())
+    }
+    if x.cache_stall_episodes != 0 {
+        r.set_extra("cache_stall_episodes", u64::from(x.cache_stall_episodes).to_json())
+    }
+    if x.route_switch_miss_tokens != 0 {
+        r.set_extra("route_switch_miss_tokens", x.route_switch_miss_tokens.to_json())
+    }
+    let rt = rounds(c, x)
+    if !rt.is_empty() {
+        r.set_extra(
+            "round_trip_cache",
+            Value::array(rt.iter().map(fn(t) { t.to_json() }).collect()),
+        )
+    }
+    // Measured bill: only when something reported (an abnormal turn still knows whether it was measured).
+    let reported = c.reported_cost_requests.saturating_add(sub.reported_cost_requests)
+    if reported > 0 {
+        r.set_extra(
+            "reported_cost_usd",
+            Value::float(c.reported_cost_usd + sub.reported_cost_usd()),
+        )
+        r.set_extra("reported_cost_requests", reported.to_json())
+        let byok = c.reported_cost_byok_requests.saturating_add(sub.reported_cost_byok_requests)
+        if byok > 0 {
+            r.set_extra("reported_cost_byok_requests", byok.to_json())
+        }
+    }
+    if !e.price_cards.is_empty() {
+        r.set_extra("price_cards", Value::array(e.price_cards.iter().map(card_json).collect()))
+    }
+    r.set_extra("prefix_shape", prefix_shape(b, x))
+    r.set_extra("cross_turn_cache_hits", u64::from(x.cross_turn_hits).to_json())
+    r.set_extra("cross_turn_bytes_saved", x.cross_turn_bytes_saved.to_json())
+    r.set_extra("compaction_count", u64::from(x.compaction_count).to_json())
+    r.set_extra("compaction_tokens_saved", x.compaction_tokens_saved.to_json())
+    r.set_extra("retry_attempts", u64::from(c.retry_attempts).to_json())
+    if e.suspended_ms != 0 {
+        r.set_extra("suspended_ms", e.suspended_ms.to_json())
+    }
+    let cost = persisted_cost(b, c, x)
+    if let Some(v) = cost.cents {
+        r.set_extra("cost_cents", v.to_json())
+    }
+    if let Some(v) = cost.millicents {
+        r.set_extra("cost_millicents", v.to_json())
+    }
+    r.set_extra("origin", Value::text(&b.origin))
+    r.set_extra("edit_tolerant_recoveries", u64::from(x.edit_tolerant_recoveries).to_json())
+    r.set_extra("json_repairs_applied", u64::from(c.json_repairs).to_json())
+    let passes: Vec<Value> = c.json_repair_passes.iter().map(
+        fn(p) { Value::array(vec![Value::text(&p.0), u64::from(p.1).to_json()]) },
+    ).collect()
+    r.set_extra("json_repair_passes", Value::array(passes))
+    r.set_extra("no_progress_round_trips", u64::from(c.no_progress).to_json())
+    r.set_extra("context_peak_tokens", c.context_peak_tokens.to_json())
+    if !c.tools.is_empty() {
+        r.set_extra("tool_stats", tool_stats(c))
+    }
+    if !x.slow_tool_calls.is_empty() {
+        r.set_extra("slow_tool_calls", slow_calls(x))
+    }
+    let g = gate_events(c, x)
+    if !g.is_empty() {
+        let mut o = Object::new()
+        for ev in g {
+            u(&mut o, &ev.0, u64::from(ev.1))
+        }
+        r.set_extra("gate_events", Value::object(o))
+    }
+    if let Some(n) = x.salvage_round_trip {
+        r.set_extra("salvage_round_trip", u64::from(n).to_json())
+    }
+    if x.break_prune_bytes != 0 {
+        r.set_extra("break_prune_bytes", x.break_prune_bytes.to_json())
+    }
+    if x.compaction_working_set_bytes != 0 {
+        r.set_extra("compaction_working_set_bytes", x.compaction_working_set_bytes.to_json())
+    }
+    if e.reason == TurnEndReason::LoopBroken {
+        if let Some(d) = &c.loop_reason {
+            r.set_extra("turn_end_detail", Value::text(head(d, TURN_ERROR_STORE_BYTES)))
+        }
+    }
+    if let Some(err) = &e.error {
+        r.set_extra("error", Value::text(head(err, TURN_ERROR_STORE_BYTES)))
+    }
+    r
+}
+
+/// The live `TurnComplete` event: same reconciled tool-error count as the record, the wire price.
+pub fn build_event(b: &Basis, c: &TurnCarry, x: &TurnExtras, e: &Ending) -> TurnComplete {
+    let cost = wire_cost(b, c, x)
+    let sub = &x.subagent
+    TurnComplete {
+        prompt: e.prompt.clone(),
+        elapsed_ms: e.elapsed_ms,
+        tool_call_count: c.tool_calls,
+        prompt_tokens: c.last_prompt_tokens,
+        billed_prompt_tokens: c.billed_prompt_tokens,
+        billed_cache_hit_tokens: c.billed_cache_hit_tokens,
+        completion_tokens: c.completion_tokens,
+        prompt_cache_hit_tokens: c.last_cache_hit_tokens,
+        reasoning_tokens: c.reasoning_tokens,
+        started_at: e.started_at.clone(),
+        llm_wait_ms: c.llm_wait_ms,
+        tool_exec_ms: c.tool_exec_ms,
+        subagent_wait_ms: sub.wait_ms,
+        subagent_prompt_tokens: sub.prompt_tokens,
+        subagent_cached_prompt_tokens: sub.cached_prompt_tokens,
+        subagent_completion_tokens: sub.completion_tokens,
+        approval_wait_ms: x.approval_wait_ms,
+        slow_tools: slow_summary(slow_items(x).as_slice()),
+        round_trip_count: c.round_trips,
+        stale_bytes_reclaimed: x.stale_bytes_reclaimed,
+        cross_turn_cache_hits: x.cross_turn_hits,
+        cross_turn_bytes_saved: x.cross_turn_bytes_saved,
+        compaction_count: x.compaction_count,
+        compaction_tokens_saved: x.compaction_tokens_saved,
+        provider_cache_collapse_tokens: x.provider_cache_collapse_tokens,
+        provider_cache_collapses: x.provider_cache_collapses,
+        retry_count: retry_count(e, c),
+        retry_wait_ms: retry_wait_ms(e, c),
+        retry_attempts: c.retry_attempts,
+        model: b.model.clone(),
+        server_url: b.server_url.clone(),
+        cost_cents: cost.cents,
+        cost_millicents: cost.millicents,
+        edit_tolerant_recoveries: x.edit_tolerant_recoveries,
+        json_repairs_applied: c.json_repairs,
+        json_repair_passes: c.json_repair_passes.clone(),
+        tool_timeouts: c.tool_timeouts,
+        tool_errors: tool_errors(e, c),
+        no_progress_round_trips: c.no_progress,
+        context_peak_tokens: c.context_peak_tokens,
+        turn_end_reason: Some(wire_end(&e.reason)),
+    }
+}
+
+/// Turn-end notice when `git stash list` grew: a stash used as a revert hides work the answer never mentions.
+pub fn stash_growth_notice(before: usize, now: usize) -> Option<String> {
+    if now > before {
+        Some(
+            format(
+                "git stash grew by {} during this turn ({now} total) — review with `git stash list`",
+                now - before,
+            ),
+        )
+    } else {
+        None
+    }
+}

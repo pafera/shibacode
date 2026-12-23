@@ -1,0 +1,565 @@
+//! Agent: per-round usage accounting and prefix-cache observation,
+//! the session-scoped gate state, the reasoning-strip predicate. Behaviour summary: `agent::prefix_probe`.
+//! `record_round` runs once per completed request, after the assistant message entered history and before its
+//! calls are dispatched; the order inside is what makes the warm/cold verdict, the break attribution and the
+//! collapse leader agree. The plain token counters (`TurnCarry`) are folded by `run::fold_usage` first.
+use std::json::{Object, Value}
+use std::sync::Arc
+
+use pkg::agent::navigation::NavigationDecision
+use pkg::agent::prefix_probe::{history_shrank, provider_cache_collapse, BreakCause, PrefixBreak, PrefixBreakDepth, PrefixProbe, PrevReading}
+use pkg::agent::routing::EscalationMemo
+use pkg::base::limits::{BYTES_PER_TOKEN, CACHE_BLOCK_SLACK_TOKENS, PREFIX_CACHE_TTL_FLOOR_SECS}
+use pkg::llm::gateway::Upstreams
+use pkg::llm::tokens::{reasoning_strip_pays, should_prune_stale_now, DEFAULT_MISS_OVER_HIT}
+use pkg::model::usage::Usage
+
+/// One round trip's prompt-cache sample (`TurnMetadata.round_trip_cache[]`), in request order.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RoundTripCache {
+    /// Prompt tokens billed, and the part served from the provider's cache.
+    pub p: u64
+    pub h: u64
+    /// Wait on the model for this round (abandoned attempts excluded).
+    pub ms: u64
+    /// Upstream that served it (gateways that name one).
+    pub up: String
+    /// Provider-measured USD.
+    pub rc: Option<f64>
+    /// Gap between the previous response and this request.
+    pub gap: u64
+    /// Break verdict of THIS request.
+    pub bi: Option<u32>
+    pub bc: Option<BreakCause>
+    /// What a tools break changed.
+    pub bt: Vec<String>
+    /// History rewrites applied before this request (`source@index:bytesB`).
+    pub rw: Vec<String>
+    /// Reasoning effort the request was sent at.
+    pub e: String
+}
+
+impl RoundTripCache {
+    /// A round that failed before usage arrived: only the wait is known.
+    pub fn partial(ms: u64) -> RoundTripCache {
+        RoundTripCache {
+            p: 0,
+            h: 0,
+            ms,
+            up: String::new(),
+            rc: None,
+            gap: 0,
+            bi: None,
+            bc: None,
+            bt: Vec::new(),
+            rw: Vec::new(),
+            e: String::new(),
+        }
+    }
+    /// JSON shape: `p,h,ms` always, the rest skipped when empty/zero/absent, in struct order.
+    pub fn to_json(&self) -> Value {
+        let mut o = Object::new()
+        let _ = o.insert("p", self.p.to_json())
+        let _ = o.insert("h", self.h.to_json())
+        let _ = o.insert("ms", self.ms.to_json())
+        if !self.up.is_empty() {
+            let _ = o.insert("up", Value::text(&self.up))
+        }
+        if let Some(rc) = self.rc {
+            let _ = o.insert("rc", Value::float(rc))
+        }
+        if self.gap != 0 {
+            let _ = o.insert("gap", self.gap.to_json())
+        }
+        if let Some(bi) = self.bi {
+            let _ = o.insert("bi", u64::from(bi).to_json())
+        }
+        if let Some(bc) = self.bc {
+            let _ = o.insert("bc", Value::text(bc.as_str()))
+        }
+        if !self.bt.is_empty() {
+            let _ = o.insert("bt", strings(self.bt.as_slice()))
+        }
+        if !self.rw.is_empty() {
+            let _ = o.insert("rw", strings(self.rw.as_slice()))
+        }
+        if !self.e.is_empty() {
+            let _ = o.insert("e", Value::text(&self.e))
+        }
+        Value::object(o)
+    }
+}
+
+fn strings(v: &[String]) -> Value {
+    Value::array(v.iter().map(fn(s) { Value::text(s) }).collect::<Vec<Value>>())
+}
+
+/// Counters of the cost gates for one turn (the part of the carry + `round_trip_cache` they own).
+#[derive(Clone)]
+pub struct GateCarry {
+    pub prefix_break: PrefixBreakDepth
+    pub provider_cache_collapse_tokens: u64
+    pub provider_cache_collapses: u32
+    pub cache_stall_tokens: u64
+    pub cache_stall_episodes: u32
+    /// Misses of requests whose (url, model) differed from the last read one: a cold cache, not a break.
+    pub route_switch_miss_tokens: u64
+    pub navigation_round_trips: u32
+    pub navigation_declined_price: u32
+    /// `round_trips` after the dispatch whose results were all light orchestration.
+    pub light_round_at: Option<u32>
+    /// One sample per round trip (a failed round contributes a partial row).
+    pub rows: Vec<RoundTripCache>
+    /// The cache-stall notice is shown once per turn.
+    stall_reported: bool
+}
+
+impl GateCarry {
+    pub fn new() -> GateCarry {
+        GateCarry {
+            prefix_break: PrefixBreakDepth::new(),
+            provider_cache_collapse_tokens: 0,
+            provider_cache_collapses: 0,
+            cache_stall_tokens: 0,
+            cache_stall_episodes: 0,
+            route_switch_miss_tokens: 0,
+            navigation_round_trips: 0,
+            navigation_declined_price: 0,
+            light_round_at: None,
+            rows: Vec::new(),
+            stall_reported: false,
+        }
+    }
+    fn take_cache_stall_report(&mut self) -> bool {
+        if self.stall_reported {
+            return false
+        }
+        self.stall_reported = true
+        true
+    }
+    /// The `TurnRecord` fields the gates own, (skip rules included), in field order.
+    /// `prefix_shape` is appended by `prefix_shape_json`; the record owner sets both.
+    pub fn record_fields(&self) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> = Vec::new()
+        out.push(("prefix_break_miss_tokens", self.prefix_break.miss_tokens.to_json()))
+        if let Some(i) = self.prefix_break.min_index {
+            out.push(("prefix_break_index", u64::from(i).to_json()))
+        }
+        if let Some(c) = self.prefix_break.cause {
+            out.push(("prefix_break_cause", Value::text(c.as_str())))
+        }
+        if let Some(s) = self.prefix_break.shrink_source {
+            out.push(("prefix_shrink_source", Value::text(s.as_str())))
+        }
+        out.push(("provider_cache_collapse_tokens", self.provider_cache_collapse_tokens.to_json()))
+        if self.provider_cache_collapses != 0 {
+            out.push(
+                ("provider_cache_collapses", u64::from(self.provider_cache_collapses).to_json()),
+            )
+        }
+        if self.cache_stall_tokens != 0 {
+            out.push(("cache_stall_tokens", self.cache_stall_tokens.to_json()))
+        }
+        if self.cache_stall_episodes != 0 {
+            out.push(("cache_stall_episodes", u64::from(self.cache_stall_episodes).to_json()))
+        }
+        if self.route_switch_miss_tokens != 0 {
+            out.push(("route_switch_miss_tokens", self.route_switch_miss_tokens.to_json()))
+        }
+        if !self.rows.is_empty() {
+            out.push(
+                (
+                    "round_trip_cache",
+                    Value::array(
+                        self.rows.iter().map(fn(r) { r.to_json() }).collect::<Vec<Value>>(),
+                    ),
+                ),
+            )
+        }
+        out
+    }
+    /// `TurnMetadata.prefix_shape`: EFFECTIVE values (a route that does not echo makes retention inert).
+    pub fn prefix_shape_json(&self, placement: &str, echo: bool, retain_completed: bool) -> Value {
+        let mut o = Object::new()
+        let _ = o.insert("placement", Value::text(placement))
+        let _ = o.insert("retain_reasoning", Value::boolean(echo && retain_completed))
+        let _ = o.insert("reasoning_echo", Value::boolean(echo))
+        let _ = o.insert("navigation_round_trips", u64::from(self.navigation_round_trips).to_json())
+        let _ = o.insert(
+            "navigation_declined_price",
+            u64::from(self.navigation_declined_price).to_json(),
+        )
+        Value::object(o)
+    }
+}
+
+/// Session-scoped state of the gates; shared as `Arc<Mutex<CostGates>>` in `RunCtx`
+/// and replaced on `/new`.
+pub struct CostGates {
+    pub probe: PrefixProbe
+    /// What the probe said about the request in flight, priced when its response arrives.
+    pub last_prefix_break: PrefixBreak
+    /// `record_round` consumed `last_prefix_break`; false: its request got no usage (failed), so it carries.
+    pub verdict_priced: bool
+    /// Highest hit count of the session: the baseline a collapse is measured against.
+    pub peak_cache_hit_tokens: u64
+    /// Armed by a priced client-side break, cleared once hits recover.
+    pub break_recovery: Option<BreakCause>
+    /// A provider collapse is still being re-cached (its tail is not a second collapse).
+    pub provider_collapse_open: bool
+    pub last_cache_reading: PrevReading
+    pub boundary_shrink_seen: bool
+    /// History rewrites since the last request (`source@index:bytesB`), moved onto its sample.
+    pub pending_rewrites: Vec<String>
+    /// Effort label the request in flight was sent at (empty: none).
+    pub last_sent_reasoning: String
+    /// `(base_url, model)` the request in flight goes out on; the ledger and usage totals are stamped with it.
+    pub last_sent_route: Option<(String, String)>
+    /// Route of the request `last_cache_reading` came from.
+    pub read_route: Option<(String, String)>
+    /// Whether the route the request in flight went out on echoes reasoning.
+    pub last_reasoning_echo: Option<bool>
+    /// How the request in flight shaped its reasoning; compaction's shared prefix repeats it.
+    pub last_sent_echo_cut: Option<pkg::llm::outbound::EchoCut>
+    /// The tool array the last round trip sent; compaction's shared prefix repeats it.
+    pub last_sent_tools: Option<Arc<String>>
+    /// Whether completed turns' reasoning is retained on the wire (decided once per turn).
+    pub retain_completed_reasoning: bool
+    /// The previous round trip was sent downshifted (turn-scoped).
+    pub navigation_engaged: bool
+    /// Occupancy of the last round (total minus unsent reasoning); also read by compaction/prune.
+    pub last_usage_total: Option<u64>
+    /// Round trips of the previous turn (the strip break-even's estimate).
+    pub last_round_trips: Option<u32>
+    pub escalation: EscalationMemo
+}
+
+impl CostGates {
+    pub fn new() -> CostGates {
+        CostGates {
+            probe: PrefixProbe::new(),
+            last_prefix_break: PrefixBreak::None,
+            verdict_priced: true,
+            peak_cache_hit_tokens: 0,
+            break_recovery: None,
+            provider_collapse_open: false,
+            last_cache_reading: PrevReading::new(),
+            boundary_shrink_seen: false,
+            pending_rewrites: Vec::new(),
+            last_sent_reasoning: String::new(),
+            last_sent_route: None,
+            read_route: None,
+            last_reasoning_echo: None,
+            last_sent_echo_cut: None,
+            last_sent_tools: None,
+            retain_completed_reasoning: false,
+            navigation_engaged: false,
+            last_usage_total: None,
+            last_round_trips: None,
+            escalation: EscalationMemo::new(),
+        }
+    }
+    /// Turn start (`TurnAnchor::capture`): the downshift flag is turn-scoped.
+    pub fn begin_turn(&mut self) {
+        self.navigation_engaged = false
+    }
+    /// The probe's verdict for the request going out, merged with an unpriced one (a request that failed
+    /// before usage) so a rewrite it carried is priced on the next reading.
+    pub fn note_verdict(&mut self, br: PrefixBreak) {
+        let carried = if self.verdict_priced {
+            PrefixBreak::None
+        } else {
+            self.last_prefix_break
+        }
+        self.last_prefix_break = carried.deeper(br)
+        self.verdict_priced = false
+    }
+    /// Count a navigation decision and remember whether this round goes out downshifted.
+    pub fn note_navigation(&mut self, d: &NavigationDecision, gc: &mut GateCarry) {
+        match d {
+            NavigationDecision::Downshift(_) => {
+                gc.navigation_round_trips = gc.navigation_round_trips.saturating_add(1)
+            }
+            NavigationDecision::DeclinedOnPrice => {
+                gc.navigation_declined_price = gc.navigation_declined_price.saturating_add(1)
+            }
+            NavigationDecision::Keep => {}
+        }
+        self.navigation_engaged = match d {
+            NavigationDecision::Downshift(_) => true
+            _ => false
+        }
+    }
+    /// The route the request in flight goes out on (stamped before the wire).
+    pub fn note_route(&mut self, effort_label: &str, reasoning_echo: bool) {
+        self.last_sent_reasoning = effort_label.to_string()
+        self.last_reasoning_echo = Some(reasoning_echo)
+    }
+}
+
+/// Where the router's learning goes (the gateway's `Upstreams`; a recorder in tests).
+pub trait CacheObserver {
+    fn on_cache(&self, expected_warm: bool, hit_tokens: u64, epoch_before: u64)
+    fn on_throughput(&self, completion_tokens: u64, elapsed_ms: u64)
+}
+
+impl CacheObserver for Upstreams {
+    fn on_cache(&self, expected_warm: bool, hit_tokens: u64, epoch_before: u64) {
+        self.observe_prefix_cache(expected_warm, hit_tokens, epoch_before)
+    }
+    fn on_throughput(&self, completion_tokens: u64, elapsed_ms: u64) {
+        self.observe_throughput(completion_tokens, elapsed_ms)
+    }
+}
+
+/// Facts about the round trip that just returned.
+pub struct RoundArgs {
+    /// `reasoning_echo` of the session client (used only when no request has stamped `last_reasoning_echo`).
+    pub echo_fallback: bool
+    /// The upstream that served this round (read after the stream drained).
+    pub upstream: String
+    /// This round's own LLM wait.
+    pub round_ms: u64
+    /// Gap between the previous response and this request.
+    pub gap_ms: u64
+    /// The client's stream counter before this round (a subagent's request is not this round's).
+    pub epoch_before: u64
+}
+
+/// What the caller does with the fold.
+pub struct RoundReport {
+    /// The usage to emit and persist (the provider's, or the estimate).
+    pub usage: Usage
+    /// The cache-stall notice, to emit as `Event::System` (once per turn).
+    pub notice: Option<String>
+}
+
+/// After a priced break the new prefix is the baseline: a pre-break peak would keep a shrunk history
+/// "collapsed". A route that never cached (peak 0) stays unmeasured.
+fn rebaseline_peak(gates: &mut CostGates, prompt: u64) {
+    if gates.peak_cache_hit_tokens > 0 {
+        gates.peak_cache_hit_tokens = prompt
+    }
+}
+
+/// `usage` is the provider's (`None`/all-zero falls back to `estimate`, lazily).
+pub fn record_round<O, E>(
+    gates: &mut CostGates,
+    gc: &mut GateCarry,
+    usage: Option<Usage>,
+    estimate: E,
+    a: &RoundArgs,
+    obs: &O,
+) -> RoundReport where O: CacheObserver, E: Fn() -> Usage {
+    let to_emit = match usage {
+        Some(u) => if u.total_tokens > 0 {
+            u
+        } else {
+            estimate()
+        }
+        None => estimate()
+    }
+    // A route that does not echo reasoning strips it from every request: its tokens never re-enter the context.
+    let echo = gates.last_reasoning_echo.unwrap_or(a.echo_fallback)
+    let unsent = if echo {
+        0
+    } else {
+        to_emit.reasoning_tokens.unwrap_or(0)
+    }
+    gates.last_usage_total = Some(to_emit.total_tokens.saturating_sub(unsent))
+    let hits = to_emit.prompt_cache_hit_tokens.unwrap_or(0)
+    let prompt = to_emit.prompt_tokens
+    let stalled = a.gap_ms >= PREFIX_CACHE_TTL_FLOOR_SECS.saturating_mul(1000)
+    // Another model/endpoint than the last reading: its cache never held this prefix.
+    let switched = match (&gates.read_route, &gates.last_sent_route) {
+        (Some(r), Some(s)) => r != s
+        _ => false
+    }
+    gates.verdict_priced = true
+    // Warm once an earlier request of this turn went out; a zero after a stall is ours, not the upstream's.
+    obs.on_cache(!gc.rows.is_empty() && !stalled, hits, a.epoch_before)
+    obs.on_throughput(to_emit.completion_tokens, a.round_ms)
+    let mut notice: Option<String> = None
+    if stalled && !switched && hits == 0 && prompt >= CACHE_BLOCK_SLACK_TOKENS &&
+        gc.take_cache_stall_report() {
+        notice = Some(
+            format(
+                "{}s passed between requests — longer than the provider keeps a prompt prefix — so this round trip re-read all ~{}k tokens of context uncached. Long tool calls (a subagent wave, a full test run) cost this every time they outlast the cache.",
+                a.gap_ms / 1000,
+                prompt / 1000,
+            ),
+        )
+    }
+    // EF-8: the break verdict for THIS request beside its own prompt/hit split.
+    let (bi, bc) = match gates.last_prefix_break {
+        PrefixBreak::At(index, cause) => (Some(u32::saturating_from(index)), Some(cause))
+        PrefixBreak::None => (None, None)
+    }
+    let rewrites = std::mem::take(&mut gates.pending_rewrites)
+    gc.rows.push(
+        RoundTripCache {
+            p: prompt,
+            h: hits,
+            ms: a.round_ms,
+            up: a.upstream.clone(),
+            rc: to_emit.cost_usd,
+            gap: a.gap_ms,
+            bi,
+            bc,
+            bt: gates.probe.tools_diff().to_vec(),
+            rw: rewrites,
+            e: gates.last_sent_reasoning.clone(),
+        },
+    )
+    // Price the break the probe found before this request went out, on the real billed miss.
+    let miss = prompt.saturating_sub(hits)
+    // A shrink priced on this row: its recovery stays armed past the collapse check below.
+    let mut shrank_now = false
+    if switched {
+        gc.route_switch_miss_tokens = gc.route_switch_miss_tokens.saturating_add(miss)
+    } else {
+        match gates.last_prefix_break {
+            PrefixBreak::At(index, cause) => {
+                gc.prefix_break.observe(u32::saturating_from(index), cause, miss)
+                // The provider must re-cache what we moved: later clean appends re-bill in full, charged here.
+                gates.break_recovery = Some(cause)
+                rebaseline_peak(gates, prompt)
+            }
+            PrefixBreak::None => {
+                if history_shrank(gates.last_cache_reading.prompt_tokens, prompt) {
+                    // A clean append cannot shrink: the path that did is one the probe cannot see.
+                    let cause = BreakCause::HistoryShrank
+                    gc.prefix_break.observe(0, cause, miss)
+                    gates.boundary_shrink_seen = true
+                    gates.break_recovery = Some(cause)
+                    rebaseline_peak(gates, prompt)
+                    shrank_now = true
+                    let shrank = gates.last_cache_reading.prompt_tokens.saturating_sub(prompt)
+                    let source = gates.probe.shrink_source(shrank)
+                    gc.prefix_break.observe_shrink_source(source)
+                    pkg::base::log::warn(
+                        "cache",
+                        &format(
+                            "request smaller than the one before it but probed as a clean append (prev {} prompt {prompt} hits {hits} rebilled {miss} source {})",
+                            gates.last_cache_reading.prompt_tokens,
+                            source.as_str(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    // The other polarity: a clean append and the provider's cache collapsed anyway.
+    let prev = PrevReading {
+        hits: gates.last_cache_reading.hits,
+        prompt_tokens: gates.last_cache_reading.prompt_tokens,
+        open: gates.provider_collapse_open || gates.break_recovery.is_some(),
+    }
+    if stalled || switched {
+        // A prefix that timed out (or never existed on this route) is not one anyone discarded: rebaseline,
+        // charging a timed-out re-read to the stall.
+        if stalled && !switched && hits == 0 {
+            gc.cache_stall_tokens = gc.cache_stall_tokens.saturating_add(prompt)
+            gc.cache_stall_episodes = gc.cache_stall_episodes.saturating_add(1)
+        }
+        gates.peak_cache_hit_tokens = 0
+        gates.break_recovery = None
+        gates.provider_collapse_open = false
+    }
+    match provider_cache_collapse(
+        gates.last_prefix_break,
+        gates.peak_cache_hit_tokens,
+        prev,
+        hits,
+        prompt,
+    ) {
+        Some(m) => {
+            // Same measurement, two owners: the tail of a break we caused, or the provider dropping a prefix.
+            match gates.break_recovery {
+                Some(cause) => gc.prefix_break.observe_recovery(cause, m)
+                None => {
+                    gc.provider_cache_collapse_tokens = gc.provider_cache_collapse_tokens.saturating_add(
+                        m,
+                    )
+                    // Tokens accrue on every depressed round; the count is of collapses (leader only).
+                    if !gates.provider_collapse_open {
+                        gc.provider_cache_collapses = gc.provider_cache_collapses.saturating_add(1)
+                        pkg::base::log::info(
+                            "cache",
+                            &format(
+                                "provider dropped a prefix this client never moved (hits {hits} prev_hits {} prev_prompt {} peak {} prompt {prompt} rebilled {m})",
+                                prev.hits,
+                                prev.prompt_tokens,
+                                gates.peak_cache_hit_tokens,
+                            ),
+                        )
+                    }
+                    gates.provider_collapse_open = true
+                }
+            }
+        }
+        None => {
+            if gates.last_prefix_break == PrefixBreak::None && !shrank_now {
+                // Hits are back above the threshold on a clean append: the break is paid off.
+                gates.break_recovery = None
+                gates.provider_collapse_open = false
+            }
+        }
+    }
+    gates.peak_cache_hit_tokens = gates.peak_cache_hit_tokens.max(hits)
+    // A response with no usage says nothing about the cache.
+    if prompt > 0 {
+        gates.last_cache_reading = PrevReading {
+            hits,
+            prompt_tokens: prompt,
+            open: false,
+        }
+        gates.read_route = gates.last_sent_route.clone()
+        gates.probe.mark_read()
+    }
+    RoundReport { usage: to_emit, notice }
+}
+
+/// Inputs of the reasoning-strip predicate.
+pub struct StripInputs {
+    pub last_usage_total: Option<u64>
+    pub context_length: Option<u64>
+    pub autocompact_threshold: Option<u32>
+    pub prune_floor_tokens: Option<u64>
+    /// Whether the route echoes reasoning (`last_reasoning_echo`, else the session client's).
+    pub echo: bool
+    /// Cache miss/hit price ratio of the session model on its provider kind, if priced.
+    pub miss_over_hit: Option<f64>
+    /// `History::reasoning_bytes`.
+    pub reasoning_bytes: usize
+    pub last_round_trips: Option<u32>
+}
+
+/// Whether a completed turn's reasoning should leave history: context pressure AND (the wire already
+/// strips it, or stripping pays for the break it causes). The one predicate both the wire decision at turn
+/// start (`retain = !strip`) and the reclaim in finalize consult.
+pub fn should_strip_completed_reasoning(i: &StripInputs) -> bool {
+    if !should_prune_stale_now(
+        i.last_usage_total,
+        i.context_length,
+        i.autocompact_threshold,
+        i.prune_floor_tokens,
+    ) {
+        return false
+    }
+    // No echo: the wire already dropped these bytes, so deleting them re-bills nothing.
+    if !i.echo {
+        return true
+    }
+    let ratio = match i.miss_over_hit {
+        Some(r) => r
+        None => DEFAULT_MISS_OVER_HIT
+    }
+    let tokens = (i.reasoning_bytes as u64).div_ceil(BYTES_PER_TOKEN)
+    reasoning_strip_pays(
+        i.last_usage_total.unwrap_or(0),
+        tokens,
+        u64::from(i.last_round_trips.unwrap_or(0)),
+        ratio,
+    )
+}

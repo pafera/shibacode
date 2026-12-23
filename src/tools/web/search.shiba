@@ -1,0 +1,210 @@
+//! web_search tool: args, approval, backend resolution, the production chain.
+use std::json::Value
+use std::sync::CancelToken
+use std::time::Duration
+
+use pkg::base::limits
+use pkg::base::serde_text
+use pkg::config::secrets::SecretStore
+use pkg::config::settings::Settings
+use pkg::tools::args::Args
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::fs::guard::Approval
+use pkg::tools::registry::{ToolError, ToolResult}
+use pkg::tools::web::headers::parse_headers
+use pkg::tools::web::remote
+use pkg::tools::web::search_chain::remote_first_with
+use pkg::tools::web::search_format::format_search_results
+use pkg::tools::web::search_types::{secs, SearchResults}
+use pkg::tools::web::searxng
+use pkg::tools::web::tavily
+
+/// Always asks, one cacheable scope.
+pub fn approval(_args: &Args) -> Approval {
+    Approval { reason: "search the web".to_string(), scope_key: Some("web_search".to_string()) }
+}
+
+/// Parsed `Args`: `(query, max_results, headers)` before the clamp, or serde's text.
+/// serde_json::from_value walks a sorted map: headers, max_results, query, then missing fields.
+pub fn parse_args(v: &Value) -> Result<(String, u32, Vec<(String, String)>), String> {
+    let obj = v.as_object().ok_or_else(fn() { serde_text::invalid_type(v, "struct Args") })?
+    let mut headers: Vec<(String, String)> = Vec::new()
+    let mut max = limits::WEB_SEARCH_MAX_RESULTS as u32
+    let mut query: Option<String> = None
+    if let Some(h) = obj.get("headers") {
+        let map = h.as_object().ok_or_else(fn() { serde_text::invalid_type(h, "a map") })?
+        let mut keys: Vec<String> = map.keys().map(fn(k) { k.clone() }).collect()
+        keys.sort()
+        for k in keys.iter() {
+            let Some(x) = map.get(k) else {
+                continue
+            }
+            let Some(s) = x.as_str() else {
+                return Err(serde_text::invalid_type(x, "a string"))
+            }
+            headers.push((k.clone(), s.to_string()))
+        }
+        // Document order is what `parse_headers` reports first-error in.
+        let mut ordered: Vec<(String, String)> = Vec::new()
+        for (k, _) in map.iter() {
+            for (hk, hv) in headers.iter() {
+                if hk == k {
+                    ordered.push((hk.clone(), hv.clone()))
+                }
+            }
+        }
+        headers = ordered
+    }
+    if let Some(m) = obj.get("max_results") {
+        let n = m.as_number().ok_or_else(fn() { serde_text::invalid_type(m, "u32") })?
+        if let Some(u) = n.as_u64() {
+            if u > 4294967295 {
+                return Err(serde_text::invalid_value(&format("integer `{u}`"), "u32"))
+            }
+            max = u as u32
+        } else if let Some(i) = n.as_i64() {
+            return Err(serde_text::invalid_value(&format("integer `{i}`"), "u32"))
+        } else {
+            return Err(serde_text::invalid_type(m, "u32"))
+        }
+    }
+    if let Some(q) = obj.get("query") {
+        let Some(s) = q.as_str() else {
+            return Err(serde_text::invalid_type(q, "a string"))
+        }
+        query = Some(s.to_string())
+    }
+    match query {
+        Some(q) => Ok((q, max, headers))
+        None => Err(serde_text::missing_field("query"))
+    }
+}
+
+/// Which backends are configured.
+pub struct Resolved {
+    pub remote: Option<(String, String)>
+    pub searxng: Option<String>
+    pub tavily_key: Option<String>
+}
+
+/// `SEARXNG_URL` trimmed; empty is unset. No file fallback.
+pub fn searxng_url_with<F>(env: F) -> Option<String> where F: Fn(&str) -> Option<String> {
+    let t = env("SEARXNG_URL")?.trim().to_string()
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// Env comes from the settings snapshot, never the process; stored keys from the vault (registered on read).
+pub fn resolve_backends(s: &Settings) -> Resolved {
+    let env = fn(n: &str) -> Option<String> { s.inputs.env.get(n).cloned() }
+    let env2 = fn(n: &str) -> Option<String> { s.inputs.env.get(n).cloned() }
+    let plain = s.values.get("api_keys")
+    let store = SecretStore::process()
+    // `web_search_remote`: BOTH a configured URL and a stored key, else unset.
+    let remote = match s.get_str("web_search_remote_url") {
+        Some(url) if !url.is_empty() => match store.stored_api_key(plain, &url) {
+            Some(key) => Some((url, key))
+            None => None
+        }
+        _ => None
+    }
+    Resolved {
+        remote,
+        searxng: searxng_url_with(env),
+        tavily_key: store.tavily_api_key(plain, env2),
+    }
+}
+
+fn timeout_of(s: &Settings, name: &str, default: u64) -> Duration {
+    secs(s.timeout_secs_of(name).unwrap_or(default))
+}
+
+/// The production chain: remote (if `with_remote`), SearXNG, Tavily.
+fn run_chain(
+    s: &Settings,
+    with_remote: bool,
+    query: &str,
+    max_results: u32,
+    headers: &[(String, String)],
+    cancel: &CancelToken,
+) -> Result<SearchResults, String> {
+    let r = resolve_backends(s)
+    let tav = tavily::Client::configured(
+        timeout_of(s, "tavily", limits::DEFAULT_TAVILY_TIMEOUT_SECS),
+    )
+    let sx = match &r.searxng {
+        Some(u) => Some(
+            searxng::Client::configured(
+                u,
+                timeout_of(s, "searxng", limits::DEFAULT_SEARXNG_TIMEOUT_SECS),
+            ),
+        )
+        None => None
+    }
+    let pc = remote::Client::configured(
+        timeout_of(s, "remote_search", limits::DEFAULT_REMOTE_SEARCH_TIMEOUT_SECS),
+    )
+    let remote = if with_remote {
+        match &r.remote {
+            Some((u, k)) => Some((&pc, u.as_str(), k.as_str()))
+            None => None
+        }
+    } else {
+        None
+    }
+    remote_first_with(
+        remote,
+        sx.as_ref(),
+        &tav,
+        r.tavily_key.as_deref(),
+        query,
+        max_results,
+        headers,
+        cancel,
+    )
+}
+
+/// Local search (SearXNG then Tavily), no remote; for the HTTP server. Signature takes `settings`
+/// because the env snapshot lives there.
+pub fn run_local_search(
+    s: &Settings,
+    query: &str,
+    max_results: u32,
+    cancel: &CancelToken,
+) -> Result<SearchResults, String> {
+    run_chain(
+        s,
+        false,
+        query,
+        max_results.max(1).min(limits::WEB_SEARCH_MAX_RESULTS_CAP),
+        &[],
+        cancel,
+    )
+}
+
+pub fn call(args: &Args, ctx: &ToolCtx) -> Result<ToolResult, ToolError> {
+    let (query, max, raw_headers) = parse_args(&args.value).map_err(ToolError::Other)?
+    let max_results = max.max(1).min(limits::WEB_SEARCH_MAX_RESULTS_CAP)
+    let headers = parse_headers(raw_headers.as_slice()).map_err(
+        fn(e) { ToolError::Other(format("web_search: {e}")) },
+    )?
+    match run_chain(&ctx.settings, true, &query, max_results, headers.as_slice(), &ctx.cancel) {
+        Ok(r) => Ok(
+            ToolResult {
+                text: format_search_results(&r, max_results as usize),
+                attachments: Vec::new(),
+                display: None,
+            },
+        )
+        Err(m) => {
+            if ctx.cancel.is_cancelled() {
+                Err(ToolError::Cancelled)
+            } else {
+                Err(ToolError::Other(m))
+            }
+        }
+    }
+}

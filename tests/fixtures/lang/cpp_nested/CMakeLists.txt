@@ -1,0 +1,5 @@
+PROJECT(Upper CXX)
+find_package(A)
+find_package(A REQUIRED)
+find_package( Spaced)
+find_package(B)

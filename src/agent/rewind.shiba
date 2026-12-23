@@ -1,0 +1,188 @@
+//! Agent: `/rewind`, rewind-to-turn and branch switching over the message tree.
+//! A rewind deletes no node: the old tip stays as a sibling branch, so undo records off the new
+//! active path are drained (their edits optionally reverted) rather than left to resurrect it.
+use std::sync::Arc
+
+use pkg::agent::undo::{apply_undo, clear_cross_turn_cache, diffs_newest_first, drain_orphaned, omitted_lines, on_branch, retract_rewound_checkpoints, undo_depth_note, Reply}
+use pkg::model::event::Event
+use pkg::model::message::{Message, Role}
+use pkg::model::turn::TurnRecord
+use pkg::session::Session
+use pkg::session::undo::UndoRecord
+
+/// A mid-turn steer's text starts with this.
+pub const STEER_MARKER: &str = "[sent mid-turn]"
+
+fn is_steer(m: &Message) -> bool {
+    m.role == Role::User &&
+        match m.content.as_text() {
+            Some(t) => t.starts_with(STEER_MARKER)
+            None => false
+        }
+}
+
+/// Whether `m` opens a real turn: not a synthetic user message (summary, `[read_image]`, retry
+/// nudge) and not a mid-turn steer. Each turn record pairs with one of these on the active path.
+pub fn is_real_turn(m: &Message) -> bool {
+    m.role == Role::User && !m.is_synthetic_turn() && !is_steer(m)
+}
+
+/// What `/rewind N --files` could not revert: files whose text was dropped on save, and turns that
+/// used tools but have no record because the persisted stack is trimmed oldest-first (only when no
+/// older record survives).
+fn coverage_gaps(
+    orphaned: &[Arc<UndoRecord>],
+    remaining: usize,
+    rewound: &[Arc<TurnRecord>],
+) -> Vec<String> {
+    let mut omitted: Vec<&String> = Vec::new()
+    for r in orphaned {
+        for p in &r.omitted_paths {
+            omitted.push(p)
+        }
+    }
+    let mut lines = omitted_lines(omitted.as_slice())
+    let tool_turns = rewound.iter().filter(fn(t) { t.stats.tool_call_count > 0 }).count()
+    let uncovered = if remaining == 0 {
+        tool_turns.saturating_sub(orphaned.len())
+    } else {
+        0
+    }
+    if uncovered > 0 {
+        lines.push(
+            format(
+                "{uncovered} rewound turn(s) used tools but have no undo record: either they changed no files, or the record was trimmed (at most {} persist across a resume) and their edits were left on disk",
+                pkg::base::limits::MAX_PERSISTED_UNDO_TURNS,
+            ),
+        )
+    }
+    lines
+}
+
+/// Rewind the conversation by `turns` real user turns, optionally reverting their file edits.
+pub fn apply_rewind(s: &mut Session, turns: usize, revert_files: bool) -> Reply {
+    let msgs = s.tree.linearize()
+    let msg_count = msgs.len()
+    let mut found: Option<usize> = None
+    let mut user_found = 0usize
+    let mut i = msg_count
+    while i > 0 {
+        i -= 1
+        if is_real_turn(&msgs[i]) {
+            user_found += 1
+            if user_found == turns {
+                found = Some(i)
+                break
+            }
+        }
+    }
+    let Some(t) = found else {
+        return Reply::error("nothing to rewind")
+    }
+    let target_idx = if t > 0 && t < msg_count {
+        t
+    } else {
+        return Reply::error("nothing to rewind")
+    }
+    s.tree.truncate(target_idx)
+    let rewound: Vec<Arc<TurnRecord>> = {
+        let t = Arc::make_mut(&mut s.turns)
+        let keep = t.len().saturating_sub(turns)
+        t.split_off(keep)
+    }
+    retract_rewound_checkpoints(s)
+    clear_cross_turn_cache(s)
+    let on = on_branch(s)
+    let orphaned = drain_orphaned(&mut s.undo_stack, &on)
+    // Every redo record rolls forward onto a node past the leaf: the rule empties the stack.
+    let _ = drain_orphaned(&mut s.redo_stack, &on)
+    let note: Option<String> = if revert_files {
+        let report = apply_undo(diffs_newest_first(orphaned.as_slice()).as_slice())
+        let mut lines: Vec<String> = Vec::new()
+        if !report.reverted.is_empty() {
+            lines.push(format("reverted {} file change(s):", report.reverted.len()))
+            for p in &report.reverted {
+                lines.push(format("  {p}"))
+            }
+        }
+        if !report.skipped.is_empty() {
+            lines.push(format("skipped {}:", report.skipped.len()))
+            for p in &report.skipped {
+                lines.push(format("  {p}"))
+            }
+        }
+        lines.extend(coverage_gaps(orphaned.as_slice(), s.undo_stack.len(), rewound.as_slice()))
+        let mut text = if lines.is_empty() {
+            String::from("rewind: no file changes in the rewound turns")
+        } else {
+            lines.join("\n")
+        }
+        text.push_str(&undo_depth_note(s.undo_stack.len(), "undo"))
+        Some(text)
+    } else {
+        // The records are gone either way: this is the only moment to mention the files.
+        let changed = orphaned.iter().filter(fn(r) { !r.diffs.is_empty() }).count()
+        if changed > 0 {
+            Some(
+                format(
+                    "{changed} rewound turn(s) changed files; those edits were left on disk and are no longer undoable — `/rewind {turns} --files` reverts them too",
+                ),
+            )
+        } else {
+            None
+        }
+    }
+    let mut events: Vec<Event> = Vec::new()
+    if let Some(n) = note {
+        events.push(Event::System(n))
+    }
+    events.push(Event::RewindDone { turns_rewound: turns })
+    Reply { events, save: true }
+}
+
+/// An absolute turn target becomes a relative count, restoring files: a checkpoint records which
+/// files its task wrote, so returning to it with those edits on disk would match nothing it described.
+pub fn rewind_to_turn(s: &mut Session, target: u64) -> Reply {
+    let current = u64::saturating_from(s.turns.len())
+    let back = current.saturating_sub(target)
+    if back == 0 {
+        return Reply::error(format("already at or before turn {target} — nothing to rewind"))
+    }
+    apply_rewind(s, usize::saturating_from(back), true)
+}
+
+/// Switch the active leaf to `node_id`. Records whose turn is off the chosen branch go (files stay
+/// as they are), redo is cleared, and the turn records of the real turns on the abandoned segment
+/// (past the fork) are dropped, shrink-only.
+pub fn switch_branch(s: &mut Session, node_id: &str) -> Reply {
+    let old_ids = s.tree.active_path_ids()
+    let old_msgs = s.tree.linearize()
+    if let Err(e) = s.tree.switch_to(node_id) {
+        return Reply::error(format("switch branch failed: {e}"))
+    }
+    let on = on_branch(s)
+    let _ = drain_orphaned(&mut s.undo_stack, &on)
+    s.redo_stack.clear()
+    let new_ids = s.tree.active_path_ids()
+    let mut fork = 0usize
+    while fork < old_ids.len() && fork < new_ids.len() && old_ids[fork] == new_ids[fork] {
+        fork += 1
+    }
+    let mut abandoned = 0usize
+    for m in &old_msgs[fork..] {
+        if is_real_turn(m) {
+            abandoned += 1
+        }
+    }
+    {
+        let t = Arc::make_mut(&mut s.turns)
+        let keep = t.len().saturating_sub(abandoned)
+        t.truncate(keep)
+    }
+    clear_cross_turn_cache(s)
+    let branch_id = s.tree.active_branch_id()
+    Reply {
+        events: vec![Event::System(format("switched to branch '{branch_id}' (node {node_id})"))],
+        save: true,
+    }
+}

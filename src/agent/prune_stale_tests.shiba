@@ -1,0 +1,1171 @@
+//! Tests: prune staleness, break-even, threshold, boundary and pairing.
+use std::sync::Arc
+
+use pkg::agent::prune::{ACTIVE_PROTECT_MAX_ROUND_TRIPS, PROTECT_RECENT_ROUND_TRIPS, TASK_DONE_SETTLE_ROUND_TRIPS}
+use pkg::agent::prune::{boundary_drops_reasoning, collect_task_stale_indices, expected_remaining_round_trips, growth_per_round_trip, round_trips_to_compaction, pair_tool_results, prior_turn_start, prune_after_break, threshold_prune_defers_compaction, wire_bytes, PruneBudget, PrunePolicy, STALE_MARKER_PREFIX, SUPERSEDED_MARKER}
+use pkg::agent::prune_keys::CACHE_POINTER_MARKER
+use pkg::agent::prune_test_support::{assistant_call, assistant_calls, pad_rounds, prune_reporting, prune_with, text_of, tool_body, tool_result, user_image, H, TEST_CWD}
+use pkg::base::limits
+use pkg::model::message::{Content, Message, Role, SyntheticKind}
+
+const LONG: &str = "this body is intentionally long enough that superseding it actually reduces total bytes — padding padding padding"
+
+fn from_messages(ms: Vec<Message>) -> H {
+    H { msgs: ms.into_iter().map(fn(m) { Arc::new(m) }).collect() }
+}
+
+fn build_n_turn_history(n: usize) -> H {
+    let mut h = H::new("sys")
+    for i in 0..n {
+        h.push_user(&format("user {i}"))
+        h.push(
+            assistant_call(
+                &format("call_{i}"),
+                "read_text_file",
+                &format("{{\"path\":\"file_{i}.rs\"}}"),
+            ),
+        )
+        h.push(
+            tool_result(
+                &format("call_{i}"),
+                &format(
+                    "contents of file {i} — this is the original result body. {}",
+                    "pad ".repeat(40),
+                ),
+            ),
+        )
+    }
+    h
+}
+
+fn is_stale_tool(m: &Message) -> bool {
+    m.role == Role::Tool && text_of(m).starts_with(STALE_MARKER_PREFIX)
+}
+
+fn has_parts(m: &Message) -> bool {
+    m.role == Role::User &&
+        match &m.content {
+            Content::Parts(ps) => true
+            _ => false
+        }
+}
+
+// --- prune_stale_tool_results ------------------------------------------
+#[test]
+fn injected_image_messages_are_not_turn_boundaries() {
+    let mut h = H::new("sys")
+    for i in 0..6 {
+        h.push_user(&format("user {i}"))
+        h.push(
+            assistant_call(
+                &format("call_{i}"),
+                "read_image",
+                &format("{{\"path\":\"img_{i}.png\"}}"),
+            ),
+        )
+        h.push(
+            tool_result(&format("call_{i}"), &format("read_image: img_{i}.png — attached below.")),
+        )
+        h.push(
+            user_image(
+                &format("[read_image] contents of img_{i}.png (resized to 8x8):"),
+                &format("data:image/webp;base64,{}", "A".repeat(4096)),
+            ),
+        )
+    }
+    prune_with(TEST_CWD, &mut h, 5)
+    assert(!h.messages().iter().any(fn(m) { is_stale_tool(m) }), "no tool result should be elided")
+}
+
+#[test]
+fn all_but_the_newest_injected_images_lose_their_pixels() {
+    let mut h = H::new("sys")
+    h.push_user("shoot it")
+    for i in 0..5 {
+        h.push(
+            user_image(
+                &format("[read_image] contents of shot_{i}.png (resized to 8x8):"),
+                &format("data:image/webp;base64,{}", "A".repeat(4096)),
+            ),
+        )
+    }
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    assert(bytes > 4096 * 2, format("the data URLs are what got reclaimed: {bytes}").as_str())
+    let with_pixels = h.messages().iter().filter(fn(m) { has_parts(m) }).count()
+    assert_eq(with_pixels, limits::KEEP_RECENT_IMAGES)
+    for m in h.messages() {
+        if m.role == Role::User {
+            if let Content::Text(t) = &m.content {
+                if t.starts_with("[read_image]") {
+                    assert(m.is_synthetic_turn(), t.as_str())
+                    assert(t.contains("image elided"), t.as_str())
+                    assert(t.contains("shot_"), format("names which capture it was: {t}").as_str())
+                }
+            }
+        }
+    }
+    let again = prune_with(TEST_CWD, &mut h, 5)
+    match (&again, &0) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("re-eliding would churn the prefix for nothing"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn a_freshly_captured_image_is_never_elided() {
+    let mut h = H::new("sys")
+    h.push_user("shoot it")
+    h.push(
+        user_image(
+            "[read_image] contents of only.png (resized to 8x8):",
+            &format("data:image/webp;base64,{}", "A".repeat(4096)),
+        ),
+    )
+    prune_with(TEST_CWD, &mut h, 5)
+    assert(h.messages().iter().any(fn(m) { has_parts(m) }), "the only capture must keep its pixels")
+}
+
+#[test]
+fn loop_retry_nudges_do_not_age_the_current_turns_results() {
+    let big = "x".repeat(limits::LARGE_RESULT_BYTES + 1)
+    let mut h = H::new("sys")
+    h.push_user("do the thing")
+    h.push(assistant_call("call_0", "read_text_file", "{\"path\":\"a.rs\"}"))
+    h.push(tool_result("call_0", &big))
+    let nudges = vec![
+        "Stop calling `read_text_file` with those arguments — it returned the same result every time.",
+        "try another approach",
+    ]
+    for nudge in nudges.iter() {
+        h.push(Message::synthetic_user(SyntheticKind::LoopRetry, nudge))
+        h.push(Message::assistant_text("retrying"))
+    }
+    h.push(
+        Message::synthetic_user(
+            SyntheticKind::EmptyFinal,
+            "no answer (reasoning only). Provide your actual answer now.",
+        ),
+    )
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    match (&bytes, &0) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the current turn's own tool result must survive its retries"),
+            ),
+        )
+    }
+    match (&tool_body(&h, "call_0").len(), &big.len()) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the retry needs the evidence it is retrying against"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn prune_noop_when_no_stale_results() {
+    let mut h = build_n_turn_history(4)
+    let before = h.msgs.clone()
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    assert_eq(bytes, 0)
+    assert_eq(h.messages().len(), before.len())
+    for (i, item) in before.iter().enumerate() {
+        let a = &h.msgs[i]
+        let b = item
+        let same = if a.role == Role::Assistant && b.role == Role::Assistant {
+            true
+        } else {
+            a.role == b.role && text_of(a) == text_of(b) && a.tool_call_id == b.tool_call_id
+        }
+        assert(same, "byte-identical history")
+    }
+}
+
+#[test]
+fn prune_elides_old_results_and_preserves_recent() {
+    let mut h = build_n_turn_history(7)
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    assert(bytes > 0, "should have elided at least one result")
+    let t0 = &h.messages()[3]
+    assert(t0.role == Role::Tool, "expected Tool at index 3")
+    let c0 = text_of(t0)
+    assert(
+        c0.starts_with(STALE_MARKER_PREFIX),
+        format("turn 0 tool result should be elided, got: {c0}").as_str(),
+    )
+    match (&t0.tool_call_id.as_deref(), &Some("call_0")) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("tool_call_id must be preserved"),
+            ),
+        )
+    }
+    let t3 = &h.messages()[12]
+    assert(t3.role == Role::Tool, "expected Tool at index 12")
+    let c3 = text_of(t3)
+    assert(
+        !c3.starts_with(STALE_MARKER_PREFIX),
+        format("turn 3 result must stay verbatim, got: {c3}").as_str(),
+    )
+}
+
+#[test]
+fn prune_is_idempotent() {
+    let mut h = build_n_turn_history(7)
+    let first = prune_with(TEST_CWD, &mut h, 5)
+    let second = prune_with(TEST_CWD, &mut h, 5)
+    assert(first > 0, "first pass should elide bytes")
+    match (&second, &0) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("second pass should reclaim 0 additional bytes"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn prune_preserves_tool_call_id() {
+    let mut h = build_n_turn_history(7)
+    prune_with(TEST_CWD, &mut h, 5)
+    let m = &h.messages()[3]
+    assert(m.role == Role::Tool, "expected Tool")
+    assert_eq(m.tool_call_id.as_deref(), Some("call_0"))
+}
+
+#[test]
+fn prune_skips_already_elided_results() {
+    let mut h = build_n_turn_history(7)
+    let pre_elided = format("{STALE_MARKER_PREFIX} 999 bytes, tool_call_id=call_0]")
+    h.msgs[3] = Arc::new(tool_result("call_0", &pre_elided))
+    prune_with(TEST_CWD, &mut h, 5)
+    let m = &h.messages()[3]
+    assert(m.role == Role::Tool, "expected Tool")
+    match (&text_of(m), &pre_elided) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("already-elided result must stay byte-identical"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn prune_noop_on_history_with_no_tool_results() {
+    let mut h = from_messages(
+        vec![Message::system("sys"), Message::user("hi"), Message::assistant_text("hello")],
+    )
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    assert_eq(bytes, 0)
+}
+
+// --- size-aware staleness ----------------------------------------------
+#[test]
+fn prune_large_result_ages_out_sooner_than_small() {
+    let big = "x".repeat(5000)
+    assert(big.len() > limits::LARGE_RESULT_BYTES, "big > LARGE_RESULT_BYTES")
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    h.push(assistant_call("big", "bash", "{\"command\":\"git diff HEAD~1\"}"))
+    h.push(tool_result("big", &big))
+    h.push(assistant_call("small", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("small", "tiny body"))
+    h.push_user("t1")
+    h.push_user("t2")
+    h.push_user("t3")
+    prune_with(TEST_CWD, &mut h, 5)
+    assert(
+        tool_body(&h, "big").starts_with(STALE_MARKER_PREFIX),
+        "large result should age out at the tighter cutoff",
+    )
+    match (&tool_body(&h, "small"), &"tiny body") {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("small result should survive the standard cutoff"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn overlapping_stale_and_supersede_indices_mutated_once() {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    h.push(assistant_call("c0", "grep", "{\"path\":\"src\",\"pattern\":\"foo\"}"))
+    h.push(
+        tool_result(
+            "c0",
+            "grep result 0 — long enough body text for the index to be reclaimable. padding padding padding padding padding padding padding padding padding padding padding padding",
+        ),
+    )
+    for i in 1..=5 {
+        h.push_user(&format("t{i}"))
+    }
+    h.push(assistant_call("c6", "grep", "{\"path\":\"src\",\"pattern\":\"foo\"}"))
+    h.push(tool_result("c6", "grep result 6 — the live result that survives verbatim"))
+    h.push_user("t7")
+    let bytes = prune_with(TEST_CWD, &mut h, 5)
+    let m3 = &h.messages()[3]
+    assert(m3.role == Role::Tool, "expected Tool at index 3")
+    let c3 = text_of(m3)
+    assert(
+        c3.starts_with(STALE_MARKER_PREFIX),
+        format("overlapping index should be stale-marked, got: {c3}").as_str(),
+    )
+    match (&m3.tool_call_id.as_deref(), &Some("c0")) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("tool_call_id must be preserved"),
+            ),
+        )
+    }
+    let m10 = &h.messages()[10]
+    assert(m10.role == Role::Tool, "expected Tool at index 10")
+    assert_eq(text_of(m10), "grep result 6 — the live result that survives verbatim")
+    assert(bytes > 0, "should reclaim bytes from the stale result")
+}
+
+fn one_long_turn(rounds: usize, big_at: usize) -> H {
+    let big = "x".repeat(limits::LARGE_RESULT_BYTES + 1)
+    let mut h = H::new("sys")
+    h.push_user("go")
+    for i in 0..rounds {
+        let id = format("call_{i}")
+        h.push(assistant_call(&id, "read_text_file", &format("{{\"path\":\"f{i}.rs\"}}")))
+        h.push(
+            tool_result(
+                &id,
+                if i == big_at {
+                    big.as_str()
+                } else {
+                    "small"
+                },
+            ),
+        )
+    }
+    h
+}
+
+#[test]
+fn a_large_result_ages_out_by_round_trips_within_one_turn() {
+    let n = limits::LARGE_RESULT_STALE_AFTER_ROUND_TRIPS as usize
+    let mut fresh = one_long_turn(n, 0)
+    assert_eq(prune_with(TEST_CWD, &mut fresh, 5), 0)
+    let mut old = one_long_turn(n + 2, 0)
+    prune_with(TEST_CWD, &mut old, 5)
+    assert(tool_body(&old, "call_0").starts_with(STALE_MARKER_PREFIX), "call_0 elided")
+    match (&tool_body(&old, "call_1"), &"small") {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("small results keep the turn rule"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn a_cache_pointer_to_an_elided_body_is_elided_too() {
+    let n = limits::LARGE_RESULT_STALE_AFTER_ROUND_TRIPS as usize
+    let mut h = one_long_turn(n + 2, 0)
+    h.push(assistant_call("again", "read_text_file", "{\"path\":\"f0.rs\"}"))
+    h.push(
+        tool_result(
+            "again",
+            &format("(cached from earlier this turn) — {CACHE_POINTER_MARKER}; 4097 bytes omitted"),
+        ),
+    )
+    prune_with(TEST_CWD, &mut h, 5)
+    assert(tool_body(&h, "call_0").starts_with(STALE_MARKER_PREFIX), "call_0 elided")
+    assert(tool_body(&h, "again").starts_with(STALE_MARKER_PREFIX), "pointer elided")
+}
+
+// --- break-even ----------------------------------
+fn two_reads_of_one_file() -> H {
+    let mut h = H::new("sys")
+    h.push_user("read foo.rs")
+    h.push(assistant_call("c1", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("c1", LONG))
+    h.push(assistant_call("c2", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("c2", "fn new() {}"))
+    h
+}
+
+fn budget(round_trips: u64) -> PrunePolicy {
+    PrunePolicy::PaysForItself(PruneBudget::flat(limits::MISS_TO_HIT_PRICE_RATIO, round_trips))
+}
+
+fn rounds(r: u64, ratio: u64) -> PrunePolicy {
+    PrunePolicy::PaysForItself(PruneBudget::flat(ratio, r))
+}
+
+fn big_reread() -> H {
+    let mut h = H::new("sys")
+    h.push_user("read foo.rs")
+    h.push(assistant_call("c1", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("c1", &"x".repeat(80_000)))
+    h.push(assistant_call("c2", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("c2", "fn new() {}"))
+    h
+}
+
+#[test]
+fn a_reclaim_counts_the_compaction_headroom_it_frees() {
+    // At the threshold edge the pre-prune horizon is 0 rounds; the reclaim itself buys 200.
+    let mut capped = big_reread()
+    let declined = prune_reporting(TEST_CWD, &mut capped, 999, budget(0))
+    assert_eq(declined.deferred_rewrites, 1)
+    let mut h = big_reread()
+    let b = PruneBudget::horizon(30, 10_000, Some(500), Some(1_000), Some(50), 100)
+    assert_eq(b.headroom_tokens, Some(0))
+    assert_eq(b.rounds_for(80_000), 200)
+    let landed = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::PaysForItself(b))
+    assert_eq(landed.min_mutated_index, Some(3))
+    assert_eq(landed.deferred_rewrites, 0)
+    assert(landed.bytes_elided >= limits::PRUNE_MIN_BATCH_BYTES, "one batch")
+}
+
+#[test]
+fn a_reclaim_under_the_batch_floor_waits() {
+    let mut h = two_reads_of_one_file()
+    let mut b = PruneBudget::flat(5, 60)
+    b.min_batch_bytes = limits::PRUNE_MIN_BATCH_BYTES
+    let r = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::PaysForItself(b))
+    assert_eq(r.min_mutated_index, None)
+    assert_eq(r.deferred_rewrites, 1)
+    assert_eq(tool_body(&h, "c1"), LONG)
+}
+
+#[test]
+fn horizon_without_a_window_is_the_bare_bound() {
+    let b = PruneBudget::horizon(30, 7, Some(500), None, Some(50), 100)
+    assert_eq(b.headroom_tokens, None)
+    assert_eq(b.rounds_for(1 << 30), 7)
+    assert_eq(b.min_batch_bytes, limits::PRUNE_MIN_BATCH_BYTES)
+}
+
+#[test]
+fn a_rewrite_is_deferred_when_nothing_is_left_to_amortize_it_over() {
+    let mut h = two_reads_of_one_file()
+    let report = prune_reporting(TEST_CWD, &mut h, 999, budget(0))
+    match (&report.min_mutated_index, &None) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("no rewrite may land"),
+            ),
+        )
+    }
+    assert_eq(report.bytes_elided, 0)
+    assert_eq(report.deferred_rewrites, 1)
+    assert(report.deferred_bytes > 0, "the declined reclaim must be reported, not dropped silently")
+    match (&tool_body(&h, "c1"), &LONG) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the body is untouched"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn the_same_rewrite_lands_once_it_has_rounds_to_pay_it_back() {
+    let mut h = two_reads_of_one_file()
+    let report = prune_reporting(TEST_CWD, &mut h, 999, budget(100_000))
+    assert_eq(report.min_mutated_index, Some(3))
+    assert(report.bytes_elided > 0, "bytes_elided > 0")
+    assert_eq(report.deferred_rewrites, 0)
+    assert_eq(tool_body(&h, "c1"), SUPERSEDED_MARKER)
+}
+
+#[test]
+fn the_remaining_round_trip_estimate_is_a_bound_not_a_coin_flip() {
+    match (&expected_remaining_round_trips(54), &18) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format(
+                    "the case that motivated this: 18 predicted against 17 actual, where the median predicted 54",
+                ),
+            ),
+        )
+    }
+    assert(
+        expected_remaining_round_trips(54) < 54,
+        "a median is a coin flip on an asymmetric decision",
+    )
+    assert_eq(expected_remaining_round_trips(2), 0)
+    let mut prev = 0u64
+    for n in 0..500u64 {
+        let e = expected_remaining_round_trips(n)
+        assert(e >= prev, "estimate must never fall as the turn grows")
+        prev = e
+    }
+}
+
+#[test]
+fn a_route_that_prices_its_cache_cheaply_reclaims_where_the_default_declines() {
+    let mut at_default = two_reads_of_one_file()
+    let declined = prune_reporting(
+        TEST_CWD,
+        &mut at_default,
+        999,
+        rounds(60, limits::MISS_TO_HIT_PRICE_RATIO),
+    )
+    match (&declined.min_mutated_index, &None) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("30:1 must still decline here, or the pair proves nothing"),
+            ),
+        )
+    }
+    assert_eq(declined.deferred_rewrites, 1)
+    assert_eq(tool_body(&at_default, "c1"), LONG)
+    let mut at_measured = two_reads_of_one_file()
+    let landed = prune_reporting(TEST_CWD, &mut at_measured, 999, rounds(60, 5))
+    match (&landed.min_mutated_index, &Some(3)) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the same reclaim, on a route whose cache is only 5x cheaper to miss"),
+            ),
+        )
+    }
+    assert_eq(landed.deferred_rewrites, 0)
+    assert_eq(tool_body(&at_measured, "c1"), SUPERSEDED_MARKER)
+}
+
+#[test]
+fn unconditional_reclaims_regardless_of_depth() {
+    let mut h = two_reads_of_one_file()
+    let report = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::Unconditional)
+    assert_eq(report.min_mutated_index, Some(3))
+    assert_eq(report.deferred_rewrites, 0)
+    assert_eq(tool_body(&h, "c1"), SUPERSEDED_MARKER)
+}
+
+#[test]
+fn a_deferred_rewrite_is_re_found_by_the_next_pass() {
+    let mut h = two_reads_of_one_file()
+    assert_eq(prune_reporting(TEST_CWD, &mut h, 999, budget(0)).deferred_rewrites, 1)
+    let second = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::Unconditional)
+    assert_eq(second.min_mutated_index, Some(3))
+    assert_eq(tool_body(&h, "c1"), SUPERSEDED_MARKER)
+}
+
+#[test]
+fn a_pass_with_no_candidates_defers_nothing() {
+    let mut h = H::new("sys")
+    h.push_user("read foo.rs")
+    h.push(assistant_call("c1", "read_text_file", "{\"path\":\"foo.rs\"}"))
+    h.push(tool_result("c1", LONG))
+    let report = prune_reporting(TEST_CWD, &mut h, 999, budget(0))
+    assert_eq(report.deferred_rewrites, 0)
+    assert_eq(report.deferred_bytes, 0)
+    assert_eq(report.min_mutated_index, None)
+}
+
+#[test]
+fn wire_bytes_counts_the_escaping_and_wrappers_the_estimate_dropped() {
+    let body = "fn main() {\n    println!(\"hi\");\n}\n".repeat(40)
+    let msg = tool_result("call_0", &body)
+    let counted = wire_bytes(&msg)
+    let old_estimate = body.len() + limits::PRUNE_PER_MESSAGE_OVERHEAD_BYTES
+    assert(
+        counted > old_estimate,
+        format(
+            "serialized {counted} must exceed the old {old_estimate}: the wrapper keys and the escaped newlines/quotes are real request bytes",
+        ).as_str(),
+    )
+    let escapes = body.chars().filter(fn(c) { *c == '\n' || *c == '"' }).count()
+    assert(
+        counted - old_estimate >= escapes,
+        format(
+            "each escaped char is a byte the estimate never counted: gap {} < {escapes}",
+            counted - old_estimate,
+        ).as_str(),
+    )
+    match (&counted, &std::json::to_string(&msg.to_json()).len()) {
+        (left, right) => assert(
+            *left == *right,
+            &format(
+                "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                format("the count IS the serialization, not a second estimate of it"),
+            ),
+        )
+    }
+}
+
+#[test]
+fn wire_bytes_counts_the_tool_call_envelope() {
+    let msg = assistant_call("c1", "read_text_file", "{\"path\":\"foo.rs\"}")
+    let counted = wire_bytes(&msg)
+    let name_and_args = "read_text_file".len() + "{\"path\":\"foo.rs\"}".len()
+    assert(
+        counted > name_and_args + limits::PRUNE_PER_MESSAGE_OVERHEAD_BYTES,
+        format("the id/type/function envelope is request bytes too: got {counted}").as_str(),
+    )
+}
+
+// --- threshold ------------------------------------
+#[test]
+fn a_small_reclaim_at_the_threshold_is_declined() {
+    assert(
+        !threshold_prune_defers_compaction(
+            Some(314_871),
+            19_052,
+            Some(1_000_000),
+            Some(31),
+            53,
+            5_000,
+        ),
+        "declined",
+    )
+}
+
+#[test]
+fn a_reclaim_that_leaves_usage_over_the_line_is_declined() {
+    assert(
+        !threshold_prune_defers_compaction(
+            Some(320_000),
+            8_000,
+            Some(1_000_000),
+            Some(31),
+            3,
+            5_000,
+        ),
+        "declined",
+    )
+}
+
+#[test]
+fn a_large_reclaim_that_outlasts_the_turn_is_kept() {
+    assert(
+        threshold_prune_defers_compaction(
+            Some(314_000),
+            400_000,
+            Some(1_000_000),
+            Some(31),
+            53,
+            5_000,
+        ),
+        "kept",
+    )
+}
+
+#[test]
+fn unknown_window_keeps_the_prune() {
+    assert(threshold_prune_defers_compaction(Some(314_000), 10, None, Some(31), 53, 5_000), "kept")
+}
+
+#[test]
+fn growth_skips_shrinks_and_defaults_when_unsampled() {
+    let empty: Vec<u64> = Vec::new()
+    assert_eq(growth_per_round_trip(empty.as_slice()), limits::DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS)
+    assert_eq(growth_per_round_trip(&[100u64]), limits::DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS)
+    assert_eq(growth_per_round_trip(&[100u64, 300, 200, 600]), 300)
+}
+
+// --- boundary ------------------------------------------
+fn bcall(id: &str) -> Message {
+    assistant_call(id, "read_text_file", "{}")
+}
+
+fn bcall_named(id: &str, name: &str) -> Message {
+    assistant_call(id, name, "{}")
+}
+
+fn bresult(id: &str, n: usize) -> Message {
+    tool_result(id, &"x".repeat(n))
+}
+
+fn elided_at(h: &H, i: usize) -> bool {
+    is_stale_tool(&h.messages()[i])
+}
+
+#[test]
+fn elides_only_the_prior_turns_large_results() {
+    let big = limits::LARGE_RESULT_BYTES + 1
+    let mut h = H::new("sys")
+    for m in vec![
+        Message::user("one"),
+        bcall("a"),
+        bresult("a", big),
+        Message::user("two"),
+        bcall("b"),
+        bresult("b", big),
+        bcall("c"),
+        bresult("c", 10),
+        bcall_named("e", "edit_file"),
+        bresult("e", 10),
+        Message::user("three"),
+        bcall("d"),
+        bresult("d", big),
+    ] {
+        h.push(m)
+    }
+    let from = prior_turn_start(h.messages()).unwrap()
+    assert_eq(from, 4)
+    let r = prune_after_break(TEST_CWD, &mut h.msgs, from).report
+    assert(!elided_at(&h, 3), "turn before the break is cached")
+    assert(elided_at(&h, 6), "prior turn's large result")
+    assert(!elided_at(&h, 8), "small result kept")
+    assert(!elided_at(&h, 13), "live turn untouched")
+    assert_eq(r.min_mutated_index, Some(6))
+    assert(r.bytes_elided > 0, "bytes_elided > 0")
+}
+
+#[test]
+fn an_edit_free_prior_turn_keeps_its_reads() {
+    let big = limits::LARGE_RESULT_BYTES + 1
+    let mut h = H::new("sys")
+    for m in vec![
+        Message::user("plan it"),
+        bcall("a"),
+        bresult("a", big),
+        bcall_named("g", "grep"),
+        bresult("g", big),
+        Message::user("go"),
+    ] {
+        h.push(m)
+    }
+    let from = prior_turn_start(h.messages()).unwrap()
+    prune_after_break(TEST_CWD, &mut h.msgs, from)
+    assert(!elided_at(&h, 3), "read kept for the turn that acts on it")
+    assert(elided_at(&h, 5), "non-read results still elided")
+}
+
+#[test]
+fn retained_reasoning_means_no_free_break() {
+    assert(!boundary_drops_reasoning(false, true, true), "f,t,t")
+    assert(boundary_drops_reasoning(false, true, false), "f,t,f")
+    assert(boundary_drops_reasoning(true, false, true), "t,f,t")
+    assert(!boundary_drops_reasoning(false, false, false), "f,f,f")
+}
+
+#[test]
+fn no_prior_turn_means_no_break_point() {
+    let only = vec![Arc::new(Message::user("only"))]
+    assert_eq(prior_turn_start(only.as_slice()), None)
+}
+
+#[test]
+fn reused_round_ids_do_not_hide_the_prior_turns_edit() {
+    let big = limits::LARGE_RESULT_BYTES + 1
+    let mut h = H::new("sys")
+    for m in vec![
+        Message::user("fix it"),
+        bcall_named("shiba_call_0", "edit_file"),
+        bresult("shiba_call_0", 10),
+        bcall_named("shiba_call_0", "read_text_file"),
+        bresult("shiba_call_0", big),
+        Message::user("next"),
+    ] {
+        h.push(m)
+    }
+    let from = prior_turn_start(h.messages()).unwrap()
+    prune_after_break(TEST_CWD, &mut h.msgs, from)
+    let m = &h.messages()[5]
+    assert(m.role == Role::Tool, "expected the read result at index 5")
+    assert(
+        text_of(m).starts_with(STALE_MARKER_PREFIX),
+        "the turn edited a file, so its large read must be elided",
+    )
+}
+
+// --- pairing -------------------------------------------
+fn passistant(ids: &[&str]) -> Arc<Message> {
+    let calls: Vec<(&str, &str, &str)> = ids.iter().map(fn(id) { (*id, "grep", "{}") }).collect()
+    Arc::new(assistant_calls(calls.as_slice()))
+}
+
+fn presult(id: &str) -> Arc<Message> {
+    Arc::new(tool_result(id, "out"))
+}
+
+#[test]
+fn a_dangling_call_does_not_claim_the_next_rounds_same_id() {
+    let msgs = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("go")),
+        passistant(&["call_0", "call_1"]),
+        presult("call_0"),
+        passistant(&["call_0", "call_1"]),
+        presult("call_0"),
+        presult("call_1"),
+    ]
+    let paired = pair_tool_results(msgs.as_slice())
+    assert_eq(paired, vec![Some(3usize), None, Some(5), Some(6)])
+}
+
+#[test]
+fn an_interleaved_system_message_does_not_end_the_result_block() {
+    let msgs = vec![
+        passistant(&["a", "b"]),
+        presult("a"),
+        Arc::new(Message::system("hint")),
+        presult("b"),
+    ]
+    assert_eq(pair_tool_results(msgs.as_slice()), vec![Some(1usize), Some(3)])
+}
+
+/// 47k tokens of headroom at +2.3k/RT: the payback window is 20 RTs.
+#[test]
+fn the_compaction_horizon_bounds_the_payback() {
+    assert_eq(round_trips_to_compaction(Some(352_703), Some(1_000_000), Some(40), 2_300), Some(20))
+    assert_eq(round_trips_to_compaction(Some(500_000), Some(1_000_000), Some(40), 2_300), Some(0))
+    assert_eq(round_trips_to_compaction(None, Some(1_000_000), Some(40), 2_300), None)
+}
+
+/// Task boundaries.
+#[test]
+fn results_two_dones_old_are_stale() {
+    let t = fn(c: &str) -> Arc<Message> { Arc::new(tool_result("c", c)) }
+    let msgs = vec![
+        t("old body"),
+        t("task 'a' in plan 'p' \u{2192} done"),
+        t("mid body"),
+        t("task 'b' in plan 'p' \u{2192} done\ntask 'c' in plan 'p' \u{2192} done"),
+        t("new body"),
+    ]
+    assert_eq(collect_task_stale_indices(msgs.as_slice()), vec![0, 2])
+    let one = vec![t("x"), t("task 'a' in plan 'p' \u{2192} done"), t("y")]
+    assert(collect_task_stale_indices(one.as_slice()).is_empty(), "one done")
+    let blocked = vec![
+        t("x"),
+        t("task 'a' in plan 'p' \u{2192} blocked"),
+        t("task 'b' in plan 'p' \u{2192} blocked"),
+    ]
+    assert(collect_task_stale_indices(blocked.as_slice()).is_empty(), "blocked")
+}
+
+// --- recent window, plan-task protection, informative marker -----------
+const ARROW: &str = "\u{2192}"
+
+/// Protection applies only to a cache-preserving pass: one whose reclaim always pays.
+fn guarded(h: &mut H) {
+    let _ = prune_reporting(TEST_CWD, h, 5, rounds(1_000_000, 1))
+}
+
+fn task_line(plan: &str, task: &str, st: &str) -> String {
+    format("task '{task}' in plan '{plan}' {ARROW} {st}")
+}
+
+fn push_plan_update(h: &mut H, id: &str, text: &str) {
+    h.push(assistant_call(id, "update_plan_task", "{}"))
+    h.push(tool_result(id, text))
+}
+
+/// A 5000-byte result of `(name, args)` far behind the turn cutoff, then `pad` round trips.
+fn old_big(name: &str, args: &str, pad: usize) -> H {
+    let mut h = old_big_after(H::new("sys"), name, args)
+    pad_rounds(&mut h, pad)
+    h
+}
+
+fn old_big_after(mut h: H, name: &str, args: &str) -> H {
+    h.push_user("t0")
+    h.push(assistant_call("big", name, args))
+    h.push(tool_result("big", &"x".repeat(5000)))
+    for i in 1..=7 {
+        h.push_user(&format("t{i}"))
+    }
+    h
+}
+
+fn is_elided(h: &H) -> bool {
+    tool_body(h, "big").starts_with(STALE_MARKER_PREFIX)
+}
+
+#[test]
+fn a_result_inside_the_recent_round_trip_window_is_never_elided() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let mut h = old_big("grep", "{\"pattern\":\"a\"}", k - 1)
+    guarded(&mut h)
+    assert_eq(tool_body(&h, "big").len(), 5000)
+    let mut old = old_big("grep", "{\"pattern\":\"a\"}", k)
+    guarded(&mut old)
+    assert(is_elided(&old), "elided once outside the window")
+}
+
+#[test]
+fn an_unconditional_pass_ignores_the_protection() {
+    let mut h = old_big("grep", "{\"pattern\":\"a\"}", 0)
+    prune_with(TEST_CWD, &mut h, 5)
+    assert(is_elided(&h), "the prefix is already lost")
+}
+
+#[test]
+fn a_lost_prefix_pass_still_protects_the_recent_window() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let mut h = old_big("grep", "{\"pattern\":\"a\"}", 0)
+    let _ = prune_reporting(TEST_CWD, &mut h, 5, PrunePolicy::OnBreak)
+    assert_eq(tool_body(&h, "big").len(), 5000)
+    let mut old = old_big("grep", "{\"pattern\":\"a\"}", k)
+    let _ = prune_reporting(TEST_CWD, &mut old, 5, PrunePolicy::OnBreak)
+    assert(is_elided(&old), "elided once outside the window, with no break-even trim")
+}
+
+fn plan_history(plan_updates: Vec<String>, pad: usize) -> H {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    for (i, t) in plan_updates.iter().enumerate() {
+        push_plan_update(&mut h, &format("p{i}"), t)
+    }
+    let mut h = old_big_after(h, "grep", "{\"pattern\":\"a\"}")
+    pad_rounds(&mut h, pad)
+    h
+}
+
+#[test]
+fn results_since_an_in_progress_task_started_survive_until_it_ends() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let mut h = plan_history(vec![task_line("p", "m1", "in_progress")], k + 3)
+    guarded(&mut h)
+    assert_eq(tool_body(&h, "big").len(), 5000)
+    push_plan_update(&mut h, "p9", &task_line("p", "m1", "blocked"))
+    guarded(&mut h)
+    assert(is_elided(&h), "elided after the task ended")
+}
+
+#[test]
+fn an_active_task_protects_for_at_most_the_cap() {
+    let cap = ACTIVE_PROTECT_MAX_ROUND_TRIPS
+    let mut near = plan_history(vec![task_line("p", "m1", "in_progress")], cap - 2)
+    guarded(&mut near)
+    assert(!is_elided(&near), "within the cap")
+    let mut far = plan_history(vec![task_line("p", "m1", "in_progress")], cap + 2)
+    guarded(&mut far)
+    assert(is_elided(&far), "past the cap")
+}
+
+#[test]
+fn a_task_of_a_superseded_plan_protects_nothing() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    push_plan_update(&mut h, "p0", &task_line("old", "m1", "in_progress"))
+    h.push(assistant_call("c0", "create_plan", "{}"))
+    h.push(tool_result("c0", "plan 'new' created with 2 task(s)"))
+    let mut h = old_big_after(h, "grep", "{\"pattern\":\"a\"}")
+    pad_rounds(&mut h, k + 3)
+    guarded(&mut h)
+    assert(is_elided(&h), "the old plan is not live")
+}
+
+#[test]
+fn active_tasks_are_keyed_by_plan_and_task() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let lines = vec![
+        task_line("p", "m1", "in_progress"),
+        task_line("q", "m1", "done"),
+        task_line("p", "m2", "blocked"),
+    ]
+    let mut h = plan_history(lines, k + 3)
+    guarded(&mut h)
+    assert(!is_elided(&h), "q/m1 and p/m2 do not end p/m1")
+}
+
+/// The plan's closing `done`s staled 421 KB from index 5 one round before the final
+/// answer; a break-even pass waits for the turn to go on.
+#[test]
+fn a_closing_done_batch_waits_before_a_break_even_cut() {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    for i in 0..30 {
+        let id = format("r{i}")
+        h.push(assistant_call(&id, "bash", &format("{{\"command\":\"cat f{i}\"}}")))
+        h.push(tool_result(&id, &"y".repeat(3000)))
+    }
+    pad_rounds(&mut h, PROTECT_RECENT_ROUND_TRIPS + 1)
+    push_plan_update(
+        &mut h,
+        "pd",
+        &format("{}\n{}", task_line("p", "a", "done"), task_line("p", "b", "done")),
+    )
+    let young = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert_eq(young.min_mutated_index, None)
+    assert_eq(tool_body(&h, "r0").len(), 3000)
+    pad_rounds(&mut h, TASK_DONE_SETTLE_ROUND_TRIPS)
+    let landed = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert_eq(landed.min_mutated_index, Some(3))
+    assert(tool_body(&h, "r0").starts_with(STALE_MARKER_PREFIX), "elided once the turn went on")
+}
+
+fn push_results(h: &mut H, tag: &str, n: usize) {
+    for i in 0..n {
+        let id = format("{tag}{i}")
+        h.push(assistant_call(&id, "bash", &format("{{\"command\":\"cat {tag}{i}\"}}")))
+        h.push(tool_result(&id, &"y".repeat(3000)))
+    }
+}
+
+fn push_done_batch(h: &mut H, id: &str) {
+    let a = task_line("p", &format("{id}a"), "done")
+    let b = task_line("p", &format("{id}b"), "done")
+    push_plan_update(h, id, &format("{a}\n{b}"))
+}
+
+#[test]
+fn a_done_batch_lands_exactly_at_the_settle_age() {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    push_results(&mut h, "r", 30)
+    pad_rounds(&mut h, PROTECT_RECENT_ROUND_TRIPS + 1)
+    push_done_batch(&mut h, "pd")
+    pad_rounds(&mut h, TASK_DONE_SETTLE_ROUND_TRIPS - 1)
+    let early = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert_eq(early.min_mutated_index, None)
+    pad_rounds(&mut h, 1)
+    let landed = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert_eq(landed.min_mutated_index, Some(3))
+}
+
+#[test]
+fn an_old_done_batch_lands_while_a_young_one_waits() {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    push_results(&mut h, "a", 30)
+    push_done_batch(&mut h, "d1")
+    push_results(&mut h, "b", 30)
+    pad_rounds(&mut h, PROTECT_RECENT_ROUND_TRIPS + 1)
+    push_done_batch(&mut h, "d2")
+    let mixed = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert_eq(mixed.min_mutated_index, Some(3))
+    assert(tool_body(&h, "a29").starts_with(STALE_MARKER_PREFIX), "old batch lands")
+    assert_eq(tool_body(&h, "b0").len(), 3000)
+    pad_rounds(&mut h, TASK_DONE_SETTLE_ROUND_TRIPS)
+    let _ = prune_reporting(TEST_CWD, &mut h, 999, rounds(1_000_000, 1))
+    assert(tool_body(&h, "b0").starts_with(STALE_MARKER_PREFIX), "young batch lands later")
+}
+
+#[test]
+fn a_fresh_done_batch_still_lands_on_a_lost_prefix() {
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    h.push(assistant_call("r0", "bash", "{\"command\":\"cat f\"}"))
+    h.push(tool_result("r0", &"y".repeat(3000)))
+    pad_rounds(&mut h, PROTECT_RECENT_ROUND_TRIPS + 1)
+    push_plan_update(
+        &mut h,
+        "pd",
+        &format("{}\n{}", task_line("p", "a", "done"), task_line("p", "b", "done")),
+    )
+    let _ = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::OnBreak)
+    assert(tool_body(&h, "r0").starts_with(STALE_MARKER_PREFIX), "no break-even wait")
+}
+
+#[test]
+fn only_update_plan_task_results_set_task_state() {
+    let k = PROTECT_RECENT_ROUND_TRIPS
+    let mut h = H::new("sys")
+    h.push_user("t0")
+    h.push(assistant_call("p0", "bash", "{\"command\":\"cat notes.md\"}"))
+    h.push(tool_result("p0", &task_line("p", "m1", "in_progress")))
+    let mut h = old_big_after(h, "grep", "{\"pattern\":\"a\"}")
+    pad_rounds(&mut h, k + 3)
+    guarded(&mut h)
+    assert(is_elided(&h), "a bash result quoting a task line is not a task update")
+}
+
+#[test]
+fn the_marker_names_a_read_text_file_target_and_line_range() {
+    let args = "{\"path\":\"src/main.rs\",\"offset\":1080,\"limit\":221}"
+    let mut h = old_big("read_text_file", args, 0)
+    prune_with(TEST_CWD, &mut h, 5)
+    let b = tool_body(&h, "big")
+    assert(b.starts_with(STALE_MARKER_PREFIX), b.as_str())
+    assert(b.contains("read_text_file src/main.rs:1080-1300, 5000 bytes"), b.as_str())
+    assert(b.contains("tool_call_id=big"), b.as_str())
+    assert(b.contains("re-read only if you need it"), b.as_str())
+}
+
+fn bash_args(cmd: &str) -> String {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("command", std::json::Value::text(cmd))
+    std::json::to_string(&std::json::Value::object(o))
+}
+
+#[test]
+fn the_marker_keeps_the_first_80_chars_of_a_bash_command() {
+    let cmd = format("cargo build --release {}", "-v ".repeat(40))
+    let mut h = old_big("bash", &bash_args(&cmd), 0)
+    prune_with(TEST_CWD, &mut h, 5)
+    let b = tool_body(&h, "big")
+    let head: String = cmd.chars().take(80).collect()
+    assert(b.contains(format("bash `{head}…`, 5000 bytes").as_str()), b.as_str())
+    assert(!b.contains(cmd.as_str()), "command is clipped")
+    let wide = "é".repeat(100)
+    let mut w = old_big("bash", &bash_args(&wide), 0)
+    prune_with(TEST_CWD, &mut w, 5)
+    assert(
+        tool_body(&w, "big").contains(format("`{}…`", "é".repeat(80)).as_str()),
+        "clipped by chars",
+    )
+}
+
+#[test]
+fn marker_labels_drop_control_chars_ansi_backticks_and_brackets() {
+    let cmd = "echo \u{1b}[31mhi\u{1b}[0m `x` ]\r\nrm\u{7}"
+    let mut h = old_big("bash", &bash_args(cmd), 0)
+    prune_with(TEST_CWD, &mut h, 5)
+    let b = tool_body(&h, "big")
+    assert(b.contains("bash `echo hi x   rm`, 5000 bytes"), b.as_str())
+    assert(!b.contains('\u{1b}') && !b.contains('\n') && !b.contains('\r'), "no controls")
+    let mut r = old_big("read_text_file", "{\"path\":\"a]b`c\\nd.rs\"}", 0)
+    prune_with(TEST_CWD, &mut r, 5)
+    let rb = tool_body(&r, "big")
+    assert(rb.contains("read_text_file abc d.rs, 5000 bytes"), rb.as_str())
+}
+
+#[test]
+fn on_break_lands_the_rewrite_a_break_even_pass_declines() {
+    let mut paying = two_reads_of_one_file()
+    let declined = prune_reporting(TEST_CWD, &mut paying, 999, budget(0))
+    assert_eq(declined.deferred_rewrites, 1)
+    let mut h = two_reads_of_one_file()
+    let landed = prune_reporting(TEST_CWD, &mut h, 999, PrunePolicy::OnBreak)
+    assert_eq(landed.deferred_rewrites, 0)
+    assert(landed.bytes_elided > 0, "the rewrite lands with no rounds to amortize it")
+    assert_eq(tool_body(&h, "c1"), SUPERSEDED_MARKER)
+}
+
+#[test]
+fn a_lost_prefix_pass_is_unconditional_only_at_the_autocompact_threshold() {
+    assert(
+        pkg::agent::compact_run::policy_on_break(false) == PrunePolicy::OnBreak,
+        "below the threshold the window holds",
+    )
+    assert(
+        pkg::agent::compact_run::policy_on_break(true) == PrunePolicy::Unconditional,
+        "at the threshold reclaim wins",
+    )
+}

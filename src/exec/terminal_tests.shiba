@@ -1,0 +1,697 @@
+//! Tests: pty terminals. Pty tests probe
+//! for a pty first and skip with a reason; none sleeps outside a child command.
+use std::fs
+use std::path::PathBuf
+use std::process::Command
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{MAX_TERMINALS, TERMINAL_RING_BYTES}
+use pkg::exec::sandbox::detect::{Backend, backend}
+use pkg::exec::sandbox::policy::Policy
+use pkg::exec::sandbox::wrap::LANDLOCK_NOT_ARGV
+use pkg::exec::terminal::{Ring, Sig, Status, TerminalTable, default_wait_ms, sandbox_refusal}
+
+#[cfg(test)]
+fn dir() -> (fs::TempDir, String) {
+    let t = fs::TempDir::new().unwrap()
+    let d = fs::canonicalize(t.path()).unwrap().to_string_lossy()
+    (t, d)
+}
+
+#[cfg(test)]
+fn show(s: Status) -> String {
+    match s {
+        Status::Exited(c) => format("Exited({c})")
+        Status::Idle => "Idle".to_string()
+        Status::Timeout => "Timeout".to_string()
+    }
+}
+
+/// Whether this host hands out a pty at all. A permission-style failure skips; any other failure of
+/// the pty layer panics (it must not be silently skipped).
+#[cfg(test)]
+fn pty_available() -> bool {
+    // Probe the shell the tests actually use (host_shell maps `sh` to Git for
+    // Windows' bash on Windows), so the whole file skips when that is absent
+    // rather than panicking on a spawn.
+    let shell = pkg::exec::host_shell::program("sh")
+    let mut cmd = Command::new(&shell)
+    cmd.arg("-c").arg("true")
+    match cmd.spawn_pty(24, 80) {
+        Ok(mut pc) => {
+            let mut buf = vec![0u8; 256]
+            loop {
+                match pc.master.read(&mut buf) {
+                    Ok(0) => break
+                    Ok(_) => {}
+                    Err(_) => break
+                }
+            }
+            let _ = pc.child.wait()
+            true
+        }
+        Err(e) => {
+            let m = e.message().to_ascii_lowercase()
+            // ENOENT means the shell is gone (the probe passes no cwd); the
+            // other three are the sandbox refusing a pty.
+            if m.contains("permission") || m.contains("not permitted") ||
+                m.contains("unsupported") ||
+                m.contains("no such file") ||
+                m.contains("not found") {
+                false
+            } else {
+                panic(
+                    &format(
+                        "spawn_pty failed for a reason other than a missing shell or permission: {m}",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn skip() {
+    eprintln("skip: this host hands out no pty")
+}
+
+/// Read until the child's exit is reported (each call parks on the condvar; bounded by rounds).
+#[cfg(test)]
+fn read_to_exit(t: &TerminalTable, id: u64) -> (String, Status) {
+    let mut acc = String::new()
+    let mut last = Status::Timeout
+    for _ in 0..200 {
+        let (out, st) = t.read_new(id, None, Some(200), Some(5000)).unwrap()
+        acc.push_str(&out)
+        last = st
+        if let Status::Exited(_) = st {
+            break
+        }
+    }
+    (acc, last)
+}
+
+// ---- pure ----
+#[test]
+fn ring_buffer_drops_head_not_tail() {
+    let mut buf = Ring::new()
+    buf.push("a".repeat(TERMINAL_RING_BYTES).as_bytes())
+    buf.push(b"tail")
+    assert(buf.len() == TERMINAL_RING_BYTES, "buffer must stay bounded")
+    let out = buf.take_new()
+    assert(out.ends_with("tail"), "newest output must survive")
+}
+
+#[test]
+fn ring_buffer_reads_are_incremental() {
+    let mut buf = Ring::new()
+    buf.push(b"first\n")
+    assert_eq(buf.take_new(), "first\n")
+    assert(buf.take_new() == "", "second read must be empty")
+    buf.push(b"second\n")
+    assert_eq(buf.take_new(), "second\n")
+}
+
+#[test]
+fn sig_parses_known_signals() {
+    assert(Sig::parse("INT") == Some(Sig::Int), "INT")
+    assert(Sig::parse("TERM") == Some(Sig::Term), "TERM")
+    assert(Sig::parse("HUP") == Some(Sig::Hup), "HUP")
+    assert(Sig::parse("KILL").is_none(), "KILL is not offered")
+    assert_eq(Sig::Term.number(), 15)
+    assert_eq(Sig::Int.name(), "Int")
+}
+
+#[test]
+fn a_trim_moves_the_cursor_so_read_output_is_not_served_twice() {
+    let mut buf = Ring::new()
+    buf.push(b"head")
+    assert_eq(buf.take_new(), "head")
+    buf.push("z".repeat(TERMINAL_RING_BYTES).as_bytes())
+    let out = buf.take_new()
+    assert(
+        out.len() == TERMINAL_RING_BYTES - 0 - 0 || out.len() < TERMINAL_RING_BYTES + 1,
+        "bounded",
+    )
+    assert(!out.contains("head"), "already-read bytes are not re-served")
+}
+
+#[test]
+fn a_trim_past_unread_bytes_keeps_the_cursor_at_the_front() {
+    let mut buf = Ring::new()
+    buf.push("a".repeat(TERMINAL_RING_BYTES).as_bytes())
+    buf.push(b"BC")
+    assert(buf.has_new(), "nothing was read")
+    let out = buf.take_new()
+    assert(out.len() == TERMINAL_RING_BYTES, "the whole ring is new")
+    assert(out.ends_with("BC"), "newest survives")
+}
+
+#[test]
+fn the_sandbox_refusal_bytes() {
+    assert_eq(
+        sandbox_refusal("why"),
+        "the terminal cannot be opened while sandbox mode is active: why. Run the command through `bash` (which is confined), or turn sandbox mode off with `/sandbox off`.",
+    )
+    let full = sandbox_refusal(LANDLOCK_NOT_ARGV)
+    assert(full.contains("applies its ruleset inside the child"), "the Landlock reason rides along")
+}
+
+#[test]
+fn the_default_wait_is_the_configured_ten_seconds() {
+    assert_eq(default_wait_ms(), 10000)
+    assert_eq(MAX_TERMINALS, 8)
+}
+
+// ---- pty ----
+#[test]
+fn open_send_read_roundtrips_through_a_real_shell() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    // `echo hello` exits at once; read_new returns once the exit is recorded.
+    let id = t.open("echo hello", &d, None, None).unwrap()
+    let (out, status) = read_to_exit(&t, id)
+    assert(out.contains("hello"), &format("shell output: {out}"))
+    assert(status == Status::Exited(0), &format("status: {}", show(status)))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn state_persists_across_two_sends() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("sh", &d, None, None).unwrap()
+    t.send(id, None, "x=1").unwrap()
+    t.send(id, None, "echo v$x").unwrap()
+    // The typed line echoes as `echo v$x`; only the shell's own answer reads `v1`.
+    let mut out = String::new()
+    for _ in 0..150 {
+        let (o, _) = t.read_new(id, None, Some(200), Some(5000)).unwrap()
+        out.push_str(&o)
+        if out.contains("v1") {
+            break
+        }
+    }
+    assert(out.contains("v1"), &format("shell state must persist across sends: {out}"))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn read_is_incremental() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    // `read` holds the second echo back until we say go: no timing between the two reads.
+    let id = t.open("echo one; read x; echo two", &d, None, None).unwrap()
+    let mut out1 = String::new()
+    for _ in 0..150 {
+        let (o, _) = t.read_new(id, None, Some(200), Some(5000)).unwrap()
+        out1.push_str(&o)
+        if out1.contains("one") {
+            break
+        }
+    }
+    assert(out1.contains("one"), &format("first read: {out1}"))
+    t.send(id, None, "go").unwrap()
+    let mut out2 = String::new()
+    for _ in 0..150 {
+        let (o, _) = t.read_new(id, None, Some(200), Some(5000)).unwrap()
+        out2.push_str(&o)
+        if out2.contains("two") {
+            break
+        }
+    }
+    assert(out2.contains("two"), &format("second read must return only new output: {out2}"))
+    assert(!out2.contains("one"), "already-read output is not served again")
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn another_owner_cannot_address_the_session() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("sleep 5", &d, Some("sub-1".to_string()), None).unwrap()
+    assert(t.send(id, Some("sub-2"), "x").is_err(), "a different owner must not be able to write")
+    assert(
+        t.read_new(id, Some("sub-2"), None, None).is_err(),
+        "a different owner must not be able to read",
+    )
+    let e = t.send(id, None, "x").unwrap_err()
+    assert_eq(e, format("terminal {id} is owned by another session and cannot be addressed here"))
+    let _ = t.close(id, Some("sub-1"))
+}
+
+#[test]
+fn close_kills_the_child() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("sleep 100", &d, None, None).unwrap()
+    t.close(id, None).unwrap()
+    assert(t.send(id, None, "x").is_err(), "a closed session must be gone")
+    let needle = format("[{id}]")
+    assert(
+        t.list(None).iter().all(fn(l) { !l.contains(needle.as_str()) }),
+        "closed session must not be listed",
+    )
+    assert_eq(t.send(id, None, "x").unwrap_err(), format("no terminal with id {id}"))
+}
+
+/// A backend whose confinement IS the argv (the others refuse; see the next test).
+#[cfg(test)]
+fn argv_backend() -> bool {
+    match backend() {
+        Backend::SandboxExec(_) => true
+        Backend::Bubblewrap(_) => true
+        _ => false
+    }
+}
+
+/// The pty is confined by the same policy `bash` spawns under, asserted against the kernel.
+/// Deliberately not `for_root` (it makes every temp dir writable). The write inside the root is the
+/// positive control: if it cannot happen the backend cannot run here and the test skips.
+#[test]
+fn a_confined_terminal_cannot_write_outside_its_policy() {
+    if !argv_backend() {
+        return eprintln("skip: needs a sandbox backend whose confinement is an argv")
+    }
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_r, root) = dir()
+    let (_o, outside) = dir()
+    let target = format("{outside}/escaped")
+    let inside = format("{root}/inside")
+    let policy = Policy {
+        root: PathBuf::from(&root),
+        writable: vec![PathBuf::from(&root)],
+        network: true,
+        deny_read: Vec::new(),
+        protect_git: true,
+    }
+    let id = t.open(
+        &format("echo ok > {inside}; echo pwned > {target}"),
+        &root,
+        None,
+        Some(&policy),
+    ).unwrap()
+    let _ = read_to_exit(&t, id)
+    if !std::path::Path::new(inside.as_str()).exists() {
+        return eprintln("skip: the sandbox backend cannot run a pty child here")
+    }
+    assert(
+        !std::path::Path::new(target.as_str()).exists(),
+        "a pty spawned under a policy must not write outside it",
+    )
+    let _ = t.close(id, None)
+}
+
+/// Where confinement cannot ride an argv, the terminal is refused.
+#[test]
+fn a_terminal_is_refused_when_the_policy_cannot_be_expressed() {
+    match backend() {
+        Backend::Landlock => {}
+        _ => return eprintln("skip: needs Linux: Landlock")
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let policy = Policy {
+        root: PathBuf::from(&d),
+        writable: vec![PathBuf::from(&d)],
+        network: true,
+        deny_read: Vec::new(),
+        protect_git: true,
+    }
+    let err = t.open("echo hi", &d, None, Some(&policy)).unwrap_err()
+    assert(err.contains("sandbox mode"), &err)
+}
+
+#[test]
+fn open_past_the_cap_is_rejected_with_ids() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let mut ids: Vec<u64> = Vec::new()
+    for _ in 0..MAX_TERMINALS {
+        ids.push(t.open("sleep 100", &d, None, None).unwrap())
+    }
+    let err = t.open("sleep 100", &d, None, None).unwrap_err()
+    assert(err.contains("too many open terminals"), &err)
+    let listed: Vec<String> = ids.iter().map(fn(i) { i.to_string() }).collect()
+    assert_eq(
+        err,
+        format("too many open terminals (8); close one first — open ids: {}", listed.join(", ")),
+    )
+    assert_eq(t.kill_all(), MAX_TERMINALS)
+}
+
+/// Removing a worktree must stop terminals opened in it.
+#[test]
+fn kill_under_stops_terminals_in_the_dir_only() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_i, inside) = dir()
+    let (_o, outside) = dir()
+    let a = t.open("sleep 100", &inside, None, None).unwrap()
+    let b = t.open("sleep 100", &outside, None, None).unwrap()
+    assert_eq(t.kill_under(&inside), 1)
+    assert(t.send(a, None, "x").is_err(), "the terminal under the dir must be gone")
+    assert(t.send(b, None, "x").is_ok(), "a terminal elsewhere must survive")
+    let _ = t.close(b, None)
+}
+
+/// Closing a session kills its terminals and no one else's.
+#[test]
+fn kill_session_stops_only_that_sessions_terminals() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let mine = t.open_in_session("sleep 100", &d, None, None, Some("life7-t-a")).unwrap()
+    let theirs = t.open_in_session("sleep 100", &d, None, None, Some("life7-t-b")).unwrap()
+    assert_eq(t.kill_session("life7-t-a"), 1)
+    assert(t.send(mine, None, "x").is_err(), "the session's terminal must be gone")
+    assert(t.send(theirs, None, "x").is_ok(), "another session's must survive")
+    let _ = t.close(theirs, None)
+}
+
+// ---- new ----
+#[test]
+fn the_exit_check_precedes_the_deadline_check() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("echo bye; exit 3", &d, None, None).unwrap()
+    let (out, st) = read_to_exit(&t, id)
+    assert(out.contains("bye"), &format("output: {out}"))
+    assert(st == Status::Exited(3), &format("status: {}", show(st)))
+    // The session stays readable after exit; the exit shows in `list`.
+    let (again, st2) = t.read_new(id, None, Some(50), Some(5000)).unwrap()
+    assert_eq(again, "")
+    assert(st2 == Status::Exited(3), "still exited")
+    let l = t.list(None)
+    assert_eq(l.len(), 1)
+    assert_eq(l[0], format("[{id}] echo bye; exit 3 exit=3"))
+    let _ = t.close(id, None)
+}
+
+/// A zero timeout still reports a finished child as exited, not as a timeout.
+#[test]
+fn a_zero_timeout_on_a_finished_session_still_reports_the_exit() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("exit 7", &d, None, None).unwrap()
+    let _ = read_to_exit(&t, id)
+    let (_, st) = t.read_new(id, None, Some(0), Some(0)).unwrap()
+    assert(st == Status::Exited(7), &format("status: {}", show(st)))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn the_window_is_24_by_80() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("stty size", &d, None, None).unwrap()
+    let (out, _) = read_to_exit(&t, id)
+    assert(out.contains("24 80"), &format("stty size: {out}"))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn the_child_env_carries_no_git_pins() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("env", &d, None, None).unwrap()
+    let (out, _) = read_to_exit(&t, id)
+    assert(out.contains("PATH="), &format("env: {out}"))
+    assert(!out.contains("GIT_CONFIG_COUNT"), "scrub_env_pty has no git pins")
+    let _ = t.close(id, None)
+}
+
+/// macOS keeps an exiting pty child from finishing until the master is drained: the reader thread
+/// drains through the exit, so a large burst still ends `Exited(0)`, bounded to the ring.
+#[test]
+fn a_large_burst_is_drained_and_bounded_and_the_exit_still_arrives() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("head -c 600000 /dev/zero | tr '\\0' x", &d, None, None).unwrap()
+    let mut got = 0usize
+    let mut st = Status::Timeout
+    for _ in 0..50 {
+        let (out, s) = t.read_new(id, None, Some(300), Some(10000)).unwrap()
+        got += out.len()
+        st = s
+        if let Status::Exited(_) = s {
+            break
+        }
+    }
+    assert(st == Status::Exited(0), &format("status: {}", show(st)))
+    assert(got >= 100000, &format("got {got} bytes"))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn a_timeout_wins_while_output_keeps_arriving() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("while true; do echo x; done", &d, None, None).unwrap()
+    let (out, st) = t.read_new(id, None, Some(30000), Some(2000)).unwrap()
+    assert(st == Status::Timeout, &format("status: {}", show(st)))
+    assert(out.contains("x"), "the output so far is returned")
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn a_quiet_session_returns_idle_not_exited() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("cat", &d, None, None).unwrap()
+    let (out, st) = t.read_new(id, None, Some(50), Some(5000)).unwrap()
+    assert_eq(out, "")
+    assert(st == Status::Idle, &format("status: {}", show(st)))
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn a_signal_reaches_the_child_and_a_signal_death_reports_one() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("cat", &d, None, None).unwrap()
+    t.signal(id, None, Sig::Term).unwrap()
+    let (_, st) = read_to_exit(&t, id)
+    assert(st == Status::Exited(1), &format("status: {}", show(st)))
+    // Once reaped the pid is never signalled (it may be reused).
+    let e = t.signal(id, None, Sig::Hup).unwrap_err()
+    assert(e.starts_with(format("signal to terminal {id} failed: ").as_str()), &e)
+    let _ = t.close(id, None)
+}
+
+#[test]
+fn list_shows_only_the_callers_own_sessions() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let mine = t.open("sleep 100", &d, None, None).unwrap()
+    let sub = t.open("sleep 200", &d, Some("sub-1".to_string()), None).unwrap()
+    let main_lines = t.list(None)
+    assert_eq(main_lines.len(), 1)
+    assert_eq(main_lines[0], format("[{mine}] sleep 100"))
+    let sub_lines = t.list(Some("sub-1"))
+    assert_eq(sub_lines.len(), 1)
+    assert_eq(sub_lines[0], format("[{sub}] sleep 200"))
+    assert_eq(t.list(Some("sub-2")).len(), 0)
+    assert_eq(t.kill_all(), 2)
+}
+
+/// A read parked on the condvar wakes when its session is closed from another thread.
+#[test]
+fn closing_a_session_ends_a_waiting_read() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = Arc::new(TerminalTable::new())
+    let (_g, d) = dir()
+    let id = t.open("cat", &d, None, None).unwrap()
+    let t2 = t.clone()
+    let h = std::thread::spawn(move fn() { t2.read_new(id, None, Some(20000), Some(20000)) })
+    t.close(id, None).unwrap()
+    let r = h.join().unwrap()
+    match r {
+        Err(e) => assert_eq(e, format("no terminal with id {id}"))
+        Ok(_) => assert(false, "a closed session must not read")
+    }
+}
+
+#[test]
+fn a_missing_id_is_named() {
+    let t = TerminalTable::new()
+    assert_eq(t.send(41, None, "x").unwrap_err(), "no terminal with id 41")
+    assert_eq(t.read_new(41, None, None, None).unwrap_err(), "no terminal with id 41")
+    assert_eq(t.close(41, None).unwrap_err(), "no terminal with id 41")
+    assert_eq(t.signal(41, None, Sig::Int).unwrap_err(), "no terminal with id 41")
+}
+
+/// Bench: how far past `idle_ms` a quiet `read_new` returns (ms). Asserts only under SHIBA_BENCH=1.
+#[test]
+fn bench_read_new_idle_overshoot() {
+    if !pty_available() {
+        return skip()
+    }
+    let t = TerminalTable::new()
+    let (_g, d) = dir()
+    let id = t.open("cat", &d, None, None).unwrap()
+    let mut worst = 0u64
+    for _ in 0..5 {
+        let start = Instant::now()
+        let _ = t.read_new(id, None, Some(50), Some(5000)).unwrap()
+        let ms = u64::saturating_from(start.elapsed().as_millis())
+        worst = worst.max(ms.saturating_sub(50))
+    }
+    eprintln(format("bench terminal_idle_overshoot_ms: worst {worst} over 5 reads (idle 50 ms)"))
+    if pkg::testing::bench::timing_asserts() {
+        assert(worst < 50, &format("overshoot {worst} ms"))
+    }
+    let _ = t.close(id, None)
+}
+
+// ---- byte tests ----
+// The OS text after the prefix differs per platform.
+#[test]
+fn z2a_a_failed_spawn_is_reported_with_the_os_error() {
+    if !pty_available() {
+        skip()
+        return
+    }
+    let (_t, d) = dir()
+    let gone = format("{d}/missing-cwd")
+    let table = TerminalTable::new()
+    let e = table.open("true", &gone, None, None).unwrap_err()
+    assert(e.starts_with("failed to spawn in pty: "), e.as_str())
+    assert(e.len() > "failed to spawn in pty: ".len(), "carries the OS error")
+    assert(table.len() == 0, "nothing registered")
+}
+
+// "no pty reader" needs a try_clone failure: not reachable.
+#[test]
+fn z2a_send_to_an_exited_terminal_names_the_id() {
+    if !pty_available() {
+        skip()
+        return
+    }
+    let (_t, d) = dir()
+    let table = TerminalTable::new()
+    let id = table.open("true", &d, None, None).unwrap()
+    let _ = read_to_exit(&table, id)
+    match table.send(id, None, "x") {
+        Err(e) => assert(
+            e.starts_with(format("write to terminal {id} failed: ").as_str()),
+            e.as_str(),
+        )
+        Ok(_) => eprintln("skip: this host accepts writes to a dead pty")
+    }
+    let _ = table.close(id, None)
+}
+
+/// What keeps a line open for the next `send`, and what completes it.
+#[test]
+fn continues_tracks_an_unfinished_shell_line() {
+    use pkg::exec::terminal::continues
+    for open in [
+        "cat ~/.ss\\\n",
+        "echo 'a\n",
+        "echo \"a\n",
+        "ls |\n",
+        "true &&\n",
+        "( cd x\n",
+        "cat <<EOF\nbody\n",
+        "cat <<-'EOF'\n\tbody\n",
+    ] {
+        assert(continues(open), &format("{open:?} continues"))
+    }
+    for done in [
+        "ls\n",
+        "cu\n",
+        "echo \\\\\n",
+        "echo 'it''s'\n",
+        "echo hi # it's\n",
+        "cat <<EOF\nbody\nEOF\n",
+        "cat <<-EOF\n\tbody\n\tEOF\n",
+        "cat <<< x\n",
+        "echo {a,b}\n",
+    ] {
+        assert(!continues(done), &format("{done:?} is complete"))
+    }
+}
+
+/// Continuations are joined as the shell joins them; escaped backslashes and single quotes are
+/// left alone.
+#[test]
+fn join_continuations_joins_like_the_shell() {
+    use pkg::exec::terminal::join_continuations
+    assert_eq(join_continuations("cat ~/.ss\\\nh/id_r\\\nsa\n"), "cat ~/.ssh/id_rsa\n".to_string())
+    assert_eq(join_continuations("echo \"a\\\nb\"\n"), "echo \"ab\"\n".to_string())
+    assert_eq(join_continuations("echo 'a\\\nb'\n"), "echo 'a\\\nb'\n".to_string())
+    assert_eq(join_continuations("cat x\\\\\ncurl y\n"), "cat x\\\\\ncurl y\n".to_string())
+}
+
+/// `note_sent` keeps unfinished input per terminal until a line completes.
+#[test]
+fn pending_input_is_kept_until_the_line_completes() {
+    let t = TerminalTable::new()
+    t.note_sent(7, "ls")
+    assert(t.pending_line(7).is_empty(), "a complete line")
+    t.note_sent(7, "cat ~/.ss\\")
+    t.note_sent(8, "pwd")
+    assert_eq(t.pending_line(7), "cat ~/.ss\\\n".to_string())
+    assert(t.pending_line(8).is_empty(), "per terminal")
+    t.note_sent(7, "h/id_rsa\n")
+    assert(t.pending_line(7).is_empty(), "completed")
+    t.note_sent(7, "echo 'a")
+    assert(!t.pending_line(7).is_empty(), "open quote")
+    assert(t.close(7, None).is_err(), "no such terminal")
+}

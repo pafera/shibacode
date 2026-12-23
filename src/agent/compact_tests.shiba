@@ -1,0 +1,1365 @@
+//! Tests: compaction, summarization and retention.
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use pkg::agent::cache_layer::cache_hit_message
+use pkg::agent::checkpoint::Checkpoint
+use pkg::agent::compact::{COMPACTION_SYSTEM_PROMPT, COMPACTION_TAIL_NOTE, COMPACTION_USER_PROMPT, CompactionShape, add_usage, apply_compaction_result, build_compaction_request, compaction_cut_point, compaction_system_prompt, fitted_compaction_request, partial_compaction_cut_point, sanitize_summary, should_compact_history, summary_from_assistant, tail_budget_tokens}
+use pkg::agent::prune_test_support::{H, assistant_call, assistant_calls, text_of}
+use pkg::agent::retain::{RETAINED_READS_MARKER, retain_budget, retained_reads}
+use pkg::agent::rewind::STEER_MARKER
+use pkg::agent::truncate::{truncate_history_to_fit, truncation_notice, truncation_target_tokens, user_turn_boundaries}
+use pkg::base::limits::{KEEP_RECENT_TURNS, RETAIN_MAX_BYTES}
+use pkg::llm::outbound::{Outbound, RequestOpts, shape}
+use pkg::llm::outbound::{backfill_live_turn_reasoning, shape_reasoning_echo, shape_reasoning_echo_at, EchoCut}
+use pkg::llm::spec::{ProviderKind, spec_for}
+use pkg::llm::tokens::{estimate_messages_tokens, suffix_token_estimates, tools_units}
+use pkg::model::message::{CHECKPOINT_MARKER, Message, OPEN_PLAN_MARKER, Role, SUMMARY_MARKER, TRUNCATION_MARKER, ToolCall}
+use pkg::model::usage::Usage
+
+// ============================ compaction ============================
+fn tool_result(id: &str, content: &str) -> Message {
+    Message::tool_result(id, content)
+}
+
+fn arcs(ms: Vec<Message>) -> Vec<Arc<Message>> {
+    ms.into_iter().map(fn(m) { Arc::new(m) }).collect()
+}
+
+fn build_n_turn_history(n: usize) -> H {
+    let mut h = H::new("sys")
+    for i in 0..n {
+        h.push_user(&format("user {i}"))
+        h.push(
+            assistant_call(
+                &format("call_{i}"),
+                "read_text_file",
+                &format("{{\"path\":\"file_{i}.rs\"}}"),
+            ),
+        )
+        h.push(
+            tool_result(
+                &format("call_{i}"),
+                &format("contents of file {i} -- this is the original result body."),
+            ),
+        )
+    }
+    h
+}
+
+fn build_heavy_history(n: usize, body_bytes: usize) -> H {
+    let mut h = H::new("sys")
+    for i in 0..n {
+        h.push_user(&format("user {i}"))
+        h.push(
+            assistant_call(
+                &format("call_{i}"),
+                "read_text_file",
+                &format("{{\"path\":\"file_{i}.rs\"}}"),
+            ),
+        )
+        h.push(tool_result(&format("call_{i}"), &"x".repeat(body_bytes)))
+    }
+    h
+}
+
+fn is_user(m: &Message) -> bool {
+    m.role == Role::User
+}
+
+#[test]
+fn empty_history_should_not_compact() {
+    let h: Vec<Arc<Message>> = Vec::new()
+    assert(!should_compact_history(h.as_slice()), "empty")
+}
+
+#[test]
+fn system_only_should_not_compact() {
+    let h = arcs(vec![Message::system("sys")])
+    assert(!should_compact_history(h.as_slice()), "system only")
+}
+
+#[test]
+fn system_plus_one_user_should_not_compact() {
+    let h = arcs(vec![Message::system("sys"), Message::user("hi")])
+    assert(!should_compact_history(h.as_slice()), "sys+1")
+}
+
+#[test]
+fn system_plus_three_messages_should_not_compact() {
+    let h = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("hi"),
+            Message::user("more"),
+            Message::user("even more"),
+        ],
+    )
+    assert(!should_compact_history(h.as_slice()), "sys+3")
+}
+
+#[test]
+fn system_plus_four_messages_should_compact() {
+    let h = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("1"),
+            Message::user("2"),
+            Message::user("3"),
+            Message::user("4"),
+        ],
+    )
+    assert(should_compact_history(h.as_slice()), "sys+4")
+}
+
+#[test]
+fn sanitize_summary_strips_dsml_markup() {
+    let leaked = "[Summary of prior conversation]\n<tool_calls>\n<invoke name=\"update_plan_task\">\n<parameter name=\"plan_id\" string=\"true\">composer-statusbar-scroll-fix</parameter>\n<parameter name=\"status\" string=\"true\">in_progress</parameter>\n</invoke>\n</tool_calls>"
+    let out = sanitize_summary(leaked)
+    assert(!out.contains("DSML"), format("DSML markup must be stripped: {out}").as_str())
+    assert(!out.contains('\u{FF5C}'), format("full-width pipe must be gone: {out}").as_str())
+    assert(!out.contains("<\u{FF5C}"), format("no `<|` token may remain: {out}").as_str())
+    assert(out.contains("[Summary of prior conversation]"), "prose kept")
+    assert(out.contains("composer-statusbar-scroll-fix"), "plan id kept")
+    assert(out.contains("in_progress"), "status kept")
+}
+
+#[test]
+fn sanitize_summary_leaves_ascii_pipes_and_html_untouched() {
+    let prose = "We compared `a | b` and rendered a <div> with class=\"x\".\nThe bitwise OR `flags | MASK` stays, as does <SomeComponent prop={x}>."
+    assert_eq(sanitize_summary(prose), prose.to_string())
+}
+
+#[test]
+fn cut_point_skips_synthetic_read_image_turns() {
+    let mut h = H::new("sys")
+    let mut real = 0usize
+    for i in 0..8usize {
+        if i == 1 {
+            h.push_user("[read_image] screenshot.png")
+            continue
+        }
+        if i == 4 {
+            h.push_user("[read_image] diagram.png")
+            continue
+        }
+        h.push_user(&format("user {real}"))
+        h.push(
+            assistant_call(
+                &format("call_{real}"),
+                "read_text_file",
+                &format("{{\"path\":\"file_{real}.rs\"}}"),
+            ),
+        )
+        h.push(tool_result(&format("call_{real}"), &format("contents of file {real}")))
+        real += 1
+    }
+    assert_eq(real, 6)
+    let msgs = h.messages()
+    let cut = partial_compaction_cut_point(msgs, KEEP_RECENT_TURNS, None).expect(
+        "6 real user msgs > KEEP+1=4, should split",
+    )
+    assert(is_user(&msgs[cut]), "cut must be a User message")
+    assert(!msgs[cut].is_synthetic_turn(), "cut must not be a synthetic turn")
+    let tail_real_user_count = msgs[cut..].iter().filter(
+        fn(m) { is_user(m) && !m.is_synthetic_turn() },
+    ).count()
+    assert_eq(tail_real_user_count, KEEP_RECENT_TURNS)
+}
+
+#[test]
+fn cut_point_two_user_messages_falls_back_to_full() {
+    let h = build_n_turn_history(2)
+    assert_eq(partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None), None)
+}
+
+#[test]
+fn cut_point_keeps_last_three_turns_with_ten_user_messages() {
+    let h = build_n_turn_history(10)
+    let cut = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None)
+    assert_eq(cut, Some(22))
+    assert_eq(h.messages().len() - 22, 9)
+    assert(is_user(&h.messages()[22]), "user at 22")
+}
+
+#[test]
+fn cut_point_aligned_on_user_boundary_when_last_is_tool_result() {
+    let h = build_n_turn_history(6)
+    let cut = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None).expect(
+        "6 user msgs > KEEP+1=4",
+    )
+    assert(is_user(&h.messages()[cut]), "cut on user")
+    let tail_user_count = h.messages()[cut..].iter().filter(fn(m) { is_user(m) }).count()
+    assert_eq(tail_user_count, KEEP_RECENT_TURNS)
+}
+
+#[test]
+fn cut_point_exactly_keep_plus_one_user_messages_returns_none() {
+    let h = build_n_turn_history(4)
+    assert_eq(partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None), None)
+}
+
+#[test]
+fn tail_budget_shrinks_the_tail_below_keep_recent_turns() {
+    let h = build_heavy_history(10, 8_000)
+    let msgs = h.messages()
+    let unbounded = partial_compaction_cut_point(msgs, KEEP_RECENT_TURNS, None).expect(
+        "10 user msgs > KEEP+1",
+    )
+    let one_turn = estimate_messages_tokens(&msgs[msgs.len() - 3..])
+    let bounded = partial_compaction_cut_point(msgs, KEEP_RECENT_TURNS, Some(one_turn + 1)).expect(
+        "budgeted cut still splits",
+    )
+    assert(
+        bounded > unbounded,
+        format("budget must move the cut later (smaller tail): {bounded} vs {unbounded}").as_str(),
+    )
+    let tail = estimate_messages_tokens(&msgs[bounded..])
+    assert(
+        tail <= one_turn + 1,
+        format("tail must fit the budget: {tail} > {}", one_turn + 1).as_str(),
+    )
+}
+
+#[test]
+fn tail_budget_always_keeps_one_complete_turn() {
+    let h = build_heavy_history(10, 8_000)
+    let cut = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, Some(0)).expect(
+        "still splits",
+    )
+    assert(is_user(&h.messages()[cut]), "cut must land on a turn boundary")
+    let tail_user_count = h.messages()[cut..].iter().filter(fn(m) { is_user(m) }).count()
+    assert_eq(tail_user_count, 1)
+}
+
+#[test]
+fn generous_tail_budget_is_a_no_op() {
+    let h = build_heavy_history(10, 20)
+    let unbounded = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None)
+    let bounded = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, Some(1_000_000))
+    assert_eq(unbounded, bounded)
+}
+
+fn bounded_cut_reference(
+    messages: &[Arc<Message>],
+    boundaries: &[usize],
+    keep_recent_turns: usize,
+    budget: Option<u64>,
+) -> usize {
+    let mut idx = boundaries.len().saturating_sub(keep_recent_turns)
+    if let Some(budget) = budget {
+        while idx + 1 < boundaries.len() &&
+            estimate_messages_tokens(&messages[boundaries[idx]..]) > budget {
+            idx += 1
+        }
+    }
+    boundaries[idx]
+}
+
+#[test]
+fn suffix_table_matches_the_per_slice_estimate_at_every_index() {
+    let h = build_heavy_history(8, 600)
+    let msgs = h.messages()
+    let table = suffix_token_estimates(msgs)
+    assert_eq(table.len(), msgs.len() + 1)
+    assert_eq(*table.last().unwrap(), 0)
+    for i in 0..msgs.len() + 1 {
+        assert(
+            table[i] == estimate_messages_tokens(&msgs[i..]),
+            format("suffix table diverged from the estimator at index {i}").as_str(),
+        )
+    }
+}
+
+// `bounded_cut` is inlined in shiba's `partial_compaction_cut_point`; 12 turns > keep+1 for every keep, so it is that.
+#[test]
+fn prefix_sum_cut_matches_the_pre_optimization_search() {
+    let h = build_heavy_history(12, 700)
+    let msgs = h.messages()
+    let boundaries = user_turn_boundaries(msgs)
+    let mut budgets: Vec<u64> = vec![0u64, u64::MAX]
+    for b in boundaries.iter() {
+        let t = estimate_messages_tokens(&msgs[*b..])
+        budgets.push(t.saturating_sub(1))
+        budgets.push(t)
+        budgets.push(t + 1)
+    }
+    for keep in 1..6usize {
+        assert(
+            partial_compaction_cut_point(msgs, keep, None) == Some(
+                bounded_cut_reference(msgs, boundaries.as_slice(), keep, None),
+            ),
+            format("unbudgeted cut moved at keep={keep}").as_str(),
+        )
+        for budget in budgets.iter() {
+            let budget = *budget
+            assert(
+                partial_compaction_cut_point(msgs, keep, Some(budget)) == Some(
+                    bounded_cut_reference(msgs, boundaries.as_slice(), keep, Some(budget)),
+                ),
+                format("cut moved at keep={keep} budget={budget}").as_str(),
+            )
+        }
+    }
+}
+
+#[test]
+fn tail_budget_tokens_scales_with_context_length() {
+    assert_eq(tail_budget_tokens(Some(100_000)), Some(40_000))
+    assert_eq(tail_budget_tokens(None), None)
+}
+
+fn cps(n: usize, files_each: usize) -> Vec<Checkpoint> {
+    (0..n).map(
+        fn(i) {
+            Checkpoint {
+                plan_id: "p1",
+                task_id: format("t{i}"),
+                note: Some(format("note for task {i}")),
+                files: (0..files_each).map(fn(f) { format("src/t{i}_{f}.rs") }).collect(),
+                verified: i % 2 == 0,
+                turn: None,
+                sealed_at: None,
+            }
+        },
+    ).collect()
+}
+
+fn text_or_empty(m: &Message) -> String {
+    m.content_text().unwrap_or("").to_string()
+}
+
+#[test]
+fn truncate_carries_checkpoints_into_the_survivors() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 4, cps(2, 1).as_slice()).expect(
+        "should truncate",
+    )
+    assert(out[0].role == Role::System, "system first")
+    let block = text_or_empty(&out[1])
+    assert(
+        block.starts_with(CHECKPOINT_MARKER),
+        format(
+            "checkpoints take the summary's slot, right after the system prompt: {block}",
+        ).as_str(),
+    )
+    assert(block.contains("src/t0_0.rs") && block.contains("src/t1_0.rs"), "both checkpoints")
+    assert(text_or_empty(&out[2]).starts_with(TRUNCATION_MARKER), "the notice still follows")
+}
+
+#[test]
+fn a_large_checkpoint_set_is_budgeted_and_the_result_still_fits() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let target = full / 4
+    let out = truncate_history_to_fit(h.messages(), target, cps(200, 40).as_slice()).expect(
+        "should truncate",
+    )
+    assert(
+        estimate_messages_tokens(out.as_slice()) <= target,
+        "checkpoints must not push the result over the target",
+    )
+    let block = text_or_empty(&out[1])
+    assert(block.starts_with(CHECKPOINT_MARKER), "checkpoint block")
+    assert(
+        block.contains("earlier checkpoint(s) omitted"),
+        format("dropping some must be stated, not silent: {block}").as_str(),
+    )
+}
+
+#[test]
+fn no_checkpoints_leaves_the_truncation_shape_unchanged() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 4, &[]).expect("should truncate")
+    assert(out[0].role == Role::System, "system first")
+    assert(
+        text_or_empty(&out[1]).starts_with(TRUNCATION_MARKER),
+        "with no checkpoints the notice stays at index 1",
+    )
+}
+
+#[test]
+fn truncate_drops_oldest_turns_and_inserts_a_marker() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 4, &[]).expect("should truncate")
+    assert(out[0].role == Role::System, "system prompt survives")
+    let marker = text_or_empty(&out[1])
+    assert(
+        marker.starts_with(TRUNCATION_MARKER),
+        format("second entry must be the truncation notice, got {marker}").as_str(),
+    )
+    assert(
+        marker.contains("earlier turns dropped"),
+        format("notice must name how much was dropped: {marker}").as_str(),
+    )
+    assert(out.len() < h.messages().len(), "history must shrink")
+    assert(estimate_messages_tokens(out.as_slice()) <= full / 4, "result must be under target")
+}
+
+#[test]
+fn truncate_drops_the_fewest_turns_that_fit() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 2, &[]).expect("should truncate")
+    let kept_turns = out.iter().filter(fn(m) { is_user(m) && !m.is_synthetic_turn() }).count()
+    assert(
+        kept_turns >= 4,
+        format("half the budget should keep ~half the turns, kept {kept_turns}").as_str(),
+    )
+}
+
+#[test]
+fn truncate_returns_none_when_history_already_fits() {
+    let h = build_heavy_history(10, 20)
+    assert(truncate_history_to_fit(h.messages(), u64::MAX, &[]).is_none(), "fits")
+}
+
+#[test]
+fn truncate_returns_none_when_no_turn_can_be_dropped() {
+    let h = build_heavy_history(1, 100)
+    assert(truncate_history_to_fit(h.messages(), 1, &[]).is_none(), "one turn")
+    let empty: Vec<Arc<Message>> = Vec::new()
+    assert(truncate_history_to_fit(empty.as_slice(), 1, &[]).is_none(), "empty")
+}
+
+#[test]
+fn a_single_oversized_turn_is_clipped_to_the_target() {
+    let mut h = H::new("sys")
+    for i in 0..5 {
+        h.push_user(&format("user {i}"))
+        h.push(
+            assistant_call(
+                &format("call_{i}"),
+                "read_text_file",
+                &format("{{\"path\":\"file_{i}.rs\"}}"),
+            ),
+        )
+        h.push(tool_result(&format("call_{i}"), "small"))
+    }
+    h.push_user("the last turn")
+    h.push(assistant_call("call_big", "read_text_file", "{\"path\":\"huge.rs\"}"))
+    h.push(tool_result("call_big", &"x".repeat(200_000)))
+    let target = 200u64
+    let out = truncate_history_to_fit(h.messages(), target, &[]).expect("should truncate")
+    let got = estimate_messages_tokens(out.as_slice())
+    assert(got <= target, format("returned {got} tokens against a target of {target}").as_str())
+    assert(
+        out.iter().any(fn(m) { m.role == Role::Tool && text_of(m).contains("elided to fit") }),
+        "the oversized result must be clipped, not dropped",
+    )
+}
+
+#[test]
+fn an_untruncatable_tail_returns_none() {
+    let h = build_heavy_history(4, 200_000)
+    assert(truncate_history_to_fit(h.messages(), 1, &[]).is_none(), "untruncatable")
+}
+
+#[test]
+fn truncate_preserves_tool_call_pairing() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 4, &[]).expect("should truncate")
+    let mut open: Vec<String> = Vec::new()
+    for m in out.iter() {
+        match m.role {
+            Role::Assistant => open = m.tool_calls.iter().map(fn(t) { t.id.clone() }).collect()
+            Role::Tool => {
+                let id = m.tool_call_id.clone().unwrap_or(String::new())
+                assert(
+                    open.contains(&id),
+                    format("orphan tool result {id} survived truncation").as_str(),
+                )
+            }
+            _ => open.clear()
+        }
+    }
+}
+
+#[test]
+fn truncation_marker_classifies_as_a_synthetic_turn() {
+    let m = Message::user(&truncation_notice(4, 0))
+    assert(m.is_synthetic_turn(), "truncation notice is synthetic")
+}
+
+#[test]
+fn truncate_is_repeatable_and_terminates() {
+    let h = build_heavy_history(10, 4_000)
+    let mut msgs: Vec<Arc<Message>> = h.messages().to_vec()
+    for _ in 0..20 {
+        let Some(next) = truncate_history_to_fit(msgs.as_slice(), 500, &[]) else {
+            break
+        }
+        assert(next.len() < msgs.len(), "each pass must shrink history")
+        msgs = next
+    }
+    assert(truncate_history_to_fit(msgs.as_slice(), 500, &[]).is_none(), "converged")
+    assert(msgs[0].role == Role::System, "system first")
+}
+
+#[test]
+fn truncation_target_uses_window_when_known_and_halves_otherwise() {
+    assert_eq(truncation_target_tokens(Some(100_000), 90_000), 60_000)
+    assert_eq(truncation_target_tokens(None, 90_000), 45_000)
+}
+
+#[test]
+fn cut_point_keep_plus_two_user_messages_splits() {
+    let h = build_n_turn_history(5)
+    let cut = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None).expect(
+        "5 user msgs > KEEP+1=4",
+    )
+    assert_eq(cut, 7)
+}
+
+#[test]
+fn truncation_floor_keeps_the_live_turns_prompt() {
+    let big = "word ".repeat(4_000)
+    let msgs = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("an earlier question"),
+            Message::assistant_text("an earlier answer"),
+            Message::user("THE TASK: fix the parser"),
+            assistant_call("c0", "read_text_file", "{\"path\":\"a.rs\"}"),
+            tool_result("c0", &big),
+            assistant_call("c1", "read_text_file", "{\"path\":\"b.rs\"}"),
+            tool_result("c1", &big),
+            assistant_call("c2", "read_text_file", "{\"path\":\"c.rs\"}"),
+            tool_result("c2", "small"),
+        ],
+    )
+    let out = truncate_history_to_fit(msgs.as_slice(), 3_000, &[]).expect("should truncate")
+    let texts: Vec<String> = out.iter().map(fn(m) { text_or_empty(m) }).collect()
+    assert(
+        out.iter().any(fn(m) { m.content_text() == Some("THE TASK: fix the parser") }),
+        format(
+            "the floor dropped the live turn's own prompt; the model now continues a task it cannot see: {texts:?}",
+        ).as_str(),
+    )
+}
+
+#[test]
+fn a_live_turn_too_long_to_clip_drops_its_oldest_rounds_but_keeps_the_prompt() {
+    let mut h = H::new("sys")
+    h.push_user("THE TASK")
+    for i in 0..40 {
+        let id = format("c{i}")
+        h.push(assistant_call(&id, "read_text_file", "{\"path\":\"a.rs\"}"))
+        h.push(tool_result(&id, &"x".repeat(300)))
+    }
+    let out = truncate_history_to_fit(h.messages(), 1_000, &[]).expect("should truncate")
+    assert(estimate_messages_tokens(out.as_slice()) <= 1_000, "fits")
+    let notice = text_or_empty(&out[1])
+    assert(notice.contains("0 earlier turns and") && notice.contains("rounds"), notice.as_str())
+    assert_eq(out[2].content_text(), Some("THE TASK"))
+    assert(out[3].role == Role::Assistant, "assistant at 3")
+    let last = out.last().unwrap()
+    assert(
+        last.role == Role::Tool && last.tool_call_id.as_deref() == Some("c39"),
+        "last is c39's result",
+    )
+}
+
+#[test]
+fn spliced_checkpoint_block_is_not_a_user_turn() {
+    let h = build_heavy_history(10, 4_000)
+    let full = estimate_messages_tokens(h.messages())
+    let out = truncate_history_to_fit(h.messages(), full / 4, cps(2, 1).as_slice()).expect(
+        "should truncate",
+    )
+    assert(text_or_empty(&out[1]).starts_with(CHECKPOINT_MARKER), "checkpoint block at 1")
+    assert(
+        out[1].is_synthetic_turn(),
+        "runtime-injected checkpoint block classifies as a real user turn: /rewind, the partial-compaction cut, the next floor and prune ages all count it",
+    )
+}
+
+#[test]
+fn single_turn_single_round_overflow_is_clipped() {
+    let mut h = H::new("sys")
+    h.push_user("read all big files")
+    let ids: Vec<String> = (0..8).map(fn(i) { format("call_{i}") }).collect()
+    h.push(
+        Message::assistant_calls(
+            None,
+            ids.iter().map(
+                fn(id) { ToolCall::new(id, "read_text_file", "{\"path\":\"big.txt\"}") },
+            ).collect(),
+        ),
+    )
+    for id in ids.iter() {
+        h.push(tool_result(id, &"word ".repeat(5_000)))
+    }
+    let msgs = h.messages()
+    let full = estimate_messages_tokens(msgs)
+    let target = 12_000u64
+    assert(full > 4 * target, format("fixture must overflow: {full}").as_str())
+    let out = truncate_history_to_fit(msgs, target, &[]).expect(
+        "clipping the 8 results fits the target; the floor must not refuse",
+    )
+    assert(estimate_messages_tokens(out.as_slice()) <= target, "fits")
+    assert(
+        out.iter().any(fn(m) { m.content_text() == Some("read all big files") }),
+        "the live prompt must survive",
+    )
+    assert_eq(out.iter().filter(fn(m) { m.role == Role::Tool }).count(), 8)
+}
+
+#[test]
+fn truncate_120_rounds_to_a_tight_floor_completes_in_milliseconds() {
+    let mut h = H::new("sys")
+    h.push_user("do the thing")
+    let body = "let value = compute(input, 42); // some code line here\n".repeat(150)
+    for i in 0..120 {
+        let id = format("c{i}")
+        h.push(assistant_call(&id, "bash", "{\"command\":\"ls\"}"))
+        h.push(tool_result(&id, &body))
+    }
+    let msgs = h.messages()
+    let full = estimate_messages_tokens(msgs)
+    for target in [full / 2, full / 10, 3_000] {
+        let started = Instant::now()
+        let out = truncate_history_to_fit(msgs, target, &[])
+        let elapsed = started.elapsed()
+        assert(
+            elapsed.as_millis_u64() < Duration::from_secs(20).as_millis_u64(),
+            format(
+                "target {target} (full={full}) took {}ms; pre-fix this was seconds",
+                elapsed.as_millis_u64(),
+            ).as_str(),
+        )
+        if let Some(out) = &out {
+            let after = estimate_messages_tokens(out.as_slice())
+            assert(
+                after < full,
+                format("truncation must actually reduce size: {after} vs {full}").as_str(),
+            )
+        }
+    }
+}
+
+// `clip_tail_to_fit` is private in shiba; reached through the floor, which calls it on [sys, user, call, result] at cut 1.
+#[test]
+fn repeated_clipping_reports_every_elided_byte() {
+    let original = "q".repeat(100_000)
+    let msgs = arcs(
+        vec![
+            Message::system("s"),
+            Message::user("u"),
+            assistant_call("c", "read_text_file", "{}"),
+            tool_result("c", &original),
+        ],
+    )
+    let out = truncate_history_to_fit(msgs.as_slice(), 2_000, &[]).expect("clipped")
+    let content = text_of(&out[out.len() - 1])
+    let kept = content.chars().filter(fn(c) { *c == 'q' }).count()
+    let reported: usize = content.split("[… ").nth(1).and_then(
+        fn(r) { r.split(' ').next() },
+    ).and_then(fn(n) { n.parse::<usize>().ok() }).expect("one elision marker")
+    assert(
+        reported == original.len() - kept,
+        format("marker must report all elided bytes: {content}").as_str(),
+    )
+}
+
+// ========================= summarization =========================
+const REQUIRED_LABELS: [&str; 8] = [
+    "GOAL:",
+    "DECISIONS:",
+    "FILES:",
+    "VERIFIED:",
+    "ASSUMED:",
+    "OPEN:",
+    "PENDING EDITS:",
+    "NEXT:",
+]
+
+fn wire(ms: &[Arc<Message>]) -> Vec<String> {
+    ms.iter().map(fn(m) { std::json::to_string(&m.to_json()) }).collect()
+}
+
+fn history_of(n: usize) -> Vec<Arc<Message>> {
+    let mut m: Vec<Arc<Message>> = vec![Arc::new(Message::system("agent system prompt"))]
+    for i in 0..n {
+        m.push(Arc::new(Message::user(&format("user {i}"))))
+        m.push(Arc::new(Message::assistant_text(&format("reply {i}"))))
+    }
+    m
+}
+
+#[test]
+fn compaction_prompt_names_every_required_label() {
+    for label in REQUIRED_LABELS {
+        assert(
+            COMPACTION_SYSTEM_PROMPT.contains(label),
+            format("compaction prompt dropped the `{label}` field").as_str(),
+        )
+    }
+}
+
+#[test]
+fn compaction_prompt_requires_empty_fields_to_be_stated() {
+    assert(COMPACTION_SYSTEM_PROMPT.contains("(none)"), "system (none)")
+    assert(COMPACTION_USER_PROMPT.contains("(none)"), "user (none)")
+}
+
+#[test]
+fn tail_note_appended_only_for_partial_compaction() {
+    let partial = compaction_system_prompt(true)
+    let full = compaction_system_prompt(false)
+    assert(partial.ends_with(COMPACTION_TAIL_NOTE), "ends with tail note")
+    assert(partial.starts_with(COMPACTION_SYSTEM_PROMPT), "starts with system prompt")
+    assert_eq(full, COMPACTION_SYSTEM_PROMPT.to_string())
+    assert(!full.contains("preserved verbatim"), "full has no tail note")
+}
+
+// `push_checkpoint_block` is inlined in shiba's `build_compaction_request`: the block lands just before the instruction.
+#[test]
+fn checkpoint_block_is_spliced_last_and_only_when_there_are_any() {
+    let msgs = arcs(vec![Message::system("s"), Message::user("u")])
+    let none = build_compaction_request(
+        msgs.as_slice(),
+        None,
+        &[],
+        CompactionShape::Standalone,
+        None,
+    )
+    assert_eq(none.len(), 3)
+    let cp = Checkpoint {
+        plan_id: "p",
+        task_id: "t",
+        note: None,
+        files: vec!["src/lib.rs"],
+        verified: true,
+        turn: None,
+        sealed_at: None,
+    }
+    let req = build_compaction_request(
+        msgs.as_slice(),
+        None,
+        &[cp],
+        CompactionShape::Standalone,
+        None,
+    )
+    assert_eq(req.len(), 4)
+    let last = text_or_empty(&req[req.len() - 2])
+    assert(last.starts_with(CHECKPOINT_MARKER), "checkpoint block")
+    assert(last.contains("src/lib.rs"), "names the file")
+}
+
+#[test]
+fn cut_point_guard_refuses_a_history_too_short_to_summarize() {
+    assert(compaction_cut_point(history_of(1).as_slice(), true, None).is_err(), "too short")
+    assert_eq(compaction_cut_point(history_of(3).as_slice(), true, None).unwrap(), None)
+    assert_eq(compaction_cut_point(history_of(20).as_slice(), false, None).unwrap(), None)
+    assert(compaction_cut_point(history_of(20).as_slice(), true, None).unwrap().is_some(), "splits")
+}
+
+#[test]
+fn goal_anchors_on_the_most_recent_request_and_parks_the_old_one() {
+    assert(COMPACTION_SYSTEM_PROMPT.contains("MOST RECENT request"), "most recent")
+    assert(COMPACTION_SYSTEM_PROMPT.contains("Parked:"), "parked")
+}
+
+#[test]
+fn request_names_the_latest_real_prompt_even_when_in_the_tail() {
+    let mut h = H::new("sys")
+    h.push_user("old HANDOFF work")
+    for i in 0..8 {
+        h.push_user(&format("filler {i}"))
+    }
+    h.push_user("skip the keychain test")
+    h.push_user(&format("{STEER_MARKER} nudge"))
+    let req = build_compaction_request(
+        h.messages(),
+        Some(4),
+        &[],
+        CompactionShape::Standalone,
+        None,
+    )
+    let last = text_or_empty(&req[req.len() - 1])
+    assert(last.starts_with(COMPACTION_USER_PROMPT), last.as_str())
+    assert(last.ends_with("skip the keychain test"), last.as_str())
+    assert(!last.contains("old HANDOFF"), last.as_str())
+}
+
+#[test]
+fn request_replaces_the_agent_system_prompt_and_ends_with_the_instruction() {
+    let h = history_of(20)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let req = build_compaction_request(h.as_slice(), cut, &[], CompactionShape::Standalone, None)
+    assert(
+        !req.iter().any(fn(m) { m.content_text() == Some("agent system prompt") }),
+        "agent prompt replaced",
+    )
+    assert(
+        text_or_empty(&req[0]) == compaction_system_prompt(true),
+        "a split request must carry the tail note",
+    )
+    assert(
+        text_or_empty(&req[req.len() - 1]).starts_with(COMPACTION_USER_PROMPT),
+        "instruction last",
+    )
+    let cut = cut.unwrap()
+    assert(
+        !req.iter().any(fn(m) { m.content_text() == h[cut].content_text() }),
+        "nothing past the cut",
+    )
+    let full = build_compaction_request(h.as_slice(), None, &[], CompactionShape::Standalone, None)
+    assert_eq(text_or_empty(&full[0]), COMPACTION_SYSTEM_PROMPT.to_string())
+}
+
+fn with_reasoning(ms: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    ms.iter().map(
+        fn(m) {
+            if m.role == Role::Assistant {
+                let mut c = (**m).clone()
+                c.reasoning = Some("thinking")
+                Arc::new(c)
+            } else {
+                m.clone()
+            }
+        },
+    ).collect()
+}
+
+/// `shape_reasoning_echo(ms, true, retain)`, reached via `outbound::shape` with an echoing spec.
+fn shape_echo(ms: &[Arc<Message>], retain: bool) -> Vec<Arc<Message>> {
+    let mut opts = RequestOpts::new("m", "https://api.anthropic.com")
+    opts.retain_completed_reasoning = retain
+    let mut o = Outbound {
+        system: None,
+        messages: ms.to_vec(),
+        notes: Vec::new(),
+        tools: None,
+        opts,
+    }
+    shape(&mut o, spec_for(ProviderKind::Anthropic))
+    o.messages
+}
+
+#[test]
+fn shared_prefix_survives_reasoning_shaping_only_when_retained() {
+    let h = with_reasoning(history_of(20).as_slice())
+    let turn = shape_echo(h.as_slice(), true)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let end = cut.unwrap()
+    let req = build_compaction_request(h.as_slice(), cut, &[], CompactionShape::SharedPrefix, None)
+    let kept = shape_echo(req.as_slice(), true)
+    assert_eq(wire(&kept[..end]), wire(&turn[..end]))
+    let stripped = shape_echo(req.as_slice(), false)
+    assert(wire(&stripped[..3]) != wire(&turn[..3]), "stripped reasoning breaks the prefix")
+}
+
+#[test]
+fn shared_prefix_request_is_a_wire_prefix_of_the_history() {
+    let h = history_of(20)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let req = build_compaction_request(h.as_slice(), cut, &[], CompactionShape::SharedPrefix, None)
+    let end = cut.unwrap()
+    assert_eq(wire(&req[..end]), wire(&h[..end]))
+    assert_eq(req.len(), end + 1)
+    assert(
+        text_or_empty(&req[req.len() - 1]).starts_with(
+            format("{}\n\n{COMPACTION_USER_PROMPT}", compaction_system_prompt(true)).as_str(),
+        ),
+        "shared prefix instruction",
+    )
+    let full = build_compaction_request(
+        h.as_slice(),
+        None,
+        &[],
+        CompactionShape::SharedPrefix,
+        None,
+    )
+    assert_eq(wire(&full[..h.len()]), wire(h.as_slice()))
+    assert(
+        text_or_empty(&full[full.len() - 1]).starts_with(COMPACTION_SYSTEM_PROMPT),
+        "instruction last",
+    )
+}
+
+#[test]
+fn a_shared_prefix_request_past_the_window_goes_standalone() {
+    let h = history_of(20)
+    let tu = tools_units("[]")
+    let fit = fn(c: Option<u64>) -> CompactionShape {
+        fitted_compaction_request(
+            h.as_slice(),
+            None,
+            &[],
+            CompactionShape::SharedPrefix,
+            tu,
+            c,
+            None,
+        ).1
+    }
+    assert(fit(None) == CompactionShape::SharedPrefix, "no window")
+    assert(fit(Some(1_000_000)) == CompactionShape::SharedPrefix, "big window")
+    assert(fit(Some(10)) == CompactionShape::Standalone, "tiny window")
+    let (req, _) = fitted_compaction_request(
+        h.as_slice(),
+        None,
+        &[],
+        CompactionShape::SharedPrefix,
+        tu,
+        Some(10),
+        None,
+    )
+    assert_eq(text_or_empty(&req[0]), COMPACTION_SYSTEM_PROMPT.to_string())
+}
+
+#[test]
+fn retried_usage_sums_both_attempts() {
+    let u = fn(p: u64, h: Option<u64>) -> Usage {
+        Usage {
+            prompt_tokens: p,
+            completion_tokens: 10,
+            total_tokens: p + 10,
+            prompt_cache_hit_tokens: h,
+            prompt_cache_miss_tokens: None,
+            reasoning_tokens: None,
+            estimated: false,
+            cost_usd: None,
+            is_byok: false,
+        }
+    }
+    let sum = add_usage(Some(u(100, Some(90))), Some(u(80, None))).unwrap()
+    assert_eq(sum.prompt_tokens, 180)
+    assert_eq(sum.completion_tokens, 20)
+    assert_eq(sum.prompt_cache_hit_tokens, Some(90))
+    assert(add_usage(None, None).is_none(), "none + none")
+    assert_eq(add_usage(None, Some(u(5, None))).unwrap().prompt_tokens, 5)
+}
+
+#[test]
+fn partial_compaction_keeps_the_live_turns_prompt() {
+    let mut h = H::new("sys")
+    h.push_user("THE TASK")
+    for i in 0..10 {
+        let id = format("c{i}")
+        h.push(assistant_call(&id, "read_text_file", "{\"path\":\"a.rs\"}"))
+        h.push(tool_result(&id, &"x".repeat(300)))
+    }
+    let cut = partial_compaction_cut_point(h.messages(), KEEP_RECENT_TURNS, None)
+    let out = apply_compaction_result(h.messages(), "sys", "S", cut)
+    let n = out.iter().filter(fn(m) { text_or_empty(m) == String::from("THE TASK") }).count()
+    assert(n >= 1, "the live turn's prompt survives")
+}
+
+#[test]
+fn fixed_prefix_matches_the_last_request() {
+    let call = fn(id: &str) -> ToolCall {
+        ToolCall { id: id.to_string(), name: "read_text_file", arguments: "{}" }
+    }
+    let asst = fn(r: Option<&str>, calls: Vec<ToolCall>, c: Option<&str>) -> Arc<Message> {
+        let mut m = Message::assistant_calls(c.map(fn(t) { t.to_string() }), calls)
+        m.reasoning = r.map(fn(t) { t.to_string() })
+        Arc::new(m)
+    }
+    let tool = fn(id: &str) -> Arc<Message> { Arc::new(tool_result(id, &"x".repeat(100))) }
+    let h: Vec<Arc<Message>> = vec![
+        Arc::new(Message::system("agent system prompt")),
+        Arc::new(Message::user("turn 1")),
+        asst(Some("think a"), vec![call("a")], None),
+        tool("a"),
+        asst(Some("think b"), Vec::new(), Some("done 1")),
+        Arc::new(Message::user("turn 2")),
+        asst(Some("think c"), vec![call("c")], None),
+        tool("c"),
+        asst(None, vec![call("d")], None),
+        tool("d"),
+    ]
+    let live_wire = fn(ms: &[Arc<Message>], retain: bool) -> Vec<String> {
+        let mut v = ms.to_vec()
+        shape_reasoning_echo(&mut v, true, retain)
+        backfill_live_turn_reasoning(&mut v)
+        wire(v.as_slice())
+    }
+    for retain in [true, false] {
+        let live = live_wire(h.as_slice(), retain)
+        let cut = EchoCut::of(h.as_slice(), true, retain, true)
+        let view = shape_reasoning_echo_at(h.as_slice(), &cut)
+        let cuts: Vec<Option<usize>> = vec![
+            None,
+            compaction_cut_point(h.as_slice(), true, None).unwrap(),
+        ]
+        for c in cuts {
+            let req = build_compaction_request(
+                view.as_slice(),
+                c,
+                &[],
+                CompactionShape::SharedPrefix,
+                None,
+            )
+            let comp = live_wire(req.as_slice(), true)
+            let end = c.unwrap_or(h.len())
+            assert_eq(comp[..end].to_vec(), live[..end].to_vec())
+        }
+    }
+}
+
+#[test]
+fn result_is_system_pinned_head_summary_then_the_tail_cloned_verbatim() {
+    let h = one_request(20)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "agent system prompt", "S", cut)
+    assert(out[0].role == Role::System, "system first")
+    assert_eq(text_or_empty(&out[0]), String::from("agent system prompt"))
+    assert_eq(text_or_empty(&out[1]), String::from("THE TASK"))
+    assert(text_or_empty(&out[2]).starts_with(SUMMARY_MARKER), "summary at 2")
+    assert(out[2].is_synthetic_turn(), "the summary is not a user turn")
+    assert_eq(wire(&out[3..]), wire(&h[cut.unwrap()..]))
+    assert_eq(apply_compaction_result(h.as_slice(), "sp", "S", None).len(), 2)
+}
+
+/// One request, then `n` tool rounds.
+fn one_request(n: usize) -> Vec<Arc<Message>> {
+    let mut m = vec![Message::system("agent system prompt"), Message::user("THE TASK")]
+    for i in 0..n {
+        let id = format("c{i}")
+        m.push(assistant_call(&id, "read_text_file", "{\"path\":\"a.rs\"}"))
+        m.push(tool_result(&id, "x"))
+    }
+    arcs(m)
+}
+
+/// The finished first request, kept after a later one, was carried out again.
+#[test]
+fn a_finished_opening_request_is_dropped_once_a_later_one_is_live() {
+    let mut h = one_request(3)
+    h.push(Arc::new(Message::assistant_text("report written")))
+    h.push(Arc::new(Message::user("implement the report")))
+    h.extend(one_request(20).into_iter().skip(2))
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "sp", "S", cut)
+    let texts: Vec<String> = out.iter().map(fn(m) { text_or_empty(m) }).collect()
+    assert(!texts.contains(&String::from("THE TASK")), "stale request")
+    assert(texts[1].starts_with(SUMMARY_MARKER), "summary at 1")
+    assert_eq(texts[2], String::from("implement the report"))
+}
+
+#[test]
+fn a_mid_turn_steer_does_not_unpin_the_opening_request() {
+    let mut h = one_request(3)
+    h.push(Arc::new(Message::user(&format("{} use bash", pkg::agent::rewind::STEER_MARKER))))
+    h.extend(one_request(20).into_iter().skip(2))
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "sp", "S", cut)
+    assert_eq(text_or_empty(&out[1]), String::from("THE TASK"))
+}
+
+#[test]
+fn a_synthetic_first_turn_is_not_pinned() {
+    let mut h = history_of(20)
+    h[1] = Arc::new(Message::user(&format("{SUMMARY_MARKER}\nold summary")))
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "sp", "new summary", cut)
+    assert(text_or_empty(&out[1]).starts_with(SUMMARY_MARKER), "summary at 1")
+    assert(text_or_empty(&out[1]).contains("new summary"), "new summary at 1")
+}
+
+#[test]
+fn the_pinned_head_survives_a_second_compaction_byte_for_byte() {
+    let h = one_request(20)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let mut once = apply_compaction_result(h.as_slice(), "sp", "S1", cut)
+    once.extend(one_request(12).into_iter().skip(2))
+    let cut2 = compaction_cut_point(once.as_slice(), true, None).unwrap()
+    let twice = apply_compaction_result(once.as_slice(), "sp", "S2", cut2)
+    assert(
+        std::json::to_string(&once[1].to_json()) == std::json::to_string(&twice[1].to_json()),
+        "the head must not move between compactions",
+    )
+}
+
+#[test]
+fn an_empty_or_missing_summary_is_an_error_not_an_empty_history() {
+    assert(summary_from_assistant(&Message::assistant_text("   \n ")).is_err(), "blank")
+    assert(summary_from_assistant(&Message::user("not an assistant")).is_err(), "not assistant")
+    assert_eq(
+        summary_from_assistant(&Message::assistant_text("GOAL: x")).unwrap(),
+        String::from("GOAL: x"),
+    )
+}
+
+#[test]
+fn compaction_prompt_survives_summary_sanitizer() {
+    assert_eq(
+        sanitize_summary(COMPACTION_SYSTEM_PROMPT),
+        COMPACTION_SYSTEM_PROMPT.trim().to_string(),
+    )
+}
+
+// Skipped: compact_client_carries_the_passed_policy — async `compact_client`/DataPolicy, no shiba counterpart.
+// ========================== retention ===========================
+fn span() -> Vec<Arc<Message>> {
+    arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("go"),
+            assistant_call("1", "read_text_file", "{\"path\":\"a.rs\"}"),
+            tool_result("1", "A-TEXT"),
+            assistant_call(
+                "2",
+                "read_text_file",
+                "{\"paths\":[{\"path\":\"/w/b.rs\",\"offset\":1}]}",
+            ),
+            tool_result("2", "B-TEXT"),
+            assistant_call("3", "edit_file", "{\"path\":\"a.rs\",\"edits\":[]}"),
+            tool_result("3", "edited a.rs"),
+            assistant_call("4", "grep", "{\"path\":\"src\"}"),
+            tool_result("4", "GREP-TEXT"),
+            assistant_call("5", "read_text_file", "{\"path\":\"c.rs\"}"),
+            tool_result("5", "error: no such file"),
+        ],
+    )
+}
+
+#[test]
+fn carries_unedited_reads_in_order_and_drops_stale_errors_and_non_reads() {
+    let m = span()
+    let out = retained_reads(m.as_slice(), m.len(), "/w", 1 << 20, None).unwrap()
+    assert(out.starts_with(RETAINED_READS_MARKER), "marker")
+    assert(out.contains("B-TEXT"), "absolute path under cwd is carried")
+    assert(!out.contains("A-TEXT"), "a.rs was edited after its read")
+    assert(!out.contains("GREP-TEXT") && !out.contains("no such file"), "no grep, no error")
+}
+
+#[test]
+fn respects_cut_and_budget() {
+    let m = span()
+    assert(retained_reads(m.as_slice(), 2, "/w", 1 << 20, None).is_none(), "nothing before cut 2")
+    let out = retained_reads(m.as_slice(), 6, "/w", 7, None).unwrap()
+    assert(out.contains("B-TEXT") && !out.contains("A-TEXT"), "B fits, A does not")
+}
+
+#[test]
+fn reads_the_pending_work_does_not_name_get_a_quarter_of_the_budget() {
+    let read = fn(id: &str, p: &str) -> Message {
+        assistant_call(id, "read_text_file", &format("{{\"path\":\"{p}\"}}"))
+    }
+    let m = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("go"),
+            read("1", "mono/src/layout.rs"),
+            tool_result("1", &"A".repeat(60)),
+            read("2", "driver/src/layout.rs"),
+            tool_result("2", &"B".repeat(60)),
+            read("3", "small.rs"),
+            tool_result("3", &"C".repeat(20)),
+        ],
+    )
+    let next = "NEXT: edit crates/mono/src/layout.rs"
+    let out = retained_reads(m.as_slice(), m.len(), "/w", 100, Some(next)).unwrap()
+    assert(out.contains("AAA") && out.contains("CCC"), out.as_str())
+    assert(!out.contains("BBB"), "another file of the same name")
+}
+
+#[test]
+fn budget_is_a_window_share_under_a_cap() {
+    assert_eq(retain_budget(Some(1_000_000)), RETAIN_MAX_BYTES)
+    assert_eq(retain_budget(Some(32_000)), 6_400)
+    assert_eq(retain_budget(None), RETAIN_MAX_BYTES / 4)
+}
+
+#[test]
+fn edit_in_the_kept_tail_drops_the_pre_edit_read() {
+    let msgs = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("go"),
+            assistant_call("1", "read_text_file", "{\"path\":\"a.rs\"}"),
+            tool_result("1", "A-PRE-EDIT"),
+            Message::user("now edit"),
+            assistant_call("2", "edit_file", "{\"path\":\"a.rs\",\"edits\":[]}"),
+            tool_result("2", "edited a.rs"),
+        ],
+    )
+    let out = retained_reads(msgs.as_slice(), 4, "/w", 1 << 20, None).unwrap_or(String::new())
+    assert(!out.contains("A-PRE-EDIT"), out.as_str())
+}
+
+#[test]
+fn cache_pointer_does_not_displace_the_real_read() {
+    let body = format("A-REAL {}", "x".repeat(600))
+    let msgs = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("go"),
+            assistant_call("1", "read_text_file", "{\"path\":\"a.rs\"}"),
+            tool_result("1", &body),
+            assistant_call("2", "read_text_file", "{\"path\":\"a.rs\"}"),
+            tool_result("2", &cache_hit_message(&body, false)),
+        ],
+    )
+    let out = retained_reads(msgs.as_slice(), msgs.len(), "/w", 1 << 20, None).unwrap_or(
+        String::new(),
+    )
+    assert(out.contains("A-REAL"), "real body lost to a pointer")
+    assert(!out.contains("identical to the result shown above"), out.as_str())
+}
+
+#[test]
+fn one_window_per_file_newest_wins() {
+    let msgs = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("go"),
+            assistant_call("1", "read_text_file", "{\"path\":\"a.rs\",\"offset\":1}"),
+            tool_result("1", "A-WIN-1"),
+            assistant_call("2", "read_text_file", "{\"path\":\"a.rs\",\"offset\":300}"),
+            tool_result("2", "A-WIN-2"),
+            assistant_call("3", "read_text_file", "{\"path\":\"a.rs\",\"offset\":600}"),
+            tool_result("3", "A-WIN-3"),
+        ],
+    )
+    let out = retained_reads(msgs.as_slice(), msgs.len(), "/w", 1 << 20, None).unwrap()
+    assert(out.contains("A-WIN-3"), "newest kept")
+    assert(!out.contains("A-WIN-1") && !out.contains("A-WIN-2"), out.as_str())
+}
+
+#[test]
+fn total_never_exceeds_the_cap() {
+    let mut v = vec![Message::system("sys"), Message::user("go")]
+    for i in 0..10 {
+        let id = i.to_string()
+        v.push(assistant_call(&id, "read_text_file", &format("{{\"path\":\"f{i}.rs\"}}")))
+        v.push(tool_result(&id, &"x".repeat(10 * 1024)))
+    }
+    let msgs = arcs(v)
+    let budget = retain_budget(Some(10_000_000))
+    let out = retained_reads(msgs.as_slice(), msgs.len(), "/w", budget, None).unwrap()
+    assert(out.len() <= RETAIN_MAX_BYTES + RETAINED_READS_MARKER.len() + 2 + 2 * 10, "cap")
+}
+
+#[test]
+fn reused_call_ids_do_not_carry_a_read_an_edit_made_stale() {
+    let msgs = arcs(
+        vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            assistant_calls(
+                &[
+                    ("shiba_call_0", "grep", "{\"path\":\"src\"}"),
+                    ("shiba_call_1", "read_text_file", "{\"path\":\"a.rs\"}"),
+                ],
+            ),
+            tool_result("shiba_call_0", "GREP"),
+            tool_result("shiba_call_1", "A-OLD"),
+            Message::user("turn 2"),
+            assistant_call("shiba_call_0", "edit_file", "{\"path\":\"a.rs\",\"edits\":[]}"),
+            tool_result("shiba_call_0", "edited a.rs"),
+            Message::user("turn 3"),
+            assistant_call("shiba_call_0", "read_text_file", "{\"path\":\"z.rs\"}"),
+            tool_result("shiba_call_0", "Z"),
+        ],
+    )
+    let out = retained_reads(msgs.as_slice(), msgs.len(), "/w", 1 << 20, None).unwrap_or(
+        String::new(),
+    )
+    assert(
+        !out.contains("A-OLD"),
+        format("a.rs was edited after this read; carrying it as current is wrong: {out}").as_str(),
+    )
+}
+
+fn answered_then_nudged() -> H {
+    let mut h = H::new("sys")
+    h.push_user("PINNED")
+    h.push(Message::assistant_text("ok"))
+    h.push_user("Change the rules")
+    h.push(Message::assistant_text("done"))
+    h.push_user(&format("{OPEN_PLAN_MARKER} finish tasks"))
+    for i in 0..4 {
+        let id = format("c{i}")
+        h.push(assistant_call(&id, "read_text_file", "{}"))
+        h.push(tool_result(&id, "x"))
+    }
+    h
+}
+
+#[test]
+fn compaction_does_not_replay_a_user_request_that_was_already_answered() {
+    let h = answered_then_nudged()
+    let out = apply_compaction_result(h.messages(), "sys", "S", Some(8))
+    let n = out.iter().filter(
+        fn(m) { text_or_empty(m) == String::from("Change the rules") },
+    ).count()
+    assert_eq(n, 0)
+}
+
+#[test]
+fn compaction_replays_a_user_request_whose_turn_is_still_live() {
+    let mut h = H::new("sys")
+    h.push_user("PINNED")
+    h.push(Message::assistant_text("ok"))
+    h.push_user("Change the rules")
+    for i in 0..4 {
+        let id = format("c{i}")
+        h.push(assistant_call(&id, "read_text_file", "{}"))
+        h.push(tool_result(&id, "x"))
+    }
+    let out = apply_compaction_result(h.messages(), "sys", "S", Some(7))
+    let n = out.iter().filter(
+        fn(m) { text_or_empty(m) == String::from("Change the rules") },
+    ).count()
+    assert_eq(n, 1)
+}
+
+#[test]
+fn the_compaction_goal_line_omits_a_request_superseded_by_a_plan_nudge() {
+    let h = answered_then_nudged()
+    let req = build_compaction_request(h.messages(), None, &[], CompactionShape::Standalone, None)
+    let last = text_or_empty(&req[req.len() - 1])
+    assert(!last.contains("Change the rules"), "stale goal")
+}
+
+/// `first task` answered, then a live request (or none) with `n` tool rounds and three steers.
+#[cfg(test)]
+fn steered(answer_before_steers: bool) -> Vec<Arc<Message>> {
+    let mut h = one_request(1)
+    h.push(Arc::new(Message::assistant_text("done with the first")))
+    h.push(Arc::new(Message::user("LIVE: migrate the db but NEVER drop table users")))
+    h.extend(one_request(2).into_iter().skip(2))
+    if answer_before_steers {
+        h.push(Arc::new(Message::assistant_text("migrated")))
+    }
+    for s in ["also add a test", "keep it short", "hurry", "and lint"] {
+        h.push(Arc::new(Message::user(&format("{STEER_MARKER} {s}"))))
+        h.extend(one_request(1).into_iter().skip(2))
+    }
+    h
+}
+
+#[test]
+fn a_partial_compaction_keeps_the_live_request_and_its_steers() {
+    let h = steered(false)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "sp", "S", cut)
+    let texts: Vec<String> = out.iter().map(fn(m) { text_or_empty(m) }).collect()
+    assert_eq(texts[2], String::from("LIVE: migrate the db but NEVER drop table users"))
+    for s in ["also add a test", "keep it short", "hurry", "and lint"] {
+        let n = texts.iter().filter(
+            fn(t) { t.as_str() == format("{STEER_MARKER} {s}").as_str() },
+        ).count()
+        assert(n == 1, format("`{s}` kept {n} times, cut {cut:?}").as_str())
+    }
+    assert(!texts.contains(&String::from("THE TASK")), "stale request")
+}
+
+/// The request was answered before the steers came: only the unanswered steers stay.
+#[test]
+fn a_partial_compaction_keeps_steers_sent_after_the_answer() {
+    let h = steered(true)
+    let cut = compaction_cut_point(h.as_slice(), true, None).unwrap()
+    let out = apply_compaction_result(h.as_slice(), "sp", "S", cut)
+    let texts: Vec<String> = out.iter().map(fn(m) { text_or_empty(m) }).collect()
+    assert(!texts.iter().any(fn(t) { t.contains("NEVER drop") }), "finished request reads as live")
+    assert(texts.contains(&format("{STEER_MARKER} also add a test")), "steer lost")
+}

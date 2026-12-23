@@ -1,0 +1,929 @@
+//! Goal: the startup sweep that reclaims what dead goal runs leave behind.
+//!
+//! This is the one place that deletes directories the user did not name, so every refusal path
+//! is kept: when in doubt it keeps. Five conditions for a directory, five for a branch.
+//!
+//! Every git call goes through `git_hardened`: the janitor runs unattended at startup
+//! against repos whose `.git/config` it does not control, so a raw spawn would let a hostile
+//! `core.hooksPath`/`core.fsmonitor` execute arbitrary code with this process's env.
+use std::sync::{LazyLock, Mutex}
+use std::time::Duration
+
+use pkg::base::dir_grant::within_root
+use pkg::base::paths::{goal_run_state_path, is_goal_name, legacy_worktrees_root, repo_key_for, worktree_path_for, worktrees_root}
+use pkg::git::branch::{delete_branch, is_ancestor}
+use pkg::git::commit::sweep_pre_edit_stashes
+use pkg::git::hardened::{git_hardened, GitOutput}
+use pkg::git::query::{current_branch, is_repo}
+use pkg::git::worktree::{worktree_list, worktree_prune, worktree_remove}
+use pkg::goal::registry::{is_live, snapshot}
+use pkg::goal::teardown::{committed_refs, RunRefs}
+
+/// One sweep's report.
+///
+/// `removed` mixes all three reclamation kinds — orphaned worktree *directories*, merged goal
+/// *branches*, and orphaned pre-edit *stashes* — deliberately: both call sites just echo the lines,
+/// and every line names what it was. Same for `skipped`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepOutcome {
+    pub removed: Vec<String>
+    pub skipped: Vec<String>
+}
+
+/// Repos already swept by this process (canonicalised cwds).
+///
+/// The sweep runs from per-session setup paths, so without this guard every session open would
+/// re-walk — and re-report — the whole worktrees root.
+static SWEPT_REPOS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(new_swept_repos)
+
+fn new_swept_repos() -> Mutex<Vec<String>> {
+    Mutex::new(Vec::new())
+}
+
+/// Grace window for condition 5: never touch a directory younger than this.
+///
+/// Orphans are hours-to-days old; a racing concurrent process's fresh worktree is seconds old.
+const MIN_ORPHAN_AGE_SECS: u64 = pkg::base::limits::GOAL_JANITOR_MIN_ORPHAN_AGE_SECS
+
+fn min_orphan_age() -> Duration {
+    Duration::from_secs(MIN_ORPHAN_AGE_SECS)
+}
+
+/// Sweep the goal-worktrees root for orphaned directories and reclaim the safe ones, then the
+/// merged-but-worktreeless `goal-*` branches and the leaked pre-edit stashes the same lifecycle
+/// leaves behind.
+///
+/// Runs at most once per repo per process; best-effort — an error skips the one entry, never the
+/// caller. Removals are announced on stderr; skips go to the debug log and the returned outcome.
+pub fn sweep_orphaned_goal_worktrees(main_repo_cwd: &str) -> SweepOutcome {
+    let canon = std::fs::canonicalize(main_repo_cwd).unwrap_or_else(
+        fn(_) { std::path::PathBuf::from(main_repo_cwd) },
+    ).to_string_lossy()
+    {
+        let mut swept = SWEPT_REPOS.lock()
+        if swept.iter().any(fn(p) { *p == canon }) {
+            return SweepOutcome::default()
+        }
+        swept.push(canon.clone())
+    }
+    // Delegated, not mirrored: a sweep that decides the root independently of the creator is a sweep
+    // that stops finding anything the moment the creator moves.
+    let (root, keyed) = worktrees_root(main_repo_cwd)
+    let root_s = root.to_string_lossy()
+    // Worktrees created before the whitespace relocation are still under `<data_dir>/worktrees`, and
+    // this is now the only pass that will ever look there — miss it and every one of them leaks.
+    let legacy: Option<String> = match legacy_worktrees_root() {
+        Some(p) => {
+            let s = p.to_string_lossy()
+            if s != root_s && std::fs::exists(s.as_str()) {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+    let mut outcome = sweep_roots(
+        &root_s,
+        keyed,
+        legacy.as_deref(),
+        main_repo_cwd,
+        None,
+        min_orphan_age(),
+    )
+    // E-1. Reclaim code indexes whose project is gone — including the ones the pass above just
+    // orphaned, which is why it runs after and not before.
+    let swept = pkg::goal::retention::sweep_orphaned_indexes()
+    if swept.removed > 0 {
+        outcome.removed.push(
+            format(
+                "reclaimed {} of orphaned code index across {} file(s)",
+                pkg::goal::retention::human_bytes(swept.bytes),
+                swept.removed,
+            ),
+        )
+    }
+    for f in &swept.failures {
+        outcome.skipped.push(format("code index {}: {}", f.0, f.1))
+    }
+    for line in &outcome.removed {
+        eprintln("goal janitor: {line}")
+    }
+    for line in &outcome.skipped {
+        pkg::base::log::info("goal::janitor", &format("goal janitor: {line}"))
+    }
+    outcome
+}
+
+/// Sweep the current root and, when the whitespace relocation left one behind, the legacy root too.
+///
+/// Split from the public wrapper so a test can hand it two tempdir roots instead of moving the
+/// process's data dir. The legacy directories go first so a branch that pass frees is reclaimable by
+/// the branch pass inside `sweep_root` in this same sweep rather than a process later.
+pub fn sweep_roots(
+    root: &str,
+    keyed: bool,
+    legacy: Option<&str>,
+    main_repo_cwd: &str,
+    extra_cwd_guard: Option<&str>,
+    min_age: Duration,
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default()
+    if let Some(l) = legacy {
+        // Directories only. The branch and stash passes are repo-wide, not root-wide, so running
+        // them once (inside `sweep_root`) is both sufficient and the only way to avoid reporting
+        // every skip twice.
+        let old = sweep_worktree_dirs(l, true, main_repo_cwd, extra_cwd_guard, min_age)
+        for r in old.removed {
+            outcome.removed.push(r)
+        }
+        for s in old.skipped {
+            outcome.skipped.push(s)
+        }
+    }
+    let cur = sweep_root(root, keyed, main_repo_cwd, extra_cwd_guard, min_age)
+    for r in cur.removed {
+        outcome.removed.push(r)
+    }
+    for s in cur.skipped {
+        outcome.skipped.push(s)
+    }
+    outcome
+}
+
+/// One root's directory walk plus the repo-wide branch and stash passes.
+///
+/// Split from the public wrapper so tests can point it at a tempdir root, inject a fake cwd guard,
+/// and zero the age gate.
+pub fn sweep_root(
+    root: &str,
+    keyed: bool,
+    main_repo_cwd: &str,
+    extra_cwd_guard: Option<&str>,
+    min_age: Duration,
+) -> SweepOutcome {
+    let mut outcome = sweep_worktree_dirs(root, keyed, main_repo_cwd, extra_cwd_guard, min_age)
+    // Directories are gone; now the refs they left behind. Runs after the walk on purpose — a
+    // worktree this pass just removed makes its branch eligible in the same pass instead of a
+    // process later.
+    reclaim_merged_goal_branches(main_repo_cwd, min_age, &mut outcome)
+    // Best-effort, and deliberately last: the pre-edit auto-stash has no pop counterpart in the tool
+    // layer, so its entries leak forever. A failure here must never cost the caller the
+    // worktree/branch reclamation above, so it is recorded as a skip and swallowed.
+    match sweep_pre_edit_stashes(main_repo_cwd) {
+        Ok(dropped) => {
+            for msg in dropped {
+                outcome.removed.push(format("dropped orphaned pre-edit stash ({msg})"))
+            }
+        }
+        Err(e) => outcome.skipped.push(format("pre-edit stash sweep failed: {e}"))
+    }
+    outcome
+}
+
+/// The directory walk over exactly one root.
+///
+/// `keyed` selects the `<root>/<repo-key>/<branch>` layout vs the flat `<root>/<branch>` layout
+/// (in-repo fallback).
+pub fn sweep_worktree_dirs(
+    root: &str,
+    keyed: bool,
+    main_repo_cwd: &str,
+    extra_cwd_guard: Option<&str>,
+    min_age: Duration,
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default()
+    let mut key_dirs: Vec<String> = Vec::new()
+    if keyed {
+        // No worktrees root -> nothing to walk. An empty list, not an early return: the caller's
+        // branch and stash passes still have work.
+        // not a gate: candidate walk
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for e in entries {
+                let Ok(e) = e else {
+                    continue
+                }
+                let p = e.path()
+                if p.is_dir() {
+                    key_dirs.push(p.to_string_lossy())
+                }
+            }
+        }
+    } else {
+        key_dirs.push(root.to_string())
+    }
+    // The key dir this repo's own worktrees hash to: directories under it resolve their origin to
+    // `main_repo_cwd` even when the `.git` pointer file is unreadable. Derived from the root being
+    // walked rather than from `worktree_path_for`, which always answers for the *current* root and
+    // so would attribute nothing while sweeping the legacy one.
+    let own_key_dir: Option<String> = if keyed {
+        Some(format("{root}/{}", repo_key_for(main_repo_cwd)))
+    } else {
+        None
+    }
+    for key_dir in &key_dirs {
+        // not a gate: candidate walk
+        let Ok(entries) = std::fs::read_dir(key_dir.as_str()) else {
+            continue
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let dir = entry.path().to_string_lossy()
+            if !std::path::Path::new(dir.as_str()).is_dir() {
+                continue  // `<branch>.goal-state.json` resume sidecars etc.
+            }
+            let Some(name) = std::path::Path::new(dir.as_str()).file_name() else {
+                continue
+            }
+            if !is_goal_name(name) {
+                outcome.skipped.push(format("skipped {dir}: not a goal-* worktree dir"))
+                continue
+            }
+            // Condition 5: the registry only sees THIS process's live goals, so a brand-new worktree
+            // could belong to a concurrent process. Age is the cross-process guard.
+            let too_recent = match branch_dir_age(&dir) {
+                Some(a) => a < min_age
+                None => true
+            }
+            if too_recent {
+                outcome.skipped.push(
+                    format(
+                        "skipped {dir}: created/modified too recently (possibly a live goal in another process)",
+                    ),
+                )
+                continue
+            }
+            let origin = match origin_repo_for(&dir) {
+                Some(o) => Some(o)
+                None => {
+                    let is_own = match &own_key_dir {
+                        Some(k) => k.as_str() == key_dir.as_str()
+                        None => true
+                    }
+                    if is_own {
+                        Some(main_repo_cwd.to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
+            let Some(origin) = origin else {
+                outcome.skipped.push(format("skipped {dir}: cannot determine its origin repo"))
+                continue
+            }
+            match remove_worktree_dir_if_safe(&origin, &dir, extra_cwd_guard) {
+                Ok(reason) => {
+                    outcome.removed.push(format("removed orphaned worktree {dir} ({reason})"))
+                }
+                Err(reason) => outcome.skipped.push(format("skipped {dir}: {reason}"))
+            }
+        }
+        // A fully swept key dir is empty; `remove_dir` refuses non-empty, so this can never take
+        // anything with it.
+        if keyed {
+            let _ = std::fs::remove_dir(key_dir.as_str())
+        }
+    }
+    outcome
+}
+
+/// `metadata(dir).modified().elapsed()`; `None` when either step fails.
+///
+/// A missing age reads as "too recent" at the call site.
+fn branch_dir_age(dir: &str) -> Option<Duration> {
+    let m = std::fs::metadata(dir).ok()?
+    let mtime = m.modified().duration_since_epoch().as_secs()
+    let now = std::time::SystemTime::now().duration_since_epoch().as_secs()
+    Some(Duration::from_secs(now.checked_sub(mtime).unwrap_or(0)))
+}
+
+/// Delete every `goal-*` branch in `origin` that is safe to reclaim.
+///
+/// Best-effort throughout — an unreadable git output aborts the branch pass without touching
+/// anything.
+fn reclaim_merged_goal_branches(origin: &str, min_age: Duration, outcome: &mut SweepOutcome) {
+    if !is_repo(origin) {
+        return
+    }
+    // Drop registrations for worktree directories that no longer exist (the walk above may have just
+    // deleted some), so `worktree list` testifies about the filesystem as it is now.
+    let _ = worktree_prune(origin)
+    let Ok(list) = git_out(
+        origin,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/goal-*"],
+    ) else {
+        return
+    }
+    if list.status != 0 {
+        return
+    }
+    let mut branches: Vec<String> = Vec::new()
+    for l in list.stdout.split("\n") {
+        let t = l.trim()
+        // The refspec already filters, but the predicate is the contract.
+        if is_goal_name(t) {
+            branches.push(t.to_string())
+        }
+    }
+    if branches.is_empty() {
+        return
+    }
+    let current: Option<String> = current_branch(origin)
+    let checked_out = checked_out_branches(origin)
+    for name in branches {
+        match reclaim_goal_branch_if_safe(
+            origin,
+            &name,
+            current.as_deref(),
+            &checked_out,
+            min_age,
+        ) {
+            Ok(reason) => outcome.removed.push(format("reclaimed goal branch `{name}` ({reason})"))
+            Err(reason) => outcome.skipped.push(format("skipped branch `{name}`: {reason}"))
+        }
+    }
+}
+
+/// Delete one goal branch iff **all** of the five conditions hold.
+///
+/// Mirroring, ref-side, the directory conditions in [`remove_worktree_dir_if_safe`]:
+/// 1. no live goal owns it (registry; never touch a running goal);
+/// 2. it is not checked out — not `origin`'s HEAD, not any registered worktree's branch;
+/// 3. its worktree directory is absent from disk;
+/// 4. it was not touched within the grace window — the registry is per-process, so a branch a
+///    *concurrent* process created moments ago must not be raced;
+/// 5. it is fully integrated into `HEAD`.
+///
+/// `Ok` carries why it was reclaimable, `Err` why it was refused.
+pub fn reclaim_goal_branch_if_safe(
+    origin: &str,
+    name: &str,
+    current: Option<&str>,
+    checked_out: &Vec<String>,
+    min_age: Duration,
+) -> Result<String, String> {
+    if !is_goal_name(name) {
+        return Err("not a goal-* branch")
+    }
+    // 1. Liveness, two-pronged like the directory sweep: `is_live` matches the registry key (the
+    //    branch), and the snapshot scan catches a live goal that only recorded a worktree
+    //    *directory* named after this branch.
+    if live_by_any_means(name, None, None) {
+        return Err("in use by a live goal")
+    }
+    // 2. Checked out anywhere -> its work is someone's current state.
+    if current == Some(name) {
+        return Err("it is the origin repo's current branch")
+    }
+    if checked_out.iter().any(fn(b) { b.as_str() == name }) {
+        return Err("it is checked out in a registered worktree")
+    }
+    // 3. A surviving worktree directory means the dir sweep refused it (dirty, live, guarded cwd,
+    //    too fresh...). Deleting the branch out from under it would strand the checkout.
+    let wt = worktree_path_for(origin, name).to_string_lossy()
+    if std::fs::exists(wt.as_str()) {
+        return Err(format("its worktree directory {wt} still exists"))
+    }
+    // 4. Cross-process grace window. Age comes from the branch's own reflog — when the ref last
+    //    moved — not from its tip commit date, which for a branch freshly cut from an old HEAD would
+    //    look ancient. A repo with reflogs disabled reports no age and is therefore never swept;
+    //    that is the safe direction.
+    let too_recent = match age_of_branch(origin, name) {
+        Some(a) => a < min_age
+        None => true
+    }
+    if too_recent {
+        return Err("created/updated too recently (possibly a live goal in another process)")
+    }
+    // 5. Integration. Two shapes count, and only these two: ancestor of HEAD -> a real merge (or
+    //    fast-forward); tree-identical to HEAD -> squash-merged. A squash merge rewrites the
+    //    commits, so the branch is *never* an ancestor even though every byte of its work is already
+    //    in HEAD; without this arm those branches accumulate forever.
+    let reason: String
+    if is_ancestor(origin, name, "HEAD").unwrap_or(false) {
+        reason = "fully merged into HEAD"
+    } else {
+        if trees_identical(origin, "HEAD", name) {
+            reason = "tree-identical to HEAD (squash-merged)"
+        } else {
+            return Err("has commits not integrated into HEAD")
+        }
+    }
+    delete_branch(origin, name).map_err(fn(e) { format("git branch -D failed: {e}") })?
+    // A reclaimed branch can leave a resume sidecar with nothing to resume. A sidecar that survives
+    // the branch is the shape that makes a later `resume_branch` reload state for a branch that no
+    // longer exists, so the failure is reported with the reclamation rather than dropped.
+    // `NotFound` is the normal case and is not a failure.
+    let sidecar = goal_run_state_path(origin, name).to_string_lossy()
+    match std::fs::remove_file(sidecar.as_str()) {
+        Ok(_) => Ok(reason)
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(reason)
+            } else {
+                Ok(format("{reason} (its resume sidecar {sidecar} could not be removed: {e})"))
+            }
+        }
+    }
+}
+
+/// Remove one goal-worktree directory iff conditions 1-4 hold.
+///
+/// `origin` is the repo the worktree belongs to; `extra_cwd_guard` is an additional cwd to protect
+/// beyond the process cwd (the driving session's cwd — they can differ, and deleting either bricks
+/// something). `Ok` carries why the dir was reclaimable, `Err` why it was refused. Also used by
+/// `merge_goal` cleanup as the fallback when its primary `git worktree remove` fails.
+pub fn remove_worktree_dir_if_safe(
+    origin: &str,
+    dir: &str,
+    extra_cwd_guard: Option<&str>,
+) -> Result<String, String> {
+    let name = std::path::Path::new(dir.trim_end_matches("/")).file_name().ok_or_else(
+        fn() { "non-UTF-8 directory name" },
+    )?.to_string()
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(
+        fn(_) { std::path::PathBuf::from(dir) },
+    ).to_string_lossy()
+    // Condition 1: never touch a worktree a live goal owns — matched by branch name (dir name ==
+    // branch by construction) or by recorded path.
+    if live_by_any_means(&name, Some(dir), Some(dir_canon.as_str())) {
+        return Err("in use by a live goal")
+    }
+    // Condition 2: never delete the directory this process — or the driving session — is standing
+    // in (a deleted live cwd ENOENTs every later tool). It is a gate: `within_root` compares path
+    // components, so `/a/bc` is not under `/a/b`.
+    let mut guards: Vec<String> = Vec::new()
+    if let Ok(c) = std::env::current_dir() {
+        guards.push(c.to_string_lossy())
+    }
+    if let Some(g) = extra_cwd_guard {
+        guards.push(g.to_string())
+    }
+    for g in guards {
+        let gc = std::fs::canonicalize(g.as_str()).unwrap_or_else(
+            fn(_) { std::path::PathBuf::from(&g) },
+        ).to_string_lossy()
+        if within_root(&gc, &dir_canon) {
+            return Err("it is (or contains) the current working directory")
+        }
+    }
+    // Condition 3: the branch must be gone, or fully merged into origin HEAD. Requires a real origin
+    // repo first — `rev-parse` failing because origin is not a repo must read as "unknown", never as
+    // "branch gone".
+    if !is_repo(origin) {
+        return Err(format("origin repo {origin} is missing or not a git repository"))
+    }
+    let spec = format("{name}^{{commit}}")
+    let verify = git_out(origin, &["rev-parse", "--verify", "--quiet", spec.as_str()]).map_err(
+        fn(e) { format("git failed in origin repo: {e}") },
+    )?
+    let branch_exists = verify.status == 0
+    let reason: String
+    if branch_exists {
+        let Ok(true) = is_ancestor(origin, &name, "HEAD") else {
+            return Err(format("branch `{name}` has commits not merged into HEAD"))
+        }
+        reason = format("branch `{name}` is fully merged into HEAD")
+    } else {
+        reason = format("branch `{name}` no longer exists")
+    }
+    // Condition 4: uncommitted changes are sacred. Three shapes: valid + dirty -> refuse; valid +
+    // clean -> remove via git (or plain delete if unregistered); broken (git cannot run inside) ->
+    // only the exact orphan shape — branch gone, unregistered, goal-* name — may be deleted
+    // outright.
+    match worktree_status_clean(dir, &dir_canon) {
+        Some(false) => return Err("worktree has uncommitted changes")
+        Some(true) => {
+            // The goal branch is not the only place a run's commits live — task
+            // branches and a detached HEAD count too.
+            let refs = RunRefs {
+                repo: origin.to_string(),
+                base: Some("HEAD"),
+                goal_branch: name.clone(),
+                task_branches: Vec::new(),
+                worktree: Some(dir.to_string()),
+            }
+            let held = committed_refs(&refs)
+            if !held.is_empty() {
+                let mut joined = String::new()
+                for h in &held {
+                    if !joined.is_empty() {
+                        joined.push_str(", ")
+                    }
+                    joined.push_str(h)
+                }
+                return Err(format("commits not integrated into HEAD on {joined}"))
+            }
+            pkg::exec::pgroups::kill_under_all(dir)
+            if git_registers_worktree(origin, dir, &dir_canon) {
+                worktree_remove(dir).map_err(fn(e) { format("git worktree remove failed: {e}") })?
+            } else {
+                refuse_if_swapped(dir, &dir_canon)?
+                std::fs::remove_dir_all(dir).map_err(
+                    fn(e) { format("failed to delete directory: {e}") },
+                )?
+            }
+        }
+        None => {
+            if branch_exists {
+                return Err(
+                    "worktree is broken (git cannot run inside it) but its branch still exists",
+                )
+            }
+            if git_registers_worktree(origin, dir, &dir_canon) {
+                return Err("worktree is broken but git still registers it; refusing to delete")
+            }
+            if !is_goal_name(&name) {
+                return Err("broken dir does not match the goal-* pattern")
+            }
+            refuse_if_swapped(dir, &dir_canon)?
+            pkg::exec::pgroups::kill_under_all(dir)
+            std::fs::remove_dir_all(dir).map_err(
+                fn(e) { format("failed to delete directory: {e}") },
+            )?
+        }
+    }
+    // Drop any stale registration the removal left behind, and the resume sidecar
+    // (`<key dir>/<branch>.goal-state.json`) — a resume without its worktree is meaningless.
+    let _ = worktree_prune(origin)
+    if let Some(parent) = std::path::Path::new(dir.trim_end_matches("/")).parent() {
+        let sidecar = parent.join(format("{name}.goal-state.json")).to_string_lossy()
+        let _ = std::fs::remove_file(sidecar.as_str())
+    }
+    // E-1. The worktree's code index is derived data keyed by a hash of this directory's path,
+    // stored in a *different* subsystem's directory. Deliberately after the point of no return and
+    // deliberately ignoring failure: the worktree is gone either way, and a cache that outlives it
+    // must not turn a successful reclamation into a reported error.
+    let freed = pkg::goal::retention::remove_index_for(dir)
+    if freed > 0 {
+        pkg::base::log::info(
+            "goal::janitor",
+            &format("reclaimed {freed} bytes of code index alongside goal worktree {dir}"),
+        )
+    }
+    Ok(reason)
+}
+
+/// The startup sweeps: the janitor, then retention's orphaned-index pass once per process.
+///
+/// The common start — a repo that has never run a goal — has nothing to reclaim, and asking
+/// git ten times to say so cost 150-190 ms of every start with a session. Read the filesystem instead;
+/// see [`nothing_to_sweep`] for why a wrong answer can only ever waste a sweep.
+pub fn startup_sweeps(cwd: &str) {
+    if nothing_to_sweep(cwd) {
+        return
+    }
+    let _ = sweep_orphaned_goal_worktrees(cwd)
+}
+
+/// `true` when no goal run could have left anything for the sweep to reclaim.
+///
+/// Every test here is a plain `stat`/`read_dir`: the sweep it guards costs ten sequential git spawns
+/// at 15-19 ms each, and on the overwhelmingly common repo — one that has never run a goal — all ten
+/// answer "nothing".
+///
+/// Conservative by construction: an unreadable `.git`, an unparseable `packed-refs` or a directory
+/// this cannot enumerate all answer `false`, so a wrong answer costs one wasted sweep. A wrong `true`
+/// would leak a worktree directory or a stash forever, so nothing here guesses.
+pub(package) fn nothing_to_sweep(main_repo_cwd: &str) -> bool {
+    let (root, keyed) = worktrees_root(main_repo_cwd)
+    let legacy = legacy_worktrees_root()
+    nothing_to_sweep_in(
+        main_repo_cwd,
+        &root.to_string_lossy(),
+        keyed,
+        legacy.as_ref().map(fn(p) { p.to_string_lossy() }).as_deref(),
+    )
+}
+
+/// [`nothing_to_sweep`] with the roots passed in, so a test can point it at a tempdir the way
+/// `sweep_root`/`sweep_roots` are split from their public wrapper.
+pub(package) fn nothing_to_sweep_in(
+    main_repo_cwd: &str,
+    root: &str,
+    keyed: bool,
+    legacy: Option<&str>,
+) -> bool {
+    let Some(git_dir) = git_dir_of(main_repo_cwd) else {
+        return false
+    }
+    // 1. No worktree registration left behind. `git worktree add` writes one of these and
+    // `git worktree remove`/`prune` deletes it, so an empty `worktrees` is the normal steady state.
+    if dir_has_entries(&format("{git_dir}/worktrees")) {
+        return false
+    }
+    // 2. No `goal-*` branch, loose or packed.
+    if has_goal_branch(&git_dir) {
+        return false
+    }
+    // 3. A pre-edit auto-stash outlives the run that made it and has no pop counterpart, so it is
+    // reclaimed here too. Not one of the three conditions above, but the same "is there anything
+    // at all" question, and skipping it would leak a stash.
+    if std::fs::exists(format("{git_dir}/refs/stash")) {
+        return false
+    }
+    // 4. No goal worktree directory under either root the sweep walks.
+    if root_has_goal_dir(root, keyed, main_repo_cwd) {
+        return false
+    }
+    match legacy {
+        Some(l) if l != root => !root_has_goal_dir(l, true, main_repo_cwd)
+        _ => true
+    }
+}
+
+/// The repo's git dir: `.git` when it is a directory, else the `gitdir:` a worktree's `.git` file
+/// names. `None` when it cannot be read *or does not exist*, which the caller treats as "unknown, so
+/// sweep" — a dangling pointer must never read as "nothing to reclaim".
+fn git_dir_of(main_repo_cwd: &str) -> Option<String> {
+    let dot = format("{main_repo_cwd}/.git")
+    if std::path::Path::new(dot.as_str()).is_dir() {
+        return Some(dot)
+    }
+    let txt = std::fs::read_to_string(dot.as_str()).ok()?
+    let rel = txt.trim().strip_prefix("gitdir:")?.trim()
+    let dir = if pkg::base::path_access::is_absolute(&pkg::base::path_access::slashed(rel)) {
+        rel.to_string()
+    } else {
+        format("{main_repo_cwd}/{rel}")
+    }
+    std::path::Path::new(dir.as_str()).is_dir().then_some(dir)
+}
+
+/// Whether `dir` has any entry at all; a missing directory counts as empty, an unreadable one as
+/// non-empty (unknown, so sweep).
+fn dir_has_entries(dir: &str) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound
+    }
+    for e in entries {
+        if e.is_ok() {
+            return true
+        }
+    }
+    false
+}
+
+/// A `goal-*` branch as a loose ref file, or a line in `packed-refs` (which is where `git gc` puts
+/// the ones that have not moved recently — the long-dead runs this sweep exists for).
+fn has_goal_branch(git_dir: &str) -> bool {
+    if let Ok(entries) = std::fs::read_dir(format("{git_dir}/refs/heads")) {
+        for e in entries {
+            let Ok(e) = e else {
+                continue
+            }
+            // A directory entry is a ref namespace (`goal-x/y`), still a goal branch.
+            if is_goal_name(&e.file_name().to_string_lossy()) {
+                return true
+            }
+        }
+    }
+    match std::fs::read_to_string(format("{git_dir}/packed-refs")) {
+        Ok(txt) => txt.contains(" refs/heads/goal-")
+        Err(_) => false
+    }
+}
+
+/// Any `goal-*` directory the sweep would walk under `root`.
+///
+/// A keyed root holds one dir per repo, and `sweep_worktree_dirs` walks *every* one of them — not
+/// just this repo's. Checking only `repo_key_for(main_repo_cwd)` would answer "nothing to sweep"
+/// while another repo's orphan sat right there, leaking it forever. So this mirrors the walk.
+fn root_has_goal_dir(root: &str, keyed: bool, main_repo_cwd: &str) -> bool {
+    if !keyed {
+        return dir_has_goal_entry(root)
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return true
+            }
+            return dir_has_goal_entry(&format("{root}/{}", repo_key_for(main_repo_cwd)))
+        }
+    }
+    for e in entries {
+        let Ok(e) = e else {
+            continue
+        }
+        let p = e.path()
+        if p.is_dir() && dir_has_goal_entry(&p.to_string_lossy()) {
+            return true
+        }
+    }
+    // The own-key dir may not exist yet; `repo_key_for` names the one this repo's runs would use.
+    let own = format("{root}/{}", repo_key_for(main_repo_cwd))
+    dir_has_goal_entry(&own)
+}
+
+fn dir_has_goal_entry(dir: &str) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound
+    }
+    for e in entries {
+        let Ok(e) = e else {
+            continue
+        }
+        if is_goal_name(&e.file_name().to_string_lossy()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuse to delete if `dir` was swapped for a symlink (or now resolves to a different real
+/// path) since `dir_canon` was captured at the top of [`remove_worktree_dir_if_safe`].
+///
+/// Several git calls sit between that canonicalise and each `remove_dir_all`, wide enough for a
+/// TOCTOU swap under a compromised shell. Call this immediately before every `remove_dir_all`.
+///
+/// `pub(package)` only so the test can drive it directly.
+pub(package) fn refuse_if_swapped(dir: &str, dir_canon: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(
+        fn(e) { format("failed to stat before delete: {e}") },
+    )?
+    if meta.file_type().is_symlink() {
+        return Err("refusing to delete: path is now a symlink")
+    }
+    let now = std::fs::canonicalize(dir).unwrap_or_else(
+        fn(_) { std::path::PathBuf::from(dir) },
+    ).to_string_lossy()
+    if now != dir_canon {
+        return Err("refusing to delete: path changed since it was checked")
+    }
+    Ok(())
+}
+
+// ---- helpers -----------------------------------------------------------------------------------
+/// `git <args>` in `cwd`, capturing output.
+fn git_out(cwd: &str, args: &[&str]) -> Result<GitOutput, String> {
+    git_hardened(cwd, args)
+}
+
+/// Recover the origin repo from a worktree's `.git` pointer file.
+///
+/// `gitdir: <origin>/.git/worktrees/<name>`. Works even when the pointer dangles (the origin pruned
+/// the registration) — the textual prefix still names the repo. `None` when the file is
+/// missing/unparseable or the named repo directory no longer exists.
+fn origin_repo_for(dir: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(format("{dir}/.git")).ok()?
+    let gitdir = raw.trim().strip_prefix("gitdir:")?.trim()
+    let idx = gitdir.find("/.git/worktrees/")?
+    let origin = &gitdir[..idx]
+    if std::path::Path::new(origin).is_dir() {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
+
+/// `Some(clean)` when `dir` is a *valid* worktree git can run inside.
+///
+/// Valid means `rev-parse --show-toplevel` resolves to `dir` itself, so a dangling `.git` pointer
+/// can never silently attribute an ENCLOSING repo's status to this dir. `None` when git cannot run
+/// there (broken worktree).
+fn worktree_status_clean(dir: &str, dir_canon: &str) -> Option<bool> {
+    let top = git_out(dir, &["rev-parse", "--show-toplevel"]).ok()?
+    if top.status != 0 {
+        return None
+    }
+    let top_path = top.stdout.trim().to_string()
+    let top_canon = std::fs::canonicalize(top_path.as_str()).unwrap_or_else(
+        fn(_) { std::path::PathBuf::from(&top_path) },
+    ).to_string_lossy()
+    if top_canon != dir_canon {
+        return None
+    }
+    // Explicit, so `status.showUntrackedFiles=no` cannot hide work.
+    let status = git_out(dir, &["status", "--porcelain", "--untracked-files=all"]).ok()?
+    if status.status != 0 {
+        return None
+    }
+    Some(status.stdout.is_empty())
+}
+
+/// Short branch names currently checked out in one of `origin`'s registered worktrees.
+///
+/// Includes the main checkout. Unreadable output yields an empty set — callers pair this with
+/// `current_branch` and the on-disk worktree check, never rely on it alone. This decides which
+/// `goal-*` branches the janitor may *delete*, so the NUL-delimited parse behind `worktree_list` is
+/// load-bearing: with the line-oriented form, a worktree path containing a newline that looks like a
+/// record forges an extra entry and drops the real worktree's branch from this set.
+fn checked_out_branches(origin: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for w in worktree_list(origin).unwrap_or_default() {
+        if let Some(b) = w.branch {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// How long ago the branch ref itself last moved, from its reflog.
+///
+/// `%gd` with `--date=unix` renders as `<branch>@{<epoch secs>}`. `None` when the reflog is
+/// missing/unparseable — treated by callers as "unknown, therefore do not touch".
+fn age_of_branch(origin: &str, name: &str) -> Option<Duration> {
+    let refname = format("refs/heads/{name}")
+    let out = git_out(
+        origin,
+        &["log", "-g", "-1", "--date=unix", "--format=%gd", refname.as_str()],
+    ).ok()?
+    if out.status != 0 {
+        return None
+    }
+    let raw = out.stdout.trim().to_string()
+    let at = raw.rfind("@{")?
+    let rest = &raw[at + 2..]
+    let secs_text = rest.strip_suffix("}")?.trim()
+    let secs = secs_text.parse::<u64>().ok()?
+    let now = std::time::SystemTime::now().duration_since_epoch().as_secs()
+    let age = now.checked_sub(secs)?
+    Some(Duration::from_secs(age))
+}
+
+/// Whether two revisions have byte-identical trees.
+///
+/// Passing **two** revisions makes `git diff` a pure tree-to-tree comparison — the working tree and
+/// index are not consulted — so a dirty checkout can never make an unintegrated branch look
+/// integrated. Exit 0 means "no differences"; exit 1 means "differs"; anything else is an error and
+/// must read as "differs".
+fn trees_identical(origin: &str, a: &str, b: &str) -> bool {
+    // `--no-ext-diff`: `-c diff.external=` cannot suppress it — this is the only working override.
+    match git_out(origin, &["diff", "--no-ext-diff", "--no-textconv", "--quiet", a, b]) {
+        Ok(out) => out.status == 0
+        Err(_) => false
+    }
+}
+
+/// Whether the origin repo still registers `dir` as one of its worktrees.
+///
+/// Unreadable output reads as "not registered" — callers combine this with the other guards, never
+/// alone.
+fn git_registers_worktree(origin: &str, dir: &str, dir_canon: &str) -> bool {
+    let Ok(out) = git_out(origin, &["worktree", "list", "--porcelain"]) else {
+        return false
+    }
+    if out.status != 0 {
+        return false
+    }
+    for l in out.stdout.split("\n") {
+        let Some(p) = l.strip_prefix("worktree ") else {
+            continue
+        }
+        if p == dir {
+            return true
+        }
+        let c = std::fs::canonicalize(p).unwrap_or_else(
+            fn(_) { std::path::PathBuf::from(p) },
+        ).to_string_lossy()
+        if c == dir_canon {
+            return true
+        }
+    }
+    false
+}
+
+/// The two-pronged liveness test both reclaim paths share.
+///
+/// `is_live` matches the registry key (the branch); the snapshot scan catches a live goal that only
+/// recorded a worktree path. `dir`/`dir_canon` are `None` on the branch path, which matches by file
+/// name instead.
+fn live_by_any_means(name: &str, dir: Option<&str>, dir_canon: Option<&str>) -> bool {
+    if is_live(name) {
+        return true
+    }
+    for g in snapshot() {
+        let Some(p) = &g.worktree_path else {
+            continue
+        }
+        let p = p.clone()
+        match (dir, dir_canon) {
+            (Some(d), Some(c)) => {
+                if p.as_str() == d {
+                    return true
+                }
+                let pc = std::fs::canonicalize(p.as_str()).unwrap_or_else(
+                    fn(_) { std::path::PathBuf::from(&p) },
+                ).to_string_lossy()
+                if pc == c {
+                    return true
+                }
+            }
+            _ => {
+                // The branch path: match a recorded worktree path whose file name is the branch.
+                let Some(fname) = std::path::Path::new(p.as_str()).file_name() else {
+                    continue
+                }
+                if fname == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

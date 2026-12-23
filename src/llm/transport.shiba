@@ -1,0 +1,667 @@
+//! Llm transport: cleartext policy, proxy selection and wiring (env, macOS system settings), credential and proxy
+//! warnings, and `transport_error_hint`. A configured proxy this build cannot use (TLS to the proxy) fails closed:
+//! the connection is refused, never made direct.
+use std::net::{IpAddr, SocketAddr}
+use std::sync::LazyLock
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::time::Duration
+
+use http::v2::{Client, ClientBuilder, Connected, NoProxy, ProxyConnector, ProxyMatcher}
+use http::{Connector, Dialer, Endpoint, ErrorKind, HttpError, Phase, TimeoutKind}
+
+use pkg::base::limits
+use pkg::base::url
+use pkg::llm::errtext
+use pkg::llm::spec::is_local_url
+
+/// Opts a non-local cleartext URL back in. An env var on purpose: an escape hatch for one run, not a stored preference.
+pub const ALLOW_INSECURE_ENV: &str = "SHIBACODE_ALLOW_INSECURE_HTTP"
+
+/// Whether cleartext HTTP is acceptable for `url`: not cleartext (or unparseable), a local host, or the override.
+pub fn cleartext_allowed(url_text: &str) -> bool {
+    let is_http = match url::parse(url_text) {
+        Ok(u) => u.scheme == "http"
+        Err(_) => false
+    }
+    if !is_http {
+        return true
+    }
+    if is_local_url(url_text) {
+        return true
+    }
+    std::env::var(ALLOW_INSECURE_ENV).is_ok()
+}
+
+/// Reason to refuse `url`, or `None`.
+pub fn cleartext_refusal(url_text: &str) -> Option<String> {
+    if cleartext_allowed(url_text) {
+        return None
+    }
+    Some(
+        format(
+            "refusing to send requests to {url_text} over cleartext HTTP: the host is not on the local machine or local network, so credentials and prompts would cross the public internet unencrypted. Use https://, or set {ALLOW_INSECURE_ENV}=1 for this run if the endpoint genuinely has no TLS.",
+        ),
+    )
+}
+
+/// Warning for a permitted but almost certainly mistaken setup: a non-local cleartext provider with a key attached.
+/// Fires in the allowed case (after the override), where refusing would be wrong and silence worse.
+pub fn insecure_credential_warning(url_text: &str, has_api_key: bool) -> Option<String> {
+    if !has_api_key || !url_text.starts_with("http://") || is_local_url(url_text) {
+        return None
+    }
+    Some(
+        format(
+            "{url_text} is configured over cleartext HTTP and has an API key attached — the key is sent in plaintext on every request. Switch this provider to https:// or remove the stored key.",
+        ),
+    )
+}
+
+/// Env vars that route outbound HTTP through a proxy.
+pub const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+]
+
+/// Warning that API traffic, `Authorization` included, goes through a proxy. `found` is the (name, value) the caller
+/// read from the environment, so this stays pure.
+pub fn proxy_credential_warning(found: Option<(&str, &str)>) -> Option<String> {
+    let (name, value) = found?
+    Some(
+        format(
+            "{name} is set to {value} — every API request, including the Authorization header, is routed through that proxy. Unset it for this run if the proxy is not trusted with your credentials.",
+        ),
+    )
+}
+
+/// The first set, non-empty var among `PROXY_ENV_VARS`.
+pub fn first_set_proxy_env() -> Option<(String, String)> {
+    for name in PROXY_ENV_VARS.iter() {
+        if let Ok(v) = std::env::var(name) {
+            if !v.is_empty() {
+                return Some((name.to_string(), v))
+            }
+        }
+    }
+    None
+}
+
+/// The proxy warning as the log line the session prints once (credentials in the URL are redacted).
+pub fn proxy_warning_line() -> Option<String> {
+    let found = first_set_proxy_env()?
+    let w = proxy_credential_warning(Some((found.0.as_str(), found.1.as_str())))?
+    Some(pkg::base::redact::redact_secrets(&w))
+}
+
+// ---- proxy selection ----
+/// What one scheme's proxy setting resolved to.
+#[derive(Clone, PartialEq)]
+enum Pick {
+    Off
+    /// `http://`, `https://` or `socks4`/`socks4a`/`socks5`/`socks5h` `://[userinfo@]host:port`, usable.
+    Proxy(String)
+}
+
+/// Where a request to a URL goes.
+#[derive(Clone, PartialEq)]
+pub enum Route {
+    Direct
+    /// Through this proxy (`host:port`).
+    Via(String)
+}
+
+/// Proxy settings for one process: per-scheme picks plus `NO_PROXY`.
+#[derive(Clone)]
+pub struct ProxyConfig {
+    http: Pick
+    https: Pick
+    no_proxy: Vec<String>
+}
+
+/// macOS system proxy (`scutil --proxy`): `host[:port]` per scheme when enabled.
+#[derive(Clone)]
+pub struct SystemProxy {
+    pub http: Option<String>
+    pub https: Option<String>
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn pick_of(text: &str, var: &str) -> Pick {
+    let t = text.trim()
+    if t.is_empty() {
+        return Pick::Off
+    }
+    let full = if t.contains("://") {
+        t.to_string()
+    } else {
+        format("http://{t}")
+    }
+    let Ok(u) = url::parse(&full) else {
+        return Pick::Off
+    }
+    if u.host.is_empty() {
+        return Pick::Off
+    }
+    let scheme = u.scheme.clone()
+    if scheme == "http" {
+        let port = match u.port {
+            Some(p) => p
+            None => 80
+        }
+        let ui = match &u.userinfo {
+            Some(x) => format("{x}@")
+            None => String::new()
+        }
+        return Pick::Proxy(format("http://{ui}{}:{port}", u.host))
+    }
+    let port = match u.port {
+        Some(p) => p
+        None => {
+            if scheme == "https" {
+                443
+            } else {
+                1080
+            }
+        }
+    }
+    if scheme == "socks4" || scheme == "socks4a" || scheme == "socks5" || scheme == "socks5h" {
+        let ui = match &u.userinfo {
+            Some(x) => format("{x}@")
+            None => String::new()
+        }
+        return Pick::Proxy(format("{scheme}://{ui}{}:{port}", u.host))
+    }
+    if scheme == "https" {
+        let ui = match &u.userinfo {
+            Some(x) => format("{x}@")
+            None => String::new()
+        }
+        return Pick::Proxy(format("https://{ui}{}:{port}", u.host))
+    }
+    // Any other scheme cannot be a proxy: ignored.
+    Pick::Off
+}
+
+fn or_pick(first: Pick, fallback: &Pick) -> Pick {
+    match first {
+        Pick::Off => fallback.clone()
+        other => other
+    }
+}
+
+impl ProxyConfig {
+    /// No proxy anywhere (tests, and the explicit opt-out).
+    pub fn none() -> ProxyConfig {
+        ProxyConfig {
+            http: Pick::Off,
+            https: Pick::Off,
+            no_proxy: Vec::new(),
+        }
+    }
+    /// Proxy rules over `env` (uppercase name first, a set-but-empty value counts as set) with the OS
+    /// settings filling a scheme whose own variable is empty. CGI (`REQUEST_METHOD` set) disables proxies.
+    pub fn read(env: &dyn Fn(&str) -> Option<String>, system: Option<&SystemProxy>) -> ProxyConfig {
+        if env("REQUEST_METHOD").is_some() {
+            return ProxyConfig::none()
+        }
+        let first = fn(a: &str, b: &str) -> String {
+            env(a).unwrap_or_else(fn() { env(b).unwrap_or_default() })
+        }
+        let all_text = first("ALL_PROXY", "all_proxy")
+        let mut http_text = first("HTTP_PROXY", "http_proxy")
+        let mut https_text = first("HTTPS_PROXY", "https_proxy")
+        let mut http_var = "HTTP_PROXY"
+        let mut https_var = "HTTPS_PROXY"
+        if let Some(sys) = system {
+            if http_text.is_empty() {
+                if let Some(h) = &sys.http {
+                    http_text = h.clone()
+                    http_var = "system HTTP proxy"
+                }
+            }
+            if https_text.is_empty() {
+                if let Some(h) = &sys.https {
+                    https_text = h.clone()
+                    https_var = "system HTTPS proxy"
+                }
+            }
+        }
+        let all = pick_of(&all_text, "ALL_PROXY")
+        let http = or_pick(pick_of(&http_text, http_var), &all)
+        let https = or_pick(pick_of(&https_text, https_var), &all)
+        let mut no_proxy: Vec<String> = Vec::new()
+        for item in first("NO_PROXY", "no_proxy").split(',') {
+            let item = item.trim()
+            if !item.is_empty() {
+                no_proxy.push(item.to_ascii_lowercase())
+            }
+        }
+        // The OS lookup skips loopback (macOS excludes it from system proxies by default).
+        let used_system = http_text.as_str() != first("HTTP_PROXY", "http_proxy").as_str() ||
+            https_text.as_str() != first("HTTPS_PROXY", "https_proxy").as_str()
+        if used_system {
+            for l in ["localhost", "127.0.0.0/8", "::1"] {
+                no_proxy.push(l.to_string())
+            }
+        }
+        ProxyConfig { http, https, no_proxy }
+    }
+    /// Env then OS (macOS), read from the real environment. The OS lookup runs only when an env scheme is empty.
+    pub fn from_process() -> ProxyConfig {
+        let first_http = env_var("HTTP_PROXY").or(env_var("http_proxy"))
+        let first_https = env_var("HTTPS_PROXY").or(env_var("https_proxy"))
+        let need_system = first_http.as_deref().map(fn(s) { s.is_empty() }).unwrap_or(true) ||
+            first_https.as_deref().map(fn(s) { s.is_empty() }).unwrap_or(true)
+        let system = if need_system {
+            read_system_proxy()
+        } else {
+            None
+        }
+        ProxyConfig::read(&env_var, system.as_ref())
+    }
+    /// Env only (no OS lookup): what loopback targets use.
+    pub fn from_env() -> ProxyConfig {
+        ProxyConfig::read(&env_var, None)
+    }
+    /// Any proxy configured at all (usable or not).
+    pub fn is_active(&self) -> bool {
+        self.http != Pick::Off || self.https != Pick::Off
+    }
+    /// Whether `host` bypasses the proxy (`NO_PROXY`: `*`, suffix, address, CIDR).
+    pub fn bypasses(&self, host: &str) -> bool {
+        NoProxy::from_string(&self.no_proxy.join(",")).contains(host, 80)
+    }
+    /// How a request to `target` (a URL) is sent.
+    pub fn route_for(&self, target: &str) -> Route {
+        let Ok(u) = url::parse(target) else {
+            return Route::Direct
+        }
+        self.route_for_endpoint(&u.scheme, u.host.trim_start_matches('[').trim_end_matches(']'))
+    }
+    fn route_for_endpoint(&self, scheme: &str, host: &str) -> Route {
+        if scheme != "https" && scheme != "http" {
+            return Route::Direct
+        }
+        let pick = if scheme == "https" {
+            &self.https
+        } else {
+            &self.http
+        }
+        if self.bypasses(host) {
+            return Route::Direct
+        }
+        match pick {
+            Pick::Off => Route::Direct
+            Pick::Proxy(text) => {
+                let after = match text.split_once("://") {
+                    Some((_, r)) => r
+                    None => text.as_str()
+                }
+                let hostport = match after.rsplit_once('@') {
+                    Some((_, h)) => h
+                    None => after
+                }
+                Route::Via(hostport.to_string())
+            }
+        }
+    }
+    /// The connector for this config, or `None` when no proxy is configured.
+    pub fn connector(&self) -> Option<ProxyGuard> {
+        if !self.is_active() {
+            return None
+        }
+        // An unusable pick is refused by `Resolved::connect` before the matcher is asked.
+        let mut matcher = ProxyMatcher::new().no(&self.no_proxy.join(",")).strict(true)
+        if let Pick::Proxy(text) = &self.http {
+            matcher = matcher.http(text)
+        }
+        if let Pick::Proxy(text) = &self.https {
+            matcher = matcher.https(text)
+        }
+        let inner = ProxyConnector::with_matcher(matcher)
+        Some(ProxyGuard { fixed: Some(Resolved { inner, config: self.clone() }) })
+    }
+    fn resolved(&self) -> Resolved {
+        self.resolved_screened(None)
+    }
+    /// With `screen`, a SOCKS local-DNS target is resolved and screened by the connector (reqwest's resolver).
+    fn resolved_screened(&self, screen: Option<ProxyScreen>) -> Resolved {
+        let mut r = match self.connector() {
+            Some(ProxyGuard { fixed: Some(r) }) => r
+            _ => Resolved {
+                inner: ProxyConnector::with_matcher(ProxyMatcher::new()),
+                config: self.clone(),
+            }
+        }
+        if let Some(f) = screen {
+            r.inner = r.inner.with_resolver(
+                move fn(host, port, dialer) {
+                    let addrs = dialer.resolve(host, port)?
+                    if let Err(why) = f(host, &addrs) {
+                        return Err(HttpError::new(ErrorKind::Dns, &why))
+                    }
+                    Ok(addrs)
+                },
+            )
+        }
+        r
+    }
+}
+
+/// A config with its connector built.
+struct Resolved {
+    inner: ProxyConnector
+    config: ProxyConfig
+}
+
+impl Resolved {
+    fn connect(&self, endpoint: &Endpoint, dialer: &mut Dialer) -> Result<Connected, HttpError> {
+        self.inner.connect(endpoint, dialer)
+    }
+}
+
+/// Screens a hostname proxy's resolved addresses (web tools: `net_guard::screen`).
+pub type ProxyScreen = fn(&str, &[SocketAddr]) -> Result<(), String>
+
+impl ProxyConfig {
+    /// The proxied connection for `endpoint` with a hostname proxy looked up ONCE and screened, then each kept
+    /// address dialled as an IP-literal proxy: the dialled address is the screened one (a literal
+    /// proxy is dialled unscreened).
+    pub fn connect_screened(
+        &self,
+        endpoint: &Endpoint,
+        dialer: &mut Dialer,
+        screen: ProxyScreen,
+    ) -> Result<Connected, HttpError> {
+        let https = endpoint.scheme == "https"
+        let pick = if https {
+            &self.https
+        } else {
+            &self.http
+        }
+        let Pick::Proxy(t) = pick else {
+            return self.resolved_screened(Some(screen)).connect(endpoint, dialer)
+        }
+        let text = t.clone()
+        let Some((start, end, host)) = proxy_host_span(&text) else {
+            return self.resolved_screened(Some(screen)).connect(endpoint, dialer)
+        }
+        if host.is_empty() || IpAddr::parse(&host).is_some() {
+            return self.resolved_screened(Some(screen)).connect(endpoint, dialer)
+        }
+        let addrs = dialer.resolve(&host, 0)?
+        if let Err(why) = screen(host.as_str(), &addrs) {
+            return Err(HttpError::new(ErrorKind::Dns, &why))
+        }
+        let mut last = HttpError::new(ErrorKind::Dns, "no address to connect to")
+        for a in &addrs {
+            let lit = if a.is_ipv6() {
+                format("[{}]", a.ip())
+            } else {
+                a.ip()
+            }
+            let mut cfg = self.clone()
+            let p = Pick::Proxy(format("{}{lit}{}", &text[..start], &text[end..]))
+            if https {
+                cfg.https = p
+            } else {
+                cfg.http = p
+            }
+            match cfg.resolved_screened(Some(screen)).connect(endpoint, dialer) {
+                Ok(c) => return Ok(c)
+                Err(e) => {
+                    if e.kind != ErrorKind::Connect {
+                        return Err(e)
+                    }
+                    last = e
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+/// Byte span of the host in a proxy text (`[scheme://][userinfo@]host[:port][/..]`, brackets included) and
+/// the bare host.
+fn proxy_host_span(text: &str) -> Option<(usize, usize, String)> {
+    let base = match text.find("://") {
+        Some(i) => i + 3
+        None => 0
+    }
+    let rest = &text[base..]
+    let auth = match rest.find('/') {
+        Some(i) => &rest[..i]
+        None => rest
+    }
+    let from = match auth.rfind('@') {
+        Some(i) => i + 1
+        None => 0
+    }
+    let hp = &auth[from..]
+    let start = base + from
+    if hp.starts_with('[') {
+        let close = hp.find(']')?
+        return Some((start, start + close + 1, hp[1..close].to_string()))
+    }
+    let len = hp.rfind(':').unwrap_or_else(fn() { hp.len() })
+    Some((start, start + len, hp[..len].to_string()))
+}
+
+/// The proxy connector plus the fail-closed rule: a target whose proxy is unusable is refused, never dialed direct.
+/// `fixed: None` = the process settings, the OS part read on the first non-loopback dial.
+pub struct ProxyGuard { fixed: Option<Resolved> }
+
+impl Connector for ProxyGuard {
+    fn connect(&self, endpoint: &Endpoint, dialer: &mut Dialer) -> Result<Connected, HttpError> {
+        match &self.fixed {
+            Some(r) => r.connect(endpoint, dialer)
+            // Loopback skips the OS lookup.
+            None => if is_loopback_host(&endpoint.host) {
+                ENV_PROXY.force().connect(endpoint, dialer)
+            } else {
+                SYSTEM_PROXY.force().connect(endpoint, dialer)
+            }
+        }
+    }
+}
+
+/// `localhost`, `*.localhost`, 127/8, `::1`.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true
+    }
+    if let Some(ip) = std::net::Ipv4Addr::parse(&h) {
+        return ip.is_loopback()
+    }
+    match std::net::Ipv6Addr::parse(&h) {
+        Some(ip) => ip.is_loopback()
+        None => false
+    }
+}
+
+/// `scutil --proxy` text -> the enabled HTTP/HTTPS proxies. Only top-level keys count (the exceptions array and
+/// other nested blocks are indented deeper), and no exceptions list or SOCKS entry is read.
+pub fn parse_scutil_proxy(text: &str) -> SystemProxy {
+    let mut http_on = false
+    let mut https_on = false
+    let mut http_host: Option<String> = None
+    let mut https_host: Option<String> = None
+    let mut http_port: Option<i32> = None
+    let mut https_port: Option<i32> = None
+    for line in text.lines() {
+        if !line.starts_with("  ") || line.starts_with("   ") {
+            continue
+        }
+        let Some((k, v)) = line.trim().split_once(" : ") else {
+            continue
+        }
+        let v = v.trim()
+        match k.trim() {
+            "HTTPEnable" => http_on = v == "1"
+            "HTTPSEnable" => https_on = v == "1"
+            "HTTPProxy" => http_host = Some(v.to_string())
+            "HTTPSProxy" => https_host = Some(v.to_string())
+            "HTTPPort" => http_port = v.parse::<i32>().ok()
+            "HTTPSPort" => https_port = v.parse::<i32>().ok()
+            _ => {}
+        }
+    }
+    let join = fn(on: bool, host: Option<String>, port: Option<i32>) -> Option<String> {
+        if !on {
+            return None
+        }
+        match (host, port) {
+            (Some(h), Some(p)) => Some(format("{h}:{p}"))
+            (Some(h), None) => Some(h)
+            _ => None
+        }
+    }
+    SystemProxy {
+        http: join(http_on, http_host, http_port),
+        https: join(https_on, https_host, https_port),
+    }
+}
+
+/// Absolute: a `scutil` earlier on `PATH` must not run.
+pub const SCUTIL_PATH: &str = "/usr/sbin/scutil"
+
+/// The OS proxy settings (macOS only): one `scutil --proxy` run.
+fn read_system_proxy() -> Option<SystemProxy> {
+    if std::env::consts::OS != "macos" {
+        return None
+    }
+    SYSTEM_LOOKUPS.fetch_add(1)
+    match run_scutil(SCUTIL_PATH, Duration::from_millis(limits::SCUTIL_TIMEOUT_MS)) {
+        Ok(p) => Some(p)
+        Err(why) => {
+            pkg::base::log::warn(
+                "llm",
+                &format("system proxy lookup failed ({why}); using no system proxy"),
+            )
+            None
+        }
+    }
+}
+
+/// `program --proxy` with an empty environment, killed after `limit`.
+// /usr/sbin/scutil --proxy, empty environment, killed after 1 s.
+pub fn run_scutil(program: &str, limit: Duration) -> Result<SystemProxy, String> {
+    let mut cmd = std::process::Command::new(program)
+    cmd.arg("--proxy")
+    cmd.env_clear()
+    cmd.stdin(std::process::Stdio::null())
+    // Killed (with its process group) and reaped at `limit`; its output is read while it runs.
+    let out = match cmd.output_timeout(limit) {
+        Ok(Some(out)) => out
+        Ok(None) => {
+            return Err(format("{program} --proxy did not answer within {}ms", limit.as_millis()))
+        }
+        Err(e) => return Err(format("{program}: {e}"))
+    }
+    if !out.status.success() {
+        return Err(format("{program} --proxy failed"))
+    }
+    Ok(parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout)))
+}
+
+static SYSTEM_LOOKUPS: AtomicU64 = AtomicU64::new(0)
+
+/// How many OS proxy lookups this process ran.
+pub fn system_lookups() -> u64 {
+    SYSTEM_LOOKUPS.load()
+}
+
+fn system_resolved() -> Resolved {
+    ProxyConfig::from_process().resolved()
+}
+
+fn env_resolved() -> Resolved {
+    ProxyConfig::from_env().resolved()
+}
+
+static SYSTEM_PROXY: LazyLock<Resolved> = LazyLock::new(system_resolved)
+
+static ENV_PROXY: LazyLock<Resolved> = LazyLock::new(env_resolved)
+
+/// The process's proxy settings, env then OS, read once (forces the OS lookup).
+pub fn process_proxy() -> &'static ProxyConfig {
+    &SYSTEM_PROXY.force().config
+}
+
+/// Where a client's proxy settings come from.
+#[derive(Clone)]
+pub enum ProxySource {
+    /// Exactly this config (tests, explicit opt-out).
+    Fixed(ProxyConfig)
+    /// The process settings (env; OS settings on the first non-loopback dial).
+    Process
+}
+
+/// The one HTTP client constructor (a test forbids others in `src/`): 10 s connect ceiling, no redirects (a
+/// 30x would carry the credential and the body to the `Location` host), the proxy guard.
+pub fn client_builder(source: &ProxySource) -> ClientBuilder {
+    let b = Client::builder().connect_timeout(
+        Duration::from_secs(limits::LLM_CONNECT_TIMEOUT_SECS),
+    ).max_redirects(0)
+    match source {
+        ProxySource::Fixed(c) => with_proxy(b, c)
+        ProxySource::Process => b.connector(Box::new(ProxyGuard { fixed: None }))
+    }
+}
+
+/// `builder` with `config`'s proxy connector installed (a no-op when no proxy is configured).
+pub fn with_proxy(builder: ClientBuilder, config: &ProxyConfig) -> ClientBuilder {
+    match config.connector() {
+        Some(guard) => builder.connector(Box::new(guard))
+        None => builder
+    }
+}
+
+/// `client_builder` for `url` with the cleartext decision applied (refusal at construction, once, naming the URL)
+/// and the process proxy settings.
+pub fn builder_for_url(url_text: &str) -> Result<ClientBuilder, String> {
+    if let Some(why) = cleartext_refusal(url_text) {
+        return Err(why)
+    }
+    Ok(client_builder(&ProxySource::Process))
+}
+
+// ---- failure hints ----
+/// A failure to reach the server as reqwest reads it (`is_connect`): the request never got a response from the origin.
+/// Includes a proxy tunnel failure and a reset while still connecting (resolve, connect, tunnel or TLS phase).
+fn connect_class(e: &HttpError) -> bool {
+    if e.is_connect() {
+        return true
+    }
+    match e.kind {
+        ErrorKind::Proxy(_) => true
+        ErrorKind::Reset => match e.phase {
+            Phase::Resolve | Phase::Connect | Phase::Tunnel | Phase::Tls => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Human-actionable text for a transport-level failure, or `None` for errors that explain themselves. Covers:
+/// a proxy 407, "cannot reach ... is the server running", "timed out".
+pub fn transport_error_hint(e: &HttpError, base_url: &str) -> Option<String> {
+    if e.kind == ErrorKind::Proxy(407) {
+        return Some(errtext::hint_proxy_auth(base_url))
+    }
+    if connect_class(e) {
+        return Some(errtext::hint_cannot_reach(base_url))
+    }
+    if e.is_timeout() {
+        return Some(errtext::hint_timed_out(base_url))
+    }
+    None
+}

@@ -1,0 +1,409 @@
+//! Goal: the stage machine.
+//!
+//! [`GoalSession::advance`] is the one function that decides which stage a run moves to when a turn
+//! ends and which prompt is injected next. Every stage transition in the loop happens here and
+//! nowhere else, so the whole state machine is one file a reader can hold at once; the
+//! side-effecting steps it calls (the acceptance gate, the task-branch checkpoints, the per-stage
+//! prompt builders) are the sibling modules it delegates to.
+use std::sync::CancelToken
+
+use pkg::goal::gates::AcceptanceDemand
+use pkg::goal::state::{AcceptanceBaseProbe, GoalAction, GoalSession, GoalStage, TurnOutcome, ACCEPTANCE_FAILED_MARKER, ACCEPTANCE_MAX_FAILURES, FRONT_RUN_CODE_MUTATIONS, REVIEW_CHURN_CONSOLIDATE, REVIEW_CHURN_EXIT}
+
+impl GoalSession {
+    /// Advance after turn completion. The caller reads the plan hash and performs
+    /// the returned action; the acceptance gate is the one side effect that runs here.
+    pub fn advance(&mut self, outcome: TurnOutcome, cancel: &CancelToken) -> GoalAction {
+        self.migrate_legacy_hashes()
+        match self.stage.clone() {
+            GoalStage::Clarifying => self.advance_clarifying(outcome, cancel)
+            GoalStage::Verifying { iter } => self.advance_verifying(iter, outcome, cancel)
+            GoalStage::Implementing => {
+                self.consolidate_task_branch()
+                // `/task` mode has no review loop: the checkpoint commit above is the whole change,
+                // so go straight to commit + merge-back.
+                if self.task_mode {
+                    let inject = self.with_notices(self.commit_inject())
+                    return self.enter_committing(inject)
+                }
+                self.stage = GoalStage::Reviewing { iter: 0 }
+                self.mutating_calls = 0
+                self.review_findings = 0
+                self.verify_findings = 0
+                // A fresh review sequence has no predecessor round, so nothing it finds can be churn
+                // yet.
+                self.review_edited_last_round = false
+                GoalAction::Inject(self.with_notices(self.review_inject()))
+            }
+            GoalStage::Reviewing { iter } => self.advance_reviewing(iter, cancel)
+            GoalStage::Committing => self.complete_commit_stage()
+            // Re-emit the verdict this run actually reached. An empty summary here read as
+            // success in `run_goal`'s marker check.
+            GoalStage::Done => {
+                let s = match &self.terminal_summary {
+                    Some(t) => t.clone()
+                    None => String::new()
+                }
+                GoalAction::Finish(s)
+            }
+        }
+    }
+    fn advance_clarifying(&mut self, outcome: TurnOutcome, cancel: &CancelToken) -> GoalAction {
+        // Consume both per-turn signals up front so a held `Clarifying` (Wait) turn always re-evaluates
+        // fresh next time and a stale `true`/count cannot spuriously advance a later turn.
+        let plan_written = self.plan_written_this_turn
+        let front_run = self.code_mutations >= FRONT_RUN_CODE_MUTATIONS
+        self.plan_written_this_turn = false
+        self.code_mutations = 0
+        // Front-run: the agent did implementation-level code work this turn (not just planning).
+        // Verifying the plan is now moot — the code, not the plan, is the source of truth — and
+        // re-running implement would only re-do finished work.
+        if front_run {
+            // `/task`: a front-run is the design.
+            if self.task_mode {
+                self.plan_hash = outcome.plan_hash_now
+                return self.collapse_to_task_commit()
+            }
+            return self.collapse_to_review()
+        }
+        // The plan is written iff the plan's hash changed from the baseline captured at start — a
+        // fresh write, not a stale file — or the front-end observed a plan write this turn (the
+        // delete-proof signal). Until then the agent is still clarifying with the user, so hold.
+        let wrote_plan = match outcome.plan_hash_now {
+            Some(h) => Some(h) != self.plan_hash
+            None => false
+        } ||
+            plan_written
+        // A plan without a machine-checkable `## Acceptance` script is not a plan this loop can
+        // finish: the gate at review → commit reads "clear" both when the script passed and when
+        // there was no script.
+        //
+        // `demands_pending` re-enters this check on the next turn even when the plan hash did not
+        // move: the model may answer the demand with an edit the front-end misses, or with no edit at
+        // all, and without it the loop would fall through to `Wait` and stall waiting for a user who
+        // is not coming (fatal in autonomous `run_goal` runs, which have no user at all).
+        let demands_pending = self.acceptance_demands > 0
+        if !wrote_plan && !demands_pending {
+            return GoalAction::Wait
+        }
+        // `/task` mode skips the verify loop and the acceptance-gate machinery entirely.
+        if self.task_mode {
+            self.stage = GoalStage::Implementing
+            self.plan_hash = outcome.plan_hash_now
+            self.mutating_calls = 0
+            self.review_findings = 0
+            self.verify_findings = 0
+            return GoalAction::Inject(self.with_notices(self.implement_inject()))
+        }
+        match self.require_acceptance_section() {
+            AcceptanceDemand::Present => {
+                self.stage = GoalStage::Verifying { iter: 0 }
+                self.plan_hash = outcome.plan_hash_now
+                self.mutating_calls = 0
+                self.review_findings = 0
+                self.verify_findings = 0
+                GoalAction::Inject(self.verify_inject(outcome.plan_path_report.as_ref()))
+            }
+            AcceptanceDemand::Demand(prompt) => {
+                // Re-baseline so the next turn's "did the plan change?" question is asked against
+                // what we just read, not against the pre-plan baseline.
+                self.plan_hash = outcome.plan_hash_now
+                self.mutating_calls = 0
+                self.review_findings = 0
+                self.verify_findings = 0
+                GoalAction::Inject(prompt)
+            }
+            AcceptanceDemand::Exhausted(summary) => self.finish(summary)
+        }
+    }
+    fn advance_verifying(
+        &mut self,
+        iter: u32,
+        outcome: TurnOutcome,
+        cancel: &CancelToken,
+    ) -> GoalAction {
+        // Front-run: like Clarifying — the agent did implementation work this turn, so collapse past
+        // Implementing to a full review. Consume the counter so it does not leak into a later stage.
+        let front_run = self.code_mutations >= FRONT_RUN_CODE_MUTATIONS
+        self.code_mutations = 0
+        if front_run {
+            self.verify_iters = iter.saturating_add(1)
+            self.plan_hash = outcome.plan_hash_now
+            return self.collapse_to_review()
+        }
+        // Continue verifying only while a pass BOTH surfaced findings and changed the plan — the same
+        // standard the review loop holds itself to. Gating on the plan hash alone kept the loop alive
+        // on any edit at all, so an applier's one-line reword bought another full critic fan-out.
+        let changed = outcome.plan_hash_now != self.plan_hash
+        let found_issues = self.verify_findings > 0
+        self.verify_iters = iter.saturating_add(1)
+        // A state file written before `verify_max_iter` existed has 0 there; fall back to `max_iter`
+        // rather than capping at zero, which would end a resumed run's verify loop immediately.
+        let verify_cap = if self.verify_max_iter == 0 {
+            self.max_iter
+        } else {
+            self.verify_max_iter
+        }
+        if changed && found_issues && iter.saturating_add(1) < verify_cap {
+            self.stage = GoalStage::Verifying { iter: iter.saturating_add(1) }
+            self.plan_hash = outcome.plan_hash_now
+            self.mutating_calls = 0
+            self.review_findings = 0
+            self.verify_findings = 0
+            return GoalAction::Inject(self.verify_inject(outcome.plan_path_report.as_ref()))
+        }
+        // Backstop for the same requirement enforced at the `Clarifying` exit: verify's whole job is
+        // to edit the plan, so a pass can legitimately reach here having just deleted the
+        // `## Acceptance` section it was about to be gated on. Arming the gate on a section that is
+        // no longer there would freeze `None` — an ungated, unmergeable run — so demand it back
+        // before the freeze, holding in `Verifying`.
+        match self.require_acceptance_section() {
+            AcceptanceDemand::Present => {}
+            AcceptanceDemand::Demand(prompt) => {
+                self.stage = GoalStage::Verifying { iter }
+                self.plan_hash = outcome.plan_hash_now
+                self.mutating_calls = 0
+                self.review_findings = 0
+                self.verify_findings = 0
+                return GoalAction::Inject(prompt)
+            }
+            AcceptanceDemand::Exhausted(summary) => return self.finish(summary)
+        }
+        self.begin_task_branch()
+        // Planning is over: freeze the acceptance script now. This is the last moment the plan is
+        // legitimately editable — verify's whole job is to correct it — and the first moment the gate
+        // is something the run must *satisfy* rather than *author*.
+        self.arm_acceptance_gate()
+        // Same moment, for the same reason: the last point at which the tree is still the tree the
+        // run *started* from, so the only point where a base-tree command's failure can be attributed
+        // to something other than this goal's work. Deliberately not done on the collapse path — a
+        // front-run has already edited the tree.
+        self.probe_acceptance_base()
+        self.stage = GoalStage::Implementing
+        self.mutating_calls = 0
+        self.review_findings = 0
+        self.verify_findings = 0
+        GoalAction::Inject(self.with_notices(self.implement_inject()))
+    }
+    fn advance_reviewing(&mut self, iter: u32, cancel: &CancelToken) -> GoalAction {
+        // Commit what this pass's fixer changed before deciding anything else, so the review loop
+        // never carries uncommitted work between passes and every pass reviews a plain
+        // `base_commit..HEAD` range.
+        let head_moved = self.checkpoint_review_pass(iter)
+        // Continue reviewing only while a pass actually surfaces issues — not merely because it
+        // edited a file. A clean pass reports zero findings and the loop commits; `review_max_iter`
+        // is the hard backstop.
+        let found_issues = self.review_findings > 0
+        // `/autoreview` continues on a different signal: whether the pass *changed* anything.
+        // Findings alone are not enough there — a pass whose fixer fixed nothing leaves the next
+        // round with nothing to act on — and the user's argument caps review passes, not findings.
+        let fixed_something = self.mutating_calls > 0 || head_moved
+        // Churn detector. Findings this round that arrive *after* the previous round both found and
+        // fixed issues are, in practice, findings the previous fix created — the widening-surface
+        // pattern. Counted before the continuation decision so it can end the loop on this very
+        // transition, and never reset, so the run's summary can report it.
+        if found_issues && self.review_edited_last_round {
+            self.review_churn = self.review_churn.saturating_add(1)
+        }
+        self.review_edited_last_round = found_issues && fixed_something
+        // Past the churn ceiling the loop is patching its own patches; another round reliably yields
+        // another round's worth. Stop re-reviewing and fall through to the mechanical gate, which is
+        // the check that actually grounds "done".
+        let churn_exhausted = self.review_churn >= REVIEW_CHURN_EXIT
+        self.review_iters = iter.saturating_add(1)
+        let continue_loop = if self.review_mode {
+            // The user's `<n>` remains the ceiling; churn is the earlier stop.
+            if self.autoreview.churn_exit {
+                fixed_something && !churn_exhausted
+            } else {
+                fixed_something
+            }
+        } else {
+            found_issues && !churn_exhausted
+        }
+        if continue_loop && iter.saturating_add(1) < self.review_max_iter {
+            self.stage = GoalStage::Reviewing { iter: iter.saturating_add(1) }
+            self.mutating_calls = 0
+            self.review_findings = 0
+            self.verify_findings = 0
+            return GoalAction::Inject(self.review_inject())
+        }
+        // The review pass would otherwise advance to commit — run the mechanical acceptance gate
+        // first. It runs on *every* path into commit, including a collapsed front-run and a
+        // cap-forced exit, so a model cannot talk its way past a failing script. No `## Acceptance`
+        // section means no gate: `None` here and the loop behaves exactly as before.
+        //
+        // `/autoreview` has no gate to run: no plan, no `## Acceptance` script, and no per-task
+        // verification behind the branch.
+        let gate = if self.review_mode {
+            None
+        } else {
+            self.acceptance_gate(cancel)
+        }
+        let Some(section) = gate else {
+            self.acceptance_failures = 0
+            self.acceptance_report = None
+            let inject = self.commit_inject()
+            return self.enter_committing(inject)
+        }
+        self.acceptance_failures = self.acceptance_failures.saturating_add(1)
+        self.acceptance_report = Some(section)
+        if self.acceptance_failures < ACCEPTANCE_MAX_FAILURES {
+            // Hold the loop in review: the failing output rides along as a hard finding via
+            // `acceptance_report`, which `review_inject` appends to the prompt.
+            self.stage = GoalStage::Reviewing { iter: iter.saturating_add(1) }
+            self.mutating_calls = 0
+            self.review_findings = 0
+            self.verify_findings = 0
+            return GoalAction::Inject(self.review_inject())
+        }
+        // Bounded retry exhausted: surface a hard failure instead of looping forever on a script the
+        // model cannot (or will not) satisfy.
+        let location = match &self.worktree_path {
+            Some(wt) => {
+                format(
+                    " The work is left uncommitted on branch `{}` in {wt} for inspection.",
+                    self.goal_branch,
+                )
+            }
+            None => String::new()
+        }
+        let detail = match &self.acceptance_report {
+            Some(d) => d.clone()
+            None => String::new()
+        }
+        // "does not pass", not "exits nonzero": the gate also fails closed when the script was
+        // REFUSED for tampering, in which case nothing was executed and there is no exit code to
+        // speak of. `detail` says which of the two it was.
+        //
+        // Name an inherited-breakage cause when one was measured. Without it the summary's only
+        // advice is "re-run with a narrower brief", which is the wrong remedy for a tree that was
+        // already red — and the user is the only one who can fix that.
+        //
+        // Same precedence as the in-loop section: the probe ran this script's own commands, the
+        // diagnostic count only correlates — and a green probe rules the inherited explanation OUT
+        // rather than leaving it unsaid.
+        let base_errors = pkg::goal::registry::base_errors(&self.goal_branch)
+        let inherited = match (&self.acceptance_base, base_errors) {
+            (AcceptanceBaseProbe::Failed(_), _) => {
+                String::from(
+                    " NOTE: this script's `# base` commands were already failing before the run started, so it may be failing for reasons that predate this goal — the `# base` half is not this goal's to fix; report the inherited failure rather than demanding a base-tree fix.",
+                )
+            }
+            (AcceptanceBaseProbe::Passed, _) => {
+                " NOTE: this script's `# base` commands were verified passing before the run started, so this failure is the run's own — the base tree is not the cause."
+            }
+            (AcceptanceBaseProbe::NotRun, Some(n)) => {
+                if n > 0 {
+                    format(
+                        " NOTE: this tree already had {n} error(s) before the run started, so the script may be failing for reasons that predate this goal — check those before re-running.",
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new()
+        }
+        let summary = format(
+            "{ACCEPTANCE_FAILED_MARKER} — the `## Acceptance` script in {} still does not pass after {ACCEPTANCE_MAX_FAILURES} consecutive review passes, so the goal was not committed.{location}{inherited}\n\n{detail}",
+            self.plan_path,
+        )
+        self.finish(summary)
+    }
+    /// Enter `Committing`: inject the commit prompt, or skip that turn when the tree is already clean.
+    ///
+    /// Paid a whole LLM turn (1.5¢) to be told "nothing to commit" — the checkpoint
+    /// had already committed it.
+    pub fn enter_committing(&mut self, inject: String) -> GoalAction {
+        self.stage = GoalStage::Committing
+        self.mutating_calls = 0
+        self.review_findings = 0
+        self.verify_findings = 0
+        if self.commit_tree_is_clean() {
+            return self.complete_commit_stage()
+        }
+        GoalAction::Inject(inject)
+    }
+    /// Whether the run's tree has nothing to commit.
+    ///
+    /// Unknown (no cwd, not a repo, git error) is NOT clean, so the commit turn still runs.
+    pub fn commit_tree_is_clean(&self) -> bool {
+        let Some(cwd) = self.effective_cwd() else {
+            return false
+        }
+        match pkg::git::query::status(&cwd) {
+            Some(st) => st.modified.is_empty() && st.staged.is_empty() && st.untracked.is_empty()
+            None => false
+        }
+    }
+    /// The `Committing` → `Done` step: integrate the branch and report.
+    pub fn complete_commit_stage(&mut self) -> GoalAction {
+        // When the goal ran isolated in a worktree, its work is committed on the goal branch
+        // *there*. "goal complete" with an unchanged main checkout is a silent-divergence trap: the
+        // user rebuilds and sees nothing. `integrate` either lands the branch in the checkout the
+        // user builds from or explains, grounded in a real git probe, exactly why it could not.
+        //
+        // Read before `integrate`, which may remove the worktree.
+        let manifest_note = match (self.task_mode, self.effective_cwd(), &self.base_commit) {
+            (true, Some(cwd), Some(base)) => {
+                pkg::goal::task_verify::unverified_manifest_note(&cwd, base)
+            }
+            _ => String::new()
+        }
+        let location = self.integrate()
+        // Surface review churn to the user even on a clean finish: the loop stopped patching, but the
+        // duplicated rule that made each round create the next one is still in the tree, and only a
+        // human can decide whether it is worth consolidating.
+        let churn_note = if self.review_churn >= REVIEW_CHURN_CONSOLIDATE {
+            format(
+                " — NB: {} review round(s) raised findings created by the previous round's own fix, so a rule duplicated across sites may still want consolidating",
+                self.review_churn,
+            )
+        } else {
+            String::new()
+        }
+        // Residuals the final review pass reported instead of fixing. Surfaced here because the
+        // completion line is the one piece of text the user is guaranteed to read: the pass's own
+        // prose scrolls past.
+        let residual_note = match self.effective_cwd() {
+            Some(cwd) => match pkg::goal::plan::plan_residuals(&cwd, &self.plan_path) {
+                Some(body) => {
+                    format(
+                        "\n\nKNOWN RESIDUALS — found by the final review pass and deliberately NOT fixed, because a fix after the last pass would be committed with nobody having reviewed it. Recorded under `## Known residuals` in {}:\n{body}",
+                        self.plan_path,
+                    )
+                }
+                None => String::new()
+            }
+            None => String::new()
+        }
+        // An inherited gate failure is still a red base tree at "goal complete": the run merged, but
+        // only its own criteria were proven. Surfaced beside `residual_note` for the same reason.
+        let inherited_note = match &self.acceptance_inherited {
+            Some(v) => format("\n\nNOTE — {v}")
+            None => String::new()
+        }
+        // The completion line: `/task` has no verify or review loop, so reporting "0 pass(es)" for
+        // stages that never ran would invite the question — name the mode and the skipped stages
+        // instead. An `/autoreview` run has only the review loop, so it reports that one and nothing
+        // else.
+        let (header, passes) = if self.review_mode {
+            ("autoreview complete", format(" — review: {} pass(es)", self.review_iters))
+        } else if self.task_mode {
+            ("task complete", String::new())
+        } else {
+            (
+                "goal complete",
+                format(
+                    " — verify: {} pass(es), review: {} pass(es)",
+                    self.verify_iters,
+                    self.review_iters,
+                ),
+            )
+        }
+        let summary = format(
+            "{header}{passes}{churn_note}{location}{inherited_note}{residual_note}{manifest_note}",
+        )
+        self.finish(summary)
+    }
+}

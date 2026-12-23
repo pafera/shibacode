@@ -1,0 +1,856 @@
+//! The TUI's slash pre-dispatch and the shared-layer bridge.
+//!
+//! Two layers, and the split is the whole design:
+//!
+//! - **The TUI arms** (the `match` in [`handle_slash`]) are the commands whose
+//!   effect is front-end state — `App.cwd` moving, a picker opening, a goal
+//!   worktree owning the turn. The shared layer cannot do these because it has
+//!   no `App`.
+//! - **The shared bridge** is everything else: `pkg::slash::exec::dispatch`
+//!   against a [`TuiCtx`] snapshot, rendered by [`render_slash_result`]. A
+//!   command the TUI does not know reaches the same implementation the GUI and
+//!   the headless CLI do, so `/config` cannot mean two things.
+//!
+//! Two rules that look like omissions and are not:
+//!
+//! - **`/mcp` splits and `/lsp` is a TUI arm.** `/mcp`'s `prompts`/`resources`
+//!   forms fall through to the shared layer; `/lsp` is answered here, with the
+//!   live registry and the config file.
+//! - **`/showtoolargs` falls through after flipping the live flag.** The shared
+//!   handler persists; the TUI has to flip first so the *next* tool call honours
+//!   it. `/showthinking` only writes the setting, which is why that one needs a
+//!   restart — not a pattern worth copying.
+use std::option::Option
+use std::string::String
+use std::vec::Vec
+
+use term::Backend
+use term::Terminal
+use term::osc52_copy
+
+use pkg::base::paths::sessions_dir
+use pkg::config::service::get_custom_system_prompt
+use pkg::config::service::list_providers
+use pkg::front::tui::agent_handler::errors::flash_error
+use pkg::front::tui::agent_handler::scrollback::flush_entry
+use pkg::front::tui::branch_picker::BranchPicker
+use pkg::front::tui::link::AgentLink
+use pkg::front::tui::providers_picker::ProvidersPicker
+use pkg::front::tui::review::ReviewView
+use pkg::front::tui::slash_commands::cd::handle_cd_command
+use pkg::front::tui::slash_commands::costs::handle_costs_command
+use pkg::front::tui::slash_commands::ctx::TuiCtx
+use pkg::front::tui::slash_commands::keys::handle_keys_command
+use pkg::front::tui::slash_commands::lsp::{handle_lsp_command, lsp_arg}
+use pkg::front::tui::slash_commands::mcp::{falls_through, handle_mcp_command}
+use pkg::front::tui::slash_commands::plan::handle_plan_command
+use pkg::front::tui::slash_commands::provider::apply_provider
+use pkg::front::tui::slash_commands::provider::global_dir
+use pkg::front::tui::slash_commands::provider::voice::handle_voice_local
+use pkg::front::tui::slash_commands::sandbox::handle_sandbox_command
+use pkg::front::tui::slash_commands::session::handle_compact_command
+use pkg::front::tui::slash_commands::session::handle_new_command
+use pkg::front::tui::slash_commands::session::handle_resume_command
+use pkg::front::tui::slash_commands::session::handle_rewind_command
+use pkg::front::tui::slash_commands::session::handle_search_command
+use pkg::front::tui::slash_commands::session::handle_sessions_command
+use pkg::front::tui::slash_commands::session::handle_turns_command
+pub use pkg::front::tui::slash_commands::session::resume_session_at
+use pkg::front::tui::slash_commands::session::short_id
+pub use pkg::front::tui::slash_commands::session::short_id as session_short_id
+use pkg::front::tui::slash_commands::theme::handle_theme_command
+use pkg::front::tui::slash_commands::tools::handle_tools_command
+use pkg::front::tui::slash_commands::upstreams::handle_upstreams_command
+use pkg::front::tui::state::app::App
+use pkg::front::tui::state::input_mode::InputMode
+use pkg::front::tui::state::input_mode::ServerStatus
+use pkg::front::tui::state::log_entry::LogEntry
+use pkg::front::tui::state::modal::Modal
+use pkg::goal::peak_gate::peak_start_gate
+use pkg::goal::plan::parse_autoreview_args
+use pkg::goal::plan::parse_goal_args_in
+use pkg::goal::registry::GoalDriver
+use pkg::goal::registry::register
+use pkg::goal::remote::LocalPlanner
+use pkg::goal::remote::parse_remote_args
+use pkg::goal::remote::start_remote_goal
+use pkg::goal::state::GoalAction
+use pkg::goal::state::GoalSession
+use pkg::llm::ctx::LlmContext
+use pkg::model::command::Command
+use pkg::model::command::SettingsPatch
+use pkg::slash::SlashLevel
+use pkg::slash::SlashResult
+use pkg::slash::custom
+use pkg::slash::exec::dispatch
+use pkg::slash::exec::results::Panel
+use pkg::slash::exec::results::ReportTable
+use pkg::slash::exec::unknown_command
+use pkg::slash::help::help_text
+
+/// Apply a session-mode change to the running agent, immediately.
+///
+/// The queued `Command` alone is not enough: the runtime drains it between
+/// turns and at a round boundary, both of which sit *after* the approval prompt
+/// the user is typing `/agent` or `/autoapprove` to get past. Writing the
+/// shared cell first makes the change bind at the agent's next decision; the
+/// send still happens so the runtime updates its config mirror and emits the
+/// `*ModeChanged` confirmation. Mirrors the GUI's `send_mode_change`, so the
+/// two front-ends cannot drift.
+pub fn send_mode_change(app: &App, link: &AgentLink, patch: SettingsPatch) {
+    if let Some(modes) = app.session_modes.as_ref() {
+        if let Some(on) = patch.plan_mode {
+            modes.plan.store(on)
+        }
+        if let Some(on) = patch.agent_mode {
+            modes.agent.store(on)
+        }
+        if let Some(on) = patch.auto_approve {
+            modes.auto_approve.store(on)
+        }
+        if let Some(on) = patch.sandbox_mode {
+            modes.sandbox.store(on)
+        }
+    }
+    let _ = link.send(Command::Settings(patch))
+}
+
+/// The OSC 52 sequence that sets the terminal clipboard to `text`. Pure, so the
+/// encoding is testable without a terminal.
+pub fn osc52_clipboard_sequence(text: &str) -> String {
+    osc52_copy(text)
+}
+
+/// Write the OSC 52 sequence to stdout. Best-effort, like `notify::emit` — a
+/// write failure must not disturb the session.
+fn write_osc52(text: &str) {
+    let _ = std::io::stdout().write_all(osc52_clipboard_sequence(text).as_bytes())
+    let _ = std::io::stdout().flush()
+}
+
+/// `/copy` — put the last assistant reply on the system clipboard via OSC 52.
+///
+/// OSC 52 asks the terminal emulator to set the clipboard, so it works over ssh
+/// and needs no clipboard library or display server. Terminals that do not
+/// implement it simply ignore the sequence; the TUI cannot detect that, so the
+/// confirmation says "copied" rather than "the terminal accepted it".
+pub fn copy_last_assistant(app: &mut App, terminal: &mut Terminal<impl Backend>) -> Result<
+    (),
+    String,
+> {
+    copy_last_assistant_with(
+        app,
+        terminal,
+        fn(bytes) {
+            let _ = std::io::stdout().write_all(bytes)
+            let _ = std::io::stdout().flush()
+        },
+    )
+}
+
+/// `/copy` against an injected writer.
+///
+/// The escape sequence goes to the real stdout in production; a test that let
+/// it would print a raw OSC 52 into the harness's own output, so the writer is
+/// a parameter rather than a `std::io::stdout()` call inside.
+pub fn copy_last_assistant_with(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    write: fn(&[u8]),
+) -> Result<(), String> {
+    let text = app.current_assistant_reply.trim()
+    if text.is_empty() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("nothing to copy — no assistant reply yet"),
+        )
+    }
+    write(osc52_clipboard_sequence(text).as_bytes())
+    let n = text.chars().count()
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(format("copied {n} characters to the clipboard (OSC 52)")),
+    )
+}
+
+/// `!cmd` — submit a user-authored shell command to the agent's bash tool.
+///
+/// Sent as `Command::RunBash`, never as a `Message`: the agent runs it through
+/// the ordinary bash tool with the normal approval gate and reports the result
+/// as a `ToolCall`/`ToolResult` pair in the transcript. The model is not
+/// involved and never sees the command or its output.
+pub fn run_bash_passthrough(
+    command: &str,
+    app: &mut App,
+    link: &AgentLink,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let command = command.trim()
+    if command.is_empty() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("usage: !<shell command> — runs locally, not sent to the model"),
+        )
+    }
+    if !link.send(Command::RunBash(String::from(command))) {
+        return flush_entry(app, terminal, &LogEntry::System("no live agent to run the command"))
+    }
+    Ok(())
+}
+
+/// Render a `ReportTable` as a plain-text string suitable for scrollback.
+///
+/// Padding is by **char count**, not bytes: a table of ASCII keys and non-ASCII
+/// labels must line up in a terminal.
+pub fn format_report_table(table: &ReportTable) -> String {
+    let mut buf = String::new()
+    if let Some(title) = &table.title {
+        buf.push_str(title)
+        buf.push('\n')
+        buf.push_str(&"─".repeat(title.chars().count()))
+        buf.push('\n')
+    }
+    let mut widths: Vec<usize> = Vec::new()
+    for (i, col) in table.columns.iter().enumerate() {
+        let label_len = col.label.chars().count()
+        let mut content_max = 0
+        for row in &table.rows {
+            if let Some(cell) = row.get(i) {
+                let n = cell.text.chars().count()
+                if n > content_max {
+                    content_max = n
+                }
+            }
+        }
+        widths.push(label_len.max(content_max))
+    }
+    for (i, col) in table.columns.iter().enumerate() {
+        if i > 0 {
+            buf.push_str("  ")
+        }
+        buf.push_str(&pad(&col.label, widths[i], col.numeric))
+    }
+    buf.push('\n')
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            buf.push_str("  ")
+        }
+        buf.push_str(&"─".repeat(*w))
+    }
+    buf.push('\n')
+    for row in &table.rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                buf.push_str("  ")
+            }
+            match table.columns.get(i) {
+                Some(col) => buf.push_str(&pad(&cell.text, widths[i], col.numeric))
+                None => buf.push_str(&cell.text)
+            }
+        }
+        buf.push('\n')
+    }
+    buf
+}
+
+/// `s` padded to `width` chars: left-aligned, or right-aligned for a numeric column.
+fn pad(s: &str, width: usize, numeric: bool) -> String {
+    let n = s.chars().count()
+    if n >= width {
+        return String::from(s)
+    }
+    let fill = " ".repeat(width - n)
+    if numeric {
+        format("{fill}{s}")
+    } else {
+        format("{s}{fill}")
+    }
+}
+
+/// Dispatch a `SlashResult` to scrollback or error banner.
+pub fn render_slash_result(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    result: SlashResult,
+) -> Result<(), String> {
+    match result {
+        SlashResult::Text { text, level } => match level {
+            // A slash command is a synchronous reply to input the user just
+            // typed and is already looking at, so `flash_error` (banner *and*
+            // scrollback) would print one typo twice. One red scrollback line
+            // is enough.
+            SlashLevel::Error => flush_entry(app, terminal, &LogEntry::Error(text))
+            _ => flush_entry(app, terminal, &LogEntry::System(text))
+        }
+        SlashResult::NotApplied { text } => flash_error(app, terminal, text)
+        SlashResult::Tables { text, tables, .. } => {
+            if let Some(t) = text {
+                if !t.is_empty() {
+                    flush_entry(app, terminal, &LogEntry::System(t))?
+                }
+            }
+            for table in tables {
+                let formatted = format_report_table(&table)
+                flush_entry(app, terminal, &LogEntry::System(formatted))?
+            }
+            Ok(())
+        }
+        SlashResult::OpenPanel { fallback, .. } => {
+            flush_entry(app, terminal, &LogEntry::System(fallback))
+        }
+        // Same review modal as `SlashResult::Confirm` — `/diff` with nothing pending.
+        SlashResult::ReviewChanges { changes } => {
+            app.modal = Some(Modal::Review(ReviewView::new(changes, None)))
+            Ok(())
+        }
+        SlashResult::Confirm { summary, .. } => {
+            flush_entry(app, terminal, &LogEntry::System(summary))
+        }
+        SlashResult::Silent => Ok(())
+        // `route` can return this. `dispatch` does not hand the line back, so
+        // name the bare command: a suggestion for the wrong word is worse than none.
+        SlashResult::Unhandled => {
+            let mut names: Vec<String> = Vec::new()
+            for c in custom::load() {
+                names.push(c.name.clone())
+            }
+            let r = unknown_command("", names.as_slice())
+            render_slash_result(app, terminal, r)
+        }
+        // No producer: `/exit` is intercepted by the key handler, which is the
+        // only path that runs the session save. Render nothing.
+        SlashResult::Exit { .. } => Ok(())
+    }
+}
+
+/// Open the TUI surface a shared command asked for; fall back to text if
+/// unavailable.
+fn open_panel(
+    panel: Panel,
+    fallback: &str,
+    app: &mut App,
+    ctx: &LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    match panel {
+        Panel::Branch => match load_branch_previews(app) {
+            Ok(branches) => {
+                if branches.len() > 1 {
+                    app.modal = Some(Modal::Branch(BranchPicker::new(branches)))
+                    Ok(())
+                } else {
+                    flush_entry(
+                        app,
+                        terminal,
+                        &LogEntry::System(
+                            "this conversation has no branches yet — /rewind then send a different message to fork one",
+                        ),
+                    )
+                }
+            }
+            Err(e) => flash_error(app, terminal, format("could not read branches: {e}"))
+        }
+        Panel::Models => pkg::front::tui::slash_commands::models::list_models_action(
+            app,
+            ctx,
+            terminal,
+        )
+        Panel::Theme => flush_entry(app, terminal, &LogEntry::System(String::from(fallback)))
+    }
+}
+
+/// Read branches from the session file (the agent task tree is unreachable, the
+/// same source the GUI uses).
+fn load_branch_previews(app: &App) -> Result<
+    Vec<pkg::session::branch_preview::BranchPreview>,
+    String,
+> {
+    let Some(p) = &app.current_session else {
+        return Ok(Vec::new())
+    }
+    let path = p.clone()
+    let file = pkg::session::store::read_file(&path, true, false)?
+    Ok(pkg::session::branch_preview::branch_previews(&file.tree))
+}
+
+/// The TUI's slash dispatcher.
+///
+/// `startup_cwd` is deliberately unused: `/cd` moves `app.cwd`, and every
+/// command below runs in *that*, not in the directory the process started in.
+/// Keeping the parameter documents the difference rather than hiding it.
+pub fn handle_slash(
+    line: &str,
+    app: &mut App,
+    link: &AgentLink,
+    _startup_cwd: &str,
+    client: &mut LlmContext,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    // `!cmd` — a shell command the user wants run locally, not a prompt.
+    let trimmed = line.trim()
+    if let Some(command) = trimmed.strip_prefix('!') {
+        return run_bash_passthrough(command, app, link, terminal)
+    }
+    let cwd = app.cwd.clone()
+    let mut parts: Vec<&str> = Vec::new()
+    for p in trimmed.split_whitespace() {
+        parts.push(p)
+    }
+    let cmd = match parts.first() {
+        Some(c) => *c
+        None => ""
+    }
+    // The names every peer tool uses, rewritten before the match so there is
+    // one implementation of each (`/clear` is `/new` here, and `/model <id>` is
+    // `/models`).
+    let cmd = match cmd {
+        "/clear" => "/new"
+        "/model" => "/models"
+        other => other
+    }
+    let rest: Vec<&str> = if parts.len() > 1 {
+        parts[1..].to_vec()
+    } else {
+        Vec::new()
+    }
+    match cmd {
+        "/agent" => {
+            app.agent_mode = !app.agent_mode
+            let on = app.agent_mode
+            send_mode_change(
+                app,
+                link,
+                SettingsPatch {
+                    agent_mode: Some(on),
+                    ..SettingsPatch::empty()
+                },
+            )
+            let status = if on {
+                "on"
+            } else {
+                "off"
+            }
+            return flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(format("agent mode {status} — all tool prompts bypassed")),
+            )
+        }
+        "/autoapprove" => {
+            app.auto_approve_mode = !app.auto_approve_mode
+            let on = app.auto_approve_mode
+            send_mode_change(
+                app,
+                link,
+                SettingsPatch {
+                    auto_approve: Some(on),
+                    ..SettingsPatch::empty()
+                },
+            )
+            let status = if on {
+                "on"
+            } else {
+                "off"
+            }
+            return flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(
+                    format(
+                        "auto-approve mode {status} — tools inside project directory auto-approved",
+                    ),
+                ),
+            )
+        }
+        "/sandbox" => {
+            return handle_sandbox_command(rest.as_slice(), app, link, terminal)
+        }
+        "/keys" => return handle_keys_command(app, terminal)
+        "/plan" | "/planmode" => {
+            // Optimistic flip for instant status update; the runtime re-asserts
+            // via `PlanModeChanged`.
+            app.plan_mode = !app.plan_mode
+            let on = app.plan_mode
+            send_mode_change(
+                app,
+                link,
+                SettingsPatch {
+                    plan_mode: Some(on),
+                    ..SettingsPatch::empty()
+                },
+            )
+            return Ok(())
+        }
+        "/cd" => {
+            let r = trimmed.strip_prefix("/cd").unwrap_or("")
+            return handle_cd_command(r, app, link, terminal)
+        }
+        "/tasks" => return handle_plan_command(app, terminal)
+        "/turns" => return handle_turns_command(app, terminal)
+        "/costs" => return handle_costs_command(app, terminal)
+        "/help" => {
+            let key_section = app.keys.render_help_section()
+            let text = help_text(
+                &key_section,
+                fn() {
+                    let mut rows: Vec<(String, String)> = Vec::new()
+                    for c in custom::load() {
+                        rows.push((c.name.clone(), c.description.clone()))
+                    }
+                    rows
+                },
+            )
+            return flush_entry(app, terminal, &LogEntry::System(text))
+        }
+        // OSC 52 — the only clipboard a terminal front-end can reach.
+        "/copy" => return copy_last_assistant(app, terminal)
+        "/errors" => {
+            let sub = rest.first().copied()
+            return match sub {
+                Some("show") => {
+                    let n: usize = match rest.get(1) {
+                        Some(s) => s.parse::<usize>().unwrap_or(
+                            pkg::base::limits::TUI_ERRORS_SHOW_DEFAULT,
+                        )
+                        None => pkg::base::limits::TUI_ERRORS_SHOW_DEFAULT
+                    }
+                    let path = match app.error_tracker.error_log.as_ref() {
+                        Some(log) => Some(log.lock().path().to_string())
+                        None => None
+                    }
+                    let Some(p) = path else {
+                        return Ok(())
+                    }
+                    let Ok(content) = std::fs::read_to_string(p.as_str()) else {
+                        return Ok(())
+                    }
+                    let all: Vec<&str> = content.lines().collect()
+                    let start = if all.len() > n {
+                        all.len() - n
+                    } else {
+                        0
+                    }
+                    for i in start..all.len() {
+                        flush_entry(app, terminal, &LogEntry::System(String::from(all[i])))?
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let (count, path) = match app.error_tracker.error_log.as_ref() {
+                        Some(log) => {
+                            let g = log.lock()
+                            (g.count(), g.path().to_string())
+                        }
+                        None => (0, "(no log path resolved)")
+                    }
+                    let plural = if count == 1 {
+                        "error"
+                    } else {
+                        "errors"
+                    }
+                    let body = format("{count} {plural} logged this session\n  path: {path}")
+                    flush_entry(app, terminal, &LogEntry::System(body))
+                }
+            }
+        }
+        // Flip the live flag before the shared handler persists it, so
+        // the next tool call honours it. Then fall through.
+        "/showtoolargs" => {
+            let word = match rest.first() {
+                Some(w) => w.to_ascii_lowercase()
+                None => String::new()
+            }
+            match word {
+                "on" | "true" | "1" | "yes" => app.show_tool_call_preview = true
+                "off" | "false" | "0" | "no" => {
+                    app.show_tool_call_preview = false
+                    app.clear_tool_call_preview()
+                }
+                _ => {}
+            }
+        }
+        // Handled here only: the shared arm answers with a TUI remedy instead.
+        "/upstreams" => return handle_upstreams_command(app, client, terminal)
+        "/theme" => {
+            // The remainder, not the next token: preset names can contain a space.
+            let r = match trimmed.splitn(2, char::is_whitespace).nth(1) {
+                Some(s) => Some(s)
+                None => None
+            }
+            return handle_theme_command(r, app, terminal)
+        }
+        "/tools" => return handle_tools_command(rest.as_slice(), app, link, terminal)
+        // `/mcp` splits: the arms whose effect is front-end state or a `Command` are the TUI's, and
+        // `prompts`/`prompt`/`resources`/`resource` fall through to the shared bridge so the TUI and
+        // the headless CLI cannot answer them differently.
+        "/mcp" => {
+            if !falls_through(rest.as_slice()) {
+                return handle_mcp_command(rest.as_slice(), app, link, terminal)
+            }
+        }
+        "/lsp" => {
+            let first = lsp_arg(rest.as_slice(), 0)
+            let second = lsp_arg(rest.as_slice(), 1)
+            return handle_lsp_command(first, second, app, terminal)
+        }
+        "/new" => return handle_new_command(app, link, terminal)
+        "/resume" => return handle_resume_command(rest.as_slice(), app, link, terminal)
+        // `/exit` and `/quit` are intercepted in the key handler (quitting has
+        // to return `false` from `handle_key` — the same path as the second
+        // Ctrl-C, so the session save and the settings flush run). Reaching
+        // here means something submitted it as a line.
+        "/exit" | "/quit" => {
+            return flush_entry(
+                app,
+                terminal,
+                &LogEntry::System(
+                    "type /exit or /quit at the prompt to quit (Ctrl-C twice also works)",
+                ),
+            )
+        }
+        "/sessions" => return handle_sessions_command(rest.as_slice(), app, terminal)
+        // `/voiceprovider local …` needs
+        // `App` to print; every other `/voiceprovider` form is the shared alias.
+        "/voiceprovider" => {
+            if rest.first().copied() == Some("local") {
+                let args: Vec<&str> = if rest.len() > 1 {
+                    rest[1..].to_vec()
+                } else {
+                    Vec::new()
+                }
+                return handle_voice_local(args.as_slice(), app, terminal)
+            }
+        }
+        "/compact" => return handle_compact_command(rest.as_slice(), app, link, terminal)
+        "/rewind" => return handle_rewind_command(rest.as_slice(), app, link, terminal)
+        "/search" => return handle_search_command(rest.as_slice(), app, terminal)
+        "/task" | "/goal" | "/autoreview" => {
+            return handle_goal_start(trimmed, cmd, app, link, &cwd, terminal)
+        }
+        "/provider" => {
+            return match rest.first() {
+                Some(url) => {
+                    let u = url.trim()
+                    if u.is_empty() {
+                        let providers = list_providers(&global_dir())
+                        app.modal = Some(Modal::Providers(ProvidersPicker::new(providers)))
+                        Ok(())
+                    } else {
+                        apply_provider(u, app, link, client, terminal)
+                    }
+                }
+                None => {
+                    let providers = list_providers(&global_dir())
+                    app.modal = Some(Modal::Providers(ProvidersPicker::new(providers)))
+                    Ok(())
+                }
+            }
+        }
+        _ => {}
+    }
+    // The shared bridge.
+    let mut ctx = TuiCtx::from_app(app, link)
+    let result = dispatch(&mut ctx, trimmed)
+    // A shared command that asked for a surface the TUI has opens it here.
+    match result {
+        SlashResult::OpenPanel { panel, fallback } => {
+            open_panel(panel, &fallback, app, client, terminal)
+        }
+        SlashResult::Confirm { summary, action, changes } => {
+            if changes.is_empty() {
+                return flush_entry(app, terminal, &LogEntry::System(summary))
+            }
+            app.modal = Some(Modal::Review(ReviewView::new(changes, Some(action))))
+            Ok(())
+        }
+        SlashResult::Unhandled => {
+            let mut names: Vec<String> = Vec::new()
+            for c in custom::load() {
+                names.push(c.name.clone())
+            }
+            let r = unknown_command(cmd, names.as_slice())
+            render_slash_result(app, terminal, r)
+        }
+        other => render_slash_result(app, terminal, other)
+    }
+}
+
+/// `/task`, `/goal`, `/autoreview` — start an autonomous run.
+///
+/// The started line is the TUI's own (`{kind} started ({cap}) — {first_words}`),
+/// not `front::goal::begin`'s: the two name different things and the TUI's is
+/// the one whose worktree note the user needs.
+fn handle_goal_start(
+    trimmed: &str,
+    cmd: &str,
+    app: &mut App,
+    link: &AgentLink,
+    cwd: &str,
+    terminal: &mut Terminal<impl Backend>,
+) -> Result<(), String> {
+    let autoreview = cmd == "/autoreview"
+    let task_mode = cmd == "/task"
+    if !autoreview {
+        if let Some(parsed) = parse_remote_args(trimmed.strip_prefix("/goal").unwrap_or("")) {
+            return start_remote_goal_impl(app, terminal, parsed, cwd)
+        }
+    }
+    if app.goal_running() {
+        let running = if autoreview {
+            "a review is already running — press Esc to cancel it first"
+        } else if task_mode {
+            "a task is already running — press Esc to cancel it first"
+        } else {
+            "a goal is already running — press Esc to cancel it first"
+        }
+        return flush_entry(app, terminal, &LogEntry::System(String::from(running)))
+    }
+    if let Some(msg) = peak_start_gate(&app.server_url, trimmed) {
+        return flush_entry(app, terminal, &LogEntry::System(msg))
+    }
+    let prefix = if autoreview {
+        "/autoreview"
+    } else if task_mode {
+        "/task"
+    } else {
+        "/goal"
+    }
+    let rest = trimmed.strip_prefix(prefix).unwrap_or("").trim()
+    let pair: (GoalSession, GoalAction, u32) = if autoreview {
+        // The argument is the review-pass cap, not a brief: the subject is the
+        // branch.
+        let max_iter = match parse_autoreview_args(rest) {
+            Ok(n) => n
+            Err(usage) => return flush_entry(app, terminal, &LogEntry::System(usage))
+        }
+        match GoalSession::start_review(max_iter, cwd) {
+            Ok((s, a)) => (s, a, max_iter)
+            Err(e) => return flash_error(app, terminal, format("/autoreview failed: {e}"))
+        }
+    } else {
+        let (max_iter, text) = parse_goal_args_in(rest, cwd)
+        if text.is_empty() {
+            let usage = if task_mode {
+                "usage: /task [--max-iter N] <what to do>"
+            } else {
+                "usage: /goal [--max-iter N] <what to build>"
+            }
+            return flush_entry(app, terminal, &LogEntry::System(String::from(usage)))
+        }
+        let started = if task_mode {
+            GoalSession::start_task(text, max_iter, cwd)
+        } else {
+            GoalSession::start(text, max_iter, cwd)
+        }
+        match started {
+            Ok((s, a)) => (s, a, max_iter)
+            Err(e) => return flash_error(app, terminal, format("{cmd} failed: {e}"))
+        }
+    }
+    let (session, action, max_iter) = pair
+    app.goal = Some(session)
+    // Register in the live registry for `merge_goal list` and the GUI supervisor.
+    let session_id = match &app.current_session {
+        Some(p) => Some(short_id(p))
+        None => None
+    }
+    if let Some(g) = app.goal.as_ref() {
+        register(g.to_live_goal(GoalDriver::Tui, session_id))
+    }
+    let approval_note = if app.agent_mode {
+        String::new()
+    } else {
+        " tool calls will need manual approval"
+    }
+    let worktree_path = match app.goal.as_ref() {
+        Some(g) => g.worktree_path.clone()
+        None => None
+    }
+    let isolation_note = match &worktree_path {
+        Some(wt) => format(" — isolated in worktree {wt}")
+        None => " — worktree unavailable, running in-repo"
+    }
+    let (kind, first_words) = if autoreview {
+        ("autoreview", "reviewing this branch against its parent…")
+    } else if task_mode {
+        ("task", "implementing directly (no verify/review loop)")
+    } else {
+        ("goal", "assessing the goal (will ask if anything's unclear)…")
+    }
+    let cap = if autoreview {
+        match app.goal.as_ref() {
+            Some(g) => format(
+                "max {max_iter} review passes — {} files, {} changed lines",
+                g.review_diff_files,
+                g.review_diff_lines,
+            )
+            None => format("max {max_iter} review passes")
+        }
+    } else {
+        format("max {max_iter} iterations per loop")
+    }
+    flush_entry(
+        app,
+        terminal,
+        &LogEntry::System(
+            format("{kind} started ({cap}) — {first_words}{approval_note}{isolation_note}"),
+        ),
+    )?
+    if let Some(wt) = worktree_path {
+        let _ = link.send(Command::SetCwd(wt))
+    }
+    if let GoalAction::Inject(prompt) = action {
+        app.start_pending_user(prompt.clone())
+        app.set_status(ServerStatus::Thinking)
+        let _ = link.send(Command::Message(prompt))
+    }
+    Ok(())
+}
+
+/// Start a `--remote` run and report its branch.
+fn start_remote_goal_impl(
+    app: &mut App,
+    terminal: &mut Terminal<impl Backend>,
+    parsed: Result<(String, String), String>,
+    cwd: &str,
+) -> Result<(), String> {
+    let (target, text) = match parsed {
+        Err(usage) => return flush_entry(app, terminal, &LogEntry::System(usage))
+        Ok(pair) => pair
+    }
+    if app.remote_goal.is_some() {
+        return flush_entry(
+            app,
+            terminal,
+            &LogEntry::System("a remote goal is already streaming — wait for it to finish"),
+        )
+    }
+    let sid = match &app.current_session {
+        Some(p) => Some(short_id(p))
+        None => None
+    }
+    // The plan stage runs a read-only subagent turn, so the planner is built
+    // here (the front-end) and injected: `goal` must not name `agent` or
+    // `pr_review`.
+    let planner = LocalPlanner(
+        std::sync::Arc::new(Box::new(pkg::pr_review::local_plan::plan_locally)),
+    )
+    let msg = match start_remote_goal(&target, text, cwd, sid, planner) {
+        Ok(h) => {
+            let m = match &h.log_path {
+                Some(p) => format(
+                    "remote goal started on `{target}` → branch {} (log: {p})",
+                    h.branch,
+                )
+                None => format("remote goal started on `{target}` → branch {}", h.branch)
+            }
+            app.remote_goal = Some(h)
+            m
+        }
+        Err(e) => format("remote goal not started: {e}")
+    }
+    flush_entry(app, terminal, &LogEntry::System(msg))
+}

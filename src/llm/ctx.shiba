@@ -1,0 +1,271 @@
+//! LlmContext: transport state owned by the caller (clients, one breaker per base URL,
+//! `stream_options` refusals, retry counters), and LlmCfg: what a round needs from settings.
+use std::collections::{Map, Set}
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{Arc, CancelToken, LazyLock, Mutex}
+use std::time::Duration
+
+use http::v2::Client
+
+use pkg::base::clock::Clock
+use pkg::base::limits
+use pkg::llm::breaker::CircuitBreaker
+use pkg::llm::gateway::Gateway
+use pkg::llm::net::RetryCfg
+use pkg::llm::transport
+use pkg::llm::transport::{ProxyConfig, ProxySource}
+
+struct Shared {
+    breakers: Mutex<Map<String, Arc<CircuitBreaker>>>
+    refused: Mutex<Set<String>>
+    retries: AtomicU64
+    wait_ms: AtomicU64
+    /// Per-session memos: probe support/claims (bool) and minted tokens (value, expiry unix ms).
+    flags: Mutex<Map<String, bool>>
+    tokens: Mutex<Map<String, (String, u64)>>
+    /// Fields a gateway refused as unrepresentable, per `base_url\0model` route.
+    dropped: Mutex<Map<String, Vec<String>>>
+    /// Routes (`base_url\0model`) that refused the `reasoning` object: send `reasoning_effort` instead.
+    effort_routes: Mutex<Set<String>>
+}
+
+/// Cheap to clone; clones share breakers, refusals and counters.
+#[derive(Clone)]
+pub struct LlmContext {
+    pub hosted: Client
+    pub local: Client
+    shared: Arc<Shared>
+    /// Per-route upstream learning and data-policy state of this session.
+    pub gateway: Gateway
+    /// When set, backoff sleeps are recorded here (ms) and skipped.
+    pub sleep_log: Option<Arc<Mutex<Vec<u64>>>>
+}
+
+impl LlmContext {
+    /// Proxy from the process environment and the OS settings (read once per process); the proxy warning is logged.
+    pub fn new() -> LlmContext {
+        if let Some(w) = transport::proxy_warning_line() {
+            pkg::base::log::warn("llm", &w)
+        }
+        LlmContext::with_source(&ProxySource::Process)
+    }
+    /// A context whose clients use exactly `proxy` (`ProxyConfig::none()` = direct).
+    pub fn with_proxy(proxy: &ProxyConfig) -> LlmContext {
+        LlmContext::with_source(&ProxySource::Fixed(proxy.clone()))
+    }
+    fn with_source(source: &ProxySource) -> LlmContext {
+        let hosted = transport::client_builder(source).decode(false).build()
+        let local = transport::client_builder(source).max_idle_per_host(0).decode(false).build()
+        LlmContext {
+            hosted,
+            local,
+            gateway: Gateway::new(),
+            shared: Arc::new(
+                Shared {
+                    breakers: Mutex::new(Map::new()),
+                    refused: Mutex::new(Set::new()),
+                    retries: AtomicU64::new(0),
+                    wait_ms: AtomicU64::new(0),
+                    flags: Mutex::new(Map::new()),
+                    tokens: Mutex::new(Map::new()),
+                    dropped: Mutex::new(Map::new()),
+                    effort_routes: Mutex::new(Set::new()),
+                },
+            ),
+            sleep_log: None,
+        }
+    }
+    /// The session's data policy: every request through this context answers to it, routed or not.
+    pub fn set_data_policy(&self, policy: pkg::llm::data_policy::DataPolicy) {
+        self.gateway.set_session_policy(policy)
+    }
+    pub fn data_policy(&self) -> pkg::llm::data_policy::DataPolicy {
+        self.gateway.session_policy()
+    }
+    /// Fresh state and a sleep log.
+    pub fn for_tests() -> LlmContext {
+        let mut c = LlmContext::with_proxy(&ProxyConfig::none())
+        c.sleep_log = Some(Arc::new(Mutex::new(Vec::new())))
+        c
+    }
+    /// The breaker of `base_url` (created on first use): one host's outage does not fail another's.
+    pub fn breaker_for(&self, base_url: &str) -> Arc<CircuitBreaker> {
+        let key = pkg::base::url::normalize(base_url)
+        self.shared.breakers.with_mut(
+            fn(m) {
+                match m.get(&key) {
+                    Some(b) => b.clone()
+                    None => {
+                        let b = Arc::new(
+                            CircuitBreaker::new(
+                                limits::BREAKER_FAILURES,
+                                limits::BREAKER_COOLDOWN_SECS * 1000,
+                            ),
+                        )
+                        let _ = m.insert(key.clone(), b.clone())
+                        b
+                    }
+                }
+            },
+        )
+    }
+    /// A named breaker with its own thresholds (catalog listing, Copilot auth); created on first use.
+    pub fn named_breaker(&self, key: &str, failures: u32, cooldown_ms: u64) -> Arc<CircuitBreaker> {
+        self.shared.breakers.with_mut(
+            fn(m) {
+                match m.get(key) {
+                    Some(b) => b.clone()
+                    None => {
+                        let b = Arc::new(CircuitBreaker::new(failures, cooldown_ms))
+                        let _ = m.insert(key.to_string(), b.clone())
+                        b
+                    }
+                }
+            },
+        )
+    }
+    /// Session memo of a yes/no fact (`props:<url>`, `probed:<url>|<model>`).
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        self.shared.flags.with(fn(m) { m.get(key).copied() })
+    }
+    pub fn set_flag(&self, key: &str, v: bool) {
+        self.shared.flags.with_mut(
+            fn(m) {
+                let _ = m.insert(key.to_string(), v)
+            },
+        )
+    }
+    /// Sets the flag when absent; false when it was already set (claim once per session).
+    pub fn claim_flag(&self, key: &str) -> bool {
+        self.shared.flags.with_mut(
+            fn(m) {
+                if m.contains_key(key) {
+                    false
+                } else {
+                    let _ = m.insert(key.to_string(), true)
+                    true
+                }
+            },
+        )
+    }
+    /// Minted bearer cache: `(value, expiry unix ms)`.
+    pub fn token_get(&self, key: &str) -> Option<(String, u64)> {
+        self.shared.tokens.with(fn(m) { m.get(key).cloned() })
+    }
+    pub fn token_set(&self, key: &str, value: &str, expires_ms: u64) {
+        self.shared.tokens.with_mut(
+            fn(m) {
+                let _ = m.insert(key.to_string(), (value.to_string(), expires_ms))
+            },
+        )
+    }
+    pub fn token_clear(&self) {
+        self.shared.tokens.with_mut(fn(m) { m.clear() })
+    }
+    /// `base_url` rejected `stream_options`: never sent there again through this context.
+    pub fn refuse_stream_options(&self, base_url: &str) {
+        let key = base_url.to_string()
+        self.shared.refused.with_mut(fn(s) { s.insert(key.clone()) })
+    }
+    pub fn stream_options_refused(&self, base_url: &str) -> bool {
+        self.shared.refused.with(fn(s) { s.contains(base_url) })
+    }
+    /// `base_url`+`model` refused `field` as unrepresentable: never send it there again this session.
+    pub fn refuse_field(&self, base_url: &str, model: &str, field: &str) {
+        let key = format("{base_url}\0{model}")
+        let want = field.to_string()
+        self.shared.dropped.with_mut(
+            fn(m) {
+                let mut v = m.get(&key).cloned().unwrap_or_default()
+                if !v.iter().any(fn(f) { f == &want }) {
+                    v.push(want.clone())
+                }
+                let _ = m.insert(key.clone(), v)
+            },
+        )
+    }
+    /// Fields `base_url`+`model` refused as unrepresentable this session.
+    pub fn dropped_fields(&self, base_url: &str, model: &str) -> Vec<String> {
+        let key = format("{base_url}\0{model}")
+        self.shared.dropped.with(fn(m) { m.get(&key).cloned().unwrap_or_default() })
+    }
+    /// `base_url`+`model` refused the `reasoning` object: send `reasoning_effort` there instead.
+    pub fn refuse_reasoning_as_effort(&self, base_url: &str, model: &str) {
+        let key = format("{base_url}\0{model}")
+        self.shared.effort_routes.with_mut(fn(s) { s.insert(key.clone()) })
+    }
+    pub fn reasoning_as_effort(&self, base_url: &str, model: &str) -> bool {
+        let key = format("{base_url}\0{model}")
+        self.shared.effort_routes.with(fn(s) { s.contains(key.as_str()) })
+    }
+    /// `(retries, ms slept on backoff / Retry-After)` since creation; callers diff per turn.
+    pub fn retry_stats(&self) -> (u64, u64) {
+        (self.shared.retries.load(), self.shared.wait_ms.load())
+    }
+    pub fn note_retry(&self) {
+        let _ = self.shared.retries.fetch_add(1)
+    }
+    pub fn note_wait(&self, ms: u64) {
+        let _ = self.shared.wait_ms.fetch_add(ms)
+    }
+    /// Sleep `ms` on the cancel token; false when cancelled. Logged and skipped under `sleep_log`.
+    pub fn pause(&self, cancel: &CancelToken, clock: &Clock, ms: u64) -> bool {
+        match &self.sleep_log {
+            Some(log) => {
+                log.with_mut(fn(v) { v.push(ms) })
+                clock.advance(Duration::from_millis(ms))
+                !cancel.is_cancelled()
+            }
+            None => !cancel.sleep(Duration::from_millis(scaled_wait_ms(ms)))
+        }
+    }
+}
+
+/// `SHIBACODE_RETRY_TIME_SCALE=N` divides real retry waits by N (the reported delay is
+/// unchanged), so backoff scenarios run fast in tests.
+pub const RETRY_TIME_SCALE_ENV: &str = "SHIBACODE_RETRY_TIME_SCALE"
+
+/// `ms` divided by the env scale (>= 1); `ms` when unset or unparsable.
+pub fn scaled_wait_ms(ms: u64) -> u64 {
+    match std::env::var(RETRY_TIME_SCALE_ENV) {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 1 => ms / n
+            _ => ms
+        }
+        Err(_) => ms
+    }
+}
+
+static DEFAULT_CTX: LazyLock<LlmContext> = LazyLock::new(LlmContext::new)
+
+/// Process default for the compat wrappers (`net::send`, `stream::start_round`, `net::retry_stats`).
+pub fn default_ctx() -> &'static LlmContext {
+    DEFAULT_CTX.force()
+}
+
+/// Everything a round needs from settings (the llm layer never sees `Settings` or front-end flags).
+#[derive(Clone)]
+pub struct LlmCfg {
+    pub server_url: String
+    pub api_key: Option<String>
+    pub retry: RetryCfg
+    /// `None` = hosted 600 s, none for a local host.
+    pub first_byte_timeout: Option<Duration>
+    /// `None` = 120 s.
+    pub idle_timeout: Option<Duration>
+    /// `[provider_kinds]` as (url, kind) pairs.
+    pub provider_kinds: Vec<(String, String)>
+}
+
+impl LlmCfg {
+    pub fn new(server_url: &str, api_key: Option<String>) -> LlmCfg {
+        LlmCfg {
+            server_url: server_url.to_string(),
+            api_key,
+            retry: RetryCfg::for_chat(),
+            first_byte_timeout: None,
+            idle_timeout: None,
+            provider_kinds: Vec::new(),
+        }
+    }
+}

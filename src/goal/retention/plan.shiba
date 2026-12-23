@@ -1,0 +1,355 @@
+//! Retention: the dry-run plan.
+//!
+//! Read-only; `apply` handles destruction separately. This is the only place the classification
+//! rules live, so `/gc`, the startup sweep and `doctor` all read the same plan and a dry run can
+//! never disagree with a real run about what is about to happen.
+use pkg::goal::retention::policy::{prunable_subdirs, Policy, BUILD_CACHE_RETENTION_DAYS}
+use pkg::goal::retention::scan::{abandoned_worktrees, age_days, classify_index, live_worktree_names, measure_in, size_with_sidecars, spill_dir_of, walk_sizes, Reason, Roots}
+use pkg::session::sidecars::checkpoint_path
+
+/// Removal candidate with sidecars; bytes reported = bytes reclaimed.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub path: String
+    /// The `.db-wal`/`.db-shm` (or `.meta`) files removed alongside `path`.
+    pub sidecars: Vec<String>
+    /// Sidecar directories removed with `path` (a session's spill dir).
+    pub sidecar_dirs: Vec<String>
+    pub bytes: u64
+    pub reason: Reason
+}
+
+/// Dry-run plan: candidates and current usage.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub candidates: Vec<Candidate>
+    /// Current size of the whole data directory.
+    pub usage: Usage
+}
+
+impl Plan {
+    /// Total bytes a real run would reclaim.
+    pub fn bytes(&self) -> u64 {
+        let mut n: u64 = 0
+        for c in &self.candidates {
+            n = n.saturating_add(c.bytes)
+        }
+        n
+    }
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+}
+
+/// Data directory size breakdown by major component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub code_index: u64
+    pub sessions: u64
+    /// Per-repo cargo build caches (broken out for visibility).
+    pub build_cache: u64
+    /// Goal worktrees, live and abandoned.
+    pub worktrees: u64
+    pub other: u64
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.code_index.saturating_add(self.sessions).saturating_add(
+            self.build_cache,
+        ).saturating_add(self.worktrees).saturating_add(self.other)
+    }
+}
+
+/// Human-readable bytes, local so every surface renders them the same way.
+pub fn human_bytes(n: u64) -> String {
+    let units: [&str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let mut v = n as f64
+    let mut u: usize = 0
+    while v >= 1024.0 && u < 4 {
+        v /= 1024.0
+        u += 1
+    }
+    if u == 0 {
+        format("{n} B")
+    } else {
+        format("{v:.1} {}", units[u])
+    }
+}
+
+/// Work out what a sweep would remove, against this process's roots.
+pub fn plan(policy: &Policy) -> Result<Plan, String> {
+    plan_in(policy, &Roots::current())
+}
+
+/// [`plan`] against explicit roots, so a test never touches the process environment.
+pub fn plan_in(policy: &Policy, roots: &Roots) -> Result<Plan, String> {
+    let mut candidates: Vec<Candidate> = Vec::new()
+    let live_worktrees = live_worktree_names(roots)
+    // ---- code indexes ----
+    if let Some(dir) = roots.code_index_dir() {
+        if let Ok(entries) = std::fs::read_dir(dir.as_str()) {
+            // not a gate: candidate walk
+            for entry in entries {
+                let path = match entry {
+                    Ok(e) => e.path().to_string_lossy()
+                    Err(_) => continue
+                }
+                let Some(n) = std::path::Path::new(path.as_str()).file_name() else {
+                    continue
+                }
+                let name = n.to_string()
+                if !name.ends_with(".db") {
+                    continue  // -wal/-shm ride as sidecars of their .db
+                }
+                let Some(reason) = classify_index(&path, &name, &live_worktrees, policy) else {
+                    continue
+                }
+                let (bytes, sidecars) = size_with_sidecars(&path)
+                candidates.push(
+                    Candidate {
+                        path,
+                        sidecars,
+                        sidecar_dirs: Vec::new(),
+                        bytes,
+                        reason,
+                    },
+                )
+            }
+        }
+    }
+    // ---- expired sessions ----
+    let sessions_dir = roots.sessions.clone()
+    if let Some(days) = policy.session_days {
+        let days = u64::saturating_from(days)
+        if let Some(dir) = &sessions_dir {
+            if let Ok(entries) = std::fs::read_dir(dir.as_str()) {
+                // not a gate: candidate walk
+                for entry in entries {
+                    let path = match entry {
+                        Ok(e) => e.path().to_string_lossy()
+                        Err(_) => continue
+                    }
+                    let is_json = match std::path::Path::new(path.as_str()).extension() {
+                        Some(x) => x == "json"
+                        None => false
+                    }
+                    if !is_json {
+                        continue
+                    }
+                    // A session's sidecars are its metadata file and its journal; all
+                    // are meaningless without it.
+                    let mut sidecars: Vec<String> = Vec::new()
+                    for p in [
+                        pkg::session::meta::meta_path(&path),
+                        pkg::session::meta::journal_path(&path),
+                        checkpoint_path(&path),
+                        pkg::session::compacted::sidecar_path(&path),
+                        pkg::session::sidecars::tools_path(&path),
+                        pkg::session::elided::elided_path(&path),
+                    ] {
+                        if std::fs::exists(p.as_str()) {
+                            sidecars.push(p)
+                        }
+                    }
+                    // Turns between snapshots land only in the journal,
+                    // so the session is as young as its freshest file.
+                    let mut age: Option<u64> = age_days(&path)
+                    for s in &sidecars {
+                        if let Some(a) = age_days(s) {
+                            age = match age {
+                                Some(prev) => {
+                                    if a < prev {
+                                        Some(a)
+                                    } else {
+                                        Some(prev)
+                                    }
+                                }
+                                None => Some(a)
+                            }
+                        }
+                    }
+                    let Some(age) = age else {
+                        continue
+                    }
+                    if age < days {
+                        continue
+                    }
+                    if pkg::session::lock::is_held_for_path(dir, &path) {
+                        continue
+                    }
+                    // The spill directory rides with the session: its locators point at
+                    // a session the model has already moved past, and its bytes are
+                    // folded in so `/gc` reports what it actually reclaims.
+                    let mut sidecar_dirs: Vec<String> = Vec::new()
+                    let mut bytes: u64 = match std::fs::metadata(path.as_str()) {
+                        Ok(m) => m.len()
+                        Err(_) => 0
+                    }
+                    for s in &sidecars {
+                        if let Ok(m) = std::fs::metadata(s.as_str()) {
+                            bytes = bytes.saturating_add(m.len())
+                        }
+                    }
+                    if let Some(spill) = spill_dir_of(&path) {
+                        for (_, b) in walk_sizes(&spill) {
+                            bytes = bytes.saturating_add(b)
+                        }
+                        sidecar_dirs.push(spill)
+                    }
+                    candidates.push(
+                        Candidate {
+                            path,
+                            sidecars,
+                            sidecar_dirs,
+                            bytes,
+                            reason: Reason::ExpiredSession { days: age },
+                        },
+                    )
+                }
+            }
+        }
+    }
+    // ---- orphaned spill dirs ----
+    if let Some(dir) = &sessions_dir {
+        let spill_root = format("{dir}/spill")
+        if let Ok(entries) = std::fs::read_dir(spill_root.as_str()) {
+            // not a gate: candidate walk
+            for entry in entries {
+                let path = match entry {
+                    Ok(e) => e.path().to_string_lossy()
+                    Err(_) => continue
+                }
+                if !std::path::Path::new(path.as_str()).is_dir() {
+                    continue
+                }
+                let Some(n) = std::path::Path::new(path.as_str()).file_name() else {
+                    continue
+                }
+                let stem = n.to_string()
+                if std::fs::exists(format("{dir}/{stem}.json").as_str()) {
+                    continue  // a live session still owns this spill dir
+                }
+                let mut bytes: u64 = 0
+                for (_, b) in walk_sizes(&path) {
+                    bytes = bytes.saturating_add(b)
+                }
+                candidates.push(
+                    Candidate {
+                        path,
+                        sidecars: Vec::new(),
+                        sidecar_dirs: Vec::new(),
+                        bytes,
+                        reason: Reason::OrphanedSpill,
+                    },
+                )
+            }
+        }
+    }
+    // ---- build caches ----
+    // Swept by the fixed hard window only: a cache outlives every goal that used it, so "no
+    // worktrees exist right now" would delete it exactly when it is about to be reused.
+    if let Some(dir) = roots.build_cache_dir() {
+        if let Ok(entries) = std::fs::read_dir(dir.as_str()) {
+            // not a gate: candidate walk
+            for entry in entries {
+                let path = match entry {
+                    Ok(e) => e.path().to_string_lossy()
+                    Err(_) => continue
+                }
+                if !std::path::Path::new(path.as_str()).is_dir() {
+                    continue
+                }
+                let days = age_days(&path)
+                for c in cache_candidates(path, days, policy.build_cache_cap()) {
+                    candidates.push(c)
+                }
+            }
+        }
+    }
+    // ---- abandoned goal worktrees ----
+    if let Some(window) = policy.worktree_window() {
+        for dir in abandoned_worktrees(window, roots) {
+            let mut bytes: u64 = 0
+            for (_, b) in walk_sizes(&dir.path) {
+                bytes = bytes.saturating_add(b)
+            }
+            candidates.push(
+                Candidate {
+                    path: dir.path,
+                    sidecars: dir.sidecars,
+                    sidecar_dirs: dir.admin_dirs,
+                    bytes,
+                    reason: Reason::AbandonedWorktree { days: dir.days },
+                },
+            )
+        }
+    }
+    // Largest first: the user reading a `/gc` report wants the 1.5 GB at the top.
+    // `sort_by` is stable.
+    candidates.sort_by(fn(a, b) { b.bytes.cmp(&a.bytes) })
+    Ok(Plan { candidates, usage: measure_in(roots) })
+}
+
+/// One build cache's candidates: the size rule first, then the age rule.
+///
+/// Size is checked FIRST so the reported reason names the condition the user can act on, and so the
+/// cheap subdirectories are tried before the cliff: crossing the cap by a byte would otherwise cost
+/// a cold rebuild of the whole dependency graph. When pruning is not enough, the whole cache goes,
+/// which subsumes them — never both.
+fn cache_candidates(path: String, days: Option<u64>, cap: Option<u64>) -> Vec<Candidate> {
+    let mut bytes: u64 = 0
+    for (_, b) in walk_sizes(&path) {
+        bytes = bytes.saturating_add(b)
+    }
+    let mut out: Vec<Candidate> = Vec::new()
+    if let Some(cap) = cap {
+        if bytes > cap {
+            let prunable = prunable_subdirs(&path)
+            let mut freed: u64 = 0
+            for (_, _, b) in &prunable {
+                freed = freed.saturating_add(*b)
+            }
+            if freed > 0 && bytes.saturating_sub(freed) <= cap {
+                for (sub, what, sub_bytes) in prunable {
+                    out.push(
+                        Candidate {
+                            path: sub,
+                            sidecars: Vec::new(),
+                            sidecar_dirs: Vec::new(),
+                            bytes: sub_bytes,
+                            reason: Reason::PrunableBuildCacheSubdir { bytes: sub_bytes, what },
+                        },
+                    )
+                }
+                return out
+            }
+            out.push(
+                Candidate {
+                    path,
+                    sidecars: Vec::new(),
+                    sidecar_dirs: Vec::new(),
+                    bytes,
+                    reason: Reason::OversizedBuildCache { bytes, cap },
+                },
+            )
+            return out
+        }
+    }
+    let Some(days) = days else {
+        return out
+    }
+    if days < BUILD_CACHE_RETENTION_DAYS {
+        return out
+    }
+    out.push(
+        Candidate {
+            path,
+            sidecars: Vec::new(),
+            sidecar_dirs: Vec::new(),
+            bytes,
+            reason: Reason::ExpiredBuildCache { days },
+        },
+    )
+    out
+}
