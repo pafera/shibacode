@@ -35,6 +35,7 @@ import { playSound } from "../../lib/sound";
 import { onboardingCompleted } from "../../lib/onboarding";
 import { parseShibaArg, shibaAck, SHIBA_USAGE, type ShibaDesign } from "../../lib/shiba";
 import { useAgentStream } from "../../hooks/useAgentStream";
+import { usePeerTasks } from "../../hooks/usePeerTasks";
 import { useUiStore } from "../../stores/ui";
 import { useDomainStore } from "../../stores/domain";
 import { useSoundStore } from "../../stores/sound";
@@ -207,6 +208,9 @@ export function useConversationState(tab: Tab) {
   // ms of last local send; read by the busy reconcile below so it never fights
   // the optimistic setBusy(true) in handleSend before the backend registers the turn.
   const lastLocalSendRef = useRef(0);
+  const [sending, setSending] = useState(0);
+  // The last wake offer that was answered: one offer, one answer.
+  const seenWakeRef = useRef<object | null>(null);
   const live = useAgentStream(sessionId);
   // The mount-time attach, awaited by openSessionForTab so the two never race.
   const attachingRef = useRef<Promise<string | null> | null>(null);
@@ -494,10 +498,10 @@ export function useConversationState(tab: Tab) {
   // refuses while a goal owns the session, which is the same rule the TUI's
   // handler applies locally.
   useEffect(() => {
-    if (live.wakeOfferTick === 0 || busy || queue.length > 0) return;
-    if (!sessionId || live.goalActive) return;
     const what = live.wakeOffer;
-    if (!what) return;
+    if (!what || what === seenWakeRef.current || busy || queue.length > 0) return;
+    if (!sessionId || live.goalActive) return;
+    seenWakeRef.current = what;
     setBusy(true);
     backgroundWake(sessionId).then((accepted) => {
       if (!accepted) setBusy(false);
@@ -505,9 +509,20 @@ export function useConversationState(tab: Tab) {
       console.error("background_wake failed:", err);
       setBusy(false);
     });
-    // `live.wakeOffer` is replaced only alongside the tick.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live.wakeOfferTick, busy, queue, sessionId, live.goalActive]);
+  }, [live.wakeOffer, busy, queue, sessionId, live.goalActive]);
+
+  usePeerTasks(
+    sessionId,
+    // Not in the pass in which the effect above answers a wake offer.
+    !busy && queue.length === 0 && sending === 0 && !live.goalActive &&
+      (!live.wakeOffer || live.wakeOffer === seenWakeRef.current),
+    live.turnActive,
+    live.turnEndedTick,
+    live.peerOffer,
+    live.peerGone,
+    lastLocalSendRef,
+    setBusy,
+  );
 
   // Drain one queued prompt per idle transition: the entry is removed before
   // handleSend runs, and handleSend sets busy synchronously before its first
@@ -772,7 +787,17 @@ export function useConversationState(tab: Tab) {
     setQueue([]);
   }
 
+  /** `submit`, counted while it runs: a peer task must not overtake a command on its way. */
   async function handleSend(text: string, image?: string) {
+    setSending((n) => n + 1);
+    try {
+      await submit(text, image);
+    } finally {
+      setSending((n) => n - 1);
+    }
+  }
+
+  async function submit(text: string, image?: string) {
     // Queue before anything else so a queued prompt is replayed through this
     // same function later, taking every branch below exactly as a fresh submit
     // would. Routing it around them is how a queued `/goal` would silently

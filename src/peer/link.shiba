@@ -1,0 +1,321 @@
+//! One TLS connection between two sessions: the handshake, then a thread that moves frames.
+use std::encoding::hex
+use std::io::{ErrorKind, Read, Write}
+use std::net::TcpStream
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, CancelToken, Receiver, TryRecvError}
+use std::time::{Duration, Instant}
+
+use tls::TlsStream
+
+use pkg::base::limits::{PEER_BYE_MS, PEER_CONNECT_SECS, PEER_DEAD_SECS, PEER_HANDSHAKE_SECS, PEER_FRAMES_PER_PASS, PEER_FRAME_MS, PEER_FRAME_SAVED_MS, PEER_PING_SECS, PEER_POLL_MS}
+use pkg::peer::proof::{NONCE_BYTES, Role, Transcript, prove, random_hex, verify}
+use pkg::peer::wire::{Frame, Inbound, VERSION, clean_line, encode, quoted}
+
+/// An authenticated connection.
+pub struct Link {
+    pub stream: TlsStream
+    pub inbound: Inbound
+    /// Client side: the host's certificate, hex, and the key it gave to come back with, if any.
+    pub pin: String
+    pub key: String
+}
+
+impl Link {
+    pub fn new(stream: TlsStream) -> Link {
+        Link { stream, inbound: Inbound::default(), pin: String::new(), key: String::new() }
+    }
+}
+
+/// Why a link ended, when the other side said so: the user ended it, or the session closed.
+pub const LEFT: &str = "it disconnected"
+
+pub const CLOSING: &str = "that session closed"
+
+const ENDED: &str = "disconnected"
+
+/// Whether `why` is an accident, not somebody's decision or a peer that breaks the rules.
+pub fn was_cut(why: &str) -> bool {
+    why != ENDED && why != LEFT && why != CLOSING && !why.starts_with("the peer sent")
+}
+
+pub fn send(s: &mut TlsStream, f: &Frame) -> Result<(), String> {
+    s.write_all(&encode(f)?).map_err(fn(e) { e.message() })
+}
+
+/// Bytes into `inbound`; `false` when nothing came within the read timeout.
+fn fill(s: &mut TlsStream, inbound: &mut Inbound) -> Result<bool, String> {
+    let mut buf = [0u8; 16384]
+    match s.read(&mut buf) {
+        Ok(0) => Err("the other side closed the connection")
+        Ok(n) => {
+            inbound.push(&buf[..n])
+            Ok(true)
+        }
+        Err(e) => match e.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted => Ok(false)
+            _ => Err(e.message())
+        }
+    }
+}
+
+/// The next frame of a handshake.
+pub fn read_frame(l: &mut Link, deadline: Instant) -> Result<Frame, String> {
+    loop {
+        if let Some(f) = l.inbound.next()? {
+            return Ok(f)
+        }
+        if Instant::now() >= deadline {
+            return Err("the other side did not answer in time")
+        }
+        let _ = fill(&mut l.stream, &mut l.inbound)?
+    }
+}
+
+/// Socket timeouts for the handshake and after it.
+pub fn set_timeouts(s: &TcpStream) -> Result<(), String> {
+    s.set_read_timeout(Some(Duration::from_millis(PEER_POLL_MS))).map_err(fn(e) { e.message() })?
+    s.set_write_timeout(Some(Duration::from_secs(PEER_HANDSHAKE_SECS))).map_err(
+        fn(e) { e.message() },
+    )
+}
+
+/// A handshake read timeout long enough for TLS itself.
+fn dial(addr: std::net::SocketAddr) -> Result<TcpStream, String> {
+    let s = TcpStream::connect_timeout(addr, Duration::from_secs(PEER_CONNECT_SECS)).map_err(
+        fn(e) { format("cannot reach {addr}: {}", e.message()) },
+    )?
+    let t = Some(Duration::from_secs(PEER_HANDSHAKE_SECS))
+    s.set_read_timeout(t).map_err(fn(e) { e.message() })?
+    s.set_write_timeout(t).map_err(fn(e) { e.message() })?
+    Ok(s)
+}
+
+/// Run `f` on a fresh connection; the socket closes when `f` outlives the handshake time, however
+/// slowly the other side feeds it.
+fn guarded<T>(addr: std::net::SocketAddr, f: impl FnOnce(TcpStream) -> Result<T, String>) -> Result<
+    T,
+    String,
+> {
+    let s = dial(addr)?
+    let watch = s.try_clone().map_err(fn(e) { e.message() })?
+    let done = Arc::new(AtomicBool::new(false))
+    let over = done.clone()
+    let _ = std::thread::spawn(
+        move fn() {
+            let end = Instant::now() + Duration::from_secs(PEER_HANDSHAKE_SECS)
+            while !over.load() {
+                if Instant::now() >= end {
+                    let _ = watch.shutdown(std::net::Shutdown::Both)
+                    return
+                }
+                std::thread::sleep(Duration::from_millis(50))
+            }
+        },
+    )
+    let r = f(s)
+    done.store(true)
+    r
+}
+
+/// The client's side. `pin` is the certificate a local registry entry names; without one the
+/// certificate is whatever the address shows, and the proofs decide.
+pub fn connect(
+    addr: std::net::SocketAddr,
+    pin: Option<&str>,
+    secret: &str,
+    client_name: &str,
+    host_name: &str,
+) -> Result<Link, String> {
+    let fp = match pin {
+        Some(p) => hex::decode(p).map_err(fn(_) { "bad certificate fingerprint".to_string() })?
+        None => guarded(addr, fn(s) { TlsStream::peer_fingerprint(s, "") })?
+    }
+    // The proofs too: a read returns only with a whole TLS record, which can come a byte at a time.
+    guarded(
+        addr,
+        fn(s) {
+            introduce(TlsStream::connect_pinned(s, "", &fp)?, &fp, secret, client_name, host_name)
+        },
+    )
+}
+
+fn introduce(
+    stream: TlsStream,
+    fp: &[u8],
+    secret: &str,
+    client_name: &str,
+    host_name: &str,
+) -> Result<Link, String> {
+    set_timeouts(stream.socket())?
+    let mut l = Link::new(stream)
+    let deadline = Instant::now() + Duration::from_secs(PEER_HANDSHAKE_SECS)
+    let mut t = Transcript {
+        client_name: client_name.to_string(),
+        host_name: host_name.to_string(),
+        client_nonce: random_hex(NONCE_BYTES),
+        host_nonce: String::new(),
+        fingerprint: hex::encode(fp),
+    }
+    let mut hello = Frame::new("hello")
+    hello.from = t.client_name.clone()
+    hello.to = t.host_name.clone()
+    hello.state = VERSION.to_string()
+    hello.text = t.client_nonce.clone()
+    send(&mut l.stream, &hello)?
+    let c = expect(&mut l, "challenge", deadline)?
+    t.host_nonce = c.text
+    let mut p = Frame::new("proof")
+    p.text = prove(secret, Role::Client, &t)
+    send(&mut l.stream, &p)?
+    let w = expect(&mut l, "welcome", deadline)?
+    if !verify(secret, Role::Host, &t, &w.text) {
+        return Err(
+            "the other side could not prove that it knows the pairing secret; someone may be intercepting the connection",
+        )
+    }
+    l.pin = t.fingerprint
+    if w.id.len() == NONCE_BYTES * 2 {
+        l.key = w.id
+    }
+    Ok(l)
+}
+
+fn expect(l: &mut Link, kind: &str, deadline: Instant) -> Result<Frame, String> {
+    let f = read_frame(l, deadline)?
+    if f.kind == kind {
+        return Ok(f)
+    }
+    if f.kind == "refused" {
+        return Err(format("refused:\n{}", quoted(&clean_line(&f.text, 200))))
+    }
+    Err("the other side is not a shibacode session")
+}
+
+/// Move frames until either side ends the link; returns why it ended. `fresh` gives the newest
+/// status to send, if it changed: one at a time, so a slow peer cannot make them pile up.
+pub fn run<S, F>(
+    l: Link,
+    out: &Receiver<Frame>,
+    stop: &CancelToken,
+    fresh: S,
+    on: F,
+) -> String where S: FnMut() -> Option<Frame>, F: FnMut(Frame) {
+    run_until_silent(l, out, stop, Duration::from_secs(PEER_DEAD_SECS), fresh, on)
+}
+
+/// `run`, for a link that counts as dead after `dead` without a byte.
+pub fn run_until_silent<S, F>(
+    mut l: Link,
+    out: &Receiver<Frame>,
+    stop: &CancelToken,
+    dead: Duration,
+    fresh: S,
+    on: F,
+) -> String where S: FnMut() -> Option<Frame>, F: FnMut(Frame) {
+    // A send can block on a peer that reads slowly; a cancelled link must not wait for it.
+    if let Ok(socket) = l.stream.socket().try_clone() {
+        let ended = stop.clone()
+        let _ = std::thread::spawn(
+            move fn() {
+                ended.wait()
+                std::thread::sleep(Duration::from_millis(PEER_BYE_MS))
+                let _ = socket.shutdown(std::net::Shutdown::Both)
+            },
+        )
+    }
+    let why = pump(&mut l, out, stop, dead, fresh, on)
+    stop.cancel()
+    why
+}
+
+fn pump<S, F>(
+    l: &mut Link,
+    out: &Receiver<Frame>,
+    stop: &CancelToken,
+    dead: Duration,
+    mut fresh: S,
+    mut on: F,
+) -> String where S: FnMut() -> Option<Frame>, F: FnMut(Frame) {
+    let mut heard = Instant::now()
+    let mut pinged = Instant::now()
+    let mut counted = Instant::now()
+    let mut saved = PEER_FRAME_SAVED_MS
+    // Frames may be left in `inbound` from the last pass.
+    let mut more = false
+    loop {
+        for _ in 0..PEER_FRAMES_PER_PASS {
+            if stop.is_cancelled() {
+                break
+            }
+            match out.try_recv() {
+                Ok(f) => if let Err(e) = send(&mut l.stream, &f) {
+                    return e
+                }
+                Err(TryRecvError::Empty) => break
+                Err(TryRecvError::Disconnected) => return ENDED.to_string()
+            }
+        }
+        if stop.is_cancelled() {
+            let bye = fresh().filter(fn(f) { f.kind == "bye" }).unwrap_or(Frame::new("bye"))
+            let _ = send(&mut l.stream, &bye)
+            return ENDED.to_string()
+        }
+        if let Some(f) = fresh() {
+            if let Err(e) = send(&mut l.stream, &f) {
+                return e
+            }
+        }
+        let got = if more {
+            Ok(true)
+        } else {
+            fill(&mut l.stream, &mut l.inbound)
+        }
+        match got {
+            Ok(true) => heard = Instant::now()
+            Ok(false) => if heard.elapsed() > dead {
+                return "no answer"
+            }
+            Err(e) => return e
+        }
+        more = true
+        for _ in 0..PEER_FRAMES_PER_PASS {
+            match l.inbound.next() {
+                Ok(Some(f)) => {
+                    let since = counted.elapsed().as_millis().min(1000) as u64
+                    counted = Instant::now()
+                    saved = (saved + since).min(PEER_FRAME_SAVED_MS)
+                    if saved < PEER_FRAME_MS {
+                        std::thread::sleep(Duration::from_millis(PEER_FRAME_MS - saved))
+                        counted = Instant::now()
+                        saved = PEER_FRAME_MS
+                    }
+                    saved -= PEER_FRAME_MS
+                    if stop.is_cancelled() {
+                        return ENDED.to_string()
+                    }
+                    match f.kind {
+                        "ping" => {}
+                        "bye" => return if f.state == "closing" {
+                            CLOSING.to_string()
+                        } else {
+                            LEFT.to_string()
+                        }
+                        _ => on(f)
+                    }
+                }
+                Ok(None) => {
+                    more = false
+                    break
+                }
+                Err(e) => return e
+            }
+        }
+        if pinged.elapsed() > Duration::from_secs(PEER_PING_SECS) {
+            pinged = Instant::now()
+            if let Err(e) = send(&mut l.stream, &Frame::new("ping")) {
+                return e
+            }
+        }
+    }
+}

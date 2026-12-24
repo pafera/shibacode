@@ -172,15 +172,24 @@ class Pty:
         # The child chdirs into the sandbox before execve, so a relative
         # argv[0] would not resolve there (exit 127, empty screen).
         argv = [os.path.abspath(argv[0])] + list(argv[1:])
+        # macOS drops a session leader's unread output about 0.5 s after it exits, so a reader that
+        # stalls loses the last line. A small parent leads the session and leaves once all is read.
+        rd, wr = os.pipe()
         pid, fd = pty.fork()
-        if pid == 0:  # child
+        if pid == 0:
             try:
+                app = os.fork()
+                if app:
+                    self._lead(app, wr)
                 os.chdir(cwd)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
                 os.execve(argv[0], argv, env)
             except BaseException:  # noqa: BLE001
                 os._exit(127)
-        self.pid, self.fd = pid, fd
+        os.close(wr)
+        self.leader, self.fd = pid, fd
+        self.report = os.fdopen(rd, "rb", 0)  # unbuffered, so `select` sees what is unread
+        self.pid = int(self.report.readline())  # the app itself: for signals and `ps`
         self.buf = b""
         self.eof = False
         # Bytes `wait` read while polling: the next `read` returns them, so the screen sees them.
@@ -189,11 +198,29 @@ class Pty:
         # exit code after the steps ran) must answer from here, not from `waitpid` again.
         self.status = None
 
+    @staticmethod
+    def _lead(app, wr):
+        """In the session leader: report the app's pid and exit code, and exit once all is read."""
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            # Copies of the other scenarios' ptys and pipes would keep those open.
+            os.closerange(3, wr)
+            os.closerange(wr + 1, 4096)
+            os.write(wr, b"%d\n" % app)
+            _, status = os.waitpid(app, 0)
+            os.write(wr, b"%d\n" % os.waitstatus_to_exitcode(status))
+            termios.tcdrain(1)
+        finally:
+            os._exit(0)
+
     def read(self, timeout):
         """Whatever arrived within `timeout` seconds (b"" on a quiet pty)."""
         if self.pending:
             chunk, self.pending = self.pending, b""
             return chunk
+        return self._read_pty(timeout)
+
+    def _read_pty(self, timeout):
         if self.eof:
             return b""
         r, _, _ = select.select([self.fd], [], [], timeout)
@@ -214,13 +241,15 @@ class Pty:
         try:
             os.write(self.fd, data)
         except OSError:
-            self.eof = True
+            pass  # the child is gone, but its last output may still be unread: `read` finds the end
 
     def resize(self, rows, cols):
         self.rows, self.cols = rows, cols
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def signal(self, name):
+        if select.select([self.report], [], [], 0)[0]:
+            return  # it exited, and its pid may be another process by now
         try:
             os.kill(self.pid, getattr(signal, "SIG" + name))
         except ProcessLookupError:
@@ -233,18 +262,19 @@ class Pty:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                pid, _ = os.waitpid(self.leader, os.WNOHANG)
             except ChildProcessError:
                 # Someone else reaped it (the harness never does, but be safe).
                 self.status = "reaped"
                 return self.status
             if pid:
-                self.status = os.waitstatus_to_exitcode(status)
+                line = self.report.readline()
+                self.status = int(line) if line else "lost"
                 return self.status
-            if self.pending:
+            # All of it, not one chunk: the leader exits only once everything is read.
+            self.pending += self._read_pty(0.05)
+            if self.eof:
                 time.sleep(0.05)
-            else:
-                self.pending = self.read(0.05)
         self.status = "timeout"
         return self.status
 
@@ -253,9 +283,12 @@ class Pty:
             os.close(self.fd)
         except OSError:
             pass
-        if self.status is None:
+        self.report.close()
+        if self.status in (None, "timeout"):
+            deadline = time.time() + 2
             try:
-                os.waitpid(self.pid, os.WNOHANG)
+                while os.waitpid(self.leader, os.WNOHANG)[0] == 0 and time.time() < deadline:
+                    time.sleep(0.01)
             except ChildProcessError:
                 pass
 
@@ -319,7 +352,10 @@ def drain(p, screen, settle_ms, limit_s, scale=True):
         if cur != last:
             last = cur
             last_change = time.time()
-        if time.time() - last_change >= settle:
+        # A child that exited has written everything: read on to the end of it, unless a process it
+        # left behind keeps the pty open.
+        exited = p.status not in (None, "timeout")
+        if time.time() - last_change >= (max(settle, 2.0) if exited else settle):
             # A starved child that has not been scheduled yet is not "done": give it more time.
             if p.eof or not child_runnable(p.pid) or time.time() > deadline:
                 return
@@ -444,6 +480,17 @@ def compare_areas(sc):
     return sc.get("compare") or ["history"]
 
 
+def without_gap(rows):
+    """`rows` with each run of blank ones below the last output, so the free rows too, as one.
+
+    How many there are depends on whether a frame showed the taller viewport of a reply on its way:
+    that scrolls the screen, and no terminal can take a scroll back.
+    """
+    live = max((i + 1 for i, r in enumerate(rows) if r.startswith(("▌", "shibacode: log"))), default=0)
+    return rows[:live] + [r for i, r in enumerate(rows[live:], live)
+                          if r.strip() or i == live or rows[i - 1].strip()]
+
+
 def diff_area(want, got, area):
     """Unified-diff text for one area, or None when it matches."""
     import difflib
@@ -458,6 +505,8 @@ def diff_area(want, got, area):
             "golden/modes", "run/modes", lineterm="", n=2))
     a = a or []
     b = b or []
+    if area == "history":
+        a, b = without_gap(a), without_gap(b)
     if a == b:
         return None
     return "\n".join(difflib.unified_diff(a, b, f"golden/{area}", f"run/{area}", lineterm="", n=2))

@@ -8,6 +8,13 @@ describe("SystemMessage", () => {
     expect(getByText("committed: abc123")).toBeTruthy();
   });
 
+  it("marks another session's lines with a border that wraps with them", () => {
+    const { container, getByText } = render(<SystemMessage text={"task 1 from `a`:\n│ fix it\n│ now"} />);
+    expect(container.querySelectorAll("[data-peer-text]")).toHaveLength(2);
+    expect(getByText("fix it").style.borderLeft).toContain("2px solid");
+    expect(getByText("task 1 from `a`:").hasAttribute("data-peer-text")).toBe(false);
+  });
+
   it("renders an attached table's header and cells", () => {
     const tables: ReportTable[] = [
       {

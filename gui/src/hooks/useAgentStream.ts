@@ -61,8 +61,11 @@ export interface LiveState {
   // Bumped by `background_work_ready` — the agent offering to resume a turn on
   // finished background work. The conversation state accepts the offer when
   // idle; `wakeOffer` says what finished, for the notice it prints.
-  wakeOfferTick: number;
   wakeOffer: { jobs: number; subagents: number } | null;
+  // A task of another session that may run: `usePeerTasks` starts it when idle. A new object per offer.
+  peerOffer: { task: number } | null;
+  // A started task that turned out to be gone, so no turn follows. A new object each time.
+  peerGone: { task: number } | null;
   // Bumped by terminal events, only for turns a voice submission started, so
   // the speak trigger fires exactly once per voice turn (avoids a race with
   // lastSubmitWasVoice clearing in the same dispatch). Not bumped by compact_done.
@@ -158,8 +161,9 @@ export function emptyLive(): LiveState {
     pendingTurnSummary: null,
     pendingApproval: null,
     turnEndedTick: 0,
-    wakeOfferTick: 0,
     wakeOffer: null,
+    peerOffer: null,
+    peerGone: null,
     voiceTurnEndedTick: 0,
     mcpStatus: {},
     voiceInterim: null,
@@ -383,7 +387,13 @@ export function liveReducer(s: LiveState, ev: WireEvent): LiveState {
       // An offer, not a turn: the resume effect in `useConversationState`
       // accepts it when this tab is idle, and the agent re-offers later if it
       // is not. Nothing in the transcript changes here.
-      return { ...s, wakeOfferTick: s.wakeOfferTick + 1, wakeOffer: { jobs: ev.jobs, subagents: ev.subagents } };
+      return { ...s, wakeOffer: { jobs: ev.jobs, subagents: ev.subagents } };
+
+    case "peer_task_ready":
+      return { ...s, peerOffer: { task: ev.task } };
+
+    case "peer_task_gone":
+      return { ...s, peerGone: { task: ev.task } };
 
     case "turn_done": {
       const withMessage = s.streaming || s.thinking
@@ -464,11 +474,12 @@ export function liveReducer(s: LiveState, ev: WireEvent): LiveState {
       return { ...s, streaming: "", thinking: "", finalized: flushed, turnActive: true };
     }
 
-    case "compact_done":
-      // Discard the streamed summary (internal, not a real turn); end the
-      // operation here since manual /compact never emits turn_done, so busy
-      // would otherwise stay stuck.
-      return { ...s, streaming: "", thinking: "", finalized: [...s.finalized, { kind: "system", text: ev.text }], turnEndedTick: s.turnEndedTick + 1, turnActive: false };
+    case "compact_done": {
+      // Discard the streamed summary: it is internal, not a reply.
+      const done = { ...s, streaming: "", thinking: "", finalized: [...s.finalized, { kind: "system" as const, text: ev.text }] };
+      // A manual /compact never emits turn_done, so it ends here; a turn around it goes on.
+      return ev.in_turn ? done : { ...done, turnEndedTick: s.turnEndedTick + 1, turnActive: false };
+    }
 
     case "user_echo": {
       // A prompt injected via hands-free or /goal, bypassing the frontend's

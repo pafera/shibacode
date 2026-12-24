@@ -8,6 +8,7 @@ For people who use shibacode. To change shibacode itself, start with
 - [Plan mode](#plan-mode) — research first, edit after approval
 - [Reviewing and undoing](#reviewing-and-undoing) — `/diff`, `/commit`, `/undo`
 - [Sessions](#sessions) — resume, branch, search
+- [Working together](#working-together) — connect several sessions on one repository
 - [`/goal`](#goal) — the autonomous loop
 - [`/task`](#task) — the lighter, worktree-isolated variant
 - [Subagents](#subagents) — delegation, and per-type models
@@ -746,6 +747,56 @@ mid-run.
   reasoning quality, and it runs often on long sessions — point it at a
   cheaper provider with `/compactmodel <url>` (`/compactmodel model <id>` to
   pick the model, `/compactmodel clear` to go back to the chat model).
+
+---
+
+## Working together
+
+Several shibacode sessions can work on one repository, on one computer or on several in the same local network. One
+session is the **coordinator**; the others connect to it, and each one sees all the others. Every session keeps its own
+clone (or worktree) and branch. Code moves only through git; the link carries status, file claims and tasks.
+
+On the same computer:
+
+```
+/name lead          in the coordinator
+/connect lead       in every other session
+```
+
+Over the local network, the coordinator also types `/listen`, which prints a line like this one for the other computer:
+
+```
+/connect 192.168.1.20:lead 7K2M-QX4D-0RTB-91WZ
+```
+
+Each code works once, for 10 minutes; `/listen 3` prints three. The link is encrypted, and both sides prove that they
+know the code. Only private IPv4 addresses are accepted. `/listen off` closes the door and leaves connected
+sessions alone, but they cannot come back by themselves after that.
+
+When a link drops, for example because a laptop slept, the session that connected dials again for about 30 minutes;
+`/peer disconnect` stops it. The coordinator's port stays open for as long, unless it types `/listen off`. A coordinator on the same computer may even have been restarted, if it took its name again:
+then its tasks wait for your OK, also after `--auto`. Over the network a restart needs a new code. File claims and
+unfinished tasks end with the dropped link.
+
+A session that you resume takes its name again, until `/name off`, or `Hide` in the GUI, makes it forget the name. Every saved session that kept that name
+forgets it.
+
+- **Tasks.** `/peer send <name> <task>`, or the model with its `peer` tool, gives another session a task. It is shown there and
+  **waits** until its user types `/peer accept <n>` or `/peer reject <n>`; `/peer show <n>` prints it again in full. The task then runs under that session's own permission
+  mode, and its report comes back. `/connect --auto` lets the coordinator's own tasks run without asking. Combined with
+  agent mode this lets the coordinator run commands on your computer: use it only between sessions that are all yours.
+  Tasks that another member sends through the coordinator always ask.
+  A task that waits behind a running turn is dropped when you disconnect; `/peer reject <n>` also gives up one that has started.
+- **Claims.** The model claims files or directories before it edits them. A claim that overlaps another session's is refused.
+  Claims are an agreement between the agents, not a lock: nothing stops an edit outside of them.
+- **`/peer`** shows every session's branch, commit, note and claims, and the tasks. `/peer disconnect` ends the link.
+
+Links end with the session. A resumed session has its name again, but connect it again yourself.
+
+In the GUI, the **🔗 Peers** button beside the message box opens a dialog for all of this. Give the session a name and choose
+**Make visible**; the dialog in another window then lists it with a **Connect** button. **Open to the local network** shows
+one line for each other computer to paste into its own dialog (or terminal). Tasks from other sessions wait in the dialog,
+and the button shows how many. **Hide** removes the session from the list; connected sessions stay.
 
 ---
 
@@ -1826,6 +1877,7 @@ in the GUI. A test (`src/docs_drift_tests.shiba`) checks this table against
 | `/compact` | summarize the conversation and replace history with the summary | both |
 | `/compactmodel` | pick a cheaper provider/model for compaction (/compact and autocompact), or /compactmodel clear to use the chat model | TUI |
 | `/config` | show resolved config paths, active provider, model, and sampling | both |
+| `/connect` | join another shibacode session as a member: `/connect <name>` on this computer, `/connect <host>[:<port>]:<name> <code>` on the local network; `--auto` runs the tasks it sends without asking (see [Working together](#working-together)) | TUI |
 | `/context` | show the context window and a breakdown of what fills it (system prompt, history partitions, tool schemas), or set the max context length manually (e.g. /context 256k, /context 262144, /context auto) | both |
 | `/copy` | copy the last assistant reply to the system clipboard (OSC 52 — works over ssh; the terminal emulator must support it) | TUI |
 | `/cost` | what this session and this provider have cost, including provider-cache collapses (alias of `/usage`) | TUI |
@@ -1848,13 +1900,16 @@ in the GUI. A test (`src/docs_drift_tests.shiba`) checks this table against
 | `/instructions` | manage extra instruction files read alongside SHIBACODE.md (add/remove/reset). A directory with neither falls back to its `AGENTS.md`, then `CLAUDE.md`; an empty `SHIBACODE.md` turns that off | TUI |
 | `/issue` | fetch a GitHub issue (`gh issue view <n> --json …`, same credential stance as `/pr`) and add its title/body/labels/comments to the conversation as the next turn, fenced as untrusted data | both |
 | `/keys` | customize keyboard shortcuts | TUI |
+| `/listen` | let sessions on the local network join this one, with a one-time pairing code each (`/listen <n>` for n codes, `/listen off`) | TUI |
 | `/lsp` | list supported LSPs and set per-language binary overrides (e.g. /lsp, /lsp csharp, /lsp csharp roslyn-language-server, /lsp csharp default, /lsp default all) | TUI |
 | `/mcp` | list, enable, disable, add, or remove MCP servers, authorize a remote one with OAuth, or list/run their prompts or resources (e.g. /mcp, /mcp enable filesystem, /mcp login github, /mcp prompts, /mcp prompt <server> <name>, /mcp resources, /mcp resource <server> <uri>) | TUI |
 | `/memory` | review note proposals the agent never recorded (/memory accept\|drop <n>) | both |
 | `/metrics` | show live session metrics (tool calls, recoveries, loops, latency) | both |
 | `/models` | list models from the current provider | both |
+| `/name` | name this session, so that your other sessions on this computer can `/connect` to it; `/name off` hides it | TUI |
 | `/new` | start a new session in this cwd | both |
 | `/parallel` | show or set concurrency caps (e.g. /parallel subagents 4, /parallel goals 2, /parallel tools 8, /parallel reset) | TUI |
+| `/peer` | show connected sessions, their claims and tasks; `/peer show`, `/peer accept` and `/peer reject` with a task number, `/peer send <name> <task>`, `/peer status <text>`, `/peer disconnect [name]` | TUI |
 | `/plan` | alias of `/planmode` — enter/exit plan mode (read-only research; approve the agent's plan to unlock edits) | TUI |
 | `/planmode` | toggle plan mode (read-only research; writes unlock after you approve the agent's plan) | both |
 | `/pr` | propose a GitHub pull request for this branch (`/pr create [--draft]` pushes and opens it, `/pr status` shows the existing one) | both |

@@ -64,3 +64,11 @@ describe("promptHistoryStore", () => {
     expect(await getPrompts("/p")).toEqual([entry("a")]);
   });
 });
+
+it("keeps no pairing code", async () => {
+  const { withoutCode } = await import("./promptHistoryStore");
+  expect(withoutCode("/connect 10.0.0.2:lead ABCD-EFGH-JKMN-PQRS --auto")).toBe("/connect 10.0.0.2:lead --auto");
+  expect(withoutCode("/connect ABCD-EFGH-JKMN-PQRS")).toBe("/connect");
+  expect(withoutCode("/connect lead")).toBe("/connect lead");
+  expect(withoutCode("say  /connect x")).toBe("say  /connect x");
+});

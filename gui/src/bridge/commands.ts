@@ -26,6 +26,7 @@ export * from "./generated/mcp_panel";
 export * from "./generated/mod";
 export * from "./generated/model_options_panel";
 export * from "./generated/parallel_panel";
+export * from "./generated/peer_dialog";
 export * from "./generated/provider_panel_scopes";
 export * from "./generated/provider_panel";
 export * from "./generated/secrets_panel";

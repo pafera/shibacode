@@ -18,7 +18,7 @@ describe("liveReducer compaction lifecycle", () => {
     expect(s.streaming).not.toBe("");
     expect(s.turnActive).toBe(true);
 
-    s = liveReducer(s, { kind: "compact_done", text: "compacted 12 messages → summary (345 tokens)" });
+    s = liveReducer(s, { kind: "compact_done", text: "compacted 12 messages → summary (345 tokens)", in_turn: false });
     // Summary is dropped (never committed as an assistant message).
     expect(s.streaming).toBe("");
     expect(s.thinking).toBe("");
@@ -40,5 +40,15 @@ describe("liveReducer compaction lifecycle", () => {
       { kind: "system", text: "compacting context…" },
     ]);
     expect(s.streaming).toBe("");
+  });
+
+  it("leaves a turn running after its own compaction", () => {
+    let s = liveReducer(emptyLive(), { kind: "token", text: "real reply so far" });
+    s = liveReducer(s, { kind: "compact_started", text: "compacting context…" });
+    s = liveReducer(s, { kind: "token", text: "summary" });
+    s = liveReducer(s, { kind: "compact_done", text: "compacted", in_turn: true });
+    expect(s.streaming).toBe("");
+    expect(s.turnActive).toBe(true);
+    expect(s.turnEndedTick).toBe(0);
   });
 });

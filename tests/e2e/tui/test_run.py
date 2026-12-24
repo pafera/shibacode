@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for run.py's failed-list persistence. `python3 -m unittest tests/e2e/tui/test_run.py`."""
+"""Unit tests for run.py's failed list, first paint and pty. `python3 -m unittest tests/e2e/tui/test_run.py`."""
 import os
+import select
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +61,61 @@ class FirstPaint(unittest.TestCase):
         # send, so the wait ends rather than burning the timeout.
         p = FakePty([b"starting"], eof=True)
         self.assertTrue(run.wait_first_paint(p, FakeScreen(), 5.0))
+
+
+@unittest.skipIf(sys.platform == "win32", "needs a Unix pty")
+class LastOutput(unittest.TestCase):
+    def test_a_stalled_reader_still_gets_the_last_line(self):
+        # Not `/bin/sh`: it waits for its output to be read, most programs do not.
+        code = "import os; os.write(1, b'LAST'); os._exit(7)"
+        p = run.Pty([sys.executable, "-I", "-c", code], dict(os.environ), "/", (24, 80))
+        try:
+            time.sleep(2)
+            self.assertEqual(p.wait(10), 7)
+            self.assertIn(b"LAST", p.read(1))
+        finally:
+            p.close()
+
+    def test_a_signal_reaches_the_program(self):
+        p = run.Pty(["/bin/sleep", "30"], dict(os.environ), "/", (24, 80))
+        try:
+            p.signal("KILL")
+            self.assertEqual(p.wait(10), -9)
+        finally:
+            p.close()
+
+    def test_an_exited_program_gets_no_signal(self):
+        p = run.Pty(["/usr/bin/true"], dict(os.environ), "/", (24, 80))
+        try:
+            self.assertTrue(select.select([p.report], [], [], 10)[0])
+            with unittest.mock.patch.object(run.os, "kill") as kill:
+                p.signal("KILL")
+            kill.assert_not_called()
+            self.assertEqual(p.wait(10), 0)
+        finally:
+            p.close()
+
+    def test_close_leaves_no_zombie(self):
+        p = run.Pty(["/bin/sleep", "30"], dict(os.environ), "/", (24, 80))
+        p.signal("KILL")
+        p.close()
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(p.leader, os.WNOHANG)
+
+
+class FreeRows(unittest.TestCase):
+    def test_only_the_rows_above_the_input_may_vary(self):
+        want = {"history": ["▌ one", "", "▌ two", "", "", "key:", "", "  STATUS"]}
+        for rows, same in [
+            (["▌ one", "", "▌ two", "", "key:", "", "  STATUS"], True),
+            (["▌ one", "", "", "▌ two", "", "", "key:", "", "  STATUS"], False),
+            (["▌ one", "▌ two", "", "", "key:", "", "  STATUS"], False),
+            (["▌ one", "", "▌ two", "key:", "", "  STATUS"], False),
+            (["▌ one", "", "▌ two", "", "", "key:", "  STATUS"], False),
+        ]:
+            self.assertEqual(run.diff_area(want, {"history": rows}, "history") is None, same, rows)
+        full = ["▌ one", "▌ two"]
+        self.assertEqual(run.without_gap(full), full)
 
 
 class FakePty:

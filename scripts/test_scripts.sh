@@ -315,5 +315,15 @@ got=$(flags_after "$scratch/uname-win" 0 '--no-daemon')
 got=$(flags_after "$scratch/uname-mac" 1 '--no-daemon')
 [ "$got" = '[--no-daemon]' ] || note "unsandboxed.sh added the flag off Windows: $got"
 
+# The TUI runner's own tests; it needs a Unix pty.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *)
+    . scripts/python.sh
+    "$PYTHON" -m unittest tests/e2e/tui/test_run.py >"$scratch/test_run.log" 2>&1 ||
+      { cat "$scratch/test_run.log" >&2; note 'tests/e2e/tui/test_run.py failed'; }
+    ;;
+esac
+
 [ "$fail" = 0 ] || { echo 'test_scripts: FAIL' >&2; exit 1; }
 echo 'test_scripts: ok'

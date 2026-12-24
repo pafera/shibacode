@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { saveUserPromptDelta } from "../bridge/commands";
-import { appendPrompt, getPrompts, subscribe } from "./promptHistoryStore";
+import { appendPrompt, getPrompts, subscribe, withoutCode } from "./promptHistoryStore";
 
 // Cycle through all user prompts in the project via ArrowUp/Down in the
 // Composer. navigateUp saves the draft on first call, returns the next older
@@ -62,8 +62,9 @@ export function usePromptHistoryCycle(cwd: string | undefined) {
   // Persist via Tauri and prepend to local history (optimistic: prepends even
   // if the backend write fails).
   const submitPrompt = useCallback(
-    async (text: string) => {
+    async (typed: string) => {
       if (!cwd) return;
+      const text = withoutCode(typed);
       try {
         await saveUserPromptDelta(cwd, text);
       } catch (err) {

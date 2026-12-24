@@ -60,7 +60,11 @@ def _pid_deltas(nodes):
 def _pid_fix(rec, deltas):
     """Byte counters embed the pid's digit count (`pid 4655`) and `[ran in]` lines: make them width- and load-independent."""
     turns = rec.get("turns") if isinstance(rec, dict) else None
-    if not isinstance(turns, list) or len(turns) != len(deltas) or not any(deltas):
+    if not isinstance(turns, list):
+        return
+    # A journal record holds the turns from `turns_from` on.
+    deltas = deltas[rec.get("turns_from") or 0:]
+    if len(turns) != len(deltas) or not any(deltas):
         return
     for t, d in zip(turns, deltas):
         b = ((t or {}).get("tool_stats") or {}).get("bash")

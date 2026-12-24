@@ -99,6 +99,8 @@ export type WireEvent =
   | { kind: "turn_done" }
   | { kind: "background_work_ready"; jobs: number; subagents: number }
   | { kind: "turn_complete"; index: number; prompt: string; elapsed_ms: number; tool_call_count: number; prompt_tokens: number; billed_prompt_tokens: number; billed_cache_hit_tokens: number; completion_tokens: number; prompt_cache_hit_tokens: number | null; reasoning_tokens: number | null; started_at: string; llm_wait_ms: number; tool_exec_ms: number; subagent_wait_ms: number; subagent_prompt_tokens: number; subagent_cached_prompt_tokens: number; subagent_completion_tokens: number; approval_wait_ms: number; round_trip_count: number; stale_bytes_reclaimed: number; cross_turn_cache_hits: number; cross_turn_bytes_saved: number; compaction_count: number; compaction_tokens_saved: number; provider_cache_collapse_tokens: number; provider_cache_collapses: number; retry_count: number; model: string; server_url: string; cost_cents: number | null; cost_millicents: number | null; edit_tolerant_recoveries: number; json_repairs_applied: number; json_repair_passes: [string, number][]; tool_timeouts: number; tool_errors: number; no_progress_round_trips: number; context_peak_tokens: number; turn_end_reason: string | null }
+  | { kind: "peer_task_ready"; task: number }
+  | { kind: "peer_task_gone"; task: number }
   | { kind: "turn_cancelled"; message: string }
   | { kind: "round_reissued"; cause: string; attempt: number; max: number }
   | { kind: "error"; message: string }
@@ -112,7 +114,7 @@ export type WireEvent =
   // loop detection, context exhaustion). notice_kind (`kind` is taken) discriminates the subtype.
   | { kind: "notice"; notice_kind: NoticeKind; text: string }
   | { kind: "compact_started"; text: string }
-  | { kind: "compact_done"; text: string }
+  | { kind: "compact_done"; text: string; in_turn: boolean }
   | { kind: "user_echo"; text: string }
   | { kind: "mcp_status"; servers: { name: string; connected: boolean }[] }
   | { kind: "voice_interim"; text: string }
@@ -390,6 +392,49 @@ export interface ParallelSettings {
   goals_source: string;
   tools: number;
   tools_source: string;
+}
+
+/** One session in a peer group, as `peer/wire.shiba` sends it. */
+export interface PeerStatus {
+  name: string;
+  host: string;
+  branch: string;
+  head: string;
+  origin: string;
+  note: string;
+  claims: string[];
+  link: number;
+}
+
+export interface PeerTask {
+  n: number;
+  from: string;
+  text: string;
+  /** Accepted, and not reported yet. */
+  running: boolean;
+}
+
+export interface PeerState {
+  name: string | null;
+  /** Other sessions on this computer can find it. */
+  visible: boolean;
+  /** Open to the local network. */
+  listening: boolean;
+  /** A pairing code is still good. */
+  pairing: boolean;
+  /** The session this one is connected to. */
+  coordinator: string | null;
+  /** The session whose dropped link is dialled again. */
+  reconnecting: string | null;
+  auto: boolean;
+  /** This session first; empty while no link is up. */
+  sessions: PeerStatus[];
+  tasks: PeerTask[];
+}
+
+export interface PeerNearby {
+  name: string;
+  cwd: string;
 }
 
 /** Sparse per-project timeout overrides. The host omits each key entirely

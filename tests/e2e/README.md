@@ -96,6 +96,7 @@ Order-insensitive: dict keys everywhere (only raw request bodies are order-sensi
 | bash timeout notice | `(pid N, running 00:01)` -> `(pid <PID>, running <T>)` |
 | `turns[].tool_stats.bash.bytes` | the pid notice is counted in the byte total, so the total moves with the pid's digit count: `compare/session.py` subtracts `digits - 5` per pid notice in that turn's tool messages (goldens were recorded with 5-digit pids), i.e. bytes are compared as if every pid had 5 digits. Applied to both goldens and actual, so the comparison is width-independent |
 | bash elapsed note | `[ran in N.Ns]` + newline (bash `elapsed_note`, printed for runs of 1 s or more, so only under load) is dropped everywhere; `compare/session.py` subtracts its bytes from that turn's `tool_stats.bash.bytes`, as for the pid notice |
+| timers under load | the runner sets `SHIBACODE_TIMER_SCALE=30`, so no save falls due inside a slow turn (an extra journal record) and two Ctrl-C keys stay inside their window, and a slow command adds no `[ran in …]` line |
 | dropped connection text | `unexpected EOF during chunk size line` / `Connection reset by peer (os error N)` -> `<CONN_DROP>` (RST vs FIN race in the fake's abort) |
 | `slow_tool_calls`, `gap` | dropped from session files: present only when a call/gap was slow enough, and parallel calls order by finish time |
 | parallel `find_relevant` results | `ok`/`output` masked when a batch holds 2+ of them: concurrent calls can race on a sqlite lock (`database is locked`) |

@@ -8,6 +8,19 @@ const COLORS: Record<string, { fg: string; border: string; bg: string }> = {
   error: { fg: "var(--ui-status-error)", border: "var(--ui-status-error)", bg: "var(--ui-danger-bg)" },
 };
 
+/** Another session's words (`peer::wire::quoted`). */
+const QUOTED = /^│ /m;
+
+/** A border instead of the bar, so that a wrapped row is marked too. */
+function quotedLine(line: string, i: number) {
+  if (!line.startsWith("│ ")) return <div key={i}>{line || "\u00a0"}</div>;
+  return (
+    <div key={i} data-peer-text style={{ borderLeft: "2px solid currentColor", paddingLeft: 8 }}>
+      {line.slice(2) || "\u00a0"}
+    </div>
+  );
+}
+
 export const SystemMessage = memo(function SystemMessage({
   text,
   level = "info",
@@ -33,7 +46,7 @@ export const SystemMessage = memo(function SystemMessage({
       }}
     >
       {hasText && (
-        <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
+        <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{QUOTED.test(text) ? text.split("\n").map(quotedLine) : text}</div>
       )}
       {tables?.map((t, i) => <ReportTable key={i} table={t} />)}
     </div>

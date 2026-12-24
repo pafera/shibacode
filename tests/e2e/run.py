@@ -301,6 +301,7 @@ def child_env(d, sc, phase):
            "XDG_CONFIG_HOME": os.path.join(h, ".config"), "XDG_DATA_HOME": os.path.join(h, ".local/share"),
            "XDG_CACHE_HOME": os.path.join(h, ".cache"), "XDG_STATE_HOME": os.path.join(h, ".local/state"),
            "SHIBACODE_DATA_DIR": d["data"], "SHIBACODE_KEYRING_BACKEND": "memory", "SHIBACODE_NO_AUDIO": "1", "SHIBACODE_RETRY_TIME_SCALE": "50",
+           "SHIBACODE_TIMER_SCALE": "30",
            "LANG": "en_US.UTF-8", "TZ": "UTC", "NO_COLOR": "1", "TERM": "dumb",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": GIT_IDENTITY[0], "GIT_AUTHOR_EMAIL": GIT_IDENTITY[1],

@@ -561,6 +561,8 @@ export function ConversationPane({ tab }: { tab: Tab }) {
               commands={commands}
               shibaDesign={shibaDesign}
               cwd={cwd}
+              sessionId={sessionId}
+              onEnsureSession={() => (sessionId ? Promise.resolve(sessionId) : openSessionForTab())}
               draftKey={`shibacode.draft:${tab.sessionPath?.split(/[\\/]/).pop()?.replace(/\.json$/, "") ?? sessionId ?? cwd}`}
               recording={recording}
               interim={live.voiceInterim}

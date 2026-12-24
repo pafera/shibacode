@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { GuiCommand, SandboxPermissions } from "../types";
 import { DEFAULT_SANDBOX_PERMISSIONS } from "../types";
 import { ShibaHead } from "./ShibaHead";
+import { PeerButton } from "./PeerButton";
 import { SandboxMenu } from "./SandboxMenu";
 import { Tooltip } from "./Tooltip";
 import { coatFor } from "../lib/shiba";
@@ -59,6 +60,8 @@ export function Composer({
   onShowFileBrowser,
   onOpenHistory,
   cwd,
+  sessionId = null,
+  onEnsureSession,
   pendingFilePaths,
   pendingAtInsertPaths,
   draftKey,
@@ -81,6 +84,9 @@ export function Composer({
   busy: boolean;
   commands?: GuiCommand[];
   cwd?: string;
+  sessionId?: string | null;
+  /** Open the tab's session if it has none yet; null while one is still opening. */
+  onEnsureSession?: () => Promise<string | null>;
   // Persisted shiba coat ("a".."d" or "off"); "off" hides the head.
   shibaDesign?: string;
   recording?: boolean;
@@ -989,6 +995,14 @@ export function Composer({
               🔑
             </button>
           </Tooltip>
+          {onEnsureSession && (
+            <PeerButton
+              sessionId={sessionId}
+              onEnsureSession={onEnsureSession}
+              cellStyle={GRID_CELL}
+              buttonStyle={GRID_BUTTON}
+            />
+          )}
           <Tooltip content="Saved prompts" style={GRID_CELL}>
             <button
               onClick={() => setShowPrompts(true)}

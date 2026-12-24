@@ -9,6 +9,7 @@ keystrokes into a pty and diffing the resulting screen.
 
 ```sh
 python3 -m unittest tests/e2e/tui/test_vt.py     # the VT model's own tests
+python3 -m unittest tests/e2e/tui/test_run.py    # the runner's own tests; `scripts/test_scripts.sh` runs them
 python3 tests/e2e/tui/run.py --bin target/shiba/release/shibacode   # the gate: --bin vs goldens
 python3 tests/e2e/tui/run.py --determinism -v    # --bin twice, no goldens
 python3 tests/e2e/tui/run.py --record            # --bin -> goldens/
@@ -33,7 +34,7 @@ fully green `--failed` run empties it.
 | `keys.py` | key names -> the bytes a legacy xterm sends |
 | `run.py` | the runner: pty fork, scenario steps, masks, goldens, diff |
 | `test_vt.py` | the model's unit tests (41 cases) |
-| `test_run.py` | the runner's failed-list persistence tests |
+| `test_run.py` | the runner's own tests: failed list, first paint, pty |
 | `scenarios/**/*.json` | the scenarios |
 | `goldens/<id>/` | `screen.json` (the snapshot) and `meta.json` (scenario sha, recording binary's version in `reference`) |
 
@@ -107,6 +108,9 @@ clock or a random id:
 | `turn 0:10` -> `turn  <T>` | a turn's elapsed clock ticks in real time |
 | `\b\d+(ms\|s\|m\|h\|tok/s)\b` -> `<T>` | status-line durations and rates |
 | `[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]` -> `*` | 10 Hz spinner frames |
+
+Below the last output each run of blank rows counts as one: how many rows are free above the input
+depends on whether a frame caught a reply on its way. Blank rows between outputs are compared.
 
 Masks run on the **joined** screen text, not row by row, because a masked field can wrap: an
 80-column terminal splits a session path across two rows, and no per-row pattern can see the

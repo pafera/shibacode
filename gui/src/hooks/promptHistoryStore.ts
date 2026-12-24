@@ -83,3 +83,12 @@ export function invalidate(cwd?: string) {
   cache.delete(cwd);
   inFlight.delete(cwd);
 }
+
+/** `text` as the history may keep it: a `/connect` without its pairing code (`peer::commands::without_code`). */
+export function withoutCode(text: string): string {
+  const [cmd, ...words] = text.trim().split(/\s+/);
+  if (cmd !== "/connect") return text;
+  const alone = words.filter((w) => !w.startsWith("--")).length === 1;
+  const isCode = (w: string) => /^[0-9a-z]{16}$/i.test(w.replace(/-/g, ""));
+  return [cmd, ...words.filter((w) => w.startsWith("--") || w.includes(":") || (alone && !isCode(w)))].join(" ");
+}
