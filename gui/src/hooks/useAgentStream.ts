@@ -383,6 +383,10 @@ export function liveReducer(s: LiveState, ev: WireEvent): LiveState {
     case "tool_approval_requested":
       return { ...s, pendingApproval: { request_id: ev.request_id, tool_name: ev.tool_name, arguments: ev.arguments, reason: ev.reason, cacheable: ev.cacheable, directory_cacheable: ev.directory_cacheable, file_cacheable: ev.file_cacheable, parent_dir_cacheable: ev.parent_dir_cacheable, binary_candidate: ev.binary_candidate, glob_candidate: ev.glob_candidate, subagent_id: ev.subagent_id, meta: ev.meta }, turnActive: true };
 
+    // Nobody answered in time: the host refused it, so its modal closes.
+    case "tool_approval_expired":
+      return s.pendingApproval?.request_id === ev.request_id ? { ...s, pendingApproval: null } : s;
+
     case "background_work_ready":
       // An offer, not a turn: the resume effect in `useConversationState`
       // accepts it when this tab is idle, and the agent re-offers later if it

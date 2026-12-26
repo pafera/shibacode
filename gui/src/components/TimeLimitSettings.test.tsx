@@ -1,6 +1,6 @@
 import { createRef } from "react";
 import { vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: any[]) => invokeMock(...a) }));
@@ -68,6 +68,23 @@ describe("TimeLimitSettings", () => {
       sessionId: "s1",
       cwd: "/p",
       settings: {},
+    });
+  });
+
+  /// 0 = wait forever, for the permission prompt alone.
+  it("accepts 0 for the permission prompt", async () => {
+    mockPrefill({ approval: "300", sources: {} });
+    const ref = createRef<TimeLimitSettingsHandle>();
+    render(<TimeLimitSettings ref={ref} cwd="/p" sessionId="s1" />);
+    await waitFor(() => expect(screen.getByLabelText("Permission prompt")).toHaveValue("300"));
+    fireEvent.change(screen.getByLabelText("Permission prompt"), { target: { value: "0" } });
+
+    await act(async () => ref.current?.apply());
+
+    expect(invokeMock).toHaveBeenCalledWith("apply_time_limits", {
+      sessionId: "s1",
+      cwd: "/p",
+      settings: { approval: "0" },
     });
   });
 });

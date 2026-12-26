@@ -191,6 +191,11 @@ given session.
 project (`outside_project`, the default) and prompting for every command
 (`always`).
 
+A permission prompt that nobody answers is refused after five minutes, so an
+unattended run carries on without that call. Change the limit with
+`/approvaltimeout <seconds>` (`off` waits forever, `default` restores five
+minutes), the GUI's **Time limit** panel, or `approval` under `[timeouts]`.
+
 ### Approving part of an edit
 
 When an `edit_file`, `edit_files` or `write_file` (overwrite) prompt shows a
@@ -1870,6 +1875,7 @@ in the GUI. A test (`src/docs_drift_tests.shiba`) checks this table against
 | Command | What it does | Front-end |
 | --- | --- | --- |
 | `/agent` | toggle agent mode (bypass all tool-use permission prompts) | both |
+| `/approvaltimeout` | show or set how long a permission prompt waits before it is refused (seconds\|off\|default) | TUI |
 | `/autoapprove` | toggle auto-approve mode (auto-approve tools inside project directory and trusted directories) | both |
 | `/autocompact` | auto-compact when context exceeds N% (e.g. /autocompact 80, /autocompact 0 to disable) | TUI |
 | `/autoreview` | review this branch's changes against its parent branch (functionality, code quality, efficiency, security, usability, logic) and fix what the review finds, up to N passes (`/autoreview 3`); worktree-isolated, and never merged for you — confirm with `merge_goal` | both |

@@ -28,6 +28,7 @@ const TIMEOUT_FIELDS: [TimeoutFieldKey, string][] = [
   ["mcpInit", "MCP init"],
   ["lspInit", "LSP init"],
   ["lspRequestTimeoutSecs", "LSP request timeout"],
+  ["approval", "Permission prompt"],
 ];
 
 /// Turn limits: counts, not seconds. Blank tool-call limit = no cap.
@@ -136,7 +137,7 @@ const TimeLimitSettings = forwardRef<TimeLimitSettingsHandle, Props>(function Ti
       if (raw !== "") {
         const n = Number(raw);
         // `/^\d+$/` rejects hex/exponent forms `Number()` accepts but the host's integer parse doesn't.
-        if (!/^\d+$/.test(raw) || n <= 0) {
+        if (!/^\d+$/.test(raw) || (n <= 0 && key !== "approval")) {
           onOutcome?.({
             text: `${label} must be a positive whole number${isTurnField(key) ? "" : " of seconds"} (or blank for the default)`,
             level: "error",
@@ -201,6 +202,7 @@ const TimeLimitSettings = forwardRef<TimeLimitSettingsHandle, Props>(function Ti
       >
         Seconds per operation; blank deletes an override (global/built-in default applies). The
         parenthesized layer is where the value shown came from. Only fields you change are saved.
+        An unanswered permission prompt is refused after its limit; 0 waits forever.
       </div>
       {TIMEOUT_FIELDS.map(([key, label]) => renderRow(key, label))}
       <div style={{ fontSize: 10, color: "var(--ui-text-muted)", margin: "10px 0 4px" }}>

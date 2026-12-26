@@ -95,6 +95,7 @@ export type WireEvent =
   | { kind: "tool_result"; id: string; name: string; ok: boolean; output: string }
   | { kind: "tool_progress"; id: string | null; name: string; line: string; is_stderr: boolean }
   | { kind: "tool_approval_requested"; request_id?: string; tool_name: string; arguments: string; reason: string; subagent_id: number | null; cacheable: boolean; directory_cacheable: boolean; file_cacheable: boolean; parent_dir_cacheable: boolean; binary_candidate: string | null; glob_candidate: string | null; meta: ApprovalMeta }
+  | { kind: "tool_approval_expired"; request_id: string }
   | { kind: "usage"; prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_prompt_tokens: number; estimated: boolean }
   | { kind: "turn_done" }
   | { kind: "background_work_ready"; jobs: number; subagents: number }
@@ -460,6 +461,7 @@ export interface TimeLimitSettingsDto {
   gitProbe?: string;
   mcpInit?: string;
   lspInit?: string;
+  approval?: string;
   lspRequestTimeoutSecs?: string;
   maxRoundTripsPerTurn?: string;
   maxToolCallsPerTurn?: string;

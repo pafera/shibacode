@@ -75,6 +75,14 @@ test("__clear_approval__ with a request id clears only that request", () => {
   expect(s.pendingApproval).toBeNull();
 });
 
+test("tool_approval_expired closes only the prompt it names", () => {
+  let s = liveReducer(emptyLive(), { kind: "tool_approval_requested", request_id: "appr-1-2", tool_name: "bash", arguments: "{}", reason: "r", subagent_id: null, cacheable: false, directory_cacheable: false, file_cacheable: false, parent_dir_cacheable: false, binary_candidate: null, glob_candidate: null, meta: { destructive: false, editable_field: null, prose_field: null, hidden_fields: [], hunk_selectable: false } });
+  s = liveReducer(s, { kind: "tool_approval_expired", request_id: "appr-1-1" });
+  expect(s.pendingApproval?.request_id).toBe("appr-1-2");
+  s = liveReducer(s, { kind: "tool_approval_expired", request_id: "appr-1-2" });
+  expect(s.pendingApproval).toBeNull();
+});
+
 test("__clear_transcript__ drops streamed + finalized items but keeps ticks", () => {
   let s = emptyLive();
   s = liveReducer(s, { kind: "token", text: "partial" });
