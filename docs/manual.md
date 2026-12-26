@@ -754,7 +754,7 @@ mid-run.
 
 Several shibacode sessions can work on one repository, on one computer or on several in the same local network. One
 session is the **coordinator**; the others connect to it, and each one sees all the others. Every session keeps its own
-clone (or worktree) and branch. Code moves only through git; the link carries status, file claims and tasks.
+clone (or worktree) and branch. Commits move through git; the link carries status, file claims, tasks and files.
 
 On the same computer:
 
@@ -787,6 +787,13 @@ forgets it.
   agent mode this lets the coordinator run commands on your computer: use it only between sessions that are all yours.
   Tasks that another member sends through the coordinator always ask.
   A task that waits behind a running turn is dropped when you disconnect; `/peer reject <n>` also gives up one that has started.
+- **Files.** The model can send files and directories with a task (`peer` tool, `send_files`), for example work that is not
+  committed yet. The other session's user sees the names, the number and the size, and nothing is sent before `/peer accept <n>`
+  (or `--auto`, for the coordinator's own). The files are saved in a new directory below `.shibacode/inbox/`, which git
+  ignores; they overwrite nothing, and the model there copies what it needs under its own permission mode. Delete them when you
+  are done. One task carries up to 2000 files and 32 MB. Links, Git repositories, credential files and files that seem to hold a
+  secret are not sent; a git-ignored file goes only when it is named itself. Executable bits are not kept. Files that nobody
+  accepts within an hour, that stop coming for a minute, or that take more than ten minutes, have to be sent again.
 - **Claims.** The model claims files or directories before it edits them. A claim that overlaps another session's is refused.
   Claims are an agreement between the agents, not a lock: nothing stops an edit outside of them.
 - **`/peer`** shows every session's branch, commit, note and claims, and the tasks. `/peer disconnect` ends the link.
