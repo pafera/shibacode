@@ -788,7 +788,8 @@ forgets it.
 
 - **Tasks.** `/peer send <name> <task>`, or the model with its `peer` tool, gives another session a task. It is shown there and
   **waits** until its user types `/peer accept <n>` or `/peer reject <n>`; `/peer show <n>` prints it again in full. The task then runs under that session's own permission
-  mode, and its report comes back. `/connect --auto` lets the coordinator's own tasks run without asking. Combined with
+  mode, and its report comes back. The sender sees `received` as soon as the task has arrived; that does not mean that anybody
+  read it. If the turn ends without a report, the sender hears that too, and a later report replaces it. `/connect --auto` lets the coordinator's own tasks run without asking. Combined with
   agent mode this lets the coordinator run commands on your computer: use it only between sessions that are all yours.
   Tasks that another member sends through the coordinator always ask.
   A task that waits behind a running turn is dropped when you disconnect; `/peer reject <n>` also gives up one that has started.
