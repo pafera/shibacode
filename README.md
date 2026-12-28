@@ -28,7 +28,7 @@ language. This is a pre-1.0 release: settings and file formats can change.
 
 ## Install
 
-You need `shibac` 0.2.2 or later, the shiba compiler. Get it from the
+You need `shibac` 0.2.5 or later, the shiba compiler. Get it from the
 [shibalang releases](https://github.com/pafera/shibalang/releases) and put it on your
 `PATH`. Its README lists what it needs: a C compiler and LLVM 23.1. shibacode also needs:
 
