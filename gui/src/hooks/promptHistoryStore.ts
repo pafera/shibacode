@@ -86,9 +86,13 @@ export function invalidate(cwd?: string) {
 
 /** `text` as the history may keep it: a `/connect` without its pairing code (`peer::commands::without_code`). */
 export function withoutCode(text: string): string {
-  const [cmd, ...words] = text.trim().split(/\s+/);
+  // A space inside quotes does not end a word, unless a quote is left open.
+  const closed = text.split('"').length % 2 === 1;
+  const [cmd, ...words] = text.trim().match(closed ? /(?:"[^"]*"|[^\s"])+/g : /\S+/g) ?? [];
   if (cmd !== "/connect") return text;
   const alone = words.filter((w) => !w.startsWith("--")).length === 1;
-  const isCode = (w: string) => /^[0-9a-z]{16}$/i.test(w.replace(/-/g, ""));
-  return [cmd, ...words.filter((w) => w.startsWith("--") || w.includes(":") || (alone && !isCode(w)))].join(" ");
+  const isCode = (w: string) => /^[0-9a-z]{16}$/i.test(w.replace(/["-]/g, ""));
+  return [cmd, ...words.filter((w) => w.startsWith("--") || w.includes(":") || (alone && !isCode(w)))
+    // A code typed inside the quotes goes too.
+    .map((w) => w.split(" ").filter((p) => !isCode(p)).join(" "))].join(" ");
 }

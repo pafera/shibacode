@@ -55,3 +55,18 @@ export async function answerPeerTask(sessionId: string, task: number, accept: bo
 export async function startPeerTask(sessionId: string, task: number): Promise<boolean> {
   return invoke<boolean>("start_peer_task", { sessionId, task });
 }
+
+// module: peers — rejects with String
+export async function sendPeerTask(sessionId: string, to: string, text: string): Promise<void> {
+  return invoke<void>("send_peer_task", { sessionId, to, text });
+}
+
+// module: peers — rejects with String
+export async function setPeerNote(sessionId: string, note: string): Promise<void> {
+  return invoke<void>("set_peer_note", { sessionId, note });
+}
+
+// module: peers — rejects with String
+export async function cancelPeerTask(sessionId: string, task: number): Promise<string> {
+  return invoke<string>("cancel_peer_task", { sessionId, task });
+}

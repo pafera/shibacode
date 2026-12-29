@@ -98,7 +98,7 @@ export type WireEvent =
   | { kind: "tool_approval_expired"; request_id: string }
   | { kind: "usage"; prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_prompt_tokens: number; estimated: boolean }
   | { kind: "turn_done" }
-  | { kind: "background_work_ready"; jobs: number; subagents: number }
+  | { kind: "background_work_ready"; jobs: number; subagents: number; reports: number }
   | { kind: "turn_complete"; index: number; prompt: string; elapsed_ms: number; tool_call_count: number; prompt_tokens: number; billed_prompt_tokens: number; billed_cache_hit_tokens: number; completion_tokens: number; prompt_cache_hit_tokens: number | null; reasoning_tokens: number | null; started_at: string; llm_wait_ms: number; tool_exec_ms: number; subagent_wait_ms: number; subagent_prompt_tokens: number; subagent_cached_prompt_tokens: number; subagent_completion_tokens: number; approval_wait_ms: number; round_trip_count: number; stale_bytes_reclaimed: number; cross_turn_cache_hits: number; cross_turn_bytes_saved: number; compaction_count: number; compaction_tokens_saved: number; provider_cache_collapse_tokens: number; provider_cache_collapses: number; retry_count: number; model: string; server_url: string; cost_cents: number | null; cost_millicents: number | null; edit_tolerant_recoveries: number; json_repairs_applied: number; json_repair_passes: [string, number][]; tool_timeouts: number; tool_errors: number; no_progress_round_trips: number; context_peak_tokens: number; turn_end_reason: string | null }
   | { kind: "peer_task_ready"; task: number }
   | { kind: "peer_task_gone"; task: number }
@@ -405,6 +405,10 @@ export interface PeerStatus {
   note: string;
   claims: string[];
   link: number;
+  features: string[];
+  busy: boolean;
+  /** Its link dropped; the coordinator keeps its work for a while. */
+  away: boolean;
 }
 
 export interface PeerTask {
@@ -413,6 +417,17 @@ export interface PeerTask {
   text: string;
   /** Accepted, and not reported yet. */
   running: boolean;
+}
+
+/** A task this session sent, as the Peers dialog lists it. */
+export interface PeerSent {
+  n: number;
+  to: string;
+  text: string;
+  state: string;
+  result: string;
+  /** Still open on the other side. */
+  open: boolean;
 }
 
 export interface PeerState {
@@ -431,6 +446,8 @@ export interface PeerState {
   /** This session first; empty while no link is up. */
   sessions: PeerStatus[];
   tasks: PeerTask[];
+  /** Oldest first; the dialog shows them newest first. */
+  sent: PeerSent[];
 }
 
 export interface PeerNearby {

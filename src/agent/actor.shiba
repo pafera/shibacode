@@ -15,6 +15,7 @@ use pkg::agent::run::RunCtx
 use pkg::agent::turn_io::TurnIo
 use pkg::base::clock::Clock
 use pkg::base::limits::{EVENT_CHANNEL_BOUND, MAX_CHAINED_WAKES, MAX_TURN_END_STOPS, SESSION_TURN_FLUSH_MS}
+use pkg::base::text::untrusted_frame
 use pkg::config::prompt::build_system_prompt
 use pkg::config::settings::Settings
 use pkg::model::command::{ApprovalDecision, Command}
@@ -349,6 +350,8 @@ struct Actor {
     bg_cell: BgCell
     /// Bumped when a background job or subagent finishes: wakes the idle loop.
     wake_rx: std::sync::watch::Receiver<u64>
+    /// A peer report of a sent task turned unseen: wakes the idle loop too.
+    reports_rx: Option<std::sync::watch::Receiver<u64>>
     /// A `BackgroundWorkReady` offer is out for this idle period.
     wake_announced: bool
     /// Wake turns run back to back (bounded by MAX_CHAINED_WAKES).
@@ -395,6 +398,7 @@ fn actor_main(
             &files_changed,
         ),
     )
+    let reports_rx = cfg.peer.as_ref().map(fn(h) { h.changes() })
     let mut a = Actor {
         session: cfg.session,
         settings: cfg.settings,
@@ -427,6 +431,7 @@ fn actor_main(
         compact: Arc::new(Mutex::new(pkg::agent::compact_run::CompactState::new(&cwd0))),
         shared_turns,
         wake_rx: bg.jobs.changes(),
+        reports_rx,
         bg,
         bg_cell,
         wake_announced: false,
@@ -462,6 +467,9 @@ fn actor_main(
             let mut sel = Select::new()
             let i = sel.recv(&a.inbox)
             let _ = sel.recv(&a.wake_rx)
+            if let Some(rx) = &a.reports_rx {
+                let _ = sel.recv(rx)
+            }
             let woke = match a.resume_wait() {
                 Some(d) => sel.wait_timeout(d)
                 None => Some(sel.wait())
@@ -469,6 +477,9 @@ fn actor_main(
             if woke != Some(i) {
                 if woke.is_some() {
                     let _ = a.wake_rx.borrow_and_update()
+                    if let Some(rx) = a.reports_rx.as_mut() {
+                        let _ = rx.borrow_and_update()
+                    }
                 }
                 a.resume_tick()
                 continue
@@ -1294,12 +1305,24 @@ impl Actor {
     }
     /// Offer a wake turn once per idle period when finished work is unreported.
     fn announce_background(&mut self) {
-        if !self.wake_active() || self.wake_announced {
+        if self.wake_announced {
             return
         }
-        let jobs = self.bg.jobs.pending_finish_count()
-        let subagents = self.bg.finished_count()
-        if jobs == 0 && subagents == 0 {
+        let jobs = if self.wake_active() {
+            self.bg.jobs.pending_finish_count()
+        } else {
+            0
+        }
+        let subagents = if self.wake_active() {
+            self.bg.finished_count()
+        } else {
+            0
+        }
+        let reports = match &self.peer {
+            Some(h) if self.peer_wake_active() => h.unseen_reports()
+            _ => 0
+        }
+        if jobs == 0 && subagents == 0 && reports == 0 {
             return
         }
         self.wake_announced = true
@@ -1313,21 +1336,32 @@ impl Actor {
             )
             return
         }
-        self.say(Event::BackgroundWorkReady { jobs, subagents })
+        self.say(Event::BackgroundWorkReady { jobs, subagents, reports })
     }
     /// Report the finished work in a real turn (no prompt hook, no /retry target).
     fn background_wake(&mut self) {
         let mut notices = self.bg.jobs.take_finish_notices()
         let (subs, usage) = self.bg.take_finished()
+        let reports = match &self.peer {
+            Some(h) if self.peer_wake_active() => h.take_reports()
+            _ => Vec::new()
+        }
         // A round that ended meanwhile took them as post-round injections: close the turn the front-end opened.
-        if notices.is_empty() && subs.is_empty() {
+        if notices.is_empty() && subs.is_empty() && reports.is_empty() {
             self.say(Event::TurnDone)
             let _ = self.turn_ends.send(())
             return
         }
         notices.extend(subs)
-        let prompt = pkg::agent::steer::wake_prompt(notices)
+        for r in reports.iter() {
+            notices.push(untrusted_frame("peer session message", r))
+        }
+        let prompt = pkg::agent::steer::wake_prompt(notices, !reports.is_empty())
         self.user_turn_as(Message::user(&prompt), prompt, Some(usage))
+    }
+    /// Peer reports wake on their own setting; `background_wake` does not govern them.
+    fn peer_wake_active(&self) -> bool {
+        self.settings.peer_wake && !self.headless && !self.modes.hold_background.load()
     }
     fn run_ctx(&self, cancel: &CancelToken) -> RunCtx {
         let placement = self.settings.get_str("working_context_placement").unwrap_or_else(
@@ -1428,6 +1462,7 @@ impl Actor {
     /// Replace the history with a summary now.
     /// `switching` only changes the error label; `focus` is `/compact <instructions>`'s text.
     fn run_compact(&mut self, switching: bool, focus: Option<&str>) {
+        self.tell_busy(true)
         let label = if switching {
             "compact before model switch"
         } else {
@@ -1472,6 +1507,7 @@ impl Actor {
                 self.say(Event::Error(format("{label}: {e}")))
             }
         }
+        self.tell_busy(false)
     }
     /// `RunBash`: a shell command the *user* typed, run through the `bash`
     /// tool with the ordinary gate and kept out of model history.
@@ -1481,6 +1517,7 @@ impl Actor {
     /// rather than run. `dispatch_round` emits the `ToolCall`/`ToolResult` pair itself; nothing is
     /// pushed to history, which is the whole point of the `!` prefix.
     fn run_bash_passthrough(&mut self, command: String) {
+        self.tell_busy(true)
         let id = format("local-bash-{}", NEXT_LOCAL_BASH.fetch_add(1))
         let mut o = std::json::Object::new()
         let _ = o.insert("command".to_string(), std::json::Value::text(&command))
@@ -1505,6 +1542,7 @@ impl Actor {
             &mut io,
         )
         self.end_turn_slot()
+        self.tell_busy(false)
     }
     /// `SetCwd`: point the agent at another directory. Deliberately
     /// unlike `/cd` — no approver re-scoping, no `[cwd-changed]` note, and the system prompt is
@@ -1571,6 +1609,12 @@ impl Actor {
             }
         }
     }
+    /// Tell the others whether this session runs a turn.
+    fn tell_busy(&self, busy: bool) {
+        if let Some(h) = &self.peer {
+            h.set_busy(busy)
+        }
+    }
     /// The turn of a peer's task does not run: its sender gets to know.
     fn peer_refused(&mut self) {
         if let (Some(n), Some(h)) = (self.peer_turn.take(), &self.peer) {
@@ -1607,6 +1651,18 @@ impl Actor {
     }
     /// `wake`: a wake turn carrying its background subagents' usage.
     fn user_turn_as(
+        &mut self,
+        msg: Message,
+        prompt: String,
+        wake: Option<pkg::agent::subagent::SubagentSummary>,
+    ) {
+        // A goal's turns come in as a message too, so they count as busy as well.
+        self.tell_busy(true)
+        self.run_user_turn(msg, prompt, wake)
+        self.tell_busy(false)
+    }
+    /// The body of a turn; `user_turn_as` marks the session busy around it, however it leaves.
+    fn run_user_turn(
         &mut self,
         msg: Message,
         prompt: String,

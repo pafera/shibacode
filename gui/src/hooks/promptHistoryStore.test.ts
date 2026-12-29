@@ -70,5 +70,9 @@ it("keeps no pairing code", async () => {
   expect(withoutCode("/connect 10.0.0.2:lead ABCD-EFGH-JKMN-PQRS --auto")).toBe("/connect 10.0.0.2:lead --auto");
   expect(withoutCode("/connect ABCD-EFGH-JKMN-PQRS")).toBe("/connect");
   expect(withoutCode("/connect lead")).toBe("/connect lead");
+  expect(withoutCode('/connect "repo cleanup"')).toBe('/connect "repo cleanup"');
+  expect(withoutCode('/connect 10.0.0.2:"repo cleanup" ABCD-EFGH-JKMN-PQRS')).toBe('/connect 10.0.0.2:"repo cleanup"');
+  expect(withoutCode('/connect "10.0.0.2:lead ABCD-EFGH-JKMN-PQRS"')).toBe('/connect "10.0.0.2:lead');
+  expect(withoutCode('/connect 10.0.0.2:"repo ABCD-EFGH-JKMN-PQRS')).toBe('/connect 10.0.0.2:"repo');
   expect(withoutCode("say  /connect x")).toBe("say  /connect x");
 });

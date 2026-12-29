@@ -1,0 +1,268 @@
+//! What the `peer` tool's `send_commits` may send: the commits of `base..HEAD` as one git bundle.
+use pkg::base::limits::{PEER_MAX_COMMITS, PEER_MAX_FILES_BYTES, PEER_MAX_PATCH_BYTES}
+use pkg::base::redact::redact_secrets
+use pkg::git::hardened::{GitOutput, git_hardened}
+use pkg::peer::commits
+use pkg::peer::files::{Pack, size_text}
+use pkg::peer::wire::clean_line
+use pkg::tools::ctx::ToolCtx
+use pkg::tools::peer_files::barred
+
+/// Commits ready to send: the bundle as the one offered file, how many commits, and their tip.
+#[derive(Clone, Debug)]
+pub struct Commits {
+    pub pack: Pack
+    pub commits: u64
+    pub base: String
+    pub head: String
+}
+
+/// Commits one `git log -p` call reads back at a time.
+const BATCH: usize = 64
+
+fn short(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+fn leaks(text: &str) -> bool {
+    redact_secrets(text) != text
+}
+
+/// `n` commits of `range`, as `git rev-list --count` counts them.
+fn count_of(root: &str, range: &str) -> Result<u64, String> {
+    let o = git_as_bundled(root, &["rev-list", "--count", range])?
+    if o.status != 0 {
+        return Err(format("the commits cannot be counted: {}", commits::why(&o)))
+    }
+    o.stdout.trim().parse::<u64>().map_err(
+        fn(_) { format("the commits cannot be counted: {}", commits::why(&o)) },
+    )
+}
+
+/// The commit `base..HEAD` starts after.
+fn resolve_base(root: &str, other_head: &str, base: Option<&str>) -> Result<String, String> {
+    if let Some(b) = base {
+        if b.trim().is_empty() || b.starts_with('-') {
+            return Err(format("`{}` is not a commit", clean_line(b, 80)))
+        }
+        let spec = format("{b}^{{commit}}")
+        let sha = match pkg::git::query::rev_parse(root, &spec) {
+            Ok(Some(s)) if commits::commit_ok(&s) => s
+            _ => return Err(format("`{b}` is not a commit of this repository"))
+        }
+        let o = git_hardened(root, &["merge-base", "--is-ancestor", sha.as_str(), "HEAD"])?
+        if o.status != 0 {
+            return Err(format("`{b}` is not an ancestor of HEAD; a range cannot start after it"))
+        }
+        return Ok(sha)
+    }
+    // What the other session has is the best base: it needs no commit it does not have.
+    if !other_head.is_empty() && !other_head.starts_with('-') {
+        let spec = format("{other_head}^{{commit}}")
+        if let Ok(Some(sha)) = pkg::git::query::rev_parse(root, &spec) {
+            if commits::commit_ok(&sha) {
+                if let Ok(Some(m)) = pkg::git::query::merge_base(root, "HEAD", &sha) {
+                    return Ok(m)
+                }
+            }
+        }
+    }
+    let mut refs: Vec<String> = Vec::new()
+    if let Ok(Some(d)) = pkg::git::query::default_branch(root) {
+        refs.push(d)
+    }
+    refs.push("main".to_string())
+    refs.push("master".to_string())
+    for r in &refs {
+        if let Ok(Some(m)) = pkg::git::query::merge_base(root, "HEAD", r) {
+            return Ok(m)
+        }
+    }
+    Err(
+        "there is no base to send from: the other session's head is not here and this repository has no main or master; pass `base`",
+    )
+}
+
+/// What was committed, whatever this repository's replace refs and settings show instead.
+const AS_BUNDLED: [&str; 3] = ["--no-replace-objects", "-c", "log.showRoot=true"]
+
+fn git_as_bundled(root: &str, args: &[&str]) -> Result<GitOutput, String> {
+    let mut all: Vec<&str> = AS_BUNDLED.to_vec()
+    all.extend_from_slice(args)
+    git_hardened(root, &all)
+}
+
+/// Whether the bundle at `path` has `head` as its only tip.
+pub fn tip_is(root: &str, path: &str, head: &str) -> Result<bool, String> {
+    let o = git_as_bundled(root, &["bundle", "list-heads", path])?
+    Ok(o.status == 0 && o.stdout.trim() == format("{head} HEAD"))
+}
+
+/// Refuse the range when a path, a patch or a message in it may not leave.
+fn scan(ctx: &ToolCtx, root: &str, range: &str) -> Result<(), String> {
+    let p = git_as_bundled(
+        root,
+        &[
+            "log",
+            "--format=%x1e%H",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-merges=first-parent",
+            "--no-color",
+            range,
+        ],
+    )?
+    if p.status != 0 {
+        return Err(format("the commits cannot be read: {}", commits::why(&p)))
+    }
+    for rec in p.stdout.split('\x1e') {
+        if rec.is_empty() {
+            continue
+        }
+        let mut it = rec.split('\0')
+        let Some(first) = it.next() else {
+            continue
+        }
+        let sha = first.trim()
+        if !commits::commit_ok(sha) {
+            return Err("a path in the range cannot be checked; nothing is sent".to_string())
+        }
+        for raw in it {
+            let rel = raw.trim_matches(fn(c: char) { c == '\n' || c == '\r' })
+            if rel.is_empty() {
+                continue
+            }
+            if let Some(w) = barred(ctx, root, rel) {
+                return Err(format("commit {} changes {rel}, which cannot be sent: {w}", short(sha)))
+            }
+        }
+    }
+    let list = git_as_bundled(root, &["rev-list", range])?
+    if list.status != 0 {
+        return Err(format("the commits cannot be read: {}", commits::why(&list)))
+    }
+    let shas: Vec<String> = list.stdout.split_whitespace().filter(
+        fn(s) { commits::commit_ok(s) },
+    ).map(fn(s) { s.to_string() }).collect()
+    let mut at = 0
+    let mut seen = 0usize
+    while at < shas.len() {
+        let end = (at + BATCH).min(shas.len())
+        let mut args: Vec<&str> = vec![
+            "log",
+            "--no-walk=unsorted",
+            "--format=%x00%H%n%B",
+            "-p",
+            // `--text`: a binary file would otherwise print only "Binary files ... differ",
+            // and a secret in a PNG or a keystore would never reach `leaks`.
+            "--text",
+            "--diff-merges=first-parent",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ]
+        for s in &shas[at..end] {
+            args.push(s.as_str())
+        }
+        let o = git_as_bundled(root, &args)?
+        if o.status != 0 {
+            return Err(format("the commits cannot be read: {}", commits::why(&o)))
+        }
+        // A byte that is no text became one character of three bytes.
+        seen += o.stdout.chars().count()
+        if seen > PEER_MAX_PATCH_BYTES {
+            return Err(
+                format(
+                    "the changes of the range are more than {} of diff; send fewer commits, or a later `base`",
+                    size_text(PEER_MAX_PATCH_BYTES),
+                ),
+            )
+        }
+        // A binary file has zero bytes of its own: what follows one is still the same commit's.
+        let mut named = String::new()
+        for rec in o.stdout.split('\0') {
+            if let Some((s, _)) = rec.split_once('\n') {
+                if shas[at..end].iter().any(fn(x) { x == s.trim() }) {
+                    named = s.trim().to_string()
+                }
+            }
+            if !leaks(rec) {
+                continue
+            }
+            if named.is_empty() {
+                return Err(
+                    "something in the range looks like a secret; nothing is sent".to_string(),
+                )
+            }
+            return Err(
+                format(
+                    "commit {} holds something that looks like a secret; it is not sent",
+                    short(&named),
+                ),
+            )
+        }
+        at = end
+    }
+    Ok(())
+}
+
+/// The commits of `base..HEAD` as one bundle, checked the way `send_files` checks files.
+pub fn collect(ctx: &ToolCtx, other_head: &str, base: Option<&str>) -> Result<Commits, String> {
+    let root = commits::toplevel(&ctx.cwd)?
+    let head = match pkg::git::query::rev_parse(&root, "HEAD^{commit}") {
+        Ok(Some(h)) if commits::commit_ok(&h) => h
+        _ => return Err("there are no commits to send: this branch has no commit yet".to_string())
+    }
+    let base = resolve_base(&root, other_head, base)?
+    // The tip is named `HEAD`: a bundle records refs, and a bare sha names none.
+    let range = format("{base}..{head}")
+    let count = count_of(&root, &range)?
+    if count == 0 {
+        return Err(format("there are no commits to send after {}", short(&base)))
+    }
+    if count > PEER_MAX_COMMITS {
+        return Err(format("{count} commits; one delivery carries at most {PEER_MAX_COMMITS}"))
+    }
+    let tmp = std::fs::TempDir::new().map_err(
+        fn(e) { format("creating a temporary file: {}", e.message()) },
+    )?
+    let path = tmp.path().join(commits::BUNDLE).to_string_lossy()
+    let from = format("^{base}")
+    let out = git_as_bundled(
+        &root,
+        &["bundle", "create", "--quiet", path.as_str(), from.as_str(), "HEAD"],
+    )?
+    if out.status != 0 {
+        return Err(format("the commits cannot be packed: {}", commits::why(&out)))
+    }
+    // The bundle has whatever `HEAD` was by then; the scan below reads `head`.
+    if !tip_is(&root, &path, &head)? {
+        return Err("HEAD moved while the commits were packed; try again".to_string())
+    }
+    let size = std::fs::metadata(path.as_str()).map_err(
+        fn(e) { format("reading the bundle: {}", e.message()) },
+    )?.len()
+    if size > PEER_MAX_FILES_BYTES as u64 {
+        return Err(
+            format(
+                "the commits pack into {}; the limit is {}",
+                size_text(usize::saturating_from(size)),
+                size_text(PEER_MAX_FILES_BYTES),
+            ),
+        )
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err("cancelled".to_string())
+    }
+    scan(ctx, &root, &range)?
+    if ctx.cancel.is_cancelled() {
+        return Err("cancelled".to_string())
+    }
+    let bytes = std::fs::read(path.as_str()).map_err(
+        fn(e) { format("reading the bundle: {}", e.message()) },
+    )?
+    let pack = Pack { bytes, count: 1, names: vec![commits::BUNDLE.to_string()] }
+    Ok(Commits { pack, commits: count, base, head })
+}

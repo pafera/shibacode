@@ -768,6 +768,9 @@ On the same computer:
 /connect lead       in every other session
 ```
 
+A name may contain spaces. `/connect` and `/peer send` then need it in quotes: `/connect "repo cleanup"`. All connected
+sessions must run a version of shibacode that knows this.
+
 Over the local network, the coordinator also types `/listen`, which prints a line like this one for the other computer:
 
 ```
@@ -779,9 +782,13 @@ know the code. Only private IPv4 addresses are accepted. `/listen off` closes th
 sessions alone, but they cannot come back by themselves after that.
 
 When a link drops, for example because a laptop slept, the session that connected dials again for about 30 minutes;
-`/peer disconnect` stops it. The coordinator's port stays open for as long, unless it types `/listen off`. A coordinator on the same computer may even have been restarted, if it took its name again:
-then its tasks wait for your OK, also after `--auto`. Over the network a restart needs a new code. File claims and
-unfinished tasks end with the dropped link.
+`/peer disconnect` stops it. The coordinator's port stays open for as long, unless it types `/listen off`. While the link is
+down both sides keep the work: the coordinator keeps a member's file claims, the tasks it sent and the tasks others sent
+through it for it, and the member keeps its claims and the tasks it is running or has sent. A task that was accepted but
+had not started waits for the user's OK again, because a new link needs a new OK; a task the member finished meanwhile
+reports as soon as the link is back. When the member does not come back within the 30 minutes, or either side ends the
+link on purpose, its claims and tasks go. A coordinator on the same computer may even have been restarted, if it took its name again:
+then it kept nothing, so its tasks wait for your OK, also after `--auto`. Over the network a restart needs a new code.
 
 A session that you resume takes its name again, until `/name off`, or `Hide` in the GUI, makes it forget the name. Every saved session that kept that name
 forgets it.
@@ -793,6 +800,11 @@ forgets it.
   agent mode this lets the coordinator run commands on your computer: use it only between sessions that are all yours.
   Tasks that another member sends through the coordinator always ask.
   A task that waits behind a running turn is dropped when you disconnect; `/peer reject <n>` also gives up one that has started.
+  The sender can take a task back while it is open: `/peer cancel <n>`, or the `peer` tool's action `cancel`. A task that waits
+  for its user, for its turn, or for its files goes away there. One that already runs is not stopped (no peer frame stops a
+  turn or a command): it is marked `cancelled`, the user there is told to press Esc (in the GUI, Stop), and a report from it
+  is not sent. Sent tasks are numbered, and `/peer` shows them as `Sent 7 to a (accepted): ...`. The other session needs a
+  shibacode that knows `cancel`.
 - **Files.** The model can send files and directories with a task (`peer` tool, `send_files`), for example work that is not
   committed yet. The other session's user sees the names, the number and the size, and nothing is sent before `/peer accept <n>`
   (or `--auto`, for the coordinator's own). The files are saved in a new directory below `.shibacode/inbox/`, which git
@@ -800,16 +812,38 @@ forgets it.
   are done. One task carries up to 2000 files and 32 MB. Links, Git repositories, credential files and files that seem to hold a
   secret are not sent; a git-ignored file goes only when it is named itself. Executable bits are not kept. Files that nobody
   accepts within an hour, that stop coming for a minute, or that take more than ten minutes, have to be sent again.
+- **Commits.** The model can send its commits instead (`peer` tool, `send_commits`: `session`, `text` and an optional `base`).
+  It packs `base..HEAD` into one git bundle and offers it as a task, so the other session's user accepts it first; the offer says
+  how many commits, how big they are, and which ref they will land at: ``3 commits, 12 KB, for `refs/peers/<name>/<hex>` ``.
+  The bundle is one file of the inbox, and after the OK the receiver verifies it and fetches only the commit the sender named,
+  into exactly one ref, `refs/peers/<sender>/<8 hex>` where the name is the sender's with everything outside `[a-z0-9-]` turned
+  into `-`. Nothing is forced: a ref that exists stays as it is. Your branch, index and checkout do not move, no hook runs, and
+  no submodule is updated. The task's prompt names the ref and says to read `git log` and `git diff` first: the commits are the
+  other session's words. A bundle that does not verify, needs a commit this repository lacks, or whose range holds a secret or a
+  file that `send_files` would refuse is refused, naming the commit. A delivery carries at most 5000 commits and 32 MB. These refs
+  never expire: list them with `git for-each-ref refs/peers` and delete one with `git update-ref -d <ref>`.
+- **Questions and answers.** A model that runs a task can ask the session that gave it a question (`peer` tool, `ask`: `task`
+  is the running task's number here, `wait_seconds` waits for the reply). The sender sees `Sent 7 to a (asks): ...` and
+  answers with `reply` (the sent task's number) or `/peer reply <n> <text>`; its user sees both as notices, the model's
+  answer is framed as untrusted, and a reply never approves a tool, changes a setting, reads a file or runs a command. The
+  waiting `ask` returns the answer, or why the question ended (a cancel, a report, a lost link). One question per task, at
+  most 8 open at once. Both sides need a shibacode that knows `ask`.
 - **Claims.** The model claims files or directories before it edits them. A claim that overlaps another session's is refused.
-  Claims are an agreement between the agents, not a lock: nothing stops an edit outside of them.
-- **`/peer`** shows every session's branch, commit, note and claims, and the tasks. `/peer disconnect` ends the link.
+  Claims are an agreement between the agents, not a lock: nothing stops an edit outside of them, but a write that lands on a path another
+  connected session claimed comes back with a warning, once per turn and claim. Claims made while one accepted task is running belong to that
+  task: its report releases them, after it went out, and the `report` answer names what it released. A turn that ends without a report keeps
+  them, since the work may go on; a path claimed before the task began stays claimed.
+- **`/peer`** shows every session's branch, commit, note and claims, whether it is busy with a turn or idle, and the tasks. `/peer disconnect` ends the link.
 
 Links end with the session. A resumed session has its name again, but connect it again yourself.
 
 In the GUI, the **🔗 Peers** button beside the message box opens a dialog for all of this. Give the session a name and choose
-**Make visible**; the dialog in another window then lists it with a **Connect** button. **Open to the local network** shows
+**Make visible**; the dialog in another window then lists it with a **Connect** button, and each connected session is marked busy or idle. **Open to the local network** shows
 one line for each other computer to paste into its own dialog (or terminal). Tasks from other sessions wait in the dialog,
-and the button shows how many. **Hide** removes the session from the list; connected sessions stay.
+and the button shows how many. **Hide** removes the session from the list; connected sessions stay. Each connected session has
+**Give a task**, which opens a text area and **Send**; the text stays there when sending fails. A one-line note under
+**This session** is sent on Enter or when the box loses focus if it changed. **Sent tasks** lists what this session sent,
+newest first, with the receiver, its state in words, the report and **Cancel** while the task is open.
 
 ---
 
@@ -1923,7 +1957,7 @@ in the GUI. A test (`src/docs_drift_tests.shiba`) checks this table against
 | `/name` | name this session, so that your other sessions on this computer can `/connect` to it; `/name off` hides it | TUI |
 | `/new` | start a new session in this cwd | both |
 | `/parallel` | show or set concurrency caps (e.g. /parallel subagents 4, /parallel goals 2, /parallel tools 8, /parallel reset) | TUI |
-| `/peer` | show connected sessions, their claims and tasks; `/peer show`, `/peer accept` and `/peer reject` with a task number, `/peer send <name> <task>`, `/peer status <text>`, `/peer disconnect [name]` | TUI |
+| `/peer` | show connected sessions, whether each is busy, their claims and tasks; `/peer show`, `/peer accept`, `/peer reject` and `/peer cancel` with a task number, `/peer send <name> <task>`, `/peer status <text>`, `/peer disconnect [name]` | TUI |
 | `/plan` | alias of `/planmode` — enter/exit plan mode (read-only research; approve the agent's plan to unlock edits) | TUI |
 | `/planmode` | toggle plan mode (read-only research; writes unlock after you approve the agent's plan) | both |
 | `/pr` | propose a GitHub pull request for this branch (`/pr create [--draft]` pushes and opens it, `/pr status` shows the existing one) | both |

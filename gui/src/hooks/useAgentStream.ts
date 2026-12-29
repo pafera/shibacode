@@ -61,7 +61,7 @@ export interface LiveState {
   // Bumped by `background_work_ready` — the agent offering to resume a turn on
   // finished background work. The conversation state accepts the offer when
   // idle; `wakeOffer` says what finished, for the notice it prints.
-  wakeOffer: { jobs: number; subagents: number } | null;
+  wakeOffer: { jobs: number; subagents: number; reports: number } | null;
   // A task of another session that may run: `usePeerTasks` starts it when idle. A new object per offer.
   peerOffer: { task: number } | null;
   // A started task that turned out to be gone, so no turn follows. A new object each time.
@@ -391,7 +391,7 @@ export function liveReducer(s: LiveState, ev: WireEvent): LiveState {
       // An offer, not a turn: the resume effect in `useConversationState`
       // accepts it when this tab is idle, and the agent re-offers later if it
       // is not. Nothing in the transcript changes here.
-      return { ...s, wakeOffer: { jobs: ev.jobs, subagents: ev.subagents } };
+      return { ...s, wakeOffer: { jobs: ev.jobs, subagents: ev.subagents, reports: ev.reports } };
 
     case "peer_task_ready":
       return { ...s, peerOffer: { task: ev.task } };

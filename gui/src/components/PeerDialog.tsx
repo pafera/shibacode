@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   answerPeerTask,
+  cancelPeerTask,
   connectPeer,
   disconnectPeer,
   hidePeer,
   listenPeer,
   listVisiblePeers,
+  sendPeerTask,
+  setPeerNote,
   showPeer,
   unlistenPeer,
 } from "../bridge/commands";
@@ -19,6 +22,23 @@ import { dialogBody, dialogPanel } from "./dialogChrome";
 const NEARBY_MS = 5000;
 const PLAIN = "var(--ui-control-surface)";
 const MAIN = "var(--ui-accent-selected)";
+
+/** A sent task's state in plain words. */
+function sentWords(state: string): string {
+  switch (state) {
+    case "sent": return "on its way";
+    case "received": return "waits for its user";
+    case "accepted": return "running";
+    case "done": return "done";
+    case "failed": return "failed";
+    case "rejected": return "refused by its user";
+    case "cancelled": return "cancelled";
+    case "lost": return "lost the connection";
+    case "ended": return "its turn ended without a report";
+    case "stopped": return "failed";
+    default: return state;
+  }
+}
 
 /** Make this session visible, see and connect to others, answer their tasks. */
 export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClose }: {
@@ -38,6 +58,24 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
   const [codes, setCodes] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const [sendingTo, setSendingTo] = useState<string | null>(null);
+  // One draft per session: switching the open box must not carry A's text to B.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // The session's own note, as last read from the server and as last sent. Undefined until the
+  // server names this session in `sessions`.
+  const serverNote = state?.sessions?.[0]?.note;
+  const knownNote = useRef(serverNote);
+  const sentNote = useRef(serverNote);
+  const noteRef = useRef<HTMLInputElement>(null);
+  const [note, setNote] = useState(serverNote ?? "");
+
+  useEffect(() => {
+    if (serverNote === undefined || serverNote === knownNote.current) return;
+    knownNote.current = serverNote;
+    sentNote.current = serverNote;
+    // Never take the caret away from what the user is typing.
+    if (document.activeElement !== noteRef.current) setNote(serverNote);
+  }, [serverNote]);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,33 +93,56 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
   }, []);
 
   // Every action needs a live session; one is opened only when the user acts.
-  async function act(run: (id: string) => Promise<string | void>) {
+  // `false`: it failed, and the message says why.
+  async function act(run: (id: string) => Promise<string | void>): Promise<boolean> {
     setBusy(true);
     setMessage(null);
     try {
       const id = sessionId ?? (await onEnsureSession());
       if (!id) {
         setMessage({ text: "the session is still opening — try again in a moment", error: true });
-        return;
+        return false;
       }
       try {
         const text = await run(id);
         if (text) setMessage({ text, error: false });
+        return true;
       } finally {
         await onRefresh(id);
         setNearby((await listVisiblePeers()) ?? []);
       }
     } catch (e) {
       setMessage({ text: fmtInvokeError(e), error: true });
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  async function sendTask(to: string) {
+    const text = drafts[to]?.trim() ?? "";
+    if (!text) return;
+    if (await act((id) => sendPeerTask(id, to, text))) {
+      setDrafts((d) => ({ ...d, [to]: "" }));
+      setSendingTo(null);
+    }
+  }
+
+  function pushNote() {
+    const want = note.trim();
+    if (want === sentNote.current) return;
+    void act(async (id) => {
+      await setPeerNote(id, want);
+      sentNote.current = want;
+    });
   }
 
   const shownName = name ?? state?.name ?? "";
   const visible = !!state?.visible;
   const sessions = state?.sessions ?? [];
   const tasks = state?.tasks ?? [];
+  // Newest first.
+  const sent = [...(state?.sent ?? [])].sort((a, b) => b.n - a.n);
   const member = !!state?.coordinator;
   const lost = state?.reconnecting;
   const linked = sessions.length > 1 || member || !!lost;
@@ -180,6 +241,19 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
                 ? "Your other sessions on this computer can connect to it."
                 : "Not visible: no other session can connect to it."}
             </div>
+            <div style={{ ...row, marginTop: 8 }}>
+              <span>Note:</span>
+              <input
+                ref={noteRef}
+                aria-label="note"
+                placeholder="one line for the other sessions"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                onBlur={pushNote}
+                onKeyDown={(e) => { if (e.key === "Enter") pushNote(); }}
+                style={input}
+              />
+            </div>
             {visible && !member && !lost && (
               <>
                 <div style={{ ...row, marginTop: 8 }}>
@@ -215,6 +289,35 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
             )}
           </section>
 
+          {sent.length > 0 && (
+            <section aria-label="Sent tasks" style={section}>
+              <div style={heading}>Sent tasks</div>
+              <div role="list">
+                {sent.map((t) => (
+                  <div key={t.n} role="listitem" style={{ ...card, display: "block" }}>
+                    <div style={row}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div>to {t.to} · {sentWords(t.state)}</div>
+                        <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "4px 0" }}>{t.text}</div>
+                      </div>
+                      {t.open && (
+                        <DialogButton
+                          bg={PLAIN}
+                          disabled={busy}
+                          ariaLabel={`cancel task ${t.n}`}
+                          onClick={() => act((id) => cancelPeerTask(id, t.n))}
+                        >
+                          Cancel
+                        </DialogButton>
+                      )}
+                    </div>
+                    {t.result && <pre style={{ ...pre, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{t.result}</pre>}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {linked && (
             <section aria-label="Connected sessions" style={section}>
               <div style={{ ...row, justifyContent: "space-between" }}>
@@ -236,7 +339,7 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
               {sessions.slice(1).map((s) => (
                 <div key={s.name} style={card}>
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div>{s.name}{s.name === state?.coordinator ? " (coordinator)" : ""}</div>
+                    <div>{s.name}{s.name === state?.coordinator ? " (coordinator)" : ""} · {s.busy ? "busy" : "idle"}</div>
                     <div style={dim}>{[s.host, s.branch, s.head].filter(Boolean).join(" · ")}</div>
                     {s.note && <div style={dim}>{s.note}</div>}
                     {s.claims.length > 0 && <div style={dim}>editing {s.claims.join(", ")}</div>}
@@ -245,6 +348,34 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
                     <DialogButton bg={PLAIN} disabled={busy} ariaLabel={`disconnect ${s.name}`} onClick={() => act((id) => disconnectPeer(id, s.name))}>
                       Disconnect
                     </DialogButton>
+                  )}
+                  <DialogButton
+                    bg={MAIN}
+                    disabled={busy}
+                    ariaLabel={`give a task to ${s.name}`}
+                    onClick={() => { setSendingTo(sendingTo === s.name ? null : s.name); setMessage(null); }}
+                  >
+                    Give a task
+                  </DialogButton>
+                  {sendingTo === s.name && (
+                    <div style={{ flexBasis: "100%" }}>
+                      <textarea
+                        aria-label={`task for ${s.name}`}
+                        placeholder="what should that session do?"
+                        value={drafts[s.name] ?? ""}
+                        rows={3}
+                        onChange={(e) => setDrafts((d) => ({ ...d, [s.name]: e.target.value }))}
+                        style={{ ...input, width: "100%", marginBottom: 6, resize: "vertical" }}
+                      />
+                      <DialogButton
+                        bg={MAIN}
+                        disabled={busy || !(drafts[s.name] ?? "").trim()}
+                        ariaLabel={`send task to ${s.name}`}
+                        onClick={() => sendTask(s.name)}
+                      >
+                        Send
+                      </DialogButton>
+                    </div>
                   )}
                 </div>
               ))}
@@ -266,7 +397,7 @@ export function PeerDialog({ sessionId, state, onEnsureSession, onRefresh, onClo
                     <div>{p.name}</div>
                     <div style={{ ...dim, overflowWrap: "anywhere" }}>{p.cwd}</div>
                   </div>
-                  <DialogButton bg={MAIN} disabled={busy} ariaLabel={`connect to ${p.name}`} onClick={() => act(async (id) => { await connectPeer(id, p.name, auto); })}>
+                  <DialogButton bg={MAIN} disabled={busy} ariaLabel={`connect to ${p.name}`} onClick={() => act(async (id) => { await connectPeer(id, p.name.includes(" ") ? `"${p.name}"` : p.name, auto); })}>
                     Connect
                   </DialogButton>
                 </div>

@@ -12,6 +12,11 @@ test("tokens accumulate then turn_done finalizes", () => {
   expect(last && last.kind === "message" ? last.text : null).toBe("hello");
 });
 
+test("background_work_ready carries the peer report count", () => {
+  const s = liveReducer(emptyLive(), { kind: "background_work_ready", jobs: 1, subagents: 0, reports: 2 });
+  expect(s.wakeOffer).toEqual({ jobs: 1, subagents: 0, reports: 2 });
+});
+
 test("turn_cancelled increments turnEndedTick", () => {
   const s = liveReducer(emptyLive(), { kind: "turn_cancelled", message: "x" });
   expect(s.turnEndedTick).toBe(1);
