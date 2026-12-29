@@ -21,7 +21,7 @@ use pkg::agent::subagent_status::{status_block, tool_fact, ToolFact}
 use pkg::agent::subagent_transcript as tr
 use pkg::agent::subagent_transcript::Transcript
 use pkg::agent::turn_io::{TurnIo, Woke}
-use pkg::base::limits::{DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS, MAX_MID_STREAM_RETRIES, MISS_TO_HIT_PRICE_RATIO, SALVAGE_LINE_CHARS, SALVAGE_MAX_LOG_ENTRIES, SALVAGE_TOOL_ALLOWANCE, STALL_REISSUE_DELAY_SECS, SUBAGENT_COMMIT_NUDGE_MIN_BUDGET_MS, SUBAGENT_COMMIT_NUDGE_PCT, SUBAGENT_NO_WRITE_NUDGE_CALLS, SUBAGENT_NO_WRITE_NUDGE_MAX, SUBAGENT_WRAPUP_PCT}
+use pkg::base::limits::{DEFAULT_GROWTH_PER_ROUND_TRIP_TOKENS, MAX_MID_STREAM_RETRIES, MISS_TO_HIT_PRICE_RATIO, SALVAGE_LINE_CHARS, SALVAGE_MAX_LOG_ENTRIES, SALVAGE_TOOL_ALLOWANCE, STALL_REISSUE_DELAY_SECS, SUBAGENT_COMMIT_NUDGE_MIN_BUDGET_MS, SUBAGENT_COMMIT_NUDGE_PCT, SUBAGENT_NO_EDIT_STOP_SECS, SUBAGENT_NO_EDIT_WARN_SECS, SUBAGENT_NO_WRITE_NUDGE_CALLS, SUBAGENT_NO_WRITE_NUDGE_MAX, SUBAGENT_WRAPUP_PCT}
 use pkg::config::budget::BudgetStatus
 use pkg::llm::net::{is_context_overflow, LlmError, LlmErrorKind}
 use pkg::llm::outbound::{Outbound, ToolForce}
@@ -51,6 +51,10 @@ const NOT_FOR_SUBAGENTS: [&str; 7] = [
     "subagent_status",
     "message_subagent",
 ]
+
+const EMPTY_RETRY_BODY: &str = "and no tool call. If work is left, make the next tool call now; otherwise write your final report: what you changed, what you verified and what is left."
+
+pub const NO_FINAL_ANSWER: &str = "the subagent ended twice without a final answer; its task is not done"
 
 const SALVAGE_BOILERPLATE: [&str; 5] = [
     "[External ",
@@ -430,6 +434,23 @@ pub struct SubagentSpec {
 enum ToolsOff {
     LoopBreak
     ToolCap
+    /// Told to change files, and changed none in time.
+    NoEdit
+}
+
+/// A round whose missing tools do not come back.
+fn is_last(o: Option<ToolsOff>) -> bool {
+    o == Some(ToolsOff::ToolCap) || o == Some(ToolsOff::NoEdit)
+}
+
+const NO_EDIT_STOP_HINT: &str = "You are stopped: this task calls for edits and no project file has changed. Tools are off. Write your findings for whoever takes over: what you established (file:line), what you ruled out, and the first edit to make."
+
+fn no_edit_warning() -> String {
+    format(
+        "{} minutes have passed and no project file has changed; scratch files do not count. Make the first edit now, however small. Without one you are stopped in {} minutes.",
+        SUBAGENT_NO_EDIT_WARN_SECS / 60,
+        (SUBAGENT_NO_EDIT_STOP_SECS - SUBAGENT_NO_EDIT_WARN_SECS) / 60,
+    )
 }
 
 /// The subagent's loop-detector seam: no blocking (a subagent never blocks a pair); remembers
@@ -811,6 +832,7 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
     let mut break_cause: Option<(String, String)> = None
     let mut salvaging = false
     let mut dsml_retry_used = false
+    let mut empty_retry_used = false
     let started = ctx.clock.mono_ms()
     let mut last_text = String::new()
     let mut tool_log: Vec<String> = Vec::new()
@@ -819,10 +841,24 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
     let mut wrapup_sent = false
     let mut nudges_sent = 0u64
     let mut commit_nudge_sent = false
+    let mut no_edit_warned: Option<u64> = None
+    let mut no_edit_stop = false
     let can_write = !ctx.settings.plan_mode &&
         WRITE_TOOLS.iter().any(
             fn(w) { !ctx.settings.disabled_tools.iter().any(fn(d) { d.as_str() == *w }) },
         )
+    // A short budget wraps up before the stop.
+    let must_edit = can_write && pkg::agent::task_brief::wants_edits(&spec.task) &&
+        spec.budget.map_or(
+            true,
+            fn(b) { b.as_secs() * SUBAGENT_WRAPUP_PCT / 100 > SUBAGENT_NO_EDIT_STOP_SECS },
+        )
+    let trees = if must_edit {
+        pkg::agent::subagent_worktree::tree_states(&ctx.cwd, &spec.project_cwd, &spec.task)
+    } else {
+        Vec::new()
+    }
+    let mut tree_changed = false
     let mut overflow_recovered = false
     let mut last_usage_total: Option<u64> = None
     // Parent interrupt: cancels the in-flight round trip or tool call.
@@ -872,6 +908,50 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
                 token(ctx, id, format("\n[budget] {left}s left; wrapping up\n"))
             }
         }
+        // Scratch files are no work; a commit is, however its files were written.
+        let changed = tree_changed ||
+            ctx.undo.sink.has_work(&[ctx.cwd.as_str(), spec.project_cwd.as_str()]) ||
+            facts.iter().any(fn(f) { f.ok && pkg::agent::subagent_status::is_commit(f) })
+        // A run that wraps up already is not stopped as well.
+        let due = match no_edit_warned {
+            // The time after the warning is always given: one call can outlast both limits.
+            Some(at) => elapsed >= at +
+                (SUBAGENT_NO_EDIT_STOP_SECS - SUBAGENT_NO_EDIT_WARN_SECS) * 1000
+            None => elapsed >= SUBAGENT_NO_EDIT_WARN_SECS * 1000
+        }
+        // Git sees what undo misses: background jobs, other worktrees, binary files.
+        if must_edit && !changed && !wrapup_sent && !no_edit_stop && due {
+            let mut text = spec.task.clone()
+            for f in &facts {
+                text.push('\n')
+                text.push_str(&f.target)
+            }
+            tree_changed = pkg::agent::subagent_worktree::trees_changed(
+                &ctx.cwd,
+                &spec.project_cwd,
+                &trees,
+                &text,
+            )
+        }
+        let changed = changed || tree_changed
+        if must_edit && !changed && !wrapup_sent && !no_edit_stop && due {
+            if no_edit_warned.is_some() {
+                no_edit_stop = true
+                log_ev(t, ctx, "no_edit_stop")
+                push(&mut session, &mut hist, Message::system(NO_EDIT_STOP_HINT))
+            } else {
+                no_edit_warned = Some(elapsed)
+                log_ev(t, ctx, "no_edit_warning")
+                push(
+                    &mut session,
+                    &mut hist,
+                    Message::synthetic_user(SyntheticKind::NoWriteNudge, &no_edit_warning()),
+                )
+            }
+        }
+        if no_edit_stop {
+            tools_off = Some(ToolsOff::NoEdit)
+        }
         if let Some(b) = spec.budget {
             let bms = u64::saturating_from(b.as_millis())
             if !wrapup_sent && !commit_nudge_sent && can_write && commit_nudge_due(elapsed, bms) &&
@@ -882,12 +962,13 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
                     &mut hist,
                     Message::synthetic_user(
                         SyntheticKind::CommitNudge,
-                        &commit_nudge_text(bms.saturating_sub(elapsed) / 1000, wrote_any),
+                        &commit_nudge_text(bms.saturating_sub(elapsed) / 1000, changed),
                     ),
                 )
             }
         }
-        if no_write_nudge_due(summary.tool_call_count, wrote_any, nudges_sent, can_write) {
+        if !no_edit_stop &&
+            no_write_nudge_due(summary.tool_call_count, changed, nudges_sent, can_write) {
             nudges_sent += 1
             push(
                 &mut session,
@@ -977,6 +1058,7 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
                 push(&mut session, &mut hist, Message::system(SUBAGENT_TOOL_CAP_STOP_HINT))
                 tools_on = false
             }
+            Some(ToolsOff::NoEdit) => tools_on = false
             None => {}
         }
         let send = match pkg::model::history::reconcile_tool_pairs(hist.as_slice()) {
@@ -1105,7 +1187,7 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
         if calls.is_empty() {
             let raw = content.unwrap_or_default()
             let raw = if raw.contains(DSML_MARK) {
-                if !dsml_retry_used && round_off != Some(ToolsOff::ToolCap) {
+                if !dsml_retry_used && !is_last(round_off) {
                     dsml_retry_used = true
                     log_ev(t, ctx, "dsml_retry")
                     push(&mut session, &mut hist, Message::system(SUBAGENT_DSML_RETRY_HINT))
@@ -1114,6 +1196,23 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
                 sanitize_summary(&raw)
             } else {
                 raw
+            }
+            if raw.trim().is_empty() {
+                if empty_retry_used {
+                    return Err(SubagentError::Other(NO_FINAL_ANSWER.to_string()))
+                }
+                empty_retry_used = true
+                log_ev(t, ctx, "empty_retry")
+                push(
+                    &mut session,
+                    &mut hist,
+                    Message::synthetic_user(SyntheticKind::EmptyFinal, EMPTY_RETRY_BODY),
+                )
+                // A spent tool budget stays spent.
+                if round_off == Some(ToolsOff::ToolCap) {
+                    tools_off = round_off
+                }
+                continue
             }
             let (prose, findings) = split_findings(&raw)
             let fin = match findings {
@@ -1127,6 +1226,14 @@ fn run_inner(spec: &SubagentSpec, cancel: &CancelToken, io: &mut TurnIo, t: &Tra
             let fin = match &ctx.signals {
                 Some(sig) => sig.with_unresolved_red(fin)
                 None => fin
+            }
+            let fin = if no_edit_stop {
+                format(
+                    "[Stopped: no project file changed in {} minutes. The task is not done; its findings follow.]\n{fin}",
+                    elapsed / 60000,
+                )
+            } else {
+                fin
             }
             // A steer that arrived during the final reply gets a round.
             if let Some(i) = &spec.steer {

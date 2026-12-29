@@ -1006,6 +1006,12 @@ running; when it finishes shibacode resumes with the result (see *Queueing promp
 Background work*). With `background_wake = false` the turn instead waits for every
 background subagent. Esc leaves them running; Esc twice stops them.
 
+A worker with a budget above about 36 minutes whose brief tells it to implement or fix something
+is warned after 15 minutes without
+a change to a project file, and stopped ten minutes later: its tools go off and it reports what it found.
+Scratch files in a temp folder do not count. Starting a background worker on a brief that names
+several tasks, or asks for more than an hour, adds a note that suggests splitting it.
+
 `/subagentmodel` sets one model for all subagents without defining types.
 `/parallel subagents 4` caps how many run at once.
 
