@@ -584,7 +584,7 @@ def run_scenario(sc, binary, keep=False):
             elif kind == "resize" or "resize" in step:
                 r, c = step["resize"]
                 p.resize(r, c)
-                screen.resize(r, c)
+                screen.resize(r, c, sc.get("anchor", "bottom"))
             elif kind == "wait" or "wait" in step:
                 w = step["wait"]
                 if "served" in w:

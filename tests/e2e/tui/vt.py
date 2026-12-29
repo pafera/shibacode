@@ -422,8 +422,17 @@ class Screen:
             self.grid.insert(self.bottom, self._blank_row())
 
     # -- output ----------------------------------------------------------------
-    def resize(self, rows: int, cols: int):
-        """xterm's rule: keep the bottom rows, push the rest to scrollback; re-clamp the cursor."""
+    def resize(self, rows: int, cols: int, anchor: str = "bottom"):
+        """Resize the grid; `anchor` says which end keeps its rows on a shrink.
+
+        `bottom` is xterm's rule: the bottom rows survive, the top ones go to scrollback (or are
+        dropped on the alternate screen), and a growth inserts blank rows at the top.
+
+        `cursor` is tmux's rule (measured in tmux 3.8): the rows *above the cursor* survive. A
+        shrink first drops the rows below the cursor, then — when those are not enough — the
+        top rows, so the cursor ends on the bottom row of the shorter screen. A growth still
+        inserts at the top, which pushes the cursor's row down with its content.
+        """
         if rows == self.rows and cols == self.cols:
             return
         for r in range(self.rows):
@@ -434,13 +443,27 @@ class Screen:
                 self.grid[r] = row + [" "] * (cols - len(row))
         if rows < self.rows:
             drop = self.rows - rows
-            for _ in range(drop):
+            below = max(0, self.rows - 1 - self.cursor_row) if anchor == "cursor" else 0
+            below = min(drop, below)
+            for _ in range(below):
+                # Rows below the cursor are discarded, not scrolled: a terminal cannot push
+                # them into scrollback (measured in tmux 3.8 — nothing reappears).
+                del self.grid[-1]
+            top_drop = drop - below
+            for _ in range(top_drop):
                 if self.alt is None:
                     self.scrollback.append(self._row_text(self.grid[0]))
                 del self.grid[0]
+            # The cursor moves with its content on both anchors (measured in tmux 3.8): a
+            # shrink that pulls rows off the top takes the cursor up with them.
+            self.cursor_row -= top_drop
+            if anchor == "cursor":
+                self.cursor_row = min(self.cursor_row, rows - 1)
         elif rows > self.rows:
-            for _ in range(rows - self.rows):
+            added = rows - self.rows
+            for _ in range(added):
                 self.grid.insert(0, [" "] * cols)
+            self.cursor_row += added
         self.rows, self.cols = rows, cols
         self.top, self.bottom = 0, rows - 1
         self._clamp()

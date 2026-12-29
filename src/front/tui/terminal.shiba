@@ -3,19 +3,23 @@
 //!
 //! Two things here are load-bearing and neither is obvious:
 //!
-//! - **The cursor is pinned rather than queried.** `Terminal::with_options`
+//! - **The cursor is pinned, and measured only on a resize.** `Terminal::with_options`
 //!   with an `Inline` viewport asks the backend where the cursor is, and on a
 //!   real terminal that is a `DSR` (`ESC[6n`) write followed by a read. The
-//!   input reader holds the same tty, so the query deadlocks behind it and the
-//!   TUI crashes on the first resize. A pinned position
-//!   bypasses the query entirely for the callers that know where the cursor is.
+//!   input reader holds the same tty, so a read behind it never returns: the
+//!   reply goes *through* the reader (`query_cursor_row`), which is the only
+//!   place that reads the terminal. Everywhere else a pinned position answers,
+//!   which is what keeps the placement free of the query.
 //! - **Raw mode is a guard, not a flag.** A `RawGuard` holds it, so a
 //!   dropped guard restores the tty even on an early return. Leaving a user's
 //!   terminal in raw mode is the one bug they cannot work around.
 use std::option::Option
 use std::string::String
+use std::sync::Condvar
 use std::sync::LazyLock
 use std::sync::Mutex
+use std::time::Duration
+use std::time::Instant
 use std::vec::Vec
 
 use term::Backend
@@ -31,6 +35,8 @@ use term::Viewport
 use term::WindowSize
 use term::no_color_from
 
+use pkg::base::limits::TUI_CURSOR_GRACE_MS
+use pkg::base::limits::TUI_CURSOR_QUERY_MS
 use pkg::base::limits::TUI_INPUT_MAX_ROWS
 use pkg::base::limits::TUI_MIN_VIEWPORT_ROWS
 use pkg::base::limits::TUI_MODAL_VIEWPORT_FALLBACK
@@ -81,6 +87,274 @@ fn write_str(text: &str) {
     write_esc(text.as_bytes())
 }
 
+/// The escape byte, named so the byte scans below read as ASCII rather than numbers.
+const ESC: u8 = 0x1b
+
+/// Where the pen sits after `count` newlines from `row` on a screen `rows` tall: each newline
+/// moves down a row, and at the bottom it stays there while the screen scrolls.
+///
+/// The mirror of the physical pen that keeps `gap.cursor_row` honest is the whole point: a
+/// stale row makes the next resize measure a shift that is off by however many newlines went
+/// unaccounted for (`Terminal::inline_area` places a fresh viewport with `append_lines`).
+pub fn cursor_row_after_newlines(row: Option<u16>, count: u16, rows: u16) -> Option<u16> {
+    if rows == 0 {
+        return row
+    }
+    let start = match row {
+        Some(r) => r
+        None => 0
+    }
+    let moved = start.saturating_add(count)
+    Some(
+        if moved < rows {
+            moved
+        } else {
+            rows.saturating_sub(1)
+        },
+    )
+}
+
+/// What one `CSI 6n` query is waiting for, or got.
+struct ProbeState {
+    /// The row the terminal reported, until the waiting query takes it.
+    answer: Option<Position>
+    /// Until when a report is expected, so the reader can tell a report from the F3 key
+    /// (both end `R`) and strip only the former.
+    until: Option<Instant>
+    /// Whether an input reader exists to answer at all.
+    ready: bool
+    /// The terminal ignored a query once: it does not answer `CSI 6n`, so asking again
+    /// would only cost `TUI_CURSOR_QUERY_MS` on every resize.
+    silent: bool
+    /// Consecutive queries that timed out, so one slow reply does not silence the probe
+    /// for the rest of the session.
+    misses: u8
+}
+
+/// The cursor query in flight, shared between the loop that asks and the input reader
+/// that reads the answer.
+struct Probe {
+    state: Mutex<ProbeState>
+    changed: Condvar
+}
+
+static PROBE: LazyLock<Probe> = LazyLock::new(
+    fn() {
+        Probe {
+            state: Mutex::new(
+                ProbeState {
+                    answer: None,
+                    until: None,
+                    ready: false,
+                    silent: false,
+                    misses: 0,
+                },
+            ),
+            changed: Condvar::new(),
+        }
+    },
+)
+
+/// Note that the input reader exists: from here a cursor query can be answered.
+pub fn cursor_probe_ready() {
+    let mut st = PROBE.state.lock()
+    st.ready = true
+    st.silent = false
+    st.misses = 0
+}
+
+/// Note that the input reader is gone: a query would only wait out its window.
+pub fn cursor_probe_gone() {
+    let mut st = PROBE.state.lock()
+    st.ready = false
+    PROBE.changed.notify_all()
+}
+
+/// Hand the input reader's parsed cursor report to the waiting query.
+pub fn cursor_probe_answer(position: Position) {
+    let mut st = PROBE.state.lock()
+    st.answer = Some(position)
+    PROBE.changed.notify_all()
+}
+
+/// Whether a report is expected right now: a query went out and its window is still open.
+pub fn cursor_probe_expecting() -> bool {
+    let st = PROBE.state.lock()
+    match st.until {
+        Some(u) => Instant::now() < u
+        None => false
+    }
+}
+
+/// Ask the terminal for its cursor row with `CSI 6n` and wait for the input reader to see
+/// the reply: `None` when it does not answer within `TUI_CURSOR_QUERY_MS`.
+///
+/// The read is the input reader's, not this function's. The reader holds the `tty` mutex
+/// across its blocking `poll`, so a second read of the same terminal behind that lock is
+/// the deadlock this used to be: the query has to be answered by the thread that owns the
+/// read, which is what the reader's `take_cursor_reports` call is for.
+///
+/// With no reader running there is nobody to answer, so this returns at once rather than
+/// wait out the window.
+pub fn query_cursor_row() -> Option<u16> {
+    let deadline = Instant::now() + Duration::from_millis(TUI_CURSOR_QUERY_MS)
+    let mut st = PROBE.state.lock()
+    if !st.ready || st.silent {
+        return None
+    }
+    st.answer = None
+    st.until = Some(deadline)
+    // The window opens before the write, so a reply that arrives the moment the query goes
+    // out is still recognized; the write itself is outside the lock, because a terminal
+    // that has stopped reading would otherwise stall the reader's own report stripping.
+    drop(st)
+    write_str("\u{1b}[6n")
+    let mut st = PROBE.state.lock()
+    loop {
+        if st.answer.is_some() {
+            break
+        }
+        if !st.ready {
+            // The reader is gone, so no answer can land; stop waiting.
+            break
+        }
+        let now = Instant::now()
+        if now >= deadline {
+            break
+        }
+        let _ = PROBE.changed.wait_timeout(&mut st, deadline - now)
+    }
+    let answer = st.answer
+    st.answer = None
+    if answer.is_none() {
+        // No answer in the window: after two misses in a row this terminal does not speak
+        // `CSI 6n`, so stop asking rather than pay the wait on every resize. The grace period
+        // still covers a reply that arrives a little late.
+        st.misses = st.misses.saturating_add(1)
+        if st.misses >= 2 {
+            st.silent = true
+        }
+        st.until = Some(Instant::now() + Duration::from_millis(TUI_CURSOR_GRACE_MS))
+    } else {
+        st.misses = 0
+        // Answered: nothing more is expected, so ordinary input is left alone from here.
+        st.until = None
+    }
+    drop(st)
+    match answer {
+        Some(pos) => Some(pos.y)
+        None => None
+    }
+}
+
+/// What a cursor report starting at `at` is: whole, cut off by the end of the bytes, or
+/// not a report at all.
+enum Report {
+    Complete(usize, Position)
+    Partial
+    Not
+}
+
+/// A whole `ESC [ <row> ; <col> R` at `at`: its length and the position it names, 0-based.
+///
+/// A run of digits longer than 5 is not a row or a column any terminal has, and refusing
+/// it here keeps the arithmetic from wrapping on whatever a program prints instead.
+fn cursor_report_at(bytes: &[u8], at: usize) -> Report {
+    let mut i = at + 2
+    let mut row: u32 = 0
+    let mut digits = 0
+    while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+        if digits >= 5 {
+            return Report::Not
+        }
+        row = row * 10 + u32::from(bytes[i] - b'0')
+        digits += 1
+        i += 1
+    }
+    if i >= bytes.len() {
+        return Report::Partial
+    }
+    if digits == 0 || bytes[i] != b';' {
+        return Report::Not
+    }
+    i += 1
+    let mut col: u32 = 0
+    let mut cdigits = 0
+    while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+        if cdigits >= 5 {
+            return Report::Not
+        }
+        col = col * 10 + u32::from(bytes[i] - b'0')
+        cdigits += 1
+        i += 1
+    }
+    if i >= bytes.len() {
+        return Report::Partial
+    }
+    if cdigits == 0 || bytes[i] != b'R' {
+        return Report::Not
+    }
+    // A cursor position report is 1-based; a zero row or column is not a report.
+    if row == 0 || col == 0 {
+        return Report::Not
+    }
+    let y = u16::try_from(row - 1).unwrap_or(u16::MAX)
+    let x = u16::try_from(col - 1).unwrap_or(u16::MAX)
+    Report::Complete(i + 1 - at, Position::new(x, y))
+}
+
+/// Strip cursor reports (`ESC [ <row> ; <col> R`) out of `chunk`, holding a report cut off
+/// by the end of the chunk in `carry` for the next read: the report, and the bytes that
+/// remain for the key decoder.
+///
+/// The decoder must never see a report: `R` is its F3 key, so an unstripped reply arrives
+/// as a keypress nobody typed. Nothing is stripped unless a query is waiting for its answer:
+/// `expecting` is the reader's own check, and the probe state is checked again here because a
+/// query that opened between the caller's check and this call must still have its reply taken.
+/// A partial report is held in `carry` only while `expecting`, so ordinary input (a paste
+/// holding escape sequences, an F3 key) is not delayed or mistaken for a report.
+pub fn take_cursor_reports(carry: &mut Vec<u8>, chunk: &[u8], expecting: bool) -> (
+    Option<Position>,
+    Vec<u8>,
+) {
+    let mut all: Vec<u8> = Vec::with_capacity(carry.len() + chunk.len())
+    all.extend_from_slice(carry.as_slice())
+    all.extend_from_slice(chunk)
+    carry.clear()
+    let waiting = expecting || cursor_probe_expecting()
+    if !waiting {
+        return (None, all)
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(all.len())
+    let mut found: Option<Position> = None
+    let mut i = 0
+    while i < all.len() {
+        if all[i] == ESC && i + 1 < all.len() && all[i + 1] == b'[' {
+            match cursor_report_at(&all, i) {
+                Report::Complete(consumed, position) => {
+                    found = Some(position)
+                    i += consumed
+                    continue
+                }
+                Report::Partial if waiting => {
+                    carry.extend_from_slice(&all[i..])
+                    break
+                }
+                Report::Partial => {}
+                Report::Not => {}
+            }
+        } else if waiting && all[i] == ESC && i + 1 == all.len() {
+            // A lone `ESC` at the very end may be the start of a report the next read
+            // finishes.
+            carry.push(ESC)
+            break
+        }
+        out.push(all[i])
+        i += 1
+    }
+    (found, out)
+}
+
 /// The backend over stdout that answers `get_cursor_position` from a pin.
 ///
 /// `viewport_height` caches the `Inline(N)` height of the last
@@ -103,13 +377,21 @@ pub struct Gap {
     pub lift: u16
     /// The screen the rows were counted on; another size has none.
     pub screen: Option<(u16, u16)>
+    /// The row the cursor was last on, in that screen's rows: what a resize measures
+    /// against, since `screen` alone cannot say where the terminal moved the rows.
+    pub cursor_row: Option<u16>
 }
 
 impl Gap {
     /// The viewport goes from `old` to `new` rows: how far to scroll the output out of its way.
+    ///
+    /// Another screen size drops the free rows rather than carrying them: the terminal has moved
+    /// them by its own rule (`place_viewport` says what it assumes), and how far is not this
+    /// function's to know. They were blank, so dropping them loses nothing — the next output
+    /// lands right above the viewport and leaves them blank.
     pub fn resize(&mut self, old: u16, new: u16, screen: (u16, u16)) -> u16 {
         if self.screen != Some(screen) {
-            *self = Gap { rows: 0, lift: 0, screen: Some(screen) }
+            *self = Gap { rows: 0, lift: 0, screen: Some(screen), cursor_row: None }
         }
         // The window may have become shorter than the viewport was.
         let room = self.rows.saturating_add(old.min(screen.0))
@@ -157,11 +439,15 @@ impl PinnedCursorBackend {
     /// at all, and a `tty::size` call in the constructor would make every test
     /// that builds a `Terminal` need one.
     pub fn new(pinned: Option<Position>, viewport_height: u16) -> PinnedCursorBackend {
+        let mut gap = Gap::default()
+        if let Some(pos) = pinned {
+            gap.cursor_row = Some(pos.y)
+        }
         PinnedCursorBackend {
             inner: StdoutBackend::with_no_color(STDOUT, std::env::var("NO_COLOR").ok().as_deref()),
             pinned,
             viewport_height,
-            gap: Gap::default(),
+            gap,
         }
     }
     /// The cached viewport height.
@@ -173,6 +459,11 @@ impl PinnedCursorBackend {
 impl Backend for PinnedCursorBackend {
     fn draw(&mut self, cells: Vec<(u16, u16, BufferCell)>) -> Result<(), String> {
         let cells = self.gap.lifted(cells)
+        // A draw leaves the cursor on the last cell it painted, which is where a resize
+        // finds it when the frame hid the cursor.
+        if let Some(last) = cells.last() {
+            self.gap.cursor_row = Some(last.1)
+        }
         // Honour `NO_COLOR` here rather than at each site that names a colour.
         // The palette in `render::theme` is only one of them — roughly a
         // hundred more `Color::…` literals live across the render modules, and
@@ -208,7 +499,12 @@ impl Backend for PinnedCursorBackend {
         }
         match self.gap.fill(count, screen) {
             0 => Ok(())
-            n => self.inner.append_lines(n)
+            n => {
+                if let Some((rows, _)) = screen {
+                    self.gap.cursor_row = cursor_row_after_newlines(self.gap.cursor_row, n, rows)
+                }
+                self.inner.append_lines(n)
+            }
         }
     }
     fn hide_cursor(&mut self) -> Result<(), String> {
@@ -227,6 +523,7 @@ impl Backend for PinnedCursorBackend {
         }
     }
     fn set_cursor_position(&mut self, position: Position) -> Result<(), String> {
+        self.gap.cursor_row = Some(position.y)
         self.inner.set_cursor_position(position)
     }
     fn clear(&mut self) -> Result<(), String> {
@@ -308,7 +605,7 @@ pub fn setup_terminal() -> Result<AppTerminal, String> {
         }
         Err(e) => return Err(format("could not put the terminal in raw mode: {e}"))
     }
-    let (rows, _cols) = std::io::tty::size(STDOUT).ok_or_else(fn() { "stdout is not a terminal" })?
+    let (rows, cols) = std::io::tty::size(STDOUT).ok_or_else(fn() { "stdout is not a terminal" })?
     write_str(term::ENABLE_BRACKETED_PASTE)
     // Focus reporting (DEC mode 1004). Best-effort: a terminal that does not
     // support it simply never sends `FocusLost`/`FocusGained`, and
@@ -328,10 +625,13 @@ pub fn setup_terminal() -> Result<AppTerminal, String> {
     // The cursor is at (0, rows - 1) after the newline burst; the inline
     // viewport is pulled up by `height - 1` rows from there.
     let pinned = Position::new(0, rows.saturating_sub(1))
-    let terminal = Terminal::with_options(
+    let mut terminal = Terminal::with_options(
         PinnedCursorBackend::new(Some(pinned), height),
         TerminalOptions { viewport: Viewport::Inline(height) },
     )
+    // The viewport is placed on this screen, so a resize before the first draw already
+    // measures against the geometry the rows were placed on.
+    terminal.backend_mut().gap.screen = Some((rows, cols))
     let flags = term::push_keyboard_enhancement_flags(term::DISAMBIGUATE_ESCAPE_CODES)
     write_str(&flags)
     Ok(terminal)
@@ -441,10 +741,37 @@ pub fn compute_viewport_height(app: &App, rows: u16, cols: u16) -> u16 {
     }
 }
 
+/// Whether the inline viewport has to be rebuilt: its height is not the one the state wants, or
+/// the screen is no longer the one it was placed on.
+///
+/// The height alone is not enough. A resize that leaves the height alone still moves every row
+/// the viewport was placed by, and leaving `Terminal::draw`'s own `autoresize` to place it from a
+/// pin that is now the wrong row clears up to a viewport of finished output — or, on a narrower
+/// screen, the whole screen. `placed` and `screen` are `(rows, cols)`.
+pub fn needs_rebuild(
+    prev_height: u16,
+    desired: u16,
+    placed: (u16, u16),
+    screen: (u16, u16),
+) -> bool {
+    prev_height != desired || placed != screen
+}
+
+/// Whether the screen has changed since the viewport was last placed on it.
+///
+/// One `size` and no rendering, so it can be asked before every event: output flushed between a
+/// resize and the next frame — a key handler's answer, a tool result — is otherwise wrapped for
+/// and placed on the screen the terminal no longer has.
+pub fn screen_changed(terminal: &Terminal<impl Backend>) -> bool {
+    let size = terminal.size()
+    let area = terminal.screen_area()
+    (area.height, area.width) != (size.height, size.width)
+}
+
 /// Rebuild the terminal at the height the current state wants.
 ///
-/// No-op when the height already matches or a fullscreen modal is open (its
-/// viewport is the whole screen and has no height to recompute).
+/// No-op when the height matches and the screen is the one the viewport was placed on, and when
+/// a fullscreen modal is open (its viewport is the whole screen and has no height to recompute).
 pub fn resize_viewport(app: &App, terminal: &mut AppTerminal) -> Result<(), String> {
     if app.fullscreen_modal {
         return Ok(())
@@ -454,23 +781,141 @@ pub fn resize_viewport(app: &App, terminal: &mut AppTerminal) -> Result<(), Stri
     }
     let desired = compute_viewport_height(app, rows, cols)
     let prev_height = terminal.backend().viewport_height()
-    if prev_height == desired {
+    let area = terminal.screen_area()
+    if !needs_rebuild(prev_height, desired, (area.height, area.width), (rows, cols)) {
         return Ok(())
     }
-    place_viewport(terminal, prev_height, desired, rows, cols)
+    place_viewport(terminal, prev_height, desired, rows, cols, true)?
     Ok(())
 }
 
+/// What a viewport rebuild does to the screen: scroll `scroll` newlines, clear every row from
+/// `clear_from` down, and move the cursor to `top` — the new viewport's first row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Placement {
+    pub scroll: u16
+    pub clear_from: u16
+    pub top: u16
+}
+
+/// Plan the rebuild of an inline viewport `old` rows high into `new`, on a screen `rows` tall.
+///
+/// `rows` is the height the terminal has already resized to, and the old rows are taken to sit
+/// at the bottom of it (`rows - old`): xterm's rule, which the e2e terminal model follows too.
+/// tmux keeps the rows *above the cursor* instead (see `plan_placement_from`), so the caller
+/// that can measure passes the boundary from `old_top_after`.
+pub fn plan_placement(old: u16, new: u16, rows: u16, scroll: u16) -> Placement {
+    plan_placement_from(new, rows, scroll, rows.saturating_sub(old))
+}
+
+/// Plan the rebuild from `old_top_after`, the row where finished output ends and the old
+/// viewport's rows begin after the terminal resized.
+///
+/// The new viewport takes the bottom `new` rows, so finished output that now lies under it has
+/// to be scrolled into the scrollback rather than cleared: `needed` newlines is how far the
+/// screen must move for the two to stop overlapping. That is the one rule which holds whichever
+/// end the terminal anchored the rows to.
+pub fn plan_placement_from(new: u16, rows: u16, scroll: u16, old_top_after: u16) -> Placement {
+    let top = rows.saturating_sub(new)
+    let needed = old_top_after.saturating_sub(top)
+    let scroll = if scroll > needed {
+        scroll
+    } else {
+        needed
+    }
+    let after_scroll = old_top_after.saturating_sub(scroll)
+    let clear_from = if after_scroll < top {
+        after_scroll
+    } else {
+        top
+    }
+    Placement { scroll, clear_from, top }
+}
+
+/// How far the terminal moved every row when it resized: the cursor's row now minus its row
+/// before. The cursor moves with its row, so the difference is the shift, and it is the only
+/// anchor-independent signal there is — a terminal that shrinks (xterm: keeps the bottom rows,
+/// tmux: keeps the rows above the cursor) answers differently and the measurement says which.
+pub fn cursor_shift(cursor_before: Option<u16>, measured: Option<u16>) -> Option<i32> {
+    match (cursor_before, measured) {
+        (Some(b), Some(a)) => Some(i32::from(a) - i32::from(b))
+        _ => None
+    }
+}
+
+/// Where finished output ends after the terminal resized: the old viewport's top row, moved by
+/// `shift`.
+///
+/// `prev_rows` is the height the rows were placed on, `free` the blank rows an earlier shrink
+/// left above the viewport (they carry no output, so they are the last thing to scroll), and
+/// `shift` the measured move. Without a measurement the bottom-anchored assumption stands:
+/// `rows - old`.
+pub fn old_top_after(prev_rows: u16, old: u16, free: u16, rows: u16, shift: Option<i32>) -> u16 {
+    match shift {
+        None => rows.saturating_sub(old)
+        Some(d) => {
+            let before = i32::from(prev_rows.saturating_sub(old.saturating_add(free)))
+            let after = before + d
+            if after < 0 {
+                0
+            } else {
+                let m = u16::try_from(after).unwrap_or(u16::MAX)
+                if m < rows {
+                    m
+                } else {
+                    rows
+                }
+            }
+        }
+    }
+}
+
 /// Rebuild the inline viewport, `old` rows high before, with `new` rows at the bottom.
-fn place_viewport(terminal: &mut AppTerminal, old: u16, new: u16, rows: u16, cols: u16) {
+///
+/// `measure` allows a cursor query to see which end the terminal anchored the rows to; it is
+/// off when leaving the alternate screen, whose cursor position says nothing about the inline
+/// rows it restores.
+fn place_viewport(
+    terminal: &mut AppTerminal,
+    old: u16,
+    new: u16,
+    rows: u16,
+    cols: u16,
+    measure: bool,
+) -> Result<(), String> {
     let mut gap = terminal.backend().gap
-    let scroll = gap.resize(old, new, (rows, cols))
-    if scroll > 0 {
+    // The geometry the viewport was placed on. `gap.screen` is written by `place_viewport` and
+    // by `append_lines`; `screen_area` is not usable here because a draw's `autoresize` may
+    // already have read the new size into it.
+    let placed = gap.screen
+    let (prev_rows, prev_cols) = match placed {
+        Some((r, c)) => (r, c)
+        None => (rows, cols)
+    }
+    let moved = placed.is_some() && (prev_rows != rows || prev_cols != cols)
+    // Free rows belong to the screen they were counted on (see `Gap::resize`).
+    let free = match placed {
+        Some(_) => gap.rows
+        None => 0
+    }
+    // A height change with the screen untouched moves nothing, and the measurement is a round
+    // trip that costs the terminal a write and the reader a read.
+    let cb = gap.cursor_row
+    let shift = if !moved {
+        Some(0)
+    } else if measure {
+        cursor_shift(cb, query_cursor_row())
+    } else {
+        None
+    }
+    let anchor = old_top_after(prev_rows, old, free, rows, shift)
+    let gap_scroll = gap.resize(old, new, (rows, cols))
+    let plan = plan_placement_from(new, rows, gap_scroll, anchor)
+    if plan.scroll > 0 {
         // What was printed goes up into the scrollback, not under the viewport.
         move_to(0, rows.saturating_sub(1))
-        write_str(&"\n".repeat(usize::saturating_from(scroll)))
+        write_str(&"\n".repeat(usize::saturating_from(plan.scroll)))
     }
-    let viewport_top = rows.saturating_sub(new)
     // A resized inline viewport leaves stale cells wherever the old one painted
     // but the new one's fresh buffer diffs to nothing (empty widgets,
     // early-returns). Only an explicit clear wipes those rows — both shrinking
@@ -478,21 +923,20 @@ fn place_viewport(terminal: &mut AppTerminal, old: u16, new: u16, rows: u16, col
     // input text surviving under an empty paragraph) leak without it. Clearing
     // the input and status rows too is redundant but invisible: the next draw
     // repaints them.
-    let old_top = rows.saturating_sub(old)
-    let clear_top = if old_top < viewport_top {
-        old_top
-    } else {
-        viewport_top
-    }
-    for y in clear_top..rows {
+    for y in plan.clear_from..rows {
         clear_line(y)
     }
-    move_to(0, viewport_top)
+    move_to(0, plan.top)
     *terminal = Terminal::with_options(
-        PinnedCursorBackend::new(Some(Position::new(0, viewport_top)), new),
+        PinnedCursorBackend::new(Some(Position::new(0, plan.top)), new),
         TerminalOptions { viewport: Viewport::Inline(new) },
     )
+    // `Terminal::with_options` places the viewport with `append_lines(new - 1)`, so the pen
+    // ends on the bottom row — not at `plan.top`. The next resize measures its shift from
+    // this row, so the mirror has to be the pen's row, not the viewport's top.
+    gap.cursor_row = Some(rows.saturating_sub(1))
     terminal.backend_mut().gap = gap
+    Ok(())
 }
 
 /// Move the cursor to `(x, y)` and erase the rest of that row.
@@ -534,7 +978,7 @@ pub fn exit_fullscreen_modal(app: &mut App, terminal: &mut AppTerminal) -> Resul
     // The height may have changed while the modal was open, and the restored
     // main screen still holds stale panel rows from before it.
     let old = app.fullscreen_modal_old_viewport_height
-    place_viewport(terminal, old, viewport_height, rows, cols)
+    place_viewport(terminal, old, viewport_height, rows, cols, false)?
     // Off first, or `flush_entry` queues them again.
     app.fullscreen_modal = false
     let pending = std::mem::take(&mut app.deferred_logs)

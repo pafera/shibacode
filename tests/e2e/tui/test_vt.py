@@ -345,6 +345,43 @@ class Resize(unittest.TestCase):
         s.resize(2, 3)
         self.assertEqual(rows_of(s)[0], "abc")
 
+    def test_growing_carries_the_cursor_down_with_its_row(self):
+        # Measured in tmux 3.8: the cursor follows its content when the pane grows.
+        s = screen(rows=4, cols=4)
+        s.feed(b"a\r\nb\r\nc")
+        self.assertEqual(s.cursor_row, 2)
+        s.resize(8, 4)
+        self.assertEqual(s.cursor_row, 6,
+                         "four rows added at the top push the cursor down four")
+
+    def test_cursor_anchor_shrink_drops_the_rows_below_the_cursor_first(self):
+        # tmux's rule, reproduced in tmux 3.8: rows 0..4 hold `fin00..fin04`, the cursor is on
+        # row 2, and a shrink 5 -> 3 keeps the rows above the cursor (`fin00`, `fin01`, `fin02`)
+        # and discards the two below it, leaving the cursor on the last row.
+        s = screen(rows=5, cols=6)
+        s.feed(b"fin00\r\nfin01\r\nfin02\r\nfin03\r\nfin04")
+        s.feed(b"\x1b[3;1H")  # cursor to row 2 (0-based)
+        self.assertEqual(s.cursor_row, 2)
+        s.resize(3, 6, anchor="cursor")
+        self.assertEqual(trimmed(rows_of(s)), ["fin00", "fin01", "fin02"])
+        self.assertEqual(s.scrollback, [], "rows below the cursor are discarded, not scrolled")
+        self.assertEqual(s.cursor_row, 2, "the cursor ends on the last row")
+
+    def test_cursor_anchor_shrink_takes_the_top_rows_when_the_bottom_is_not_enough(self):
+        # The reproduction: rows 0..6 are `fin00..fin06`, the viewport is rows 7..9, the
+        # cursor sits on row 7. Shrinking 10 -> 6 drops the two rows below the cursor, then the
+        # top two, leaving `fin02..fin06` on rows 0..4 with the cursor on the last row.
+        s = screen(rows=10, cols=6)
+        for i in range(7):
+            s.feed(f"fin{i:02d}\r\n".encode())
+        s.feed(b"vv\r\nvv\r\nvv")
+        s.feed(b"\x1b[8;1H")  # cursor to row 7 (0-based)
+        self.assertEqual(s.cursor_row, 7)
+        s.resize(6, 6, anchor="cursor")
+        self.assertEqual(trimmed(rows_of(s)), ["fin02", "fin03", "fin04", "fin05", "fin06", "vv"])
+        self.assertEqual(s.scrollback, ["fin00", "fin01"])
+        self.assertEqual(s.cursor_row, 5, "the cursor ends on the last row")
+
 
 class Snapshot(unittest.TestCase):
     def test_leading_and_trailing_blank_rows_are_trimmed(self):
