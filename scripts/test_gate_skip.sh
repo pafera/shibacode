@@ -72,7 +72,11 @@ check 'staged' skip
 git commit -qm untracked
 check 'committed' skip
 chmod +x src/a.shiba
-check 'mode change' run
+# Windows files have no executable bit, so git sees no change there.
+case $(uname -s 2>/dev/null) in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *) check 'mode change' run ;;
+esac
 chmod -x src/a.shiba
 rm src/untracked.shiba
 check 'deleted file' run

@@ -90,7 +90,8 @@ webview in that process:
 ## Tests
 
 - Unit tests are next to the code. `tests/vectors/` has expected results recorded from the
-  reference implementation: the earlier Rust version of shibacode.
+  reference implementation: the earlier Rust version of shibacode. `windows.json` there has the
+  answers that differ on Windows. They may be stricter, never looser, and a test checks that.
 - `tests/e2e` runs the release binary against a scripted fake model and compares events, requests,
   files and exit codes. `tests/e2e/tui` does the same for the terminal screen.
 - Tests that need a window server, a microphone or a large download are `#[ignore]`d. Run them with

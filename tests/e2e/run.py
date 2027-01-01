@@ -45,6 +45,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -54,7 +55,7 @@ LSP_MOCK = os.path.join(REPO, "tests", "data", "lsp", "mock_server.py")
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fakellm"))
 import compare  # noqa: E402
-from compare import diffutil  # noqa: E402
+from compare import diffutil, host  # noqa: E402
 import server as fakeserver  # noqa: E402
 
 DEFAULT_ARGV = ["--headless", "--json-events", "--no-probe", "--agent"]
@@ -116,6 +117,10 @@ def path_spellings(name, p):
     for alt in (fwd, fwd.replace("/", "\\"), fwd.replace("/", "\\\\"), p.replace("\\", "\\\\")):
         if alt != p and all(alt != q for _, q in out):
             out.append((name, alt))
+    if fwd[1:3] == ":/":  # Git Bash: `/c/Tmp/x`; a scenario's own `/tmp/x`
+        out.append((name, f"/{fwd[0].lower()}{fwd[2:]}"))
+        if fwd[2:].lower().startswith("/tmp/"):
+            out.append((name, "/tmp" + fwd[len("C:/Tmp"):]))
     for q in [q for _, q in out]:
         out.append((name + "/", q + "/"))
         # A backslash separator must not eat the backslash of a JSON escape that follows the
@@ -273,6 +278,48 @@ def write_trust(d, url):
         f.write(f'server_url = "{url}"\nmodel = "test-model"\ntrust_repo_commands = true\n')
 
 
+def windows_cmd(path, *words):
+    """A `.cmd` at `path` running `words` with the caller's arguments: Windows starts no `#!` file."""
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write("@" + " ".join(f'"{w}"' for w in words) + " %*\r\n")
+    return path
+
+
+def lsp_mock(base):
+    """The mock language server as a program this host can start."""
+    if not IS_WINDOWS:
+        return LSP_MOCK
+    return windows_cmd(os.path.join(base, "mock_server.py.cmd"), sys.executable, LSP_MOCK)
+
+
+def startable_scripts(base, cfg):
+    """`cfg` naming a `.cmd` in place of each `{SANDBOX}/*.sh` a setup script wrote (Windows only)."""
+    if not IS_WINDOWS:
+        return cfg
+    for name in sorted(os.listdir(base)):
+        sh = os.path.join(base, name)
+        if name.endswith(".sh") and toml_path(sh) in cfg:
+            text = open(sh, encoding="utf-8").read()
+            with open(sh, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text.replace("python3 ", f'"{posix_path(sys.executable)}" '))
+            cfg = cfg.replace(toml_path(sh), toml_path(windows_cmd(sh + ".cmd", setup_shell(), posix_path(sh))))
+    return cfg
+
+
+def can_symlink():
+    """Windows makes a link only with a privilege; without one Git Bash's `ln -s` copies the file."""
+    if not IS_WINDOWS:
+        return True
+    d = tempfile.mkdtemp()
+    try:
+        os.symlink(d, os.path.join(d, "link"))
+        return True
+    except OSError:
+        return False
+    finally:
+        rmtree(d)
+
+
 def git_env(home):
     return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_DATE": GIT_DATE, "GIT_COMMITTER_DATE": GIT_DATE,
@@ -329,6 +376,10 @@ def gen_stdin(s):
     return s
 
 
+def decoded(b):
+    return b.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
 def prompts_of(sc, phase):
     if phase.get("stdin") is not None:
         return gen_stdin(phase["stdin"])
@@ -370,9 +421,11 @@ def execute(sc, bins, areas, keep=False):
         kind = {"anthropic": "anthropic", "responses": "openai-responses"}.get(sc.get("dialect", "openai"))
         if kind:
             cfg += f'[provider_kinds]\n"{url}" = "{kind}"\n'
+        mock = lsp_mock(base)
         mcp_mock = os.path.join(REPO, "tests", "data", "mcp", "mock_server.py")
         # Paths pasted into TOML basic strings: a Windows `C:\Users\...` is an invalid escape there.
-        cfg += sc.get("config_toml", "").replace("{FAKE}", url).replace("{MCPMOCK}", toml_path(mcp_mock)).replace("{LSPMOCK}", toml_path(LSP_MOCK)).replace("{SANDBOX}", toml_path(base))
+        cfg += sc.get("config_toml", "").replace("{FAKE}", url).replace("{MCPMOCK}", toml_path(mcp_mock)).replace("{LSPMOCK}", toml_path(mock)).replace("{SANDBOX}", toml_path(base))
+        cfg = startable_scripts(base, cfg)
         if sc.get("trusted"):
             write_trust(d, url)
         if cfg:
@@ -392,11 +445,11 @@ def execute(sc, bins, areas, keep=False):
             binary = bins.get(ph.get("bin") or "primary") or bins["primary"]
             t0 = time.time()
             try:
-                p = subprocess.run([binary, *argv], input=prompts_of(sc, ph), capture_output=True,
-                                   encoding="utf-8", errors="replace",
+                # Bytes: text mode would send `\r\n` on Windows.
+                p = subprocess.run([binary, *argv], input=prompts_of(sc, ph).encode(), capture_output=True,
                                    cwd=d["work"], env=child_env(d, sc, ph), timeout=sc.get("timeout_s", 180),
                                    start_new_session=True)
-                rc, out, err = p.returncode, p.stdout, p.stderr
+                rc, out, err = p.returncode, decoded(p.stdout), decoded(p.stderr)
             except subprocess.TimeoutExpired as e:
                 rc, out, err = "timeout", (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "timeout"
             info["secs"] = info.get("secs", 0) + time.time() - t0
@@ -416,10 +469,12 @@ def execute(sc, bins, areas, keep=False):
         # The product prints `C:/...` for a path handed to it as `C:\...` (and a JSON body holds the
         # `\\`-escaped form), so every spelling of each path has to map to its placeholder.
         paths = {"<W>": d["work"], "<DATA>": d["data"], "<SESS>": d["sessions"],
-                 "<TMP>": d["tmp"], "<HOME>": d["home"], "<LSPMOCK>": LSP_MOCK}
+                 "<TMP>": d["tmp"], "<HOME>": d["home"], "<LSPMOCK>": mock}
         run = {"phases": phases, "requests": reqs, "work": d["work"], "data": d["data"],
                "sessions": d["sessions"], "port": fake.port, "git_env": d["git_env"],
                "paths": [kv for name, p in paths.items() for kv in path_spellings(name, p)]}
+        if IS_WINDOWS:
+            run["paths"] += [(n, n + ".cmd") for n in ("mock_server.py", "lspwrap.sh")]
         arts = {a: compare.extract(a, run) for a in areas}
         return arts, info
     finally:
@@ -441,16 +496,19 @@ def write_golden(root, sc, arts, ver):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     for a, v in arts.items():
-        with open(os.path.join(d, a + ".json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(d, a + ".json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump(v, f, indent=1, ensure_ascii=False, sort_keys=True)
             f.write("\n")
-    with open(os.path.join(d, "meta.json"), "w") as f:
+    with open(os.path.join(d, "meta.json"), "w", newline="\n") as f:
         json.dump({"scenario_sha": sc["_sha"], "reference": ver, "areas": list(arts)}, f, indent=1)
         f.write("\n")
 
 
 def read_golden(root, sc, areas):
     d = golden_dir(root, sc["id"])
+    # A scenario whose answer differs on Windows itself has its own golden.
+    if IS_WINDOWS and os.path.isdir(golden_dir(root + "-windows", sc["id"])):
+        d = golden_dir(root + "-windows", sc["id"])
     if not os.path.isdir(d):
         return None, "no golden (run with --record)"
     meta = json.load(open(os.path.join(d, "meta.json")))
@@ -547,6 +605,8 @@ def compare_arts(golden, actual):
     for art in (golden, actual):
         if "fs" in art:
             compare.fs.canon(art["fs"])
+    if IS_WINDOWS:
+        actual = host.fold(golden, actual)
     out = []
     for a in compare.ORDER:
         if a in golden and a in actual:
@@ -658,6 +718,11 @@ def main():
         scs = [s for s in scs if listed(s["id"], pats)]
     if args.report:
         scs = [s for s in scs if not listed(s["id"], pats)]
+
+    if not can_symlink():
+        for s in [s for s in scs if "ln -s" in json.dumps(s["turns"])]:
+            print(f"SKIP {s['id']}: this host cannot create symlinks")
+            scs.remove(s)
 
     bad = 0
     passed = []

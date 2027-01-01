@@ -136,12 +136,19 @@ Goldens were recorded on macOS. Host folds, in `run.py` (`compare_arts`) and `co
 
 `*.lock` files are compared like any other file.
 
-Known differences on Windows, all from the host and not from the product:
+Known differences on Windows, all from the host and not from the product. `compare/host.py` accepts exactly these:
 
-- The system prompt has a `Platform:` line, so every estimated prompt token count is about 32 lower.
-- The sandbox root is `C:\Tmp`, not `/private/tmp`: paths in free text and the byte counts of tool output differ.
-- Git Bash prints `pwd` as `/c/Tmp/...`, and piped stdin arrives with CRLF.
-- `ln -s` needs a privilege, and a `#!` script (the mock LSP server) cannot be started.
+- The `Platform:` line is shorter, so every estimated prompt token count is 31 to 34 lower per request.
+- The sandbox root is `C:\Tmp`, not `/private/tmp`, and `/bin/x` is `C:/bin/x`: paths in free text and the byte
+  counts of tool output differ by those few characters.
+- Worktrees and code indexes are keyed by a hash of the project path's spelling.
+
+The runner also gives the mock LSP server a `.cmd` to start it (Windows starts no `#!` script) and skips, by name, a
+scenario that needs `ln -s` when the host cannot create symlinks.
+
+`goldens-windows/` holds the scenarios whose answer itself differs there: GNU instead of BSD tool messages, Git Bash's
+own `git` before the shim on `PATH`, and no list of running processes at a timeout. Record one with
+`run.py --record --goldens tests/e2e/goldens-windows -k <id>` after reading its differences.
 
 ## Isolation
 

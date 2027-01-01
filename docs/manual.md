@@ -184,7 +184,8 @@ file_deny_patterns  = ["**/.env", "**/secrets/**"]
 
 **Deny always wins**, including over agent mode. Use the deny lists for the
 handful of things that should never happen regardless of how much you trust a
-given session.
+given session. On Windows `\` and `/` mean the same in a file rule, and a deny
+rule ignores case.
 
 `/trusteddirs` manages directories that auto-approve mode treats as in-scope.
 `/bashapproval` switches between prompting only for commands that leave the
